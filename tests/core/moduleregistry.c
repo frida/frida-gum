@@ -45,6 +45,7 @@ TESTLIST_BEGIN (module_registry)
   TESTENTRY (nonzero_vaddr_module_should_be_found_at_its_header)
   TESTENTRY (displaced_nonzero_vaddr_module_should_be_found_at_its_header)
   TESTENTRY (relocated_program_headers_can_be_parsed)
+  TESTENTRY (elf_dynamic_symbol_can_be_found_by_name)
   TESTENTRY (online_elf_should_allow_padded_inline_program_headers)
   TESTENTRY (online_elf_should_bound_inline_program_headers)
   TESTENTRY (online_elf_should_skip_unreadable_section_headers)
@@ -128,12 +129,16 @@ static DWORD WINAPI load_and_unload_module (LPVOID data);
 # define GUM_TARGET_MODULE_FILENAME "module-registry-target.so"
 # define GUM_DEPENDENT_MODULE_FILENAME "module-registry-dependent.so"
 # define GUM_DEPENDENCY_MODULE_FILENAME "module-registry-dependency.so"
+# define GUM_DEPENDENT_MODULE_EXPORT "gum_module_registry_dependent_function"
+# define GUM_SYSV_HASH_DEPENDENT_MODULE_FILENAME \
+    "module-registry-dependent-sysv-hash.so"
 # define GUM_NONZERO_VADDR_MODULE_FILENAME \
     "module-registry-target-nonzero-vaddr.so"
 # define GUM_NONZERO_VADDR_MODULE_LINK_ADDRESS 0x400000
 # define GUM_RACER_PROGRAM_FILENAME "module-registry-racer"
 
 typedef struct _TestExportLookupOnAdd TestExportLookupOnAdd;
+typedef struct _TestExportLookup TestExportLookup;
 typedef struct _TestModuleHooks TestModuleHooks;
 typedef struct _TestNonzeroVaddrContext TestNonzeroVaddrContext;
 
@@ -141,6 +146,12 @@ struct _TestExportLookupOnAdd
 {
   gboolean seen;
   GumAddress export_address;
+};
+
+struct _TestExportLookup
+{
+  const gchar * name;
+  GumAddress address;
 };
 
 struct _TestModuleHooks
@@ -166,6 +177,9 @@ static void assert_nonzero_vaddr_module_found_at_its_header (
     gboolean occupy_link_address);
 static void on_nonzero_vaddr_module_added (GumModuleRegistry * registry,
     GumModule * module, gpointer user_data);
+static void assert_elf_dynamic_symbol_found_by_name (const gchar * filename);
+static gboolean store_export_address_if_named (const GumExportDetails * details,
+    gpointer user_data);
 static void assert_online_elf_skips_unreadable_section_data (gboolean names);
 
 #endif
@@ -670,6 +684,17 @@ TESTCASE (relocated_program_headers_can_be_parsed)
 #endif
 }
 
+TESTCASE (elf_dynamic_symbol_can_be_found_by_name)
+{
+#ifdef HAVE_LINUX
+  assert_elf_dynamic_symbol_found_by_name (GUM_DEPENDENT_MODULE_FILENAME);
+  assert_elf_dynamic_symbol_found_by_name (
+      GUM_SYSV_HASH_DEPENDENT_MODULE_FILENAME);
+#else
+  g_test_skip ("only supported on Linux");
+#endif
+}
+
 TESTCASE (online_elf_should_allow_padded_inline_program_headers)
 {
 #ifdef HAVE_LINUX
@@ -1156,6 +1181,51 @@ on_nonzero_vaddr_module_added (GumModuleRegistry * registry,
 
   ctx->seen = TRUE;
   ctx->range = *gum_module_get_range (module);
+}
+
+static void
+assert_elf_dynamic_symbol_found_by_name (const gchar * filename)
+{
+  gchar * data_dir, * path;
+  GumElfModule * module;
+  GError * error = NULL;
+  GumElfSymbolDetails details;
+  TestExportLookup lookup = { GUM_DEPENDENT_MODULE_EXPORT, 0 };
+
+  data_dir = test_util_get_data_dir ();
+  path = g_build_filename (data_dir, filename, NULL);
+
+  module = gum_elf_module_new_from_file (path, &error);
+  g_assert_no_error (error);
+
+  g_assert_true (gum_elf_module_find_dynamic_symbol_by_name (module,
+      GUM_DEPENDENT_MODULE_EXPORT, &details));
+  g_assert_cmpstr (details.name, ==, GUM_DEPENDENT_MODULE_EXPORT);
+  gum_elf_module_enumerate_exports (module, store_export_address_if_named,
+      &lookup);
+  g_assert_cmphex (details.address, ==, lookup.address);
+
+  g_assert_false (gum_elf_module_find_dynamic_symbol_by_name (module,
+      GUM_DEPENDENCY_MODULE_EXPORT, &details));
+  g_assert_false (gum_elf_module_find_dynamic_symbol_by_name (module,
+      "gum_module_registry_missing_function", &details));
+
+  g_object_unref (module);
+  g_free (path);
+  g_free (data_dir);
+}
+
+static gboolean
+store_export_address_if_named (const GumExportDetails * details,
+                               gpointer user_data)
+{
+  TestExportLookup * lookup = user_data;
+
+  if (strcmp (details->name, lookup->name) != 0)
+    return TRUE;
+
+  lookup->address = details->address;
+  return FALSE;
 }
 
 static void

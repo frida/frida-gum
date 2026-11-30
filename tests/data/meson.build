@@ -104,6 +104,14 @@ shared_module('module-registry-dependent', 'module-registry-dependent.c',
   name_prefix: '',
   link_with: module_registry_dependency,
 )
+if host_os_family == 'linux'
+  shared_module('module-registry-dependent-sysv-hash',
+    'module-registry-dependent.c',
+    name_prefix: '',
+    link_with: module_registry_dependency,
+    link_args: '-Wl,--hash-style=sysv',
+  )
+endif
 
 shared_module('module-observer-target', 'module-observer-target.c',
   name_prefix: '',
