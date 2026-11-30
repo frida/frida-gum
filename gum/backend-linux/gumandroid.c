@@ -399,6 +399,7 @@ static gpointer gum_create_module_handle (GumNativeModule * module,
     gpointer user_data);
 static gboolean gum_module_is_linked (GumNativeModule * module);
 static void gum_enumerate_soinfo (GumFoundSoinfoFunc func, gpointer user_data);
+static GHashTable * gum_collect_debug_maps (GumSoinfo * somain);
 static void gum_init_soinfo_details (GumSoinfoDetails * details, GumSoinfo * si,
     GumLinkerApi * api, GHashTable ** ranges);
 static const gchar * gum_resolve_soinfo_path (GumSoinfo * si,
@@ -845,7 +846,7 @@ gum_enumerate_soinfo (GumFoundSoinfoFunc func,
 {
   GumLinkerApi * api;
   GumSoinfo * somain, * sovdso, * solinker, * si, * next;
-  GHashTable * ranges;
+  GHashTable * debug_maps, * ranges;
   GumSoinfoDetails details;
   gboolean carry_on;
 
@@ -856,6 +857,8 @@ gum_enumerate_soinfo (GumFoundSoinfoFunc func,
   somain = api->solist_get_somain ();
   sovdso = NULL;
   solinker = NULL;
+
+  debug_maps = gum_collect_debug_maps (somain);
 
   ranges = NULL;
 
@@ -882,6 +885,9 @@ gum_enumerate_soinfo (GumFoundSoinfoFunc func,
       goto skip;
     }
 
+    if (!g_hash_table_contains (debug_maps, &details.body->link_map_head))
+      goto skip;
+
     carry_on = func (&details, user_data);
 
 skip:
@@ -902,8 +908,28 @@ skip:
 
   pthread_mutex_unlock (api->dl_mutex);
 
+  g_hash_table_unref (debug_maps);
+
   if (ranges != NULL)
     g_hash_table_unref (ranges);
+}
+
+static GHashTable *
+gum_collect_debug_maps (GumSoinfo * somain)
+{
+  GHashTable * maps;
+  struct link_map * map;
+
+  maps = g_hash_table_new (NULL, NULL);
+
+  for (map = &gum_soinfo_get_body (somain)->link_map_head;
+      map != NULL;
+      map = map->l_next)
+  {
+    g_hash_table_add (maps, map);
+  }
+
+  return maps;
 }
 
 static void

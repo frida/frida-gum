@@ -39,6 +39,7 @@ TESTLIST_BEGIN (module_registry)
   TESTENTRY (hooks_should_be_discarded_when_module_unloads)
   TESTENTRY (dependency_export_can_be_found)
   TESTENTRY (dependency_export_should_not_be_found_in_dependent)
+  TESTENTRY (dependency_should_be_removed_when_dependent_fails_to_load)
   TESTENTRY (delay_loaded_modules_should_be_registered)
   TESTENTRY (executable_images_should_be_registered)
   TESTENTRY (global_export_lookup_should_survive_module_loading)
@@ -131,6 +132,7 @@ static DWORD WINAPI load_and_unload_module (LPVOID data);
 # define GUM_DEPENDENT_MODULE_FILENAME "module-registry-dependent.so"
 # define GUM_DEPENDENCY_MODULE_FILENAME "module-registry-dependency.so"
 # define GUM_DEPENDENT_MODULE_EXPORT "gum_module_registry_dependent_function"
+# define GUM_UNLINKABLE_MODULE_FILENAME "module-registry-unlinkable.so"
 # define GUM_SYSV_HASH_DEPENDENT_MODULE_FILENAME \
     "module-registry-dependent-sysv-hash.so"
 # define GUM_NONZERO_VADDR_MODULE_FILENAME \
@@ -512,6 +514,29 @@ TESTCASE (dependency_export_should_not_be_found_in_dependent)
 
   g_object_unref (module);
   dlclose (handle);
+  g_free (target_path);
+  g_free (data_dir);
+#else
+  g_test_skip ("only supported on Linux");
+#endif
+}
+
+TESTCASE (dependency_should_be_removed_when_dependent_fails_to_load)
+{
+#ifdef HAVE_LINUX
+  gchar * data_dir, * target_path;
+
+  gum_module_registry_obtain ();
+
+  data_dir = test_util_get_data_dir ();
+  target_path = g_build_filename (data_dir, GUM_UNLINKABLE_MODULE_FILENAME,
+      NULL);
+
+  g_assert_null (dlopen (target_path, RTLD_NOW | RTLD_LOCAL));
+
+  g_assert_null (
+      gum_process_find_module_by_name (GUM_DEPENDENCY_MODULE_FILENAME));
+
   g_free (target_path);
   g_free (data_dir);
 #else
