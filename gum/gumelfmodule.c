@@ -213,6 +213,8 @@ static gboolean gum_try_load_debugdata_as_fallback_module (
     const GumElfSectionDetails * details, gpointer user_data);
 static gboolean gum_store_soname (const GumElfDynamicEntryDetails * details,
     gpointer user_data);
+static gboolean gum_elf_module_file_range_is_valid (GumElfModule * self,
+    guint64 offset, guint64 size);
 static gboolean gum_elf_module_emit_relocations (GumElfModule * self,
     const GumElfRelocationGroup * g, GumFoundElfRelocationFunc func,
     gpointer user_data);
@@ -278,8 +280,6 @@ static gboolean gum_store_dynamic_tables (
 static gboolean gum_elf_module_check_bounds (GumElfModule * self,
     gconstpointer left, gconstpointer right, gconstpointer base, gsize size,
     const gchar * name, GError ** error);
-static gboolean gum_elf_module_file_range_is_valid (GumElfModule * self,
-    guint64 offset, guint64 size);
 static gboolean gum_elf_module_check_readable (GumElfModule * self,
     gconstpointer left, gconstpointer right, gconstpointer base,
     const gchar * name, GError ** error);
