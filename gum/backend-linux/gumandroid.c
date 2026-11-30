@@ -397,6 +397,7 @@ static gboolean gum_emit_module_from_soinfo (const GumSoinfoDetails * details,
     GumEnumerateModulesContext * ctx);
 static gpointer gum_create_module_handle (GumNativeModule * module,
     gpointer user_data);
+static gboolean gum_module_is_linked (GumNativeModule * module);
 static void gum_enumerate_soinfo (GumFoundSoinfoFunc func, gpointer user_data);
 static void gum_init_soinfo_details (GumSoinfoDetails * details, GumSoinfo * si,
     GumLinkerApi * api, GHashTable ** ranges);
@@ -787,6 +788,9 @@ gum_create_module_handle (GumNativeModule * module,
   GumHandleContext * hc = user_data;
   GumLinkerApi * api;
 
+  if (!gum_module_is_linked (module))
+    return NULL;
+
   api = gum_linker_api_get ();
 
   if (api->dlopen != NULL)
@@ -803,6 +807,36 @@ gum_create_module_handle (GumNativeModule * module,
   {
     return dlopen (module->path, hc->flags);
   }
+}
+
+static gboolean
+gum_module_is_linked (GumNativeModule * module)
+{
+  gboolean linked = FALSE;
+  GumLinkerApi * api;
+  GumSoinfo * si, * next;
+
+  api = gum_linker_api_get ();
+
+  pthread_mutex_lock (api->dl_mutex);
+
+  next = NULL;
+  for (si = api->solist_get_head (); si != NULL; si = next)
+  {
+    GumSoinfoBody * sb = gum_soinfo_get_body (si);
+
+    if (sb->base == module->range.base_address)
+    {
+      linked = (sb->flags & GUM_SOINFO_LINKED) != 0;
+      break;
+    }
+
+    next = sb->next;
+  }
+
+  pthread_mutex_unlock (api->dl_mutex);
+
+  return linked;
 }
 
 static void

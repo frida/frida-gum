@@ -35,6 +35,7 @@ TESTLIST_BEGIN (module_registry)
   TESTENTRY (module_removal_should_be_emitted_after_its_range_is_cloaked)
   TESTENTRY (module_should_unload_after_export_lookup)
   TESTENTRY (module_should_unload_after_being_initialized)
+  TESTENTRY (export_should_be_found_while_module_is_being_added)
   TESTENTRY (hooks_should_be_discarded_when_module_unloads)
   TESTENTRY (dependency_export_can_be_found)
   TESTENTRY (delay_loaded_modules_should_be_registered)
@@ -132,8 +133,15 @@ static DWORD WINAPI load_and_unload_module (LPVOID data);
 # define GUM_NONZERO_VADDR_MODULE_LINK_ADDRESS 0x400000
 # define GUM_RACER_PROGRAM_FILENAME "module-registry-racer"
 
+typedef struct _TestExportLookupOnAdd TestExportLookupOnAdd;
 typedef struct _TestModuleHooks TestModuleHooks;
 typedef struct _TestNonzeroVaddrContext TestNonzeroVaddrContext;
+
+struct _TestExportLookupOnAdd
+{
+  gboolean seen;
+  GumAddress export_address;
+};
 
 struct _TestModuleHooks
 {
@@ -147,6 +155,8 @@ struct _TestNonzeroVaddrContext
   GumMemoryRange range;
 };
 
+static void on_observer_target_added (GumModuleRegistry * registry,
+    GumModule * module, gpointer user_data);
 static void on_target_module_added (GumModuleRegistry * registry,
     GumModule * module, gpointer user_data);
 static void on_target_module_removed (GumModuleRegistry * registry,
@@ -290,6 +300,46 @@ TESTCASE (module_should_unload_after_export_lookup)
 TESTCASE (module_should_unload_after_being_initialized)
 {
   assert_module_unloads_after_use (TEST_MODULE_USE_INITIALIZATION);
+}
+
+TESTCASE (export_should_be_found_while_module_is_being_added)
+{
+#ifdef HAVE_LINUX
+  gchar * data_dir, * path;
+  GumModuleRegistry * registry;
+  TestExportLookupOnAdd lookup = { FALSE, 0 };
+  gulong handler;
+  gpointer handle;
+  GumModule * module;
+
+  data_dir = test_util_get_data_dir ();
+  path = g_build_filename (data_dir, GUM_OBSERVER_TARGET_MODULE_FILENAME,
+      NULL);
+
+  registry = gum_module_registry_obtain ();
+  handler = g_signal_connect (registry, "module-added",
+      G_CALLBACK (on_observer_target_added), &lookup);
+
+  handle = load_library (path);
+
+  g_signal_handler_disconnect (registry, handler);
+
+  module =
+      gum_process_find_module_by_name (GUM_OBSERVER_TARGET_MODULE_FILENAME);
+  g_assert_nonnull (module);
+  g_assert_true (lookup.seen);
+  g_assert_cmphex (lookup.export_address, ==,
+      gum_module_find_export_by_name (module,
+          GUM_OBSERVER_TARGET_MODULE_EXPORT));
+  g_assert_cmphex (lookup.export_address, !=, 0);
+
+  g_object_unref (module);
+  unload_library (handle);
+  g_free (path);
+  g_free (data_dir);
+#else
+  g_test_skip ("only supported on Linux");
+#endif
 }
 
 TESTCASE (hooks_should_be_discarded_when_module_unloads)
@@ -983,6 +1033,23 @@ load_and_unload_module (LPVOID data)
 #endif
 
 #ifdef HAVE_LINUX
+
+static void
+on_observer_target_added (GumModuleRegistry * registry,
+                          GumModule * module,
+                          gpointer user_data)
+{
+  TestExportLookupOnAdd * lookup = user_data;
+
+  if (strcmp (gum_module_get_name (module),
+      GUM_OBSERVER_TARGET_MODULE_FILENAME) != 0)
+    return;
+
+  lookup->seen = TRUE;
+  lookup->export_address = gum_module_find_export_by_name (module,
+      GUM_OBSERVER_TARGET_MODULE_EXPORT);
+  gum_module_ensure_initialized (module);
+}
 
 static void
 on_target_module_added (GumModuleRegistry * registry,
