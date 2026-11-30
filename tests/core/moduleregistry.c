@@ -38,6 +38,7 @@ TESTLIST_BEGIN (module_registry)
   TESTENTRY (export_should_be_found_while_module_is_being_added)
   TESTENTRY (hooks_should_be_discarded_when_module_unloads)
   TESTENTRY (dependency_export_can_be_found)
+  TESTENTRY (dependency_export_should_not_be_found_in_dependent)
   TESTENTRY (delay_loaded_modules_should_be_registered)
   TESTENTRY (executable_images_should_be_registered)
   TESTENTRY (global_export_lookup_should_survive_module_loading)
@@ -483,6 +484,38 @@ TESTCASE (dependency_export_can_be_found)
   g_free (data_dir);
 #else
   g_test_skip ("only supported on Windows and Linux");
+#endif
+}
+
+TESTCASE (dependency_export_should_not_be_found_in_dependent)
+{
+#ifdef HAVE_LINUX
+  gchar * data_dir, * target_path;
+  void * handle;
+  GumModule * module;
+
+  data_dir = test_util_get_data_dir ();
+  target_path = g_build_filename (data_dir, GUM_DEPENDENT_MODULE_FILENAME,
+      NULL);
+
+  handle = dlopen (target_path, RTLD_NOW | RTLD_LOCAL);
+  g_assert_nonnull (handle);
+
+  module = gum_process_find_module_by_name (GUM_DEPENDENT_MODULE_FILENAME);
+  g_assert_nonnull (module);
+
+  g_assert_cmphex (gum_module_find_export_by_name (module,
+      GUM_DEPENDENCY_MODULE_EXPORT), ==, 0);
+  g_assert_cmphex (gum_module_find_export_by_name (module,
+      GUM_DEPENDENT_MODULE_EXPORT), ==,
+      GUM_ADDRESS (dlsym (handle, GUM_DEPENDENT_MODULE_EXPORT)));
+
+  g_object_unref (module);
+  dlclose (handle);
+  g_free (target_path);
+  g_free (data_dir);
+#else
+  g_test_skip ("only supported on Linux");
 #endif
 }
 

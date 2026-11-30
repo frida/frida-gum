@@ -94,6 +94,8 @@ static GumAddress gum_find_export_by_name_in_table (GumModule * module,
     const gchar * symbol_name);
 static gboolean gum_try_resolve_export_by_name (
     const GumExportDetails * details, gpointer user_data);
+static gboolean gum_native_module_defines_symbol (GumNativeModule * self,
+    const gchar * symbol_name);
 
 static GumAddress gum_dlsym (gpointer module_handle, const gchar * symbol_name);
 
@@ -562,6 +564,12 @@ gum_native_module_find_export_by_name (GumModule * module,
 
   gum_native_module_close_handle (self, handle);
 
+  if (address != 0 && !GUM_MEMORY_RANGE_INCLUDES (&self->range, address) &&
+      !gum_native_module_defines_symbol (self, symbol_name))
+  {
+    return 0;
+  }
+
   return address;
 }
 
@@ -609,6 +617,21 @@ gum_try_resolve_export_by_name (const GumExportDetails * details,
   }
 
   return TRUE;
+}
+
+static gboolean
+gum_native_module_defines_symbol (GumNativeModule * self,
+                                  const gchar * symbol_name)
+{
+  GumElfModule * elf_module;
+  GumElfSymbolDetails details;
+
+  elf_module = _gum_native_module_get_elf_module (self);
+  if (elf_module == NULL)
+    return FALSE;
+
+  return gum_elf_module_find_dynamic_symbol_by_name (elf_module, symbol_name,
+      &details);
 }
 
 GumAddress
