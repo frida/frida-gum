@@ -545,6 +545,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (worker_basics_should_be_supported)
     TESTENTRY (worker_rpc_should_be_supported)
     TESTENTRY (worker_termination_should_be_supported)
+    TESTENTRY (worker_should_stop_running_when_terminated)
   TESTGROUP_END ()
 
   TESTGROUP_BEGIN ("Profiler")
@@ -12359,6 +12360,44 @@ TESTCASE (worker_termination_should_be_supported)
       "    };\n"
       "}\n");
   EXPECT_SEND_MESSAGE_WITH ("\"worker terminated\"");
+  EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (worker_should_stop_running_when_terminated)
+{
+  if (!GUM_QUICK_IS_SCRIPT_BACKEND (fixture->backend))
+  {
+    g_print ("<only available on QuickJS for now> ");
+    return;
+  }
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "📦\n"
+      "389 /main.js\n"
+      "108 /worker.js\n"
+      "✄\n"
+      "import { url as workerUrl } from './worker.js';\n"
+      "let ticks = 0;\n"
+      "const w = new Worker(workerUrl, {\n"
+      "    onMessage() {\n"
+      "        if (ticks++ !== 0)\n"
+      "            return;\n"
+      "        w.terminate();\n"
+      "        try { w.post('ping'); } catch (e) { send(e.message); }\n"
+      "        setTimeout(() => {\n"
+      "            const seen = ticks;\n"
+      "            setTimeout(() => send(ticks - seen), 100);\n"
+      "        }, 100);\n"
+      "    }\n"
+      "});\n"
+      "\n"
+      "✄\n"
+      "export const url = import.meta.url;\n"
+      "export function run() {\n"
+      "    setInterval(() => { send('tick'); }, 10);\n"
+      "}\n");
+  EXPECT_SEND_MESSAGE_WITH ("\"worker is terminated\"");
+  EXPECT_SEND_MESSAGE_WITH ("0");
   EXPECT_NO_MESSAGES ();
 }
 

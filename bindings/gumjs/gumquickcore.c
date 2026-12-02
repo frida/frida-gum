@@ -5770,6 +5770,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_worker_post)
   if (!gum_quick_worker_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
+  if (self == NULL)
+    return _gum_quick_throw_literal (ctx, "worker is terminated");
+
   if (!_gum_quick_args_parse (args, "sB?", &message, &data))
     return JS_EXCEPTION;
 
