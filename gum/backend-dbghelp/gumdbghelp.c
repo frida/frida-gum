@@ -81,8 +81,11 @@ gum_dbghelp_impl_use_modules (HMODULE dbghelp,
 {
   gum_mapped_dbghelp = dbghelp;
   gum_mapped_symsrv = symsrv;
-  gum_mapped_symsrv_pe = gum_pe_module_new_from_memory (GUM_ADDRESS (symsrv),
-      NULL);
+  if (symsrv != NULL)
+  {
+    gum_mapped_symsrv_pe = gum_pe_module_new_from_memory (
+        GUM_ADDRESS (symsrv), NULL);
+  }
 }
 
 GumDbghelpImpl *
