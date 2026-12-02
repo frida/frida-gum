@@ -9,6 +9,8 @@ export class Worker {
   }
 
   terminate() {
+    this._impl.terminate();
+
     for (const callback of this._pendingRequests.values())
       callback(new Error('worker terminated'));
     this._pendingRequests.clear();
@@ -41,6 +43,8 @@ export class Worker {
     return new Promise((resolve, reject) => {
       const id = this._nextRequestId++;
 
+      this.post(['frida:rpc', id, operation].concat(params));
+
       this._pendingRequests.set(id, (error, result) => {
         this._pendingRequests.delete(id);
 
@@ -49,8 +53,6 @@ export class Worker {
         else
           reject(error);
       });
-
-      this.post(['frida:rpc', id, operation].concat(params));
     });
   }
 
