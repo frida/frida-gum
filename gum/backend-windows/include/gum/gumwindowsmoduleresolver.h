@@ -24,6 +24,9 @@ G_DECLARE_FINAL_TYPE (GumWindowsModuleResolver, gum_windows_module_resolver,
 GUM_API GumWindowsModuleResolver * gum_windows_module_resolver_new (
     HANDLE process);
 
+GUM_API void gum_windows_module_resolver_set_impersonation_token (
+    GumWindowsModuleResolver * self, HANDLE token);
+
 G_END_DECLS
 
 #endif

@@ -16,6 +16,7 @@ struct _GumWindowsModuleResolver
   GObject parent;
 
   HANDLE process;
+  HANDLE impersonation_token;
   GHashTable * modules;
   GumAddress load_library;
 };
@@ -92,6 +93,8 @@ gum_windows_module_resolver_finalize (GObject * object)
   GumWindowsModuleResolver * self = GUM_WINDOWS_MODULE_RESOLVER (object);
 
   g_hash_table_unref (self->modules);
+  if (self->impersonation_token != NULL)
+    CloseHandle (self->impersonation_token);
   CloseHandle (self->process);
 
   G_OBJECT_CLASS (gum_windows_module_resolver_parent_class)->finalize (
@@ -108,6 +111,15 @@ gum_windows_module_resolver_new (HANDLE process)
       &resolver->process, 0, FALSE, DUPLICATE_SAME_ACCESS);
 
   return resolver;
+}
+
+void
+gum_windows_module_resolver_set_impersonation_token (
+    GumWindowsModuleResolver * self,
+    HANDLE token)
+{
+  DuplicateHandle (GetCurrentProcess (), token, GetCurrentProcess (),
+      &self->impersonation_token, 0, FALSE, DUPLICATE_SAME_ACCESS);
 }
 
 static GumModule *
@@ -235,9 +247,13 @@ gum_windows_module_resolver_load_module (GumWindowsModuleResolver * self,
   thread = CreateRemoteThread (self->process, NULL, 0,
       GUM_POINTER_TO_FUNCPTR (LPTHREAD_START_ROUTINE,
           GSIZE_TO_POINTER (self->load_library)),
-      remote_name, 0, NULL);
+      remote_name, CREATE_SUSPENDED, NULL);
   if (thread == NULL)
     goto beach;
+
+  if (self->impersonation_token != NULL)
+    SetThreadToken (&thread, self->impersonation_token);
+  ResumeThread (thread);
 
   WaitForSingleObject (thread, INFINITE);
   GetExitCodeThread (thread, &result);
