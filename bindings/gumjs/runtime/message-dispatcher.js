@@ -1,6 +1,6 @@
 export function MessageDispatcher() {
   const messages = [];
-  const operations = {};
+  const operations = new Map();
 
   function initialize() {
     _setIncomingMessageCallback(handleMessage);
@@ -9,9 +9,9 @@ export function MessageDispatcher() {
   this.registerCallback = function registerCallback(type, callback) {
     const op = new MessageRecvOperation(callback);
 
-    const opsForType = operations[type];
+    const opsForType = operations.get(type);
     if (opsForType === undefined)
-      operations[type] = [op[1]];
+      operations.set(type, [op[1]]);
     else
       opsForType.push(op[1]);
 
@@ -82,19 +82,19 @@ export function MessageDispatcher() {
     const [message, data] = item;
 
     let handlerType;
-    if (operations.hasOwnProperty(message.type)) {
+    if (operations.has(message.type)) {
       handlerType = message.type;
-    } else if (operations.hasOwnProperty('*')) {
+    } else if (operations.has('*')) {
       handlerType = '*';
     } else {
       messages.push(item);
       return;
     }
 
-    const opsForType = operations[handlerType];
+    const opsForType = operations.get(handlerType);
     const complete = opsForType.shift();
     if (opsForType.length === 0)
-      delete operations[handlerType];
+      operations.delete(handlerType);
 
     complete(message, data);
   }

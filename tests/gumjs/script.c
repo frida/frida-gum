@@ -25,6 +25,7 @@ TESTLIST_BEGIN (script)
   TESTENTRY (message_can_be_received)
   TESTENTRY (message_can_be_received_with_data)
   TESTENTRY (recv_may_specify_desired_message_type)
+  TESTENTRY (recv_may_specify_prototype_property_as_type)
   TESTENTRY (recv_can_be_waited_for_from_an_application_thread)
   TESTENTRY (recv_can_be_waited_for_from_two_application_threads)
   TESTENTRY (recv_wait_in_an_application_thread_should_not_deadlock)
@@ -7536,6 +7537,27 @@ TESTCASE (recv_may_specify_desired_message_type)
   EXPECT_NO_MESSAGES ();
   POST_MESSAGE ("{\"type\":\"ping\"}");
   EXPECT_SEND_MESSAGE_WITH ("\"pong\"");
+}
+
+TESTCASE (recv_may_specify_prototype_property_as_type)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      "recv('constructor', message => {"
+      "  send('a');"
+      "});"
+      "recv('__proto__', message => {"
+      "  send('b');"
+      "});"
+      "recv('hasOwnProperty', message => {"
+      "  send('c');"
+      "});");
+  EXPECT_NO_MESSAGES ();
+  POST_MESSAGE ("{\"type\":\"hasOwnProperty\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"c\"");
+  POST_MESSAGE ("{\"type\":\"__proto__\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"b\"");
+  POST_MESSAGE ("{\"type\":\"constructor\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"a\"");
 }
 
 TESTCASE (recv_can_be_waited_for_from_an_application_thread)
