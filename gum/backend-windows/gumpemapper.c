@@ -505,7 +505,7 @@ static void gum_pe_mapper_prepare_tls (GumPeMapper * self);
 #if defined (HAVE_I386)
 static void gum_pe_mapper_prepare_legacy_tls (GumPeMapper * self);
 #endif
-static void gum_resolve_loader_tls (void);
+static gboolean gum_resolve_loader_tls (void);
 #if !defined (HAVE_ARM64)
 static gboolean gum_is_emulated (void);
 #endif
@@ -682,6 +682,7 @@ G_DEFINE_TYPE_WITH_CODE (GumPeMapper,
                          G_IMPLEMENT_INTERFACE (GUM_TYPE_MAPPER,
                              gum_pe_mapper_iface_init))
 
+static gboolean gum_loader_tls_found;
 static GumLdrHandleTlsDataFunc gum_ldr_handle_tls_data;
 static GumLdrReleaseTlsEntryFunc gum_ldr_release_tls_entry;
 static GumAddress gum_ldrp_tls_list;
@@ -913,6 +914,9 @@ gum_pe_mapper_map (GumMapper * mapper,
 
   gum_pe_mapper_init_footprint_budget (self);
 
+  if (self->has_static_tls && !gum_resolve_loader_tls ())
+    goto tls_unsupported;
+
   extra_vm_size = GUM_ALIGN_SIZE (extra_size, gum_query_page_size ());
 
   shared = GUM_IS_NATIVE_PROCESS_MEMORY (self->target) &&
@@ -985,6 +989,12 @@ gum_pe_mapper_map (GumMapper * mapper,
 
   return TRUE;
 
+tls_unsupported:
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+        "Unable to locate the ntdll loader TLS routines");
+    return FALSE;
+  }
 alloc_failed:
   {
     g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
@@ -1542,8 +1552,6 @@ gum_pe_mapper_prepare_tls (GumPeMapper * self)
   if (!self->has_static_tls)
     return;
 
-  gum_resolve_loader_tls ();
-
 #if defined (HAVE_I386)
   if (self->tls_via_legacy_loader)
   {
@@ -1632,7 +1640,7 @@ gum_pe_mapper_prepare_legacy_tls (GumPeMapper * self)
 
 #endif
 
-static void
+static gboolean
 gum_resolve_loader_tls (void)
 {
   static gsize initialized = 0;
@@ -1685,8 +1693,9 @@ gum_resolve_loader_tls (void)
 
     g_object_unref (ntdll);
 
-    if (legacy ? (list == 0 || count == 0) : (handle == 0 || release == 0))
-      g_error ("Unable to locate the ntdll loader TLS routines");
+    gum_loader_tls_found = legacy
+        ? (list != 0 && count != 0)
+        : (handle != 0 && release != 0);
     gum_ldr_handle_tls_data = GSIZE_TO_POINTER (handle);
     gum_ldr_release_tls_entry = GSIZE_TO_POINTER (release);
     gum_ldrp_tls_list = list;
@@ -1694,6 +1703,8 @@ gum_resolve_loader_tls (void)
 
     g_once_init_leave (&initialized, 1);
   }
+
+  return gum_loader_tls_found;
 }
 
 #if !defined (HAVE_ARM64)
