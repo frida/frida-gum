@@ -505,6 +505,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (execution_can_be_traced)
     TESTENTRY (execution_can_be_traced_with_custom_transformer)
     TESTENTRY (get_user_data_reg_returns_register_name)
+    TESTENTRY (chaining_jump_can_be_put_by_transformer)
     TESTENTRY (execution_can_be_traced_with_faulty_transformer)
     TESTENTRY (execution_can_be_traced_during_immediate_native_function_call)
     TESTENTRY (execution_can_be_traced_during_scheduled_native_function_call)
@@ -726,6 +727,7 @@ static void on_read_ready (GObject * source_object, GAsyncResult * res,
 
 #if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
 static gpointer run_target_for_user_data_reg_name (gpointer data);
+static gpointer run_stalked_through_redirected_function (gpointer data);
 static gpointer run_stalked_through_hooked_function (gpointer data);
 static gpointer run_stalked_through_block_invalidated_in_callout (
     gpointer data);
@@ -5485,6 +5487,90 @@ run_target_for_user_data_reg_name (gpointer data)
   sdc_await_finish_confirmation (channel);
 
   return NULL;
+}
+
+TESTCASE (chaining_jump_can_be_put_by_transformer)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+  gsize target_address;
+
+  target_function_original = NULL;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_redirected_function, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  target_address = GPOINTER_TO_SIZE (
+      gum_strip_code_pointer (target_function_int));
+#ifdef HAVE_ARM
+  target_address &= ~((gsize) 1);
+#endif
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const targetThreadId = %" G_GSIZE_FORMAT ";"
+      "const target = ptr('0x%" G_GSIZE_MODIFIER "x');"
+      "const replacement = " GUM_PTR_CONST ";"
+      "Stalker.follow(targetThreadId, {"
+      "  transform(iterator) {"
+      "    let instruction;"
+      "    while ((instruction = iterator.next()) !== null) {"
+      "      if (instruction.address.equals(target)) {"
+      "        iterator.putChainingJump(replacement);"
+      "        continue;"
+      "      }"
+      "      iterator.getUserDataReg();"
+      "      iterator.releaseUserDataReg();"
+      "      iterator.keep();"
+      "    }"
+      "  }"
+      "});"
+      "recv('stop', message => {"
+      "  Stalker.unfollow(targetThreadId);"
+      "  Stalker.flush();"
+      "  send('stopped');"
+      "});"
+      "send('ready');",
+      thread_id,
+      target_address,
+      target_function_int_replacement);
+  EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
+
+  EXPECT_NO_MESSAGES ();
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"stopped\"");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_put_finish_confirmation (&channel);
+
+  g_assert_cmpint (GPOINTER_TO_INT (g_thread_join (thread)), ==, 1337);
+
+  sdc_finalize (&channel);
+}
+
+static gpointer
+run_stalked_through_redirected_function (gpointer data)
+{
+  StalkerDummyChannel * channel = data;
+  int result;
+
+  sdc_put_thread_id (channel, gum_process_get_current_thread_id ());
+
+  sdc_await_follow_confirmation (channel);
+
+  result = target_function_int (42);
+
+  sdc_put_run_confirmation (channel);
+
+  sdc_await_finish_confirmation (channel);
+
+  return GINT_TO_POINTER (result);
 }
 
 TESTCASE (execution_can_be_traced_with_custom_transformer)
