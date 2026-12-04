@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2015-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -8,6 +8,7 @@
 
 #include <capstone.h>
 
+static gboolean gum_is_add_imm_to_self (const cs_insn * insn, arm64_reg reg);
 static gboolean gum_is_bl_imm (guint32 insn);
 
 gpointer
@@ -131,6 +132,96 @@ beach:
   return result;
 }
 
+gpointer
+gum_arm64_reader_try_get_indirect_jump_target (gconstpointer address)
+{
+  gpointer result = NULL;
+  csh capstone;
+  cs_insn * insn;
+  const uint8_t * code;
+  size_t size;
+  uint64_t pc;
+  const cs_arm64_op * ops;
+  arm64_reg base_reg;
+  GumAddress slot;
+  arm64_reg target_reg;
+
+  cs_arch_register_arm64 ();
+  cs_open (CS_ARCH_ARM64, GUM_DEFAULT_CS_ENDIAN, &capstone);
+  cs_option (capstone, CS_OPT_DETAIL, CS_OPT_ON);
+
+  insn = cs_malloc (capstone);
+
+  code = address;
+  size = 5 * 4;
+  pc = GPOINTER_TO_SIZE (address);
+
+#define GUM_DISASM_NEXT() \
+    if (!cs_disasm_iter (capstone, &code, &size, &pc, insn)) \
+      goto beach; \
+    ops = insn->detail->arm64.operands
+#define GUM_CHECK_ID(i) \
+    if (insn->id != G_PASTE (ARM64_INS_, i)) \
+      goto beach
+#define GUM_CHECK_OP_TYPE(n, t) \
+    if (ops[n].type != G_PASTE (ARM64_OP_, t)) \
+      goto beach
+
+  GUM_DISASM_NEXT ();
+  if (insn->id == ARM64_INS_BTI)
+  {
+    GUM_DISASM_NEXT ();
+  }
+
+  GUM_CHECK_ID (ADRP);
+  base_reg = ops[0].reg;
+  slot = ops[1].imm;
+
+  GUM_DISASM_NEXT ();
+  if (gum_is_add_imm_to_self (insn, base_reg))
+  {
+    slot += ops[2].imm;
+    GUM_DISASM_NEXT ();
+  }
+
+  GUM_CHECK_ID (LDR);
+  GUM_CHECK_OP_TYPE (1, MEM);
+  if (ops[1].mem.base != base_reg || ops[1].mem.index != ARM64_REG_INVALID)
+    goto beach;
+  target_reg = ops[0].reg;
+  slot += ops[1].mem.disp;
+
+  GUM_DISASM_NEXT ();
+  if (gum_is_add_imm_to_self (insn, base_reg))
+  {
+    GUM_DISASM_NEXT ();
+  }
+
+  switch (insn->id)
+  {
+    case ARM64_INS_BR:
+    case ARM64_INS_BRAAZ:
+      break;
+    case ARM64_INS_BRAA:
+      if (ops[1].reg != base_reg)
+        goto beach;
+      break;
+    default:
+      goto beach;
+  }
+  if (ops[0].reg != target_reg)
+    goto beach;
+
+  result = *((gpointer *) GSIZE_TO_POINTER (slot));
+
+beach:
+  cs_free (insn, 1);
+
+  cs_close (&capstone);
+
+  return result;
+}
+
 cs_insn *
 gum_arm64_reader_disassemble_instruction_at (gconstpointer address)
 {
@@ -146,6 +237,18 @@ gum_arm64_reader_disassemble_instruction_at (gconstpointer address)
   cs_close (&capstone);
 
   return insn;
+}
+
+static gboolean
+gum_is_add_imm_to_self (const cs_insn * insn,
+                        arm64_reg reg)
+{
+  const cs_arm64_op * ops = insn->detail->arm64.operands;
+
+  return insn->id == ARM64_INS_ADD &&
+      ops[0].reg == reg &&
+      ops[1].reg == reg &&
+      ops[2].type == ARM64_OP_IMM;
 }
 
 static gboolean

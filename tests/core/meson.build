@@ -88,6 +88,7 @@ endif
 
 if host_arch == 'arm64'
   core_sources += [
+    'arch-arm64' / 'arm64reader.c',
     'arch-arm64' / 'interceptor-arm64.c',
     'arch-arm64' / 'stalker-arm64.c',
   ]

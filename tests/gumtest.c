@@ -220,6 +220,9 @@ main (gint argc, gchar * argv[])
   TESTLIST_REGISTER (arm64writer);
   if (cs_support (CS_ARCH_ARM64))
     TESTLIST_REGISTER (arm64relocator);
+#ifdef HAVE_ARM64
+  TESTLIST_REGISTER (arm64reader);
+#endif
   TESTLIST_REGISTER (interceptor);
 #ifdef HAVE_TINYCC
   TESTLIST_REGISTER_WITH_DATA (cmodule,
