@@ -292,6 +292,7 @@ struct _GumExecCtx
   GumStalkerObserver * observer;
 
   gboolean unfollow_called_while_still_following;
+  gboolean unfollow_invalidated;
   GumExecBlock * current_block;
   gpointer pending_return_location;
   guint pending_calls;
@@ -580,6 +581,11 @@ static void gum_stalker_infect (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 static void gum_stalker_disinfect (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
+static void gum_exec_ctx_release_code_lock (GumExecCtx * ctx);
+static void gum_exec_ctx_invalidate_for_unfollow (GumExecCtx * ctx);
+static void gum_stalker_invalidate_blocks_owned_by_thread (
+    GumThreadId thread_id, GumCpuContext * cpu_context, gpointer user_data);
+static void gum_exec_ctx_invalidate_all_blocks (GumExecCtx * ctx);
 G_GNUC_INTERNAL void _gum_stalker_do_activate (GumStalker * self,
     gconstpointer target, gpointer * ret_addr_ptr);
 G_GNUC_INTERNAL void _gum_stalker_do_deactivate (GumStalker * self,
@@ -1427,6 +1433,10 @@ gum_stalker_unfollow (GumStalker * self,
       if (dc.success)
         gum_stalker_destroy_exec_ctx (self, ctx);
     }
+    else
+    {
+      gum_exec_ctx_invalidate_for_unfollow (ctx);
+    }
   }
 }
 
@@ -1603,6 +1613,60 @@ gum_stalker_disinfect (GumThreadId thread_id,
     disinfect_context->success = TRUE;
   }
 #endif
+}
+
+static void
+gum_exec_ctx_release_code_lock (GumExecCtx * ctx)
+{
+  gum_spinlock_release (&ctx->code_lock);
+
+  if (g_atomic_int_get (&ctx->state) == GUM_EXEC_CTX_UNFOLLOW_PENDING)
+    gum_exec_ctx_invalidate_for_unfollow (ctx);
+}
+
+static void
+gum_exec_ctx_invalidate_for_unfollow (GumExecCtx * ctx)
+{
+  if (!gum_spinlock_try_acquire (&ctx->code_lock))
+    return;
+
+  if (!ctx->unfollow_invalidated)
+  {
+    if (ctx->thread_id == gum_process_get_current_thread_id ())
+    {
+      gum_exec_ctx_invalidate_all_blocks (ctx);
+      ctx->unfollow_invalidated = TRUE;
+    }
+    else
+    {
+      ctx->unfollow_invalidated = gum_process_modify_thread (ctx->thread_id,
+          gum_stalker_invalidate_blocks_owned_by_thread, ctx,
+          GUM_MODIFY_THREAD_FLAGS_NONE);
+    }
+  }
+
+  gum_spinlock_release (&ctx->code_lock);
+}
+
+static void
+gum_stalker_invalidate_blocks_owned_by_thread (GumThreadId thread_id,
+                                               GumCpuContext * cpu_context,
+                                               gpointer user_data)
+{
+  GumExecCtx * ctx = user_data;
+
+  gum_exec_ctx_invalidate_all_blocks (ctx);
+}
+
+static void
+gum_exec_ctx_invalidate_all_blocks (GumExecCtx * ctx)
+{
+  GumMetalHashTableIter iter;
+  GumExecBlock * block;
+
+  gum_metal_hash_table_iter_init (&iter, ctx->mappings);
+  while (gum_metal_hash_table_iter_next (&iter, NULL, (gpointer *) &block))
+    gum_exec_block_invalidate (block);
 }
 
 #ifdef _MSC_VER
@@ -1893,7 +1957,7 @@ gum_stalker_do_invalidate (GumExecCtx * ctx,
     }
   }
 
-  gum_spinlock_release (&ctx->code_lock);
+  gum_exec_ctx_release_code_lock (ctx);
 }
 
 static void
@@ -2912,7 +2976,7 @@ gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
         memcmp (block->real_start, gum_exec_block_get_snapshot_start (block),
             block->real_size) == 0;
 
-    gum_spinlock_release (&ctx->code_lock);
+    gum_exec_ctx_release_code_lock (ctx);
 
     if (still_up_to_date)
     {
@@ -2970,7 +3034,7 @@ gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
       cur = gum_exec_ctx_build_block (ctx, real_address);
     }
 
-    gum_spinlock_release (&ctx->code_lock);
+    gum_exec_ctx_release_code_lock (ctx);
   }
 
   *code_address = block->code_start;
@@ -3069,7 +3133,7 @@ gum_exec_ctx_recompile_block (GumExecCtx * ctx,
     gum_stalker_freeze (stalker, internal_code, block->capacity);
   }
 
-  gum_spinlock_release (&ctx->code_lock);
+  gum_exec_ctx_release_code_lock (ctx);
 
   gum_exec_ctx_maybe_emit_compile_event (ctx, block);
 }
@@ -4634,7 +4698,7 @@ gum_exec_block_backpatch_call (GumExecBlock * block,
   g_assert (gum_x86_writer_offset (cw) <= code_max_size);
   gum_stalker_freeze (ctx->stalker, code_start, code_max_size);
 
-  gum_spinlock_release (&ctx->code_lock);
+  gum_exec_ctx_release_code_lock (ctx);
 
   if (ctx->observer != NULL)
   {
@@ -4851,7 +4915,7 @@ gum_exec_block_backpatch_conditional_jmp (GumExecBlock * block,
   g_assert (gum_x86_writer_offset (cw) <= code_max_size);
   gum_stalker_freeze (ctx->stalker, code_start, code_max_size);
 
-  gum_spinlock_release (&ctx->code_lock);
+  gum_exec_ctx_release_code_lock (ctx);
 }
 
 static GumExecBlock *
@@ -4904,7 +4968,7 @@ gum_exec_block_backpatch_unconditional_jmp (GumExecBlock * block,
   g_assert (gum_x86_writer_offset (cw) <= code_max_size);
   gum_stalker_freeze (ctx->stalker, code_start, code_max_size);
 
-  gum_spinlock_release (&ctx->code_lock);
+  gum_exec_ctx_release_code_lock (ctx);
 }
 
 static gboolean
@@ -4965,7 +5029,7 @@ gum_exec_block_backpatch_inline_cache (GumExecBlock * block,
   ic_entries[0].real_start = block->real_start;
   ic_entries[0].code_start = target;
 
-  gum_spinlock_release (&ctx->code_lock);
+  gum_exec_ctx_release_code_lock (ctx);
 
   if (ctx->observer != NULL)
   {
@@ -6239,7 +6303,7 @@ gum_exec_block_backpatch_slab (GumExecBlock * block,
   ic_entries[0].real_start = target;
   ic_entries[0].code_start = target;
 
-  gum_spinlock_release (&ctx->code_lock);
+  gum_exec_ctx_release_code_lock (ctx);
 }
 
 static void

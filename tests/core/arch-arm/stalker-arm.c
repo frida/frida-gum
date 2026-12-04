@@ -8,10 +8,12 @@
 
 #include "stalker-arm-fixture.c"
 
+#ifndef HAVE_WINDOWS
+# include <unistd.h>
+#endif
 #ifdef HAVE_LINUX
 # include <errno.h>
 # include <fcntl.h>
-# include <unistd.h>
 # include <sys/wait.h>
 #endif
 
@@ -147,6 +149,13 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (follow_syscall)
   TESTENTRY (follow_thread)
   TESTENTRY (unfollow_should_handle_terminated_thread)
+  TESTENTRY (unfollow_should_take_effect_in_chained_code)
+#ifndef HAVE_WINDOWS
+  TESTENTRY (unfollow_should_take_effect_after_blocking_read)
+#endif
+  TESTENTRY (unfollow_should_take_effect_after_sleep)
+  TESTENTRY (unfollow_should_take_effect_after_condition_wait)
+  TESTENTRY (unfollow_should_take_effect_after_call_from_transform)
   TESTENTRY (pthread_create)
   TESTENTRY (heap_api)
 
@@ -166,6 +175,8 @@ typedef struct _CodePatcher CodePatcher;
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef struct _BlockingCallLoop BlockingCallLoop;
+typedef enum _TestWaitKind TestWaitKind;
+typedef struct _WaitLoop WaitLoop;
 
 struct _CodePatcher
 {
@@ -199,6 +210,7 @@ struct _BlockingCallLoop
   GThread * thread;
   volatile GumThreadId thread_id;
   volatile gboolean stop;
+  volatile gboolean followed;
   volatile guint iterations;
   volatile guint target_runs;
   volatile guint compilations;
@@ -206,6 +218,30 @@ struct _BlockingCallLoop
   volatile guint32 entered;
   volatile guint32 released;
   gpointer blocker;
+};
+
+enum _TestWaitKind
+{
+  TEST_WAIT_NONE,
+#ifndef HAVE_WINDOWS
+  TEST_WAIT_READ,
+#endif
+  TEST_WAIT_SLEEP,
+  TEST_WAIT_CONDITION
+};
+
+struct _WaitLoop
+{
+  TestWaitKind kind;
+  volatile GumThreadId thread_id;
+  volatile gboolean stop;
+  volatile guint iterations;
+#ifndef HAVE_WINDOWS
+  gint pipe_fds[2];
+#endif
+  GMutex mutex;
+  GCond cond;
+  guint wakeups;
 };
 
 static void store_plt_slot (gpointer mem, gpointer user_data);
@@ -288,6 +324,7 @@ static void blocking_call_loop_hold (BlockingCallLoop * self);
 static void blocking_call_loop_release (BlockingCallLoop * self);
 static void blocking_call_loop_await_compilations (BlockingCallLoop * self,
     guint n);
+static void blocking_call_loop_await_unfollow (BlockingCallLoop * self);
 static gpointer blocking_call_loop_write_blocker (BlockingCallLoop * self);
 static gpointer run_blocking_call_loop (gpointer data);
 static void blocking_call_target (BlockingCallLoop * self);
@@ -304,6 +341,14 @@ static void bump_num_cmp_callouts (GumCpuContext * cpu_context,
     gpointer user_data);
 static gpointer run_stalked_briefly (gpointer data);
 static gpointer run_stalked_into_termination (gpointer data);
+static void test_unfollow_of_looping_thread (TestArmStalkerFixture * fixture,
+    TestWaitKind kind);
+static void wait_loop_init (WaitLoop * self, TestWaitKind kind);
+static void wait_loop_clear (WaitLoop * self);
+static void wait_loop_step (WaitLoop * self);
+static void wait_loop_wake (WaitLoop * self);
+static gpointer run_wait_loop (gpointer data);
+static void wait_loop_wait (WaitLoop * self);
 static gpointer increment_integer (gpointer data);
 static void patch_code_pointer (GumAddress code, guint offset,
     GumAddress value);
@@ -3944,6 +3989,7 @@ blocking_call_loop_start (BlockingCallLoop * self,
   self->fixture = fixture;
   self->thread_id = 0;
   self->stop = FALSE;
+  self->followed = FALSE;
   self->iterations = 0;
   self->target_runs = 0;
   self->compilations = 0;
@@ -3963,6 +4009,8 @@ blocking_call_loop_start (BlockingCallLoop * self,
       fixture->transformer, NULL);
 
   blocking_call_loop_await_compilations (self, 1);
+  while (!self->followed)
+    g_usleep (1000);
 }
 
 static void
@@ -4007,6 +4055,18 @@ blocking_call_loop_await_compilations (BlockingCallLoop * self,
 {
   while (self->compilations < n)
     g_usleep (1000);
+}
+
+static void
+blocking_call_loop_await_unfollow (BlockingCallLoop * self)
+{
+  gint64 deadline;
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (self->followed && g_get_monotonic_time () < deadline)
+    g_usleep (1000);
+
+  g_assert_false (self->followed);
 }
 
 static gpointer
@@ -4056,6 +4116,7 @@ run_blocking_call_loop (gpointer data)
   while (!self->stop)
   {
     blocking_call_target (self);
+    self->followed = gum_stalker_is_following_me (self->fixture->stalker);
     self->iterations++;
   }
 
@@ -4481,6 +4542,196 @@ run_stalked_into_termination (gpointer data)
   sdc_await_follow_confirmation (channel);
 
   return NULL;
+}
+
+TESTCASE (unfollow_should_take_effect_in_chained_code)
+{
+  test_unfollow_of_looping_thread (fixture, TEST_WAIT_NONE);
+}
+
+#ifndef HAVE_WINDOWS
+
+TESTCASE (unfollow_should_take_effect_after_blocking_read)
+{
+  test_unfollow_of_looping_thread (fixture, TEST_WAIT_READ);
+}
+
+#endif
+
+TESTCASE (unfollow_should_take_effect_after_sleep)
+{
+  test_unfollow_of_looping_thread (fixture, TEST_WAIT_SLEEP);
+}
+
+TESTCASE (unfollow_should_take_effect_after_condition_wait)
+{
+  test_unfollow_of_looping_thread (fixture, TEST_WAIT_CONDITION);
+}
+
+static void
+test_unfollow_of_looping_thread (TestArmStalkerFixture * fixture,
+                                 TestWaitKind kind)
+{
+  WaitLoop loop;
+  GThread * thread;
+  guint i;
+  gint64 deadline;
+
+  wait_loop_init (&loop, kind);
+
+  thread = g_thread_new ("stalker-test-loop", run_wait_loop, &loop);
+  while (loop.thread_id == 0)
+    g_thread_yield ();
+
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+  g_usleep (10000);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (fixture->stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    wait_loop_step (&loop);
+  }
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+
+  loop.stop = TRUE;
+  wait_loop_wake (&loop);
+  g_thread_join (thread);
+
+  wait_loop_clear (&loop);
+}
+
+static void
+wait_loop_init (WaitLoop * self,
+                TestWaitKind kind)
+{
+  self->kind = kind;
+  self->thread_id = 0;
+  self->stop = FALSE;
+  self->iterations = 0;
+#ifndef HAVE_WINDOWS
+  g_assert_cmpint (pipe (self->pipe_fds), ==, 0);
+#endif
+  g_mutex_init (&self->mutex);
+  g_cond_init (&self->cond);
+  self->wakeups = 0;
+}
+
+static void
+wait_loop_clear (WaitLoop * self)
+{
+  g_cond_clear (&self->cond);
+  g_mutex_clear (&self->mutex);
+#ifndef HAVE_WINDOWS
+  close (self->pipe_fds[1]);
+  close (self->pipe_fds[0]);
+#endif
+}
+
+static void
+wait_loop_step (WaitLoop * self)
+{
+  guint iterations = self->iterations;
+
+  wait_loop_wake (self);
+
+  while (self->iterations == iterations)
+    g_usleep (1000);
+}
+
+static void
+wait_loop_wake (WaitLoop * self)
+{
+  switch (self->kind)
+  {
+    case TEST_WAIT_NONE:
+    case TEST_WAIT_SLEEP:
+      break;
+#ifndef HAVE_WINDOWS
+    case TEST_WAIT_READ:
+    {
+      const guint8 byte = 0;
+
+      g_assert_cmpint (write (self->pipe_fds[1], &byte, sizeof (byte)), ==,
+          sizeof (byte));
+
+      break;
+    }
+#endif
+    case TEST_WAIT_CONDITION:
+      g_mutex_lock (&self->mutex);
+      self->wakeups++;
+      g_cond_signal (&self->cond);
+      g_mutex_unlock (&self->mutex);
+      break;
+  }
+}
+
+static gpointer
+run_wait_loop (gpointer data)
+{
+  WaitLoop * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  while (!self->stop)
+  {
+    wait_loop_wait (self);
+    self->iterations++;
+  }
+
+  return NULL;
+}
+
+GUM_NOINLINE static void
+wait_loop_wait (WaitLoop * self)
+{
+  switch (self->kind)
+  {
+    case TEST_WAIT_NONE:
+      break;
+#ifndef HAVE_WINDOWS
+    case TEST_WAIT_READ:
+    {
+      guint8 byte;
+
+      g_assert_cmpint (read (self->pipe_fds[0], &byte, sizeof (byte)), ==,
+          sizeof (byte));
+
+      break;
+    }
+#endif
+    case TEST_WAIT_SLEEP:
+      g_usleep (10000);
+      break;
+    case TEST_WAIT_CONDITION:
+      g_mutex_lock (&self->mutex);
+      while (self->wakeups == 0)
+        g_cond_wait (&self->cond, &self->mutex);
+      self->wakeups--;
+      g_mutex_unlock (&self->mutex);
+      break;
+  }
+}
+
+TESTCASE (unfollow_should_take_effect_after_call_from_transform)
+{
+  BlockingCallLoop loop;
+
+  blocking_call_loop_start (&loop, fixture);
+
+  blocking_call_loop_hold (&loop);
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+  blocking_call_loop_release (&loop);
+
+  blocking_call_loop_await_unfollow (&loop);
+
+  blocking_call_loop_stop (&loop);
 }
 
 TESTCASE (pthread_create)
