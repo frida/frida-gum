@@ -259,7 +259,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
 
       gum_cmodule_add_symbol (cmodule, name, v);
 
-      resource = JS_GetOpaque (val, core->native_resource_class);
+      resource = _gum_quick_native_resource_try_get (ctx, val, core);
       if (resource != NULL)
         g_ptr_array_add (resources, _gum_quick_native_resource_ref (resource));
 

@@ -89,6 +89,8 @@ struct GumCpuContextWrapper
 static void gum_delete_heap_allocation (void * data, size_t length,
     void * deleter_data);
 
+static GumV8NativeResource * gum_v8_native_resource_try_get_own (
+    Local<Value> value, GumV8Core * core);
 static Local<Object> gum_v8_native_resource_instance_new (gpointer data,
     GumV8NativeResource * resource, GumV8Core * core);
 static void gum_v8_native_resource_on_weak_notify (
@@ -806,6 +808,24 @@ _gum_v8_native_resource_new_from_pages (gpointer data,
 GumV8NativeResource *
 _gum_v8_native_resource_try_get (Local<Value> value,
                                  GumV8Core * core)
+{
+  auto resource = gum_v8_native_resource_try_get_own (value, core);
+  if (resource != NULL || !value->IsObject ())
+    return resource;
+
+  auto isolate = core->isolate;
+
+  Local<Value> handle;
+  if (!value.As<Object> ()->Get (isolate->GetCurrentContext (),
+      Local<String>::New (isolate, *core->handle_key)).ToLocal (&handle))
+    return NULL;
+
+  return gum_v8_native_resource_try_get_own (handle, core);
+}
+
+static GumV8NativeResource *
+gum_v8_native_resource_try_get_own (Local<Value> value,
+                                    GumV8Core * core)
 {
   auto isolate = core->isolate;
 

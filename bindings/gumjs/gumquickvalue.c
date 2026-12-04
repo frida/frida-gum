@@ -1568,6 +1568,32 @@ _gum_quick_native_resource_new_from_pages (JSContext * ctx,
 }
 
 GumQuickNativeResource *
+_gum_quick_native_resource_try_get (JSContext * ctx,
+                                    JSValueConst val,
+                                    GumQuickCore * core)
+{
+  GumQuickNativeResource * resource;
+  JSValue handle;
+
+  resource = JS_GetOpaque (val, core->native_resource_class);
+  if (resource != NULL || !JS_IsObject (val))
+    return resource;
+
+  handle = JS_GetProperty (ctx, val, GUM_QUICK_CORE_ATOM (core, handle));
+  if (JS_IsException (handle))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+    return NULL;
+  }
+
+  resource = JS_GetOpaque (handle, core->native_resource_class);
+
+  JS_FreeValue (ctx, handle);
+
+  return resource;
+}
+
+GumQuickNativeResource *
 _gum_quick_native_resource_ref (GumQuickNativeResource * resource)
 {
   g_atomic_int_inc (&resource->ref_count);
