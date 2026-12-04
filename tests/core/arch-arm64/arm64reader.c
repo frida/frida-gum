@@ -15,6 +15,8 @@
     TESTENTRY_SIMPLE ("Core/Arm64Reader", test_arm64_reader, NAME)
 
 TESTLIST_BEGIN (arm64reader)
+  TESTENTRY (relative_jump_target_should_be_read_from_b)
+  TESTENTRY (auth_stub_should_not_be_read_as_relative_jump)
   TESTENTRY (indirect_jump_target_should_be_read_through_mach_o_stub)
   TESTENTRY (indirect_jump_target_should_be_read_through_auth_stub)
   TESTENTRY (indirect_jump_target_should_be_read_through_plt_entry)
@@ -37,6 +39,36 @@ struct _TestStub
 
 static void test_stub_init (TestStub * stub);
 static void test_stub_clear (TestStub * stub);
+
+TESTCASE (relative_jump_target_should_be_read_from_b)
+{
+  TestStub stub;
+
+  test_stub_init (&stub);
+  gum_arm64_writer_put_b_imm (&stub.cw, GUM_ADDRESS (stub.code) + 0x40);
+  test_stub_clear (&stub);
+
+  GUM_ASSERT_CMPADDR (
+      gum_arm64_reader_try_get_relative_jump_target (stub.code), ==,
+      (guint8 *) stub.code + 0x40);
+}
+
+TESTCASE (auth_stub_should_not_be_read_as_relative_jump)
+{
+  TestStub stub;
+
+  test_stub_init (&stub);
+  gum_arm64_writer_put_adrp_reg_address (&stub.cw, ARM64_REG_X17,
+      stub.slot_page);
+  gum_arm64_writer_put_add_reg_reg_imm (&stub.cw, ARM64_REG_X17,
+      ARM64_REG_X17, stub.slot_offset);
+  gum_arm64_writer_put_ldr_reg_reg_offset (&stub.cw, ARM64_REG_X16,
+      ARM64_REG_X17, 0);
+  gum_arm64_writer_put_instruction (&stub.cw, TEST_BRAA_X16_X17);
+  test_stub_clear (&stub);
+
+  g_assert_null (gum_arm64_reader_try_get_relative_jump_target (stub.code));
+}
 
 TESTCASE (indirect_jump_target_should_be_read_through_mach_o_stub)
 {
