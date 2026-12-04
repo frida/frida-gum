@@ -905,6 +905,17 @@ gum_callback_stalker_transformer_get_user_data (
  * Returns the Capstone handle for the current iterator.
  */
 
+/**
+ * gum_stalker_iterator_release_user_data_reg:
+ * @self: a #GumStalkerIterator
+ *
+ * Puts the application's value back in the register returned by
+ * gum_stalker_iterator_get_user_data_reg(), if Stalker is holding it at this
+ * point in the output instruction stream. Every register then holds the
+ * application's value, until gum_stalker_iterator_get_user_data_reg() is
+ * called again.
+ */
+
 static void
 gum_stalker_observer_default_init (GumStalkerObserverInterface * iface)
 {

@@ -239,6 +239,8 @@ GUM_API void gum_stalker_iterator_put_chaining_return (
 GUM_API csh gum_stalker_iterator_get_capstone (GumStalkerIterator * self);
 GUM_API GumCpuReg gum_stalker_iterator_get_user_data_reg (
     GumStalkerIterator * self);
+GUM_API void gum_stalker_iterator_release_user_data_reg (
+    GumStalkerIterator * self);
 
 #define GUM_DECLARE_OBSERVER_INCREMENT(name) \
     GUM_API void gum_stalker_observer_increment_##name ( \

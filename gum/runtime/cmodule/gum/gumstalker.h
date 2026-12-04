@@ -142,5 +142,6 @@ void gum_stalker_iterator_put_chaining_jump (GumStalkerIterator * self,
     gconstpointer target);
 csh gum_stalker_iterator_get_capstone (GumStalkerIterator * self);
 GumCpuReg gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self);
+void gum_stalker_iterator_release_user_data_reg (GumStalkerIterator * self);
 
 #endif

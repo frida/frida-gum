@@ -233,6 +233,11 @@ gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self)
   return MIPS_REG_INVALID;
 }
 
+void
+gum_stalker_iterator_release_user_data_reg (GumStalkerIterator * self)
+{
+}
+
 csh
 gum_stalker_iterator_get_capstone (GumStalkerIterator * self)
 {

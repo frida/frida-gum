@@ -4204,6 +4204,13 @@ gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self)
   return reg;
 }
 
+void
+gum_stalker_iterator_release_user_data_reg (GumStalkerIterator * self)
+{
+  gum_generator_context_release_user_data_reg (self->exec_block,
+      self->generator_context);
+}
+
 csh
 gum_stalker_iterator_get_capstone (GumStalkerIterator * self)
 {

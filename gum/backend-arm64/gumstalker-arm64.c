@@ -3065,6 +3065,15 @@ gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self)
   return reg;
 }
 
+void
+gum_stalker_iterator_release_user_data_reg (GumStalkerIterator * self)
+{
+  GumGeneratorContext * gc = self->generator_context;
+
+  gum_generator_context_release_user_data_reg (self->exec_block, gc,
+      gc->code_writer);
+}
+
 static void
 gum_generator_context_release_user_data_reg (GumExecBlock * block,
                                              GumGeneratorContext * gc,

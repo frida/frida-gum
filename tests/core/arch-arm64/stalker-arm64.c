@@ -52,6 +52,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (custom_transformer)
   TESTENTRY (user_data_reg_should_hold_user_data_across_instructions)
   TESTENTRY (user_data_reg_should_not_clobber_target_scratch_registers)
+  TESTENTRY (user_data_reg_should_hold_target_value_once_released)
   TESTENTRY (store_of_scratch_register_should_store_target_value)
   TESTENTRY (callout_should_see_target_scratch_regs_while_held)
   TESTENTRY (transformer_should_be_able_to_skip_call)
@@ -197,6 +198,8 @@ static void bump_num_callouts (GumCpuContext * cpu_context,
 static void unfollow_during_transform (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void store_user_data_reg (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void read_released_user_data_reg (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void store_user_data_reg_with_callout (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
@@ -656,6 +659,63 @@ store_user_data_reg (GumStalkerIterator * iterator,
   }
 }
 
+static gsize scratch_code_start;
+static gsize scratch_code_end;
+
+TESTCASE (user_data_reg_should_hold_target_value_once_released)
+{
+  const guint32 code[] =
+  {
+    GUINT32_TO_LE (0xa9bf73fb), /* stp x27, x28, [sp, #-16]! */
+    GUINT32_TO_LE (0xd280037b), /* mov x27, #0x1b            */
+    GUINT32_TO_LE (0xd280039c), /* mov x28, #0x1c            */
+    GUINT32_TO_LE (0xd503201f), /* nop                       */
+    GUINT32_TO_LE (0xa8c173fb), /* ldp x27, x28, [sp], #16   */
+    GUINT32_TO_LE (0xd65f03c0), /* ret                       */
+  };
+  arm64_reg reg = ARM64_REG_INVALID;
+  StalkerTestFunc func;
+  gint ret;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      read_released_user_data_reg, &reg, NULL);
+
+  func = (StalkerTestFunc) test_arm64_stalker_fixture_dup_code (fixture, code,
+      sizeof (code));
+  scratch_code_start = GPOINTER_TO_SIZE (fixture->code);
+  scratch_code_end = scratch_code_start + sizeof (code);
+  fixture->sink->mask = GUM_NOTHING;
+  ret = test_arm64_stalker_fixture_follow_and_invoke (fixture, func, 0);
+
+  g_assert_true (reg == ARM64_REG_X27 || reg == ARM64_REG_X28);
+  g_assert_cmphex (ret, ==, (reg == ARM64_REG_X28) ? 0x1c : 0x1b);
+}
+
+static void
+read_released_user_data_reg (GumStalkerIterator * iterator,
+                             GumStalkerOutput * output,
+                             gpointer user_data)
+{
+  arm64_reg * reg = user_data;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    gsize address = insn->address;
+
+    if (address >= scratch_code_start && address < scratch_code_end &&
+        insn->id == ARM64_INS_NOP)
+    {
+      *reg = gum_stalker_iterator_get_user_data_reg (iterator);
+      gum_stalker_iterator_release_user_data_reg (iterator);
+      gum_arm64_writer_put_mov_reg_reg (output->writer.arm64, ARM64_REG_X0,
+          *reg);
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
 static const guint32 store_source_code[] = {
     GUINT32_TO_LE (0xf81f0ffc),
     GUINT32_TO_LE (0xf94003e0),
@@ -679,9 +739,6 @@ TESTCASE (store_of_scratch_register_should_store_target_value)
 
   g_assert_cmpuint ((guint32) ret, !=, (guint32) GPOINTER_TO_SIZE (slots));
 }
-
-static gsize scratch_code_start;
-static gsize scratch_code_end;
 
 TESTCASE (callout_should_see_target_scratch_regs_while_held)
 {

@@ -32,6 +32,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (custom_transformer)
   TESTENTRY (user_data_reg_should_hold_user_data_across_instructions)
   TESTENTRY (user_data_reg_should_not_clobber_target_registers)
+  TESTENTRY (user_data_reg_should_hold_target_value_once_released)
   TESTENTRY (callout_should_see_target_regs_while_held)
   TESTENTRY (transformer_should_be_able_to_skip_call)
   TESTENTRY (transformer_should_be_able_to_replace_call_with_callout)
@@ -1043,6 +1044,8 @@ store_xax (GumCpuContext * cpu_context,
 
 static void store_user_data_reg (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static void read_released_user_data_reg (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static void store_user_data_reg_with_callout (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void store_r12_and_r13 (GumCpuContext * cpu_context,
@@ -1124,6 +1127,80 @@ store_user_data_reg (GumStalkerIterator * iterator,
 
     gum_x86_writer_put_mov_reg_offset_ptr_reg (output->writer.x86,
         writer_reg, 8, writer_reg);
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+#if GLIB_SIZEOF_VOID_P == 8
+# define GUM_TEST_WRITER_REG_A GUM_X86_R12
+# define GUM_TEST_WRITER_REG_B GUM_X86_R13
+static const guint8 released_user_data_reg_code[] = {
+  0x41, 0x54,
+  0x41, 0x55,
+  0x49, 0xc7, 0xc4, 0x1b, 0x00, 0x00, 0x00,
+  0x49, 0xc7, 0xc5, 0x1c, 0x00, 0x00, 0x00,
+  0x90,
+  0x41, 0x5d,
+  0x41, 0x5c,
+  0xc3
+};
+#else
+# define GUM_TEST_WRITER_REG_A GUM_X86_ESI
+# define GUM_TEST_WRITER_REG_B GUM_X86_EDI
+static const guint8 released_user_data_reg_code[] = {
+  0x56,
+  0x57,
+  0xbe, 0x1b, 0x00, 0x00, 0x00,
+  0xbf, 0x1c, 0x00, 0x00, 0x00,
+  0x90,
+  0x5f,
+  0x5e,
+  0xc3
+};
+#endif
+
+TESTCASE (user_data_reg_should_hold_target_value_once_released)
+{
+  GumX86Reg reg = GUM_X86_NONE;
+  StalkerTestFunc func;
+  gint ret;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      read_released_user_data_reg, &reg, NULL);
+
+  func = (StalkerTestFunc) test_stalker_fixture_dup_code (fixture,
+      released_user_data_reg_code, sizeof (released_user_data_reg_code));
+  user_data_code_start = GPOINTER_TO_SIZE (fixture->code);
+  user_data_code_end =
+      user_data_code_start + sizeof (released_user_data_reg_code);
+  fixture->sink->mask = GUM_NOTHING;
+  ret = test_stalker_fixture_follow_and_invoke (fixture, func, 0);
+
+  g_assert_true (reg == GUM_TEST_WRITER_REG_A || reg == GUM_TEST_WRITER_REG_B);
+  g_assert_cmphex (ret, ==, (reg == GUM_TEST_WRITER_REG_B) ? 0x1c : 0x1b);
+}
+
+static void
+read_released_user_data_reg (GumStalkerIterator * iterator,
+                             GumStalkerOutput * output,
+                             gpointer user_data)
+{
+  GumX86Reg * reg = user_data;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    gsize address = insn->address;
+
+    if (address >= user_data_code_start && address < user_data_code_end &&
+        insn->id == X86_INS_NOP)
+    {
+      *reg = gum_x86_reg_from_capstone (
+          gum_stalker_iterator_get_user_data_reg (iterator));
+      gum_stalker_iterator_release_user_data_reg (iterator);
+      gum_x86_writer_put_mov_reg_reg (output->writer.x86, GUM_X86_XAX, *reg);
+    }
+
     gum_stalker_iterator_keep (iterator);
   }
 }

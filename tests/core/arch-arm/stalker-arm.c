@@ -111,6 +111,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_pop_of_scratch_regs_should_keep_shadow_current)
   TESTENTRY (thumb_user_data_reg_should_hold_user_data_across_instructions)
   TESTENTRY (arm_callout_should_see_target_regs_while_user_data_reg_is_held)
+  TESTENTRY (arm_user_data_reg_should_hold_target_value_once_released)
   TESTENTRY (arm_callout)
   TESTENTRY (thumb_callout)
   TESTENTRY (arm_transformer_should_be_able_to_replace_call_with_callout)
@@ -203,6 +204,8 @@ static void store_arm_user_data_reg (GumStalkerIterator * iterator,
 static void store_arm_user_data_reg_with_callout (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void store_r3_and_r6 (GumCpuContext * cpu_context, gpointer user_data);
+static void read_released_arm_user_data_reg (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static void store_thumb_user_data_reg (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void duplicate_adds (GumStalkerIterator * iterator,
@@ -2816,6 +2819,49 @@ store_r3_and_r6 (GumCpuContext * cpu_context,
 
   slots[2] = cpu_context->r[3];
   slots[3] = cpu_context->r[6];
+}
+
+TESTCODE (arm_released_user_data_reg_code,
+  0x2a, 0x30, 0xa0, 0xe3, /* mov r3, 42 */
+  0x00, 0xf0, 0x20, 0xe3, /* nop        */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr */
+);
+
+TESTCASE (arm_user_data_reg_should_hold_target_value_once_released)
+{
+  arm_reg reg = ARM_REG_INVALID;
+  GumAddress func;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      read_released_arm_user_data_reg, &reg, NULL);
+
+  func = DUP_TESTCODE (arm_released_user_data_reg_code);
+  user_data_code_start = (gsize) fixture->code;
+  fixture->sink->mask = GUM_NOTHING;
+  g_assert_cmpint (FOLLOW_AND_INVOKE (func), ==, 42);
+
+  g_assert_cmpuint (reg, ==, ARM_REG_R3);
+}
+
+static void
+read_released_arm_user_data_reg (GumStalkerIterator * iterator,
+                                 GumStalkerOutput * output,
+                                 gpointer user_data)
+{
+  arm_reg * reg = user_data;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->address == user_data_code_start + 4)
+    {
+      *reg = gum_stalker_iterator_get_user_data_reg (iterator);
+      gum_stalker_iterator_release_user_data_reg (iterator);
+      gum_arm_writer_put_mov_reg_reg (output->writer.arm, ARM_REG_R0, *reg);
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
 }
 
 TESTCASE (thumb_user_data_reg_should_hold_user_data_across_instructions)
