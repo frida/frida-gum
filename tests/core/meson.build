@@ -81,6 +81,7 @@ endif
 
 if host_arch == 'arm'
   core_sources += [
+    'arch-arm' / 'armreader.c',
     'arch-arm' / 'interceptor-arm.c',
     'arch-arm' / 'stalker-arm.c',
   ]

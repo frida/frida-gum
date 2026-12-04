@@ -214,6 +214,9 @@ main (gint argc, gchar * argv[])
   TESTLIST_REGISTER (armwriter);
   if (cs_support (CS_ARCH_ARM))
     TESTLIST_REGISTER (armrelocator);
+#ifdef HAVE_ARM
+  TESTLIST_REGISTER (armreader);
+#endif
   TESTLIST_REGISTER (thumbwriter);
   if (cs_support (CS_ARCH_ARM))
     TESTLIST_REGISTER (thumbrelocator);
