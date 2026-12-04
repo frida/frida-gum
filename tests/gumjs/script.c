@@ -11130,7 +11130,9 @@ TESTCASE (cmodule_can_be_used_with_stalker_transform)
 
 TESTCASE (cmodule_can_be_used_with_stalker_callout)
 {
-  GumThreadId test_thread_id;
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
   guint num_callouts = 0;
   gsize seen_user_data = 0;
 
@@ -11140,7 +11142,11 @@ TESTCASE (cmodule_can_be_used_with_stalker_callout)
     return;
   }
 
-  test_thread_id = gum_process_get_current_thread_id ();
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_target_function, &channel);
+  thread_id = sdc_await_thread_id (&channel);
 
   COMPILE_AND_LOAD_SCRIPT (
       "const m = new CModule('"
@@ -11184,15 +11190,18 @@ TESTCASE (cmodule_can_be_used_with_stalker_callout)
       "});",
       &num_callouts,
       &seen_user_data,
-      test_thread_id,
-      test_thread_id);
-  g_usleep (1);
+      thread_id,
+      thread_id);
   EXPECT_NO_MESSAGES ();
+  sdc_put_follow_confirmation (&channel);
+  g_thread_join (thread);
   POST_MESSAGE ("{\"type\":\"stop\"}");
   EXPECT_SEND_MESSAGE_WITH ("true");
   EXPECT_NO_MESSAGES ();
   g_assert_true (num_callouts > 0);
   g_assert_cmphex (seen_user_data, ==, 7);
+
+  sdc_finalize (&channel);
 }
 
 TESTCASE (cmodule_stalker_callout_can_call_native_callback)
