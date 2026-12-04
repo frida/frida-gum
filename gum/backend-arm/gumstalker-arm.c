@@ -70,6 +70,7 @@ typedef struct _GumDataSlab GumDataSlab;
 typedef struct _GumSlab GumSlab;
 
 typedef guint GumPrologState;
+typedef guint GumIteratorState;
 typedef struct _GumGeneratorContext GumGeneratorContext;
 typedef struct _GumCalloutEntry GumCalloutEntry;
 typedef struct _GumInstruction GumInstruction;
@@ -343,6 +344,12 @@ enum _GumPrologState
   GUM_PROLOG_OPEN
 };
 
+enum _GumIteratorState
+{
+  GUM_ITERATOR_OPEN,
+  GUM_ITERATOR_CLOSED
+};
+
 struct _GumGeneratorContext
 {
   GumInstruction * instruction;
@@ -372,6 +379,7 @@ struct _GumStalkerIterator
   GumGeneratorContext * generator_context;
 
   GumInstruction instruction;
+  GumIteratorState state;
 };
 
 struct _GumCalloutEntry
@@ -2997,6 +3005,7 @@ gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
   iterator.instruction.ci = NULL;
   iterator.instruction.start = NULL;
   iterator.instruction.end = NULL;
+  iterator.state = GUM_ITERATOR_OPEN;
 
   output.writer.arm = cw;
   output.encoding = GUM_INSTRUCTION_DEFAULT;
@@ -3075,6 +3084,7 @@ gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
   iterator.instruction.ci = NULL;
   iterator.instruction.start = NULL;
   iterator.instruction.end = NULL;
+  iterator.state = GUM_ITERATOR_OPEN;
 
   output.writer.thumb = cw;
   output.encoding = GUM_INSTRUCTION_SPECIAL;
@@ -3141,6 +3151,9 @@ gum_stalker_iterator_next (GumStalkerIterator * self,
 {
   GumGeneratorContext * gc = self->generator_context;
   gboolean has_next;
+
+  if (self->state == GUM_ITERATOR_CLOSED)
+    return FALSE;
 
   if (gc->is_thumb)
     has_next = gum_stalker_iterator_thumb_next (self, insn);
@@ -4118,6 +4131,35 @@ gum_stalker_invoke_callout (GumCalloutEntry * entry,
   ec->pending_calls++;
   entry->callout (cpu_context, entry->data);
   ec->pending_calls--;
+}
+
+void
+gum_stalker_iterator_put_chaining_jump (GumStalkerIterator * self,
+                                        gconstpointer target)
+{
+  GumExecBlock * block = self->exec_block;
+  GumGeneratorContext * gc = self->generator_context;
+  GumBranchTarget branch_target;
+  GumWriteback writeback = { .target = ARM_REG_INVALID };
+
+  gum_generator_context_release_user_data_reg (block, gc);
+
+  branch_target.type = GUM_TARGET_DIRECT_ADDRESS;
+  branch_target.value.direct_address.address = (gpointer) target;
+
+  if (gc->is_thumb)
+  {
+    gum_exec_block_virtualize_thumb_branch_insn (block, &branch_target,
+        ARM_CC_AL, ARM_REG_INVALID, &writeback, gc);
+  }
+  else
+  {
+    gum_arm_relocator_skip_one (gc->arm_relocator);
+    gum_exec_block_virtualize_arm_branch_insn (block, &branch_target,
+        ARM_CC_AL, &writeback, gc);
+  }
+
+  self->state = GUM_ITERATOR_CLOSED;
 }
 
 void

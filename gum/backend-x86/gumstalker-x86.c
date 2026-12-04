@@ -120,6 +120,7 @@ typedef struct _GumBackpatchInlineCache GumBackpatchInlineCache;
 typedef struct _GumIcEntry GumIcEntry;
 
 typedef guint GumVirtualizationRequirements;
+typedef guint GumIteratorState;
 
 #ifdef HAVE_WINDOWS
 # if GLIB_SIZEOF_VOID_P == 8
@@ -458,6 +459,7 @@ struct _GumStalkerIterator
 
   GumInstruction instruction;
   GumVirtualizationRequirements requirements;
+  GumIteratorState state;
 };
 
 struct _GumCalloutEntry
@@ -547,6 +549,12 @@ enum _GumVirtualizationRequirements
 
   GUM_REQUIRE_RELOCATION      = 1 << 0,
   GUM_REQUIRE_SINGLE_STEP     = 1 << 1
+};
+
+enum _GumIteratorState
+{
+  GUM_ITERATOR_OPEN,
+  GUM_ITERATOR_CLOSED
 };
 
 #ifdef HAVE_LINUX
@@ -3077,6 +3085,7 @@ gum_exec_ctx_compile_block (GumExecCtx * ctx,
   iterator.instruction.start = NULL;
   iterator.instruction.end = NULL;
   iterator.requirements = GUM_REQUIRE_NOTHING;
+  iterator.state = GUM_ITERATOR_OPEN;
 
   output.writer.x86 = cw;
   output.encoding = GUM_INSTRUCTION_DEFAULT;
@@ -3138,6 +3147,9 @@ gum_stalker_iterator_next (GumStalkerIterator * self,
   GumInstruction * instruction;
   gboolean is_first_instruction;
   guint n_read;
+
+  if (self->state == GUM_ITERATOR_CLOSED)
+    return FALSE;
 
   instruction = self->generator_context->instruction;
   is_first_instruction = instruction == NULL;
@@ -3427,6 +3439,33 @@ gum_stalker_invoke_callout (GumCalloutEntry * entry,
   ec->pending_calls++;
   entry->callout (cpu_context, entry->data);
   ec->pending_calls--;
+}
+
+void
+gum_stalker_iterator_put_chaining_jump (GumStalkerIterator * self,
+                                        gconstpointer target)
+{
+  GumExecBlock * block = self->exec_block;
+  GumGeneratorContext * gc = self->generator_context;
+  GumBranchTarget branch_target = { 0, };
+
+  gum_generator_context_release_user_data_reg (block, gc, gc->code_writer);
+
+  gum_x86_relocator_skip_one_no_label (gc->relocator);
+
+  branch_target.origin_ip = gc->instruction->end;
+  branch_target.absolute_address = (gpointer) target;
+  branch_target.is_indirect = FALSE;
+  branch_target.pfx_seg = X86_REG_INVALID;
+  branch_target.base = X86_REG_INVALID;
+  branch_target.index = X86_REG_INVALID;
+  branch_target.scale = 0;
+
+  gum_exec_block_write_jmp_transfer_code (block, &branch_target,
+      GUM_ENTRYGATE (jmp_imm), gc, X86_INS_JMP, GUM_ADDRESS (0));
+  gum_exec_block_close_prolog (block, gc, gc->code_writer);
+
+  self->state = GUM_ITERATOR_CLOSED;
 }
 
 void

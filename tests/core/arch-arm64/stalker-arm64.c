@@ -69,6 +69,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (invalidation_for_specific_thread_should_be_supported)
   TESTENTRY (invalidation_should_allow_block_to_grow)
   TESTENTRY (invalidation_should_release_callouts_of_grown_block)
+  TESTENTRY (conditional_branch_can_be_forced)
 
   /* EXCLUSION */
   TESTENTRY (exclude_bl)
@@ -222,6 +223,10 @@ static void put_n_callouts (GumStalkerIterator * iterator,
 static void count_callout_invocation (GumCpuContext * cpu_context,
     gpointer user_data);
 static void count_callout_release (gpointer data);
+static void test_forced_branch (TestArm64StalkerFixture * fixture,
+    guint32 setup_insn, guint32 branch_insn, gboolean taken_naturally);
+static void force_branch (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static gpointer run_stalked_briefly (gpointer data);
 static void follow_and_unfollow_stalked_loop (
     TestArm64StalkerFixture * fixture, StalkedLoopFunc func);
@@ -1409,6 +1414,87 @@ count_callout_release (gpointer data)
   CalloutInvalidationContext * ctx = data;
 
   ctx->num_callouts_released++;
+}
+
+TESTCASE (conditional_branch_can_be_forced)
+{
+  const guint32 cmp_w0_0 = GUINT32_TO_LE (0x7100001f);
+  const guint32 nop = GUINT32_TO_LE (0xd503201f);
+
+  test_forced_branch (fixture, cmp_w0_0, GUINT32_TO_LE (0x54000060), TRUE);
+  test_forced_branch (fixture, cmp_w0_0, GUINT32_TO_LE (0x54000061), FALSE);
+  test_forced_branch (fixture, nop, GUINT32_TO_LE (0x34000060), TRUE);
+  test_forced_branch (fixture, nop, GUINT32_TO_LE (0x35000060), FALSE);
+  test_forced_branch (fixture, nop, GUINT32_TO_LE (0x36000060), TRUE);
+  test_forced_branch (fixture, nop, GUINT32_TO_LE (0x37000060), FALSE);
+}
+
+static void
+test_forced_branch (TestArm64StalkerFixture * fixture,
+                    guint32 setup_insn,
+                    guint32 branch_insn,
+                    gboolean taken_naturally)
+{
+  guint32 code[] =
+  {
+    GUINT32_TO_LE (0x52800000), /* mov w0, #0  */
+    setup_insn,
+    branch_insn,                /* -> taken    */
+    GUINT32_TO_LE (0x52800020), /* mov w0, #1  */
+    GUINT32_TO_LE (0xd65f03c0), /* ret         */
+    /* taken: */
+    GUINT32_TO_LE (0x52800040), /* mov w0, #2  */
+    GUINT32_TO_LE (0xd65f03c0), /* ret         */
+  };
+  FlatFunc func;
+  guint8 * branch;
+  BranchForcingContext ctx;
+  guint i;
+
+  func = (FlatFunc) test_arm64_stalker_fixture_dup_code (fixture, code,
+      sizeof (code));
+
+  g_assert_cmpuint (func (), ==, taken_naturally ? 2 : 1);
+
+  branch = fixture->code + 8;
+  ctx.branch = GUM_ADDRESS (branch);
+  ctx.target = taken_naturally ? branch + 4 : branch + 12;
+  ctx.num_target_blocks = 0;
+
+  g_clear_object (&fixture->transformer);
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      force_branch, &ctx, NULL);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  for (i = 0; i != 3; i++)
+    g_assert_cmpuint (func (), ==, taken_naturally ? 1 : 2);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (ctx.num_target_blocks, ==, 1);
+}
+
+static void
+force_branch (GumStalkerIterator * iterator,
+              GumStalkerOutput * output,
+              gpointer user_data)
+{
+  BranchForcingContext * ctx = user_data;
+  guint i;
+  const cs_insn * insn;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0 && insn->address == GUM_ADDRESS (ctx->target))
+      ctx->num_target_blocks++;
+
+    if (insn->address == ctx->branch)
+    {
+      gum_stalker_iterator_put_chaining_jump (iterator, ctx->target);
+      continue;
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
 }
 
 TESTCASE (exclude_bl)

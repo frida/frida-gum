@@ -216,6 +216,12 @@ gum_stalker_iterator_put_callout (GumStalkerIterator * self,
 }
 
 void
+gum_stalker_iterator_put_chaining_jump (GumStalkerIterator * self,
+                                        gconstpointer target)
+{
+}
+
+void
 gum_stalker_iterator_put_chaining_return (GumStalkerIterator * self)
 {
 }

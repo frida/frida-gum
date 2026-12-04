@@ -876,6 +876,21 @@ gum_callback_stalker_transformer_get_user_data (
  */
 
 /**
+ * gum_stalker_iterator_put_chaining_jump:
+ * @self: a #GumStalkerIterator
+ * @target: (not nullable): the address to continue at
+ *
+ * Replaces the current instruction with a jump to @target that Stalker keeps
+ * following and chains like the application's own jumps, as
+ * gum_stalker_iterator_put_chaining_return() does for a return. Use this
+ * instead of gum_stalker_iterator_keep() to force a conditional branch either
+ * way, by passing its target or the address of the next instruction. This ends
+ * the block, so gum_stalker_iterator_next() returns %FALSE afterwards.
+ *
+ * On 32-bit ARM, set bit 0 of @target to continue in Thumb mode.
+ */
+
+/**
  * gum_stalker_iterator_put_chaining_return:
  * @self: a #GumStalkerIterator
  *

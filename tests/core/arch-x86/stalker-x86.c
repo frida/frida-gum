@@ -47,6 +47,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (invalidation_for_specific_thread_should_be_supported)
   TESTENTRY (invalidation_should_allow_block_to_grow)
   TESTENTRY (invalidation_should_release_callouts_of_grown_block)
+  TESTENTRY (conditional_branch_can_be_forced)
 
   TESTENTRY (unconditional_jumps)
   TESTENTRY (short_conditional_jump_true)
@@ -243,6 +244,10 @@ static void put_n_callouts (GumStalkerIterator * iterator,
 static void count_callout_invocation (GumCpuContext * cpu_context,
     gpointer user_data);
 static void count_callout_release (gpointer data);
+static void test_forced_branch (TestStalkerFixture * fixture, guint8 jcc_opcode,
+    gboolean taken_naturally);
+static void force_branch (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static StalkerTestFunc invoke_short_loop (TestStalkerFixture * fixture,
     GumEventType mask, gint arg);
 static void invoke_follow_return_code (TestStalkerFixture * fixture);
@@ -1806,6 +1811,78 @@ count_callout_release (gpointer data)
   CalloutInvalidationContext * ctx = data;
 
   ctx->num_callouts_released++;
+}
+
+TESTCASE (conditional_branch_can_be_forced)
+{
+  test_forced_branch (fixture, 0x74, TRUE);
+  test_forced_branch (fixture, 0x75, FALSE);
+}
+
+static void
+test_forced_branch (TestStalkerFixture * fixture,
+                    guint8 jcc_opcode,
+                    gboolean taken_naturally)
+{
+  const guint8 code[] =
+  {
+    0x31, 0xc0,                   /* xor eax, eax */
+    jcc_opcode, 0x06,             /* jcc taken    */
+    0xb8, 0x01, 0x00, 0x00, 0x00, /* mov eax, 1   */
+    0xc3,                         /* ret          */
+    /* taken: */
+    0xb8, 0x02, 0x00, 0x00, 0x00, /* mov eax, 2   */
+    0xc3,                         /* ret          */
+  };
+  FlatFunc func;
+  guint8 * branch;
+  BranchForcingContext ctx;
+  guint i;
+
+  func = GUM_POINTER_TO_FUNCPTR (FlatFunc,
+      test_stalker_fixture_dup_code (fixture, code, sizeof (code)));
+
+  g_assert_cmpuint (func (), ==, taken_naturally ? 2 : 1);
+
+  branch = fixture->code + 2;
+  ctx.branch = GUM_ADDRESS (branch);
+  ctx.target = taken_naturally ? branch + 2 : branch + 8;
+  ctx.num_target_blocks = 0;
+
+  g_clear_object (&fixture->transformer);
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      force_branch, &ctx, NULL);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  for (i = 0; i != 3; i++)
+    g_assert_cmpuint (func (), ==, taken_naturally ? 1 : 2);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (ctx.num_target_blocks, ==, 1);
+}
+
+static void
+force_branch (GumStalkerIterator * iterator,
+              GumStalkerOutput * output,
+              gpointer user_data)
+{
+  BranchForcingContext * ctx = user_data;
+  guint i;
+  const cs_insn * insn;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0 && insn->address == GUM_ADDRESS (ctx->target))
+      ctx->num_target_blocks++;
+
+    if (insn->address == ctx->branch)
+    {
+      gum_stalker_iterator_put_chaining_jump (iterator, ctx->target);
+      continue;
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
 }
 
 TESTCASE (unconditional_jumps)

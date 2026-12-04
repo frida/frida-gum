@@ -212,6 +212,7 @@ silence_warnings (void)
 typedef struct _UnfollowTransformContext UnfollowTransformContext;
 typedef struct _InvalidationTransformContext InvalidationTransformContext;
 typedef struct _CalloutInvalidationContext CalloutInvalidationContext;
+typedef struct _BranchForcingContext BranchForcingContext;
 typedef struct _InvalidationTarget InvalidationTarget;
 
 struct _UnfollowTransformContext
@@ -236,6 +237,13 @@ struct _CalloutInvalidationContext
   guint num_callouts_put;
   guint num_callouts_invoked;
   guint num_callouts_released;
+};
+
+struct _BranchForcingContext
+{
+  GumAddress branch;
+  gconstpointer target;
+  guint num_target_blocks;
 };
 
 struct _InvalidationTarget

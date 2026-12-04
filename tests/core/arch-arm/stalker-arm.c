@@ -132,6 +132,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_invalidation_should_allow_block_to_grow)
   TESTENTRY (arm_invalidation_should_release_callouts_of_grown_block)
   TESTENTRY (thumb_invalidation_should_release_callouts_of_grown_block)
+  TESTENTRY (arm_conditional_branch_can_be_forced)
+  TESTENTRY (thumb_conditional_branch_can_be_forced)
 
   TESTENTRY (arm_exclusive_load_store_should_not_be_disturbed)
   TESTENTRY (thumb_exclusive_load_store_should_not_be_disturbed)
@@ -252,6 +254,11 @@ static void put_n_callouts (GumStalkerIterator * iterator,
 static void count_callout_invocation (GumCpuContext * cpu_context,
     gpointer user_data);
 static void count_callout_release (gpointer data);
+static void test_forced_branch (TestArmStalkerFixture * fixture,
+    GumAddress code, gsize branch_offset, gsize branch_size,
+    gsize taken_offset, gboolean taken_naturally);
+static void force_branch (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static void insert_callout_after_cmp (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void bump_num_cmp_callouts (GumCpuContext * cpu_context,
@@ -3711,6 +3718,125 @@ count_callout_release (gpointer data)
   CalloutInvalidationContext * ctx = data;
 
   ctx->num_callouts_released++;
+}
+
+TESTCODE (arm_branch_if_equal,
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, 0    */
+  0x00, 0x00, 0x50, 0xe3, /* cmp r0, 0    */
+  0x01, 0x00, 0x00, 0x0a, /* beq taken    */
+  0x01, 0x00, 0xa0, 0xe3, /* mov r0, 1    */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr        */
+  /* taken:                               */
+  0x02, 0x00, 0xa0, 0xe3, /* mov r0, 2    */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr        */
+);
+
+TESTCODE (arm_branch_if_not_equal,
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, 0    */
+  0x00, 0x00, 0x50, 0xe3, /* cmp r0, 0    */
+  0x01, 0x00, 0x00, 0x1a, /* bne taken    */
+  0x01, 0x00, 0xa0, 0xe3, /* mov r0, 1    */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr        */
+  /* taken:                               */
+  0x02, 0x00, 0xa0, 0xe3, /* mov r0, 2    */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr        */
+);
+
+TESTCODE (thumb_branch_if_equal,
+  0x00, 0x20,             /* movs r0, 0   */
+  0x00, 0x28,             /* cmp r0, 0    */
+  0x01, 0xd0,             /* beq taken    */
+  0x01, 0x20,             /* movs r0, 1   */
+  0x70, 0x47,             /* bx lr        */
+  /* taken:                               */
+  0x02, 0x20,             /* movs r0, 2   */
+  0x70, 0x47,             /* bx lr        */
+);
+
+TESTCODE (thumb_branch_if_not_equal,
+  0x00, 0x20,             /* movs r0, 0   */
+  0x00, 0x28,             /* cmp r0, 0    */
+  0x01, 0xd1,             /* bne taken    */
+  0x01, 0x20,             /* movs r0, 1   */
+  0x70, 0x47,             /* bx lr        */
+  /* taken:                               */
+  0x02, 0x20,             /* movs r0, 2   */
+  0x70, 0x47,             /* bx lr        */
+);
+
+TESTCASE (arm_conditional_branch_can_be_forced)
+{
+  test_forced_branch (fixture, DUP_TESTCODE (arm_branch_if_equal), 8, 4, 20,
+      TRUE);
+  test_forced_branch (fixture, DUP_TESTCODE (arm_branch_if_not_equal), 8, 4,
+      20, FALSE);
+}
+
+TESTCASE (thumb_conditional_branch_can_be_forced)
+{
+  test_forced_branch (fixture, DUP_TESTCODE (thumb_branch_if_equal) + 1, 4, 2,
+      10, TRUE);
+  test_forced_branch (fixture, DUP_TESTCODE (thumb_branch_if_not_equal) + 1, 4,
+      2, 10, FALSE);
+}
+
+static void
+test_forced_branch (TestArmStalkerFixture * fixture,
+                    GumAddress code,
+                    gsize branch_offset,
+                    gsize branch_size,
+                    gsize taken_offset,
+                    gboolean taken_naturally)
+{
+  int (* func) (void) = GSIZE_TO_POINTER (code);
+  GumAddress thumb_bit = code & 1;
+  GumAddress start = code & ~1;
+  GumAddress branch = start + branch_offset;
+  BranchForcingContext ctx;
+  guint i;
+
+  g_assert_cmpint (func (), ==, taken_naturally ? 2 : 1);
+
+  ctx.branch = branch;
+  ctx.target = GSIZE_TO_POINTER ((taken_naturally
+      ? branch + branch_size
+      : start + taken_offset) | thumb_bit);
+  ctx.num_target_blocks = 0;
+
+  g_clear_object (&fixture->transformer);
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      force_branch, &ctx, NULL);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  for (i = 0; i != 3; i++)
+    g_assert_cmpint (func (), ==, taken_naturally ? 1 : 2);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (ctx.num_target_blocks, ==, 1);
+}
+
+static void
+force_branch (GumStalkerIterator * iterator,
+              GumStalkerOutput * output,
+              gpointer user_data)
+{
+  BranchForcingContext * ctx = user_data;
+  guint i;
+  const cs_insn * insn;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0 && insn->address == (GUM_ADDRESS (ctx->target) & ~1))
+      ctx->num_target_blocks++;
+
+    if (insn->address == ctx->branch)
+    {
+      gum_stalker_iterator_put_chaining_jump (iterator, ctx->target);
+      continue;
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
 }
 
 TESTCODE (arm_ldrex_strex,

@@ -138,6 +138,8 @@ GumMemoryAccess gum_stalker_iterator_get_memory_access (
     GumStalkerIterator * self);
 void gum_stalker_iterator_put_callout (GumStalkerIterator * self,
     GumStalkerCallout callout, gpointer data, GDestroyNotify data_destroy);
+void gum_stalker_iterator_put_chaining_jump (GumStalkerIterator * self,
+    gconstpointer target);
 csh gum_stalker_iterator_get_capstone (GumStalkerIterator * self);
 GumCpuReg gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self);
 
