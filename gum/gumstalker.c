@@ -42,6 +42,21 @@ struct _GumCallbackStalkerTransformer
   GDestroyNotify data_destroy;
 };
 
+#define GUM_TYPE_EXCLUDING_STALKER_TRANSFORMER \
+    (gum_excluding_stalker_transformer_get_type ())
+G_DECLARE_FINAL_TYPE (GumExcludingStalkerTransformer,
+                      gum_excluding_stalker_transformer,
+                      GUM, EXCLUDING_STALKER_TRANSFORMER,
+                      GObject)
+
+struct _GumExcludingStalkerTransformer
+{
+  GObject parent;
+
+  GumStalkerTransformer * transformer;
+  GArray * exclusions;
+};
+
 static void gum_modify_to_run_on_thread (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 static void gum_do_run_on_thread (const GumCpuContext * cpu_context,
@@ -64,6 +79,19 @@ static void gum_callback_stalker_transformer_transform_block (
 static gpointer gum_callback_stalker_transformer_get_user_data (
     GumStalkerTransformer * transformer, GumThreadId thread_id);
 
+static void gum_excluding_stalker_transformer_iface_init (gpointer g_iface,
+    gpointer iface_data);
+static void gum_excluding_stalker_transformer_dispose (GObject * object);
+static void gum_excluding_stalker_transformer_finalize (GObject * object);
+static void gum_excluding_stalker_transformer_transform_block (
+    GumStalkerTransformer * transformer, GumStalkerIterator * iterator,
+    GumStalkerOutput * output);
+static gpointer gum_excluding_stalker_transformer_get_user_data (
+    GumStalkerTransformer * transformer, GumThreadId thread_id);
+static const GumMemoryRange * gum_excluding_stalker_transformer_get_exclusions (
+    GumStalkerTransformer * transformer, GumThreadId thread_id,
+    guint * n_exclusions);
+
 static void gum_stalker_observer_default_init (
     GumStalkerObserverInterface * iface);
 
@@ -83,6 +111,13 @@ G_DEFINE_TYPE_EXTENDED (GumCallbackStalkerTransformer,
                         0,
                         G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_TRANSFORMER,
                             gum_callback_stalker_transformer_iface_init))
+
+G_DEFINE_TYPE_EXTENDED (GumExcludingStalkerTransformer,
+                        gum_excluding_stalker_transformer,
+                        G_TYPE_OBJECT,
+                        0,
+                        G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_TRANSFORMER,
+                            gum_excluding_stalker_transformer_iface_init))
 
 G_DEFINE_INTERFACE (GumStalkerObserver, gum_stalker_observer, G_TYPE_OBJECT)
 
@@ -706,6 +741,38 @@ gum_stalker_transformer_make_from_callback (
 }
 
 /**
+ * gum_stalker_transformer_make_excluding:
+ * @transformer: (nullable): the transformer to recompile code with, or %NULL
+ *   for the default one
+ * @ranges: (array length=n_ranges): the memory ranges to exclude
+ * @n_ranges: the number of ranges in @ranges
+ *
+ * Creates a #GumStalkerTransformer that recompiles code with @transformer,
+ * and that excludes @ranges for each thread it is used to follow, just like
+ * [method@Gum.Stalker.exclude] does for every thread. The exclusions are fixed
+ * when a thread is followed and last for as long as it is followed, so a later
+ * follow of the same thread may use different ones. Any exclusions that
+ * @transformer has of its own are not consulted.
+ *
+ * Returns: (transfer full): a newly created #GumStalkerTransformer
+ */
+GumStalkerTransformer *
+gum_stalker_transformer_make_excluding (GumStalkerTransformer * transformer,
+                                        const GumMemoryRange * ranges,
+                                        guint n_ranges)
+{
+  GumExcludingStalkerTransformer * self;
+
+  self = g_object_new (GUM_TYPE_EXCLUDING_STALKER_TRANSFORMER, NULL);
+  self->transformer = (transformer != NULL)
+      ? g_object_ref (transformer)
+      : gum_stalker_transformer_make_default ();
+  g_array_append_vals (self->exclusions, ranges, n_ranges);
+
+  return GUM_STALKER_TRANSFORMER (self);
+}
+
+/**
  * gum_stalker_transformer_transform_block:
  * @self: a #GumStalkerTransformer
  * @iterator: iterator over the instructions of the block being recompiled
@@ -817,6 +884,100 @@ gum_callback_stalker_transformer_get_user_data (
     GumThreadId thread_id)
 {
   return ((GumCallbackStalkerTransformer *) transformer)->data;
+}
+
+static void
+gum_excluding_stalker_transformer_class_init (
+    GumExcludingStalkerTransformerClass * klass)
+{
+  GObjectClass * object_class = G_OBJECT_CLASS (klass);
+
+  object_class->dispose = gum_excluding_stalker_transformer_dispose;
+  object_class->finalize = gum_excluding_stalker_transformer_finalize;
+}
+
+static void
+gum_excluding_stalker_transformer_iface_init (gpointer g_iface,
+                                              gpointer iface_data)
+{
+  GumStalkerTransformerInterface * iface = g_iface;
+
+  iface->transform_block = gum_excluding_stalker_transformer_transform_block;
+  iface->get_user_data = gum_excluding_stalker_transformer_get_user_data;
+  iface->get_exclusions = gum_excluding_stalker_transformer_get_exclusions;
+}
+
+static void
+gum_excluding_stalker_transformer_init (GumExcludingStalkerTransformer * self)
+{
+  self->exclusions = g_array_new (FALSE, FALSE, sizeof (GumMemoryRange));
+}
+
+static void
+gum_excluding_stalker_transformer_dispose (GObject * object)
+{
+  GumExcludingStalkerTransformer * self =
+      GUM_EXCLUDING_STALKER_TRANSFORMER (object);
+
+  g_clear_object (&self->transformer);
+
+  G_OBJECT_CLASS (gum_excluding_stalker_transformer_parent_class)->dispose (
+      object);
+}
+
+static void
+gum_excluding_stalker_transformer_finalize (GObject * object)
+{
+  GumExcludingStalkerTransformer * self =
+      GUM_EXCLUDING_STALKER_TRANSFORMER (object);
+
+  g_array_unref (self->exclusions);
+
+  G_OBJECT_CLASS (gum_excluding_stalker_transformer_parent_class)->finalize (
+      object);
+}
+
+static void
+gum_excluding_stalker_transformer_transform_block (
+    GumStalkerTransformer * transformer,
+    GumStalkerIterator * iterator,
+    GumStalkerOutput * output)
+{
+  GumExcludingStalkerTransformer * self =
+      (GumExcludingStalkerTransformer *) transformer;
+
+  gum_stalker_transformer_transform_block (self->transformer, iterator,
+      output);
+}
+
+static gpointer
+gum_excluding_stalker_transformer_get_user_data (
+    GumStalkerTransformer * transformer,
+    GumThreadId thread_id)
+{
+  GumExcludingStalkerTransformer * self =
+      (GumExcludingStalkerTransformer *) transformer;
+  GumStalkerTransformerInterface * iface =
+      GUM_STALKER_TRANSFORMER_GET_IFACE (self->transformer);
+
+  if (iface->get_user_data == NULL)
+    return NULL;
+
+  return iface->get_user_data (self->transformer, thread_id);
+}
+
+static const GumMemoryRange *
+gum_excluding_stalker_transformer_get_exclusions (
+    GumStalkerTransformer * transformer,
+    GumThreadId thread_id,
+    guint * n_exclusions)
+{
+  GumExcludingStalkerTransformer * self =
+      (GumExcludingStalkerTransformer *) transformer;
+
+  *n_exclusions = self->exclusions->len;
+
+  return (const GumMemoryRange *) self->exclusions->data;
 }
 
 /**

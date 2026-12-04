@@ -33,6 +33,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_unmodified_lr)
   TESTENTRY (thumb_unmodified_lr)
   TESTENTRY (arm_excluded_range)
+  TESTENTRY (arm_exclusions_can_be_given_per_follow)
   TESTENTRY (thumb_excluded_range)
   TESTENTRY (arm_excluded_range_call_events)
   TESTENTRY (thumb_excluded_range_call_events)
@@ -847,6 +848,28 @@ TESTCASE (arm_excluded_range)
     GUM_ASSERT_EVENT_ADDR (exec, 6, location, func + 16);
     GUM_ASSERT_EVENT_ADDR (exec, 7, location, func + 20);
   }
+}
+
+TESTCASE (arm_exclusions_can_be_given_per_follow)
+{
+  GumAddress func;
+  GumMemoryRange excluded_func_range;
+
+  func = DUP_TESTCODE (arm_excluded_range);
+  excluded_func_range.base_address = func + 24;
+  excluded_func_range.size = 8;
+  fixture->sink->mask = GUM_EXEC;
+
+  fixture->transformer = gum_stalker_transformer_make_excluding (NULL,
+      &excluded_func_range, 1);
+  g_assert_cmpuint (FOLLOW_AND_INVOKE (func), ==, 2);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 6);
+
+  g_clear_object (&fixture->transformer);
+  gum_fake_event_sink_reset (fixture->sink);
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmpuint (FOLLOW_AND_INVOKE (func), ==, 2);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 8);
 }
 
 TESTCODE (thumb_excluded_range,

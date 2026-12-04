@@ -27,6 +27,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (call)
   TESTENTRY (ret)
   TESTENTRY (exec)
+  TESTENTRY (exclusions_can_be_given_per_follow)
   TESTENTRY (call_depth)
   TESTENTRY (call_probe)
   TESTENTRY (custom_transformer)
@@ -817,6 +818,39 @@ TESTCASE (exec)
   ev = &g_array_index (fixture->sink->events, GumEvent,
       INVOKER_IMPL_OFFSET).ret;
   GUM_ASSERT_CMPADDR (ev->location, ==, func);
+}
+
+TESTCASE (exclusions_can_be_given_per_follow)
+{
+  const guint8 code[] =
+  {
+    0xe8, 0x01, 0x00, 0x00, 0x00, /* call func_a */
+    0xc3,                         /* ret         */
+    /* func_a: */
+    0xb8, 0x2a, 0x00, 0x00, 0x00, /* mov eax, 42 */
+    0xc3,                         /* ret         */
+  };
+  StalkerTestFunc func;
+  GumMemoryRange func_a_range;
+
+  func = (StalkerTestFunc) test_stalker_fixture_dup_code (fixture, code,
+      sizeof (code));
+  func_a_range.base_address = GUM_ADDRESS (fixture->code + 6);
+  func_a_range.size = 6;
+  fixture->sink->mask = GUM_EXEC;
+
+  fixture->transformer = gum_stalker_transformer_make_excluding (NULL,
+      &func_a_range, 1);
+  g_assert_cmpint (test_stalker_fixture_follow_and_invoke (fixture, func, 0),
+      ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 2);
+
+  g_clear_object (&fixture->transformer);
+  gum_fake_event_sink_reset (fixture->sink);
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmpint (test_stalker_fixture_follow_and_invoke (fixture, func, 0),
+      ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 4);
 }
 
 TESTCASE (call_depth)

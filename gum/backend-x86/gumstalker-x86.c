@@ -288,6 +288,8 @@ struct _GumExecCtx
   GumStalkerTransformer * transformer;
   void (* transform_block_impl) (GumStalkerTransformer * self,
       GumStalkerIterator * iterator, GumStalkerOutput * output);
+  const GumMemoryRange * exclusions;
+  guint n_exclusions;
   GumEventSink * sink;
   gboolean sink_started;
   GumEventType sink_mask;
@@ -2365,6 +2367,23 @@ gum_stalker_freeze (GumStalker * self,
   gum_clear_cache (code, size);
 }
 
+static const GumMemoryRange *
+gum_exec_ctx_query_exclusions (GumStalkerTransformer * transformer,
+                               GumThreadId thread_id,
+                               guint * n_exclusions)
+{
+  GumStalkerTransformerInterface * iface =
+      GUM_STALKER_TRANSFORMER_GET_IFACE (transformer);
+
+  if (iface->get_exclusions == NULL)
+  {
+    *n_exclusions = 0;
+    return NULL;
+  }
+
+  return iface->get_exclusions (transformer, thread_id, n_exclusions);
+}
+
 static gpointer
 gum_exec_ctx_query_user_data (GumStalkerTransformer * transformer,
                               GumThreadId thread_id)
@@ -2376,6 +2395,24 @@ gum_exec_ctx_query_user_data (GumStalkerTransformer * transformer,
     return NULL;
 
   return iface->get_user_data (transformer, thread_id);
+}
+
+static gboolean
+gum_exec_ctx_is_excluding (GumExecCtx * ctx,
+                           gconstpointer address)
+{
+  guint i;
+
+  if (gum_stalker_is_excluding (ctx->stalker, address))
+    return TRUE;
+
+  for (i = 0; i != ctx->n_exclusions; i++)
+  {
+    if (GUM_MEMORY_RANGE_INCLUDES (&ctx->exclusions[i], GUM_ADDRESS (address)))
+      return TRUE;
+  }
+
+  return FALSE;
 }
 
 static GumExecCtx *
@@ -2417,6 +2454,8 @@ gum_exec_ctx_new (GumStalker * stalker,
     ctx->transformer = gum_stalker_transformer_make_default ();
   ctx->transform_block_impl =
       GUM_STALKER_TRANSFORMER_GET_IFACE (ctx->transformer)->transform_block;
+  ctx->exclusions = gum_exec_ctx_query_exclusions (ctx->transformer, thread_id,
+      &ctx->n_exclusions);
   ctx->user_data = gum_exec_ctx_query_user_data (ctx->transformer, thread_id);
 
   if (sink != NULL)
@@ -2929,7 +2968,7 @@ gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
        * We don't know this unless we wait to compile the block until it is
        * actually run. This means we can't speculatively compile it early.
        */
-      if (gum_stalker_is_excluding (ctx->stalker, real_address))
+      if (gum_exec_ctx_is_excluding (ctx, real_address))
         break;
 
       /* Don't fetch any duplicates */
@@ -5028,7 +5067,7 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
         ctx->activation_target == NULL)
     {
       target_is_excluded =
-          gum_stalker_is_excluding (ctx->stalker, target.absolute_address);
+          gum_exec_ctx_is_excluding (ctx, target.absolute_address);
     }
 
     if (target_is_excluded)
@@ -5235,7 +5274,7 @@ gum_exec_block_is_direct_jmp_to_plt_got (GumExecBlock * block,
   if (ctx->activation_target != NULL)
     return FALSE;
 
-  if (!gum_stalker_is_excluding (ctx->stalker, target->absolute_address))
+  if (!gum_exec_ctx_is_excluding (ctx, target->absolute_address))
     return FALSE;
 
   if (insn->id != X86_INS_JMP)

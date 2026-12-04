@@ -77,6 +77,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (exclude_blr)
   TESTENTRY (exclude_bl_with_unfollow)
   TESTENTRY (exclude_blr_with_unfollow)
+  TESTENTRY (exclusions_can_be_given_per_follow)
 
   /* BRANCH */
   TESTENTRY (unconditional_branch)
@@ -1801,6 +1802,48 @@ TESTCASE (exclude_blr_with_unfollow)
   g_assert_cmpuint (fixture->sink->events->length, ==, 21);
 
   gum_memory_free (code, page_size);
+}
+
+TESTCASE (exclusions_can_be_given_per_follow)
+{
+  const guint32 code_template[] =
+  {
+    GUINT32_TO_LE (0xa9bf7bfd), /* push {x29, x30} */
+    GUINT32_TO_LE (0x94000003), /* bl func_a       */
+    GUINT32_TO_LE (0xa8c17bfd), /* pop {x29, x30}  */
+    GUINT32_TO_LE (0xd65f03c0), /* ret             */
+
+    /* func_a: */
+    GUINT32_TO_LE (0x91000400), /* add x0, x0, #1  */
+    GUINT32_TO_LE (0xd65f03c0), /* ret             */
+  };
+  StalkerTestFunc func;
+  GumMemoryRange func_a_range;
+  GumStalkerTransformer * transformer;
+  static guint64 slots[2];
+
+  func = (StalkerTestFunc) test_arm64_stalker_fixture_dup_code (fixture,
+      code_template, sizeof (code_template));
+  func_a_range.base_address = GUM_ADDRESS (fixture->code + (4 * 4));
+  func_a_range.size = 2 * 4;
+  fixture->sink->mask = GUM_EXEC;
+
+  transformer = gum_stalker_transformer_make_from_callback (
+      store_user_data_reg, slots, NULL);
+  fixture->transformer = gum_stalker_transformer_make_excluding (transformer,
+      &func_a_range, 1);
+  g_object_unref (transformer);
+  g_assert_cmpint (test_arm64_stalker_fixture_follow_and_invoke (fixture,
+      func, 41), ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 4);
+  g_assert_cmphex (slots[1], ==, GPOINTER_TO_SIZE (slots));
+
+  g_clear_object (&fixture->transformer);
+  gum_fake_event_sink_reset (fixture->sink);
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmpint (test_arm64_stalker_fixture_follow_and_invoke (fixture,
+      func, 41), ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 6);
 }
 
 TESTCASE (unconditional_branch)

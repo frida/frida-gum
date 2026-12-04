@@ -241,6 +241,8 @@ struct _GumExecCtx
   GumStalkerTransformer * transformer;
   void (* transform_block_impl) (GumStalkerTransformer * self,
       GumStalkerIterator * iterator, GumStalkerOutput * output);
+  const GumMemoryRange * exclusions;
+  guint n_exclusions;
   gpointer user_data;
   guint64 scratch_shadow[GUM_SCRATCH_REG_COUNT];
   gpointer follow_return_address;
@@ -727,9 +729,14 @@ static void gum_exec_ctx_write_begin_call (GumExecCtx * ctx,
 static void gum_exec_ctx_write_end_call (GumExecCtx * ctx, GumArm64Writer * cw);
 static void gum_exec_block_backpatch_excluded_call (GumExecBlock * block,
     gpointer target, gpointer from_insn);
+static const GumMemoryRange * gum_exec_ctx_query_exclusions (
+    GumStalkerTransformer * transformer, GumThreadId thread_id,
+    guint * n_exclusions);
 static gpointer gum_exec_ctx_query_user_data (
     GumStalkerTransformer * transformer,
     GumThreadId thread_id);
+static gboolean gum_exec_ctx_is_excluding (GumExecCtx * ctx,
+    gconstpointer address);
 static void gum_exec_ctx_seed_scratch_shadow (GumExecCtx * ctx,
     const guint64 * scratch_values);
 static void gum_generator_context_release_user_data_reg (
@@ -2167,6 +2174,8 @@ gum_exec_ctx_new (GumStalker * stalker,
     ctx->transformer = gum_stalker_transformer_make_default ();
   ctx->transform_block_impl =
       GUM_STALKER_TRANSFORMER_GET_IFACE (ctx->transformer)->transform_block;
+  ctx->exclusions = gum_exec_ctx_query_exclusions (ctx->transformer, thread_id,
+      &ctx->n_exclusions);
   ctx->user_data = gum_exec_ctx_query_user_data (ctx->transformer, thread_id);
 
   if (sink != NULL)
@@ -2214,6 +2223,23 @@ gum_exec_ctx_new (GumStalker * stalker,
   return ctx;
 }
 
+static const GumMemoryRange *
+gum_exec_ctx_query_exclusions (GumStalkerTransformer * transformer,
+                               GumThreadId thread_id,
+                               guint * n_exclusions)
+{
+  GumStalkerTransformerInterface * iface =
+      GUM_STALKER_TRANSFORMER_GET_IFACE (transformer);
+
+  if (iface->get_exclusions == NULL)
+  {
+    *n_exclusions = 0;
+    return NULL;
+  }
+
+  return iface->get_exclusions (transformer, thread_id, n_exclusions);
+}
+
 static gpointer
 gum_exec_ctx_query_user_data (GumStalkerTransformer * transformer,
                               GumThreadId thread_id)
@@ -2225,6 +2251,24 @@ gum_exec_ctx_query_user_data (GumStalkerTransformer * transformer,
     return NULL;
 
   return iface->get_user_data (transformer, thread_id);
+}
+
+static gboolean
+gum_exec_ctx_is_excluding (GumExecCtx * ctx,
+                           gconstpointer address)
+{
+  guint i;
+
+  if (gum_stalker_is_excluding (ctx->stalker, address))
+    return TRUE;
+
+  for (i = 0; i != ctx->n_exclusions; i++)
+  {
+    if (GUM_MEMORY_RANGE_INCLUDES (&ctx->exclusions[i], GUM_ADDRESS (address)))
+      return TRUE;
+  }
+
+  return FALSE;
 }
 
 static void
@@ -4035,7 +4079,7 @@ gum_exec_block_check_address_for_exclusion (GumExecBlock * block,
   if (ctx->activation_target != NULL)
     return address;
 
-  if (gum_stalker_is_excluding (ctx->stalker, address))
+  if (gum_exec_ctx_is_excluding (ctx, address))
     return NULL;
 
   return address;
@@ -4535,7 +4579,7 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
           ctx->activation_target == NULL)
       {
         target_is_excluded =
-            gum_stalker_is_excluding (ctx->stalker, target.absolute_address);
+            gum_exec_ctx_is_excluding (ctx, target.absolute_address);
       }
 
       if (target_is_excluded)
