@@ -130,6 +130,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_invalidation_for_specific_thread_should_be_supported)
   TESTENTRY (arm_invalidation_should_allow_block_to_grow)
   TESTENTRY (thumb_invalidation_should_allow_block_to_grow)
+  TESTENTRY (arm_invalidation_should_release_callouts_of_grown_block)
+  TESTENTRY (thumb_invalidation_should_release_callouts_of_grown_block)
 
   TESTENTRY (arm_exclusive_load_store_should_not_be_disturbed)
   TESTENTRY (thumb_exclusive_load_store_should_not_be_disturbed)
@@ -243,6 +245,13 @@ static void test_invalidation_block_growth_with_target (GumAddress target,
     TestArmStalkerFixture * fixture);
 static void add_n_return_value_increments (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static void test_invalidation_callout_release_with_target (GumAddress target,
+    TestArmStalkerFixture * fixture);
+static void put_n_callouts (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void count_callout_invocation (GumCpuContext * cpu_context,
+    gpointer user_data);
+static void count_callout_release (gpointer data);
 static void insert_callout_after_cmp (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void bump_num_cmp_callouts (GumCpuContext * cpu_context,
@@ -3610,6 +3619,98 @@ add_n_return_value_increments (GumStalkerIterator * iterator,
 
     gum_stalker_iterator_keep (iterator);
   }
+}
+
+TESTCASE (arm_invalidation_should_release_callouts_of_grown_block)
+{
+  test_invalidation_callout_release_with_target (
+      DUP_TESTCODE (arm_get_magic_number),
+      fixture);
+}
+
+TESTCASE (thumb_invalidation_should_release_callouts_of_grown_block)
+{
+  test_invalidation_callout_release_with_target (
+      DUP_TESTCODE (thumb_get_magic_number) + 1,
+      fixture);
+}
+
+static void
+test_invalidation_callout_release_with_target (GumAddress target,
+                                               TestArmStalkerFixture * fixture)
+{
+  int (* get_magic_number) (void) = GSIZE_TO_POINTER (target);
+  CalloutInvalidationContext ctx;
+
+  ctx.target_function = get_magic_number;
+  ctx.num_callouts = 0;
+  ctx.num_callouts_put = 0;
+  ctx.num_callouts_invoked = 0;
+  ctx.num_callouts_released = 0;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      put_n_callouts, &ctx, NULL);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+
+  g_assert_cmpint (get_magic_number (), ==, 42);
+
+  ctx.num_callouts = 2;
+  gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+  g_assert_cmpint (get_magic_number (), ==, 42);
+
+  gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+  g_assert_cmpint (get_magic_number (), ==, 42);
+
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (ctx.num_callouts_invoked, ==, 4);
+  g_assert_cmpuint (ctx.num_callouts_released, ==, ctx.num_callouts_put);
+}
+
+static void
+put_n_callouts (GumStalkerIterator * iterator,
+                GumStalkerOutput * output,
+                gpointer user_data)
+{
+  CalloutInvalidationContext * ctx = user_data;
+  guint i;
+  const cs_insn * insn;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0 && insn->address == (GPOINTER_TO_SIZE (ctx->target_function) & ~1))
+    {
+      guint callout_index;
+
+      for (callout_index = 0; callout_index != ctx->num_callouts;
+          callout_index++)
+      {
+        gum_stalker_iterator_put_callout (iterator, count_callout_invocation,
+            ctx, count_callout_release);
+        ctx->num_callouts_put++;
+      }
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+count_callout_invocation (GumCpuContext * cpu_context,
+                          gpointer user_data)
+{
+  CalloutInvalidationContext * ctx = user_data;
+
+  ctx->num_callouts_invoked++;
+}
+
+static void
+count_callout_release (gpointer data)
+{
+  CalloutInvalidationContext * ctx = data;
+
+  ctx->num_callouts_released++;
 }
 
 TESTCODE (arm_ldrex_strex,

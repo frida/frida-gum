@@ -619,6 +619,8 @@ static void gum_exec_ctx_thumb_load_real_register_into (GumExecCtx * ctx,
 
 static GumExecBlock * gum_exec_block_new (GumExecCtx * ctx);
 static void gum_exec_block_clear (GumExecBlock * block);
+static void gum_exec_block_release_callouts (GumExecBlock * block,
+    const guint8 * code);
 static void gum_exec_block_commit (GumExecBlock * block);
 static void gum_exec_block_invalidate (GumExecBlock * block);
 static gpointer gum_exec_block_encode_instruction_pointer (
@@ -2897,6 +2899,8 @@ gum_exec_ctx_recompile_block (GumExecCtx * ctx,
     GumExecBlock * storage_block;
     GumAddress external_code_address;
 
+    gum_exec_block_release_callouts (block, scratch_base);
+
     storage_block = gum_exec_block_new (ctx);
     storage_block->flags = block->flags & 2; /* THUMB flag */
     storage_block->real_start = block->real_start;
@@ -5017,18 +5021,29 @@ gum_exec_block_new (GumExecCtx * ctx)
 static void
 gum_exec_block_clear (GumExecBlock * block)
 {
-  GumCalloutEntry * entry;
-
-  for (entry = gum_exec_block_get_last_callout_entry (block);
-      entry != NULL;
-      entry = entry->next)
-  {
-    if (entry->data_destroy != NULL)
-      entry->data_destroy (entry->data);
-  }
-  block->last_callout_offset = 0;
+  gum_exec_block_release_callouts (block, block->code_start);
 
   block->storage_block = NULL;
+}
+
+static void
+gum_exec_block_release_callouts (GumExecBlock * block,
+                                 const guint8 * code)
+{
+  guint offset = block->last_callout_offset;
+
+  while (offset != 0)
+  {
+    const GumCalloutEntry * entry = (const GumCalloutEntry *) (code + offset);
+
+    if (entry->data_destroy != NULL)
+      entry->data_destroy (entry->data);
+
+    offset = (entry->next != NULL)
+        ? (guint8 *) entry->next - block->code_start
+        : 0;
+  }
+  block->last_callout_offset = 0;
 }
 
 static void

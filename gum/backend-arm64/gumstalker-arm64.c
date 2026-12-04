@@ -676,6 +676,8 @@ static GumExecBlock * gum_exec_block_new (GumExecCtx * ctx);
 static void gum_exec_block_maybe_create_new_code_slabs (GumExecCtx * ctx);
 static void gum_exec_block_maybe_create_new_data_slab (GumExecCtx * ctx);
 static void gum_exec_block_clear (GumExecBlock * block);
+static void gum_exec_block_release_callouts (GumExecBlock * block,
+    const guint8 * code);
 static gconstpointer gum_exec_block_check_address_for_exclusion (
     GumExecBlock * block, gconstpointer address);
 static void gum_exec_block_commit (GumExecBlock * block);
@@ -2645,6 +2647,8 @@ gum_exec_ctx_recompile_block (GumExecCtx * ctx,
     GumArm64Writer * cw = &ctx->code_writer;
     GumAddress external_code_address;
 
+    gum_exec_block_release_callouts (block, scratch_base);
+
     storage_block = gum_exec_block_new (ctx);
     storage_block->real_start = block->real_start;
     gum_exec_ctx_compile_block (ctx, storage_block, block->real_start,
@@ -3950,18 +3954,29 @@ gum_exec_block_maybe_create_new_data_slab (GumExecCtx * ctx)
 static void
 gum_exec_block_clear (GumExecBlock * block)
 {
-  GumCalloutEntry * entry;
-
-  for (entry = gum_exec_block_get_last_callout_entry (block);
-      entry != NULL;
-      entry = entry->next)
-  {
-    if (entry->data_destroy != NULL)
-      entry->data_destroy (entry->data);
-  }
-  block->last_callout_offset = 0;
+  gum_exec_block_release_callouts (block, block->code_start);
 
   block->storage_block = NULL;
+}
+
+static void
+gum_exec_block_release_callouts (GumExecBlock * block,
+                                 const guint8 * code)
+{
+  guint offset = block->last_callout_offset;
+
+  while (offset != 0)
+  {
+    const GumCalloutEntry * entry = (const GumCalloutEntry *) (code + offset);
+
+    if (entry->data_destroy != NULL)
+      entry->data_destroy (entry->data);
+
+    offset = (entry->next != NULL)
+        ? (guint8 *) entry->next - block->code_start
+        : 0;
+  }
+  block->last_callout_offset = 0;
 }
 
 static gconstpointer
