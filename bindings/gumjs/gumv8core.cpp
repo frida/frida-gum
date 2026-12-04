@@ -1189,7 +1189,7 @@ _gum_v8_core_realize (GumV8Core * self)
       (GDestroyNotify) gum_v8_native_callback_clear);
 
   self->native_resources = g_hash_table_new_full (NULL, NULL, NULL,
-      (GDestroyNotify) _gum_v8_native_resource_free);
+      (GDestroyNotify) _gum_v8_native_resource_dispose);
   self->kernel_resources = g_hash_table_new_full (NULL, NULL, NULL,
       (GDestroyNotify) _gum_v8_kernel_resource_free);
 
@@ -1219,6 +1219,8 @@ _gum_v8_core_realize (GumV8Core * self)
       native_pointer_value);
   self->handle_key = new Global<String> (isolate,
       _gum_v8_string_new_ascii (isolate, "handle"));
+  self->native_resource_key = new Global<Private> (isolate,
+      Private::New (isolate, _gum_v8_string_new_ascii (isolate, "resource")));
 
   self->abi_key = new Global<String> (isolate,
       _gum_v8_string_new_ascii (isolate, "abi"));
@@ -1381,8 +1383,10 @@ _gum_v8_core_dispose (GumV8Core * self)
   delete self->uint64_value;
   self->uint64_value = nullptr;
 
+  delete self->native_resource_key;
   delete self->handle_key;
   delete self->native_pointer_value;
+  self->native_resource_key = nullptr;
   self->handle_key = nullptr;
   self->native_pointer_value = nullptr;
 

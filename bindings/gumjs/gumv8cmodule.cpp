@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019-2022 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2019-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -16,7 +16,7 @@ using namespace v8;
 struct GumCModuleEntry
 {
   Global<Object> * wrapper;
-  Global<Object> * symbols;
+  GPtrArray * resources;
   GumCModule * handle;
   GumV8CModule * module;
 };
@@ -49,7 +49,7 @@ static gboolean gum_add_csymbol (const GumCSymbolDetails * details,
 GUMJS_DECLARE_FUNCTION (gumjs_cmodule_dispose)
 
 static GumCModuleEntry * gum_cmodule_entry_new (Local<Object> wrapper,
-    Local<Object> symbols, GumCModule * handle, GumV8CModule * module);
+    GPtrArray * resources, GumCModule * handle, GumV8CModule * module);
 static void gum_cmodule_entry_free (GumCModuleEntry * self);
 static void gum_cmodule_entry_on_weak_notify (
     const WeakCallbackInfo<GumCModuleEntry> & info);
@@ -84,6 +84,7 @@ _gum_v8_cmodule_init (GumV8CModule * self,
   _gum_v8_class_add_static (cmodule, gumjs_cmodule_module_values, module,
       isolate);
   _gum_v8_class_add (cmodule, gumjs_cmodule_functions, module, isolate);
+  cmodule->InstanceTemplate ()->SetInternalFieldCount (2);
 }
 
 void
@@ -208,6 +209,9 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
   g_free (source);
   g_bytes_unref (binary);
 
+  auto resources = g_ptr_array_new_with_free_func (
+      (GDestroyNotify) _gum_v8_native_resource_unref);
+
   if (error == NULL && !symbols.IsEmpty ())
   {
     gboolean valid = TRUE;
@@ -249,6 +253,10 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
         }
 
         gum_cmodule_add_symbol (handle, *name_utf8, value);
+
+        auto resource = _gum_v8_native_resource_try_get (value_val, core);
+        if (resource != NULL)
+          g_ptr_array_add (resources, _gum_v8_native_resource_ref (resource));
       }
     }
     else
@@ -258,9 +266,12 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
 
     if (!valid)
     {
+      g_ptr_array_unref (resources);
       g_object_unref (handle);
       return;
     }
+
+    wrapper->SetInternalField (1, symbols);
   }
 
   if (error == NULL)
@@ -268,6 +279,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
 
   if (_gum_v8_maybe_throw (isolate, &error))
   {
+    g_ptr_array_unref (resources);
     g_clear_object (&handle);
     return;
   }
@@ -281,7 +293,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
 
   gum_cmodule_drop_metadata (handle);
 
-  auto entry = gum_cmodule_entry_new (wrapper, symbols, handle, module);
+  auto entry = gum_cmodule_entry_new (wrapper, resources, handle, module);
   wrapper->SetAlignedPointerInInternalField (0, entry,
       kEmbedderDataTypeTagDefault);
 }
@@ -368,7 +380,7 @@ GUMJS_DEFINE_CLASS_METHOD (gumjs_cmodule_dispose, GumCModuleEntry)
 
 static GumCModuleEntry *
 gum_cmodule_entry_new (Local<Object> wrapper,
-                       Local<Object> symbols,
+                       GPtrArray * resources,
                        GumCModule * handle,
                        GumV8CModule * module)
 {
@@ -379,7 +391,7 @@ gum_cmodule_entry_new (Local<Object> wrapper,
   entry->wrapper = new Global<Object> (isolate, wrapper);
   entry->wrapper->SetWeak (entry, gum_cmodule_entry_on_weak_notify,
       WeakCallbackType::kParameter);
-  entry->symbols = new Global<Object> (isolate, symbols);
+  entry->resources = resources;
   entry->handle = handle;
   entry->module = module;
 
@@ -402,8 +414,7 @@ gum_cmodule_entry_free (GumCModuleEntry * self)
       range->size);
 
   g_object_unref (self->handle);
-
-  delete self->symbols;
+  g_ptr_array_unref (self->resources);
   delete self->wrapper;
 
   g_slice_free (GumCModuleEntry, self);

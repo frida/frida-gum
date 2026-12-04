@@ -1539,6 +1539,7 @@ _gum_quick_native_resource_new (JSContext * ctx,
   res = g_slice_new (GumQuickNativeResource);
   ptr = &res->native_pointer;
   ptr->value = data;
+  res->ref_count = 1;
   res->size = 0;
   res->owns_pages = FALSE;
   res->notify = notify;
@@ -1564,6 +1565,28 @@ _gum_quick_native_resource_new_from_pages (JSContext * ctx,
   res->owns_pages = TRUE;
 
   return wrapper;
+}
+
+GumQuickNativeResource *
+_gum_quick_native_resource_ref (GumQuickNativeResource * resource)
+{
+  g_atomic_int_inc (&resource->ref_count);
+
+  return resource;
+}
+
+void
+_gum_quick_native_resource_unref (GumQuickNativeResource * resource)
+{
+  if (!g_atomic_int_dec_and_test (&resource->ref_count))
+    return;
+
+  if (resource->owns_pages)
+    gum_memory_free (resource->native_pointer.value, resource->size);
+  else if (resource->notify != NULL)
+    resource->notify (resource->native_pointer.value);
+
+  g_slice_free (GumQuickNativeResource, resource);
 }
 
 JSValue

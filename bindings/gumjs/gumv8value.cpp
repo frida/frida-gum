@@ -89,6 +89,8 @@ struct GumCpuContextWrapper
 static void gum_delete_heap_allocation (void * data, size_t length,
     void * deleter_data);
 
+static Local<Object> gum_v8_native_resource_instance_new (gpointer data,
+    GumV8NativeResource * resource, GumV8Core * core);
 static void gum_v8_native_resource_on_weak_notify (
     const WeakCallbackInfo<GumV8NativeResource> & info);
 static void gum_v8_kernel_resource_on_weak_notify (
@@ -773,8 +775,9 @@ _gum_v8_native_resource_new (gpointer data,
                              GumV8Core * core)
 {
   auto resource = g_slice_new (GumV8NativeResource);
+  resource->ref_count = 1;
   resource->instance = new Global<Object> (core->isolate,
-      _gum_v8_native_pointer_new (data, core));
+      gum_v8_native_resource_instance_new (data, resource, core));
   resource->instance->SetWeak (resource, gum_v8_native_resource_on_weak_notify,
       WeakCallbackType::kParameter);
   resource->data = data;
@@ -800,18 +803,71 @@ _gum_v8_native_resource_new_from_pages (gpointer data,
   return resource;
 }
 
-void
-_gum_v8_native_resource_free (GumV8NativeResource * resource)
+GumV8NativeResource *
+_gum_v8_native_resource_try_get (Local<Value> value,
+                                 GumV8Core * core)
 {
+  auto isolate = core->isolate;
+
+  if (!value->IsObject ())
+    return NULL;
+
+  Local<Value> resource;
+  if (!value.As<Object> ()->GetPrivate (isolate->GetCurrentContext (),
+      Local<Private>::New (isolate, *core->native_resource_key))
+      .ToLocal (&resource) || !resource->IsExternal ())
+    return NULL;
+
+  return (GumV8NativeResource *) resource.As<External> ()->Value (
+      kExternalPointerTypeTagDefault);
+}
+
+GumV8NativeResource *
+_gum_v8_native_resource_ref (GumV8NativeResource * resource)
+{
+  g_atomic_int_inc (&resource->ref_count);
+
+  return resource;
+}
+
+void
+_gum_v8_native_resource_unref (GumV8NativeResource * resource)
+{
+  if (!g_atomic_int_dec_and_test (&resource->ref_count))
+    return;
+
   resource->core->external_memory->Decrease (resource->core->isolate,
       resource->size);
 
-  delete resource->instance;
   if (resource->owns_pages)
     gum_memory_free (resource->data, resource->size);
   else if (resource->notify != NULL)
     resource->notify (resource->data);
   g_slice_free (GumV8NativeResource, resource);
+}
+
+void
+_gum_v8_native_resource_dispose (GumV8NativeResource * resource)
+{
+  delete resource->instance;
+  resource->instance = nullptr;
+
+  _gum_v8_native_resource_unref (resource);
+}
+
+static Local<Object>
+gum_v8_native_resource_instance_new (gpointer data,
+                                     GumV8NativeResource * resource,
+                                     GumV8Core * core)
+{
+  auto isolate = core->isolate;
+
+  auto instance = _gum_v8_native_pointer_new (data, core);
+  instance->SetPrivate (isolate->GetCurrentContext (),
+      Local<Private>::New (isolate, *core->native_resource_key),
+      External::New (isolate, resource, kExternalPointerTypeTagDefault))
+      .Check ();
+  return instance;
 }
 
 static void

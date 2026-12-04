@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2021 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2020-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -11,8 +11,15 @@
 
 #include <string.h>
 
+typedef struct _GumCModuleEntry GumCModuleEntry;
 typedef struct _GumGetBuiltinsOperation GumGetBuiltinsOperation;
 typedef struct _GumAddCSymbolsOperation GumAddCSymbolsOperation;
+
+struct _GumCModuleEntry
+{
+  GPtrArray * resources;
+  GumCModule * handle;
+};
 
 struct _GumGetBuiltinsOperation
 {
@@ -42,6 +49,10 @@ static gboolean gum_add_csymbol (const GumCSymbolDetails * details,
 GUMJS_DECLARE_FINALIZER (gumjs_cmodule_finalize)
 GUMJS_DECLARE_FUNCTION (gumjs_cmodule_dispose)
 
+static GumCModuleEntry * gum_cmodule_entry_new (GPtrArray * resources,
+    GumCModule * handle);
+static void gum_cmodule_entry_free (GumCModuleEntry * self);
+
 static const JSCFunctionListEntry gumjs_cmodule_module_entries[] =
 {
   JS_CGETSET_DEF ("builtins", gumjs_cmodule_get_builtins, NULL),
@@ -68,7 +79,8 @@ _gum_quick_cmodule_init (GumQuickCModule * self,
 
   self->core = core;
 
-  self->cmodules = g_hash_table_new_full (NULL, NULL, NULL, g_object_unref);
+  self->cmodules = g_hash_table_new_full (NULL, NULL, NULL,
+      (GDestroyNotify) gum_cmodule_entry_free);
 
   _gum_quick_core_store_module_data (core, "cmodule", self);
 
@@ -107,11 +119,11 @@ static gboolean
 gum_quick_cmodule_get (JSContext * ctx,
                        JSValueConst val,
                        GumQuickCore * core,
-                       GumCModule ** cmodule)
+                       GumCModuleEntry ** entry)
 {
   return _gum_quick_unwrap (ctx, val,
       gumjs_get_parent_module (core)->cmodule_class, core,
-      (gpointer *) cmodule);
+      (gpointer *) entry);
 }
 
 GUMJS_DEFINE_GETTER (gumjs_cmodule_get_builtins)
@@ -176,12 +188,14 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
   JSValue wrapper = JS_NULL;
   GumCModule * cmodule = NULL;
   GError * error;
+  GPtrArray * resources = NULL;
   JSPropertyEnum * properties = NULL;
   uint32_t n = 0;
   uint32_t i;
   const char * name = NULL;
   JSValue val = JS_NULL;
   GumAddCSymbolsOperation add_op;
+  GumCModuleEntry * entry;
 
   parent = gumjs_get_parent_module (core);
 
@@ -217,6 +231,9 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
   if (error != NULL)
     goto propagate_error;
 
+  resources = g_ptr_array_new_with_free_func (
+      (GDestroyNotify) _gum_quick_native_resource_unref);
+
   if (!JS_IsNull (symbols))
   {
     if (JS_GetOwnPropertyNames (ctx, &properties, &n, symbols,
@@ -227,6 +244,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
     {
       JSAtom name_atom = properties[i].atom;
       gpointer v;
+      GumQuickNativeResource * resource;
 
       name = JS_AtomToCString (ctx, name_atom);
       if (name == NULL)
@@ -240,6 +258,10 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
         goto propagate_exception;
 
       gum_cmodule_add_symbol (cmodule, name, v);
+
+      resource = JS_GetOpaque (val, core->native_resource_class);
+      if (resource != NULL)
+        g_ptr_array_add (resources, _gum_quick_native_resource_ref (resource));
 
       JS_FreeValue (ctx, val);
       val = JS_NULL;
@@ -265,9 +287,11 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
 
   gum_cmodule_drop_metadata (cmodule);
 
-  g_hash_table_add (parent->cmodules, cmodule);
+  entry = gum_cmodule_entry_new (g_steal_pointer (&resources),
+      g_steal_pointer (&cmodule));
+  g_hash_table_add (parent->cmodules, entry);
 
-  JS_SetOpaque (wrapper, g_steal_pointer (&cmodule));
+  JS_SetOpaque (wrapper, entry);
 
   result = wrapper;
   wrapper = JS_NULL;
@@ -293,6 +317,7 @@ beach:
       JS_FreeAtom (ctx, properties[i].atom);
     js_free (ctx, properties);
 
+    g_clear_pointer (&resources, g_ptr_array_unref);
     g_clear_object (&cmodule);
 
     JS_FreeValue (ctx, wrapper);
@@ -389,20 +414,20 @@ gum_add_csymbol (const GumCSymbolDetails * details,
 GUMJS_DEFINE_FINALIZER (gumjs_cmodule_finalize)
 {
   GumQuickCModule * parent;
-  GumCModule * m;
+  GumCModuleEntry * entry;
 
   parent = gumjs_get_parent_module (core);
 
-  m = JS_GetOpaque (val, parent->cmodule_class);
-  if (m == NULL)
+  entry = JS_GetOpaque (val, parent->cmodule_class);
+  if (entry == NULL)
     return;
 
-  g_hash_table_remove (parent->cmodules, m);
+  g_hash_table_remove (parent->cmodules, entry);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_cmodule_dispose)
 {
-  GumCModule * self;
+  GumCModuleEntry * self;
 
   if (!gum_quick_cmodule_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
@@ -415,4 +440,26 @@ GUMJS_DEFINE_FUNCTION (gumjs_cmodule_dispose)
   }
 
   return JS_UNDEFINED;
+}
+
+static GumCModuleEntry *
+gum_cmodule_entry_new (GPtrArray * resources,
+                       GumCModule * handle)
+{
+  GumCModuleEntry * entry;
+
+  entry = g_slice_new (GumCModuleEntry);
+  entry->resources = resources;
+  entry->handle = handle;
+
+  return entry;
+}
+
+static void
+gum_cmodule_entry_free (GumCModuleEntry * self)
+{
+  g_object_unref (self->handle);
+  g_ptr_array_unref (self->resources);
+
+  g_slice_free (GumCModuleEntry, self);
 }

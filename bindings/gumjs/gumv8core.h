@@ -97,6 +97,7 @@ struct GumV8Core
   v8::Global<v8::FunctionTemplate> * native_pointer;
   v8::Global<v8::Object> * native_pointer_value;
   v8::Global<v8::String> * handle_key;
+  v8::Global<v8::Private> * native_resource_key;
 
   v8::Global<v8::FunctionTemplate> * native_function;
   v8::Global<v8::String> * abi_key;
@@ -120,6 +121,8 @@ struct GumV8Core
 
 struct GumV8NativeResource
 {
+  gint ref_count;
+
   v8::Global<v8::Object> * instance;
   gpointer data;
   gsize size;

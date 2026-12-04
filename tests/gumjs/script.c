@@ -404,6 +404,8 @@ TESTLIST_BEGIN (script)
     TESTENTRY (cmodule_should_report_parsing_errors)
     TESTENTRY (cmodule_should_report_linking_errors)
     TESTENTRY (cmodule_should_provide_lifecycle_hooks)
+    TESTENTRY (cmodule_symbols_should_outlive_finalize)
+    TESTENTRY (cmodule_symbols_should_outlive_finalize_in_cycle)
     TESTENTRY (cmodule_can_be_used_with_interceptor_attach)
     TESTENTRY (cmodule_can_be_used_with_interceptor_replace)
     TESTENTRY (cmodule_can_be_used_with_stalker_events)
@@ -10636,6 +10638,76 @@ TESTCASE (cmodule_should_provide_lifecycle_hooks)
   UNLOAD_SCRIPT ();
   EXPECT_SEND_MESSAGE_WITH ("2");
   EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (cmodule_symbols_should_outlive_finalize)
+{
+  gint finalized = 0;
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "let m = new CModule('"
+      ""
+      "extern int state;\\n"
+      "extern int finalized;\\n"
+      "\\n"
+      "void\\n"
+      "init (void)\\n"
+      "{\\n"
+      "  state = 1;\\n"
+      "}\\n"
+      "\\n"
+      "void\\n"
+      "finalize (void)\\n"
+      "{\\n"
+      "  finalized += state;\\n"
+      "}\\n"
+      "', {"
+      "  state: Memory.alloc(Process.pageSize),"
+      "  finalized: " GUM_PTR_CONST
+      "});"
+      "m = null;"
+      "gc();",
+      &finalized);
+  EXPECT_NO_MESSAGES ();
+  g_assert_cmpint (finalized, ==, 1);
+}
+
+TESTCASE (cmodule_symbols_should_outlive_finalize_in_cycle)
+{
+  gint finalized = 0;
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "function createOwner() {"
+      "  const owner = {};"
+      "  owner.state = Memory.alloc(Process.pageSize);"
+      "  owner.module = new CModule('"
+      ""
+      "extern int state;\\n"
+      "extern int finalized;\\n"
+      "\\n"
+      "void\\n"
+      "init (void)\\n"
+      "{\\n"
+      "  state = 1;\\n"
+      "}\\n"
+      "\\n"
+      "void\\n"
+      "finalize (void)\\n"
+      "{\\n"
+      "  finalized += state;\\n"
+      "}\\n"
+      "', {"
+      "    state: owner.state,"
+      "    finalized: " GUM_PTR_CONST ","
+      "    onEnd: new NativeCallback(() => owner, 'void', [])"
+      "  });"
+      "}"
+      "for (let i = 0; i !== 3; i++)"
+      "  createOwner();"
+      "gc();",
+      &finalized);
+  EXPECT_NO_MESSAGES ();
+  g_assert_cmpint (finalized, ==, 3);
 }
 
 TESTCASE (cmodule_can_be_used_with_interceptor_attach)

@@ -242,6 +242,7 @@ struct _GumQuickNativeResource
 {
   GumQuickNativePointer native_pointer;
 
+  gint ref_count;
   gsize size;
   gboolean owns_pages;
   GDestroyNotify notify;
