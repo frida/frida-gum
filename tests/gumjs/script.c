@@ -414,6 +414,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (cmodule_can_be_used_with_stalker_callout)
     TESTENTRY (cmodule_stalker_callout_can_call_native_callback)
     TESTENTRY (cmodule_can_be_used_with_stalker_call_probe)
+    TESTENTRY (cmodule_should_outlive_stalker_code_that_uses_it)
     TESTENTRY (cmodule_can_be_used_with_module_map)
     TESTENTRY (cmodule_should_provide_some_builtin_string_functions)
     TESTENTRY (cmodule_should_provide_memory_access_apis)
@@ -737,6 +738,7 @@ static gpointer run_stalked_through_block_invalidated_in_callout (
     gpointer data);
 static gpointer run_stalked_through_block_invalidated_by_request (
     gpointer data);
+static gpointer run_stalked_until_finish_confirmation (gpointer data);
 static gpointer run_stalked_through_target_function (gpointer data);
 static gpointer run_stalked_through_nested_functions (gpointer data);
 #endif
@@ -6112,6 +6114,24 @@ run_stalked_through_block_invalidated_by_request (gpointer data)
   return NULL;
 }
 
+static gpointer
+run_stalked_until_finish_confirmation (gpointer data)
+{
+  StalkerDummyChannel * channel = data;
+
+  sdc_put_thread_id (channel, gum_process_get_current_thread_id ());
+
+  sdc_await_follow_confirmation (channel);
+
+  target_function_int (42);
+
+  sdc_put_run_confirmation (channel);
+
+  sdc_await_finish_confirmation (channel);
+
+  return NULL;
+}
+
 TESTCASE (call_can_be_probed)
 {
   StalkerDummyChannel channel;
@@ -11424,6 +11444,103 @@ TESTCASE (cmodule_can_be_used_with_stalker_call_probe)
   EXPECT_SEND_MESSAGE_WITH ("12");
   POST_MESSAGE ("{\"type\":\"stop\"}");
   EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (cmodule_should_outlive_stalker_code_that_uses_it)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+  gboolean finalized = FALSE;
+
+  if (!g_test_slow ())
+  {
+    g_print ("<skipping, run in slow mode> ");
+    return;
+  }
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_until_finish_confirmation, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "let m = new CModule('"
+      "#include <gum/gumstalker.h>\\n"
+      "\\n"
+      "extern gboolean finalized;\\n"
+      "\\n"
+      "static void on_instruction (GumCpuContext * cpu_context,\\n"
+      "    gpointer user_data);\\n"
+      "\\n"
+      "void\\n"
+      "transform (GumStalkerIterator * iterator,\\n"
+      "           GumStalkerOutput * output,\\n"
+      "           gpointer user_data)\\n"
+      "{\\n"
+      "  while (gum_stalker_iterator_next (iterator, NULL))\\n"
+      "  {\\n"
+      "    gum_stalker_iterator_put_callout (iterator, on_instruction,\\n"
+      "        user_data, NULL);\\n"
+      "    gum_stalker_iterator_keep (iterator);\\n"
+      "  }\\n"
+      "}\\n"
+      "\\n"
+      "static void\\n"
+      "on_instruction (GumCpuContext * cpu_context,\\n"
+      "                gpointer user_data)\\n"
+      "{\\n"
+      "  guint * count = user_data;\\n"
+      "\\n"
+      "  (*count)++;\\n"
+      "}\\n"
+      "\\n"
+      "void\\n"
+      "finalize (void)\\n"
+      "{\\n"
+      "  finalized = TRUE;\\n"
+      "}\\n"
+      "', { finalized: " GUM_PTR_CONST " });"
+      "let count = Memory.alloc(Process.pageSize);"
+      "Stalker.follow(%" G_GSIZE_FORMAT ", {"
+      "  transform: m.transform,"
+      "  data: count"
+      "});"
+      "recv('unfollow', message => {"
+      "  Stalker.unfollow(%" G_GSIZE_FORMAT ");"
+      "  m = null;"
+      "  count = null;"
+      "  gc();"
+      "  send('dropped');"
+      "});"
+      "recv('collect', message => {"
+      "  Stalker.garbageCollect();"
+      "  gc();"
+      "  send('collected');"
+      "});"
+      "send('ready');",
+      &finalized,
+      thread_id,
+      thread_id);
+  EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
+
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  POST_MESSAGE ("{\"type\":\"unfollow\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"dropped\"");
+
+  g_assert_false (finalized);
+
+  sdc_put_finish_confirmation (&channel);
+  g_thread_join (thread);
+
+  POST_MESSAGE ("{\"type\":\"collect\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"collected\"");
+  g_assert_true (finalized);
+
+  sdc_finalize (&channel);
 }
 
 TESTCASE (cmodule_can_be_used_with_module_map)

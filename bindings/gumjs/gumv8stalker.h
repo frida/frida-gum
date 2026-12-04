@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010-2022 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2010-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -7,6 +7,7 @@
 #ifndef __GUM_V8_STALKER_H__
 #define __GUM_V8_STALKER_H__
 
+#include "gumv8cmodule.h"
 #include "gumv8codewriter.h"
 #include "gumv8core.h"
 #include "gumv8instruction.h"
@@ -18,6 +19,7 @@ struct GumV8Stalker
 {
   GumV8CodeWriter * writer;
   GumV8Instruction * instruction;
+  GumV8CModule * cmodule;
   GumV8Core * core;
 
   GumStalker * stalker;
@@ -48,7 +50,8 @@ struct GumV8Stalker
 
 G_GNUC_INTERNAL void _gum_v8_stalker_init (GumV8Stalker * self,
     GumV8CodeWriter * writer, GumV8Instruction * instruction,
-    GumV8Core * core, v8::Local<v8::ObjectTemplate> scope);
+    GumV8CModule * cmodule, GumV8Core * core,
+    v8::Local<v8::ObjectTemplate> scope);
 G_GNUC_INTERNAL void _gum_v8_stalker_realize (GumV8Stalker * self);
 G_GNUC_INTERNAL void _gum_v8_stalker_flush (GumV8Stalker * self);
 G_GNUC_INTERNAL void _gum_v8_stalker_dispose (GumV8Stalker * self);

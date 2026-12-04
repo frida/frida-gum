@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2020-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -7,6 +7,7 @@
 #ifndef __GUM_QUICK_STALKER_H__
 #define __GUM_QUICK_STALKER_H__
 
+#include "gumquickcmodule.h"
 #include "gumquickcodewriter.h"
 #include "gumquickinstruction.h"
 
@@ -20,6 +21,7 @@ struct _GumQuickStalker
 {
   GumQuickCodeWriter * writer;
   GumQuickInstruction * instruction;
+  GumQuickCModule * cmodule;
   GumQuickCore * core;
 
   GumStalker * stalker;
@@ -50,7 +52,7 @@ struct _GumQuickStalker
 
 G_GNUC_INTERNAL void _gum_quick_stalker_init (GumQuickStalker * self,
     JSValue ns, GumQuickCodeWriter * writer, GumQuickInstruction * instruction,
-    GumQuickCore * core);
+    GumQuickCModule * cmodule, GumQuickCore * core);
 G_GNUC_INTERNAL void _gum_quick_stalker_flush (GumQuickStalker * self);
 G_GNUC_INTERNAL void _gum_quick_stalker_dispose (GumQuickStalker * self);
 G_GNUC_INTERNAL void _gum_quick_stalker_finalize (GumQuickStalker * self);

@@ -21,6 +21,14 @@
 
 using namespace v8;
 
+struct GumV8FollowAnchor
+{
+  Global<Array> * arguments;
+  GPtrArray * cmodules;
+
+  GumV8Core * core;
+};
+
 struct GumV8CallbackTransformer
 {
   GObject parent;
@@ -85,6 +93,11 @@ GUMJS_DECLARE_FUNCTION (gumjs_stalker_flush)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_garbage_collect)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_exclude)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_follow)
+static GumV8FollowAnchor * gum_v8_follow_anchor_new (GumV8Stalker * module,
+    const GumV8Args * args, gconstpointer transform, gconstpointer on_event);
+static void gum_v8_follow_anchor_free (GumV8FollowAnchor * self);
+static void gum_v8_follow_anchor_hold_cmodule (GumV8FollowAnchor * self,
+    GumV8CModule * cmodule, gconstpointer code);
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_unfollow)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_invalidate)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_add_call_probe)
@@ -252,6 +265,7 @@ void
 _gum_v8_stalker_init (GumV8Stalker * self,
                       GumV8CodeWriter * writer,
                       GumV8Instruction * instruction,
+                      GumV8CModule * cmodule,
                       GumV8Core * core,
                       Local<ObjectTemplate> scope)
 {
@@ -259,6 +273,7 @@ _gum_v8_stalker_init (GumV8Stalker * self,
 
   self->writer = writer;
   self->instruction = instruction;
+  self->cmodule = cmodule;
   self->core = core;
 
   self->stalker = NULL;
@@ -609,6 +624,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   }
   g_array_free (exclusions, TRUE);
 
+  if (transformer_callback_c != NULL || so.on_event != NULL)
+  {
+    if (transformer == NULL)
+      transformer = gum_stalker_transformer_make_default ();
+
+    g_object_set_data_full (G_OBJECT (transformer), "anchor",
+        gum_v8_follow_anchor_new (module, args,
+            GUM_FUNCPTR_TO_POINTER (transformer_callback_c),
+            GUM_FUNCPTR_TO_POINTER (so.on_event)),
+        (GDestroyNotify) gum_v8_follow_anchor_free);
+  }
+
   auto sink = gum_v8_event_sink_new (&so);
   if (thread_id == gum_process_get_current_thread_id ())
   {
@@ -627,6 +654,57 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     g_object_unref (sink);
     g_clear_object (&transformer);
   }
+}
+
+static GumV8FollowAnchor *
+gum_v8_follow_anchor_new (GumV8Stalker * module,
+                          const GumV8Args * args,
+                          gconstpointer transform,
+                          gconstpointer on_event)
+{
+  auto core = module->core;
+  auto isolate = core->isolate;
+  auto context = isolate->GetCurrentContext ();
+  auto info = args->info;
+
+  auto anchor = g_slice_new (GumV8FollowAnchor);
+
+  auto arguments = Array::New (isolate, info->Length ());
+  for (int i = 0; i != info->Length (); i++)
+    arguments->Set (context, i, (*info)[i]).Check ();
+  anchor->arguments = new Global<Array> (isolate, arguments);
+
+  anchor->cmodules = g_ptr_array_new_with_free_func (
+      (GDestroyNotify) _gum_v8_cmodule_entry_unref);
+  gum_v8_follow_anchor_hold_cmodule (anchor, module->cmodule, transform);
+  gum_v8_follow_anchor_hold_cmodule (anchor, module->cmodule, on_event);
+
+  anchor->core = core;
+
+  return anchor;
+}
+
+static void
+gum_v8_follow_anchor_free (GumV8FollowAnchor * self)
+{
+  {
+    ScriptScope scope (self->core->script);
+
+    g_ptr_array_unref (self->cmodules);
+    delete self->arguments;
+  }
+
+  g_slice_free (GumV8FollowAnchor, self);
+}
+
+static void
+gum_v8_follow_anchor_hold_cmodule (GumV8FollowAnchor * self,
+                                   GumV8CModule * cmodule,
+                                   gconstpointer code)
+{
+  auto entry = _gum_v8_cmodule_find_entry (cmodule, code);
+  if (entry != NULL)
+    g_ptr_array_add (self->cmodules, _gum_v8_cmodule_entry_ref (entry));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_stalker_unfollow)

@@ -545,7 +545,7 @@ gum_quick_script_create_context (GumQuickScript * self,
   _gum_quick_code_relocator_init (&self->code_relocator, global_obj,
       &self->code_writer, &self->instruction, core);
   _gum_quick_stalker_init (&self->stalker, global_obj, &self->code_writer,
-      &self->instruction, core);
+      &self->instruction, &self->cmodule, core);
   _gum_quick_cloak_init (&self->cloak, global_obj, core);
   _gum_quick_sampler_init (&self->sampler, global_obj, core);
   _gum_quick_profiler_init (&self->profiler, global_obj, &self->sampler,

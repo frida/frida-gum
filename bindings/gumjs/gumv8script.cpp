@@ -576,7 +576,7 @@ gum_v8_script_create_context (GumV8Script * self,
     _gum_v8_code_relocator_init (&self->code_relocator, &self->code_writer,
         &self->instruction, &self->core, global_templ);
     _gum_v8_stalker_init (&self->stalker, &self->code_writer,
-        &self->instruction, &self->core, global_templ);
+        &self->instruction, &self->cmodule, &self->core, global_templ);
     _gum_v8_cloak_init (&self->cloak, &self->core, global_templ);
     _gum_v8_sampler_init (&self->sampler, &self->core, global_templ);
     _gum_v8_profiler_init (&self->profiler, &self->sampler, &self->interceptor,

@@ -15,11 +15,20 @@
 #define GUM_QUICK_TYPE_TRANSFORMER (gum_quick_transformer_get_type ())
 #define GUM_QUICK_TRANSFORMER_CAST(obj) ((GumQuickTransformer *) (obj))
 
+typedef struct _GumQuickFollowAnchor GumQuickFollowAnchor;
 typedef struct _GumQuickTransformer GumQuickTransformer;
 typedef struct _GumQuickTransformerClass GumQuickTransformerClass;
 typedef struct _GumQuickIterator GumQuickIterator;
 typedef struct _GumQuickCallout GumQuickCallout;
 typedef struct _GumQuickCallProbe GumQuickCallProbe;
+
+struct _GumQuickFollowAnchor
+{
+  JSValue arguments;
+  GPtrArray * cmodules;
+
+  GumQuickCore * core;
+};
 
 struct _GumQuickTransformer
 {
@@ -91,6 +100,12 @@ GUMJS_DECLARE_FUNCTION (gumjs_stalker_flush)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_garbage_collect)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_exclude)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_follow)
+static GumQuickFollowAnchor * gum_quick_follow_anchor_new (
+    GumQuickStalker * parent, GumQuickArgs * args, gconstpointer transform,
+    gconstpointer on_event);
+static void gum_quick_follow_anchor_free (GumQuickFollowAnchor * self);
+static void gum_quick_follow_anchor_hold_cmodule (GumQuickFollowAnchor * self,
+    GumQuickCModule * cmodule, gconstpointer code);
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_unfollow)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_invalidate)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_add_call_probe)
@@ -258,6 +273,7 @@ _gum_quick_stalker_init (GumQuickStalker * self,
                          JSValue ns,
                          GumQuickCodeWriter * writer,
                          GumQuickInstruction * instruction,
+                         GumQuickCModule * cmodule,
                          GumQuickCore * core)
 {
   JSContext * ctx = core->ctx;
@@ -265,6 +281,7 @@ _gum_quick_stalker_init (GumQuickStalker * self,
 
   self->writer = writer;
   self->instruction = instruction;
+  self->cmodule = cmodule;
   self->core = core;
 
   self->stalker = NULL;
@@ -594,6 +611,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     transformer = excluding_transformer;
   }
 
+  if (transformer_callback_c != NULL || so.on_event != NULL)
+  {
+    if (transformer == NULL)
+      transformer = gum_stalker_transformer_make_default ();
+
+    g_object_set_data_full (G_OBJECT (transformer), "anchor",
+        gum_quick_follow_anchor_new (parent, args,
+            GUM_FUNCPTR_TO_POINTER (transformer_callback_c),
+            GUM_FUNCPTR_TO_POINTER (so.on_event)),
+        (GDestroyNotify) gum_quick_follow_anchor_free);
+  }
+
   sink = gum_quick_event_sink_new (ctx, &so);
 
   if (thread_id == gum_process_get_current_thread_id ())
@@ -615,6 +644,63 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   }
 
   return JS_UNDEFINED;
+}
+
+static GumQuickFollowAnchor *
+gum_quick_follow_anchor_new (GumQuickStalker * parent,
+                             GumQuickArgs * args,
+                             gconstpointer transform,
+                             gconstpointer on_event)
+{
+  GumQuickFollowAnchor * anchor;
+  JSContext * ctx = args->ctx;
+  int i;
+
+  anchor = g_slice_new (GumQuickFollowAnchor);
+
+  anchor->arguments = JS_NewArray (ctx);
+  for (i = 0; i != args->count; i++)
+  {
+    JS_SetPropertyUint32 (ctx, anchor->arguments, i,
+        JS_DupValue (ctx, args->elements[i]));
+  }
+
+  anchor->cmodules = g_ptr_array_new_with_free_func (
+      (GDestroyNotify) _gum_quick_cmodule_entry_unref);
+  gum_quick_follow_anchor_hold_cmodule (anchor, parent->cmodule, transform);
+  gum_quick_follow_anchor_hold_cmodule (anchor, parent->cmodule, on_event);
+
+  anchor->core = parent->core;
+
+  return anchor;
+}
+
+static void
+gum_quick_follow_anchor_free (GumQuickFollowAnchor * self)
+{
+  GumQuickCore * core = self->core;
+  GumQuickScope scope;
+
+  _gum_quick_scope_enter (&scope, core);
+
+  g_ptr_array_unref (self->cmodules);
+  JS_FreeValue (core->ctx, self->arguments);
+
+  _gum_quick_scope_leave (&scope);
+
+  g_slice_free (GumQuickFollowAnchor, self);
+}
+
+static void
+gum_quick_follow_anchor_hold_cmodule (GumQuickFollowAnchor * self,
+                                      GumQuickCModule * cmodule,
+                                      gconstpointer code)
+{
+  GumQuickCModuleEntry * entry;
+
+  entry = _gum_quick_cmodule_find_entry (cmodule, code);
+  if (entry != NULL)
+    g_ptr_array_add (self->cmodules, _gum_quick_cmodule_entry_ref (entry));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_stalker_unfollow)
