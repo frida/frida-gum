@@ -51,7 +51,6 @@
 typedef struct _GumInfectContext GumInfectContext;
 typedef struct _GumDisinfectContext GumDisinfectContext;
 typedef struct _GumActivation GumActivation;
-typedef struct _GumInvalidateContext GumInvalidateContext;
 typedef struct _GumCallProbe GumCallProbe;
 
 typedef struct _GumExecCtx GumExecCtx;
@@ -149,12 +148,6 @@ struct _GumActivation
   GumExecCtx * ctx;
   gboolean pending;
   gconstpointer target;
-};
-
-struct _GumInvalidateContext
-{
-  GumExecBlock * block;
-  gboolean is_executing_target_block;
 };
 
 struct _GumCallProbe
@@ -514,10 +507,10 @@ G_GNUC_INTERNAL gpointer _gum_stalker_do_activate (GumStalker * self,
     gconstpointer target, gpointer ret_addr, const guint32 * scratch_values);
 G_GNUC_INTERNAL gpointer _gum_stalker_do_deactivate (GumStalker * self,
     gpointer ret_addr);
-static gboolean gum_stalker_do_invalidate (GumExecCtx * ctx,
+static void gum_stalker_do_invalidate (GumExecCtx * ctx,
     gconstpointer address, GumActivation * activation);
-static void gum_stalker_try_invalidate_block_owned_by_thread (
-    GumThreadId thread_id, GumCpuContext * cpu_context, gpointer user_data);
+static void gum_stalker_invalidate_block_owned_by_thread (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
 
 static GumCallProbe * gum_call_probe_ref (GumCallProbe * probe);
 static void gum_call_probe_unref (GumCallProbe * probe);
@@ -2005,12 +1998,7 @@ gum_stalker_invalidate_for_thread (GumStalker * self,
 
   ctx = gum_stalker_find_exec_ctx_by_thread_id (self, thread_id);
   if (ctx != NULL)
-  {
-    while (!gum_stalker_do_invalidate (ctx, address, &activation))
-    {
-      g_thread_yield ();
-    }
-  }
+    gum_stalker_do_invalidate (ctx, address, &activation);
 
   gum_stalker_maybe_reactivate (self, &activation);
 }
@@ -2026,69 +2014,44 @@ gum_stalker_invalidate_for_all_threads (GumStalker * self,
   contexts = g_slist_copy (self->contexts);
   GUM_STALKER_UNLOCK (self);
 
-  cur = contexts;
+  for (cur = contexts; cur != NULL; cur = cur->next)
+    gum_stalker_do_invalidate (cur->data, address, activation);
 
-  while (cur != NULL)
-  {
-    GumExecCtx * ctx = cur->data;
-    GSList * l;
-
-    if (!gum_stalker_do_invalidate (ctx, address, activation))
-    {
-      cur = g_slist_append (cur, ctx);
-    }
-
-    l = cur;
-    cur = cur->next;
-    g_slist_free_1 (l);
-  }
+  g_slist_free (contexts);
 }
 
-static gboolean
+static void
 gum_stalker_do_invalidate (GumExecCtx * ctx,
                            gconstpointer address,
                            GumActivation * activation)
 {
-  GumInvalidateContext ic;
-
-  ic.is_executing_target_block = FALSE;
+  GumExecBlock * block;
 
   gum_spinlock_acquire (&ctx->code_lock);
 
-  if ((ic.block = gum_metal_hash_table_lookup (ctx->mappings, address)) != NULL)
+  if ((block = gum_metal_hash_table_lookup (ctx->mappings, address)) != NULL)
   {
     if (ctx == activation->ctx)
     {
-      gum_exec_block_invalidate (ic.block);
+      gum_exec_block_invalidate (block);
     }
     else
     {
       gum_process_modify_thread (ctx->thread_id,
-          gum_stalker_try_invalidate_block_owned_by_thread, &ic,
+          gum_stalker_invalidate_block_owned_by_thread, block,
           GUM_MODIFY_THREAD_FLAGS_NONE);
     }
   }
 
   gum_spinlock_release (&ctx->code_lock);
-
-  return !ic.is_executing_target_block;
 }
 
 static void
-gum_stalker_try_invalidate_block_owned_by_thread (GumThreadId thread_id,
-                                                  GumCpuContext * cpu_context,
-                                                  gpointer user_data)
+gum_stalker_invalidate_block_owned_by_thread (GumThreadId thread_id,
+                                              GumCpuContext * cpu_context,
+                                              gpointer user_data)
 {
-  GumInvalidateContext * ic = user_data;
-  GumExecBlock * block = ic->block;
-  const guint8 * pc = GSIZE_TO_POINTER (cpu_context->pc);
-
-  if (pc >= block->code_start &&
-      pc < block->code_start + GUM_INVALIDATE_TRAMPOLINE_SIZE)
-  {
-    ic->is_executing_target_block = TRUE;
-    return;
-  }
+  GumExecBlock * block = user_data;
 
   gum_exec_block_invalidate (block);
 }
@@ -5078,7 +5041,8 @@ gum_exec_block_new (GumExecCtx * ctx)
   gsize code_available;
 
   code_available = gum_slab_available (&code_slab->slab);
-  if (code_available < GUM_EXEC_BLOCK_MIN_CAPACITY)
+  if (code_available <
+      GUM_INVALIDATE_TRAMPOLINE_SIZE + GUM_EXEC_BLOCK_MIN_CAPACITY)
   {
     GumAddressSpec data_spec;
 
@@ -5109,6 +5073,7 @@ gum_exec_block_new (GumExecCtx * ctx)
    * blocks (both ARM and Thumb) 4 byte aligned for simplicity.
    */
   gum_slab_align_cursor (&code_slab->slab, 4);
+  gum_slab_reserve (&code_slab->slab, GUM_INVALIDATE_TRAMPOLINE_SIZE);
 
   block->next = ctx->block_list;
   ctx->block_list = block;
@@ -5118,7 +5083,8 @@ gum_exec_block_new (GumExecCtx * ctx)
 
   block->code_start = gum_slab_cursor (&code_slab->slab);
 
-  gum_stalker_thaw (stalker, block->code_start, code_available);
+  gum_stalker_thaw (stalker, block->code_start,
+      code_available - GUM_INVALIDATE_TRAMPOLINE_SIZE);
 
   return block;
 }
@@ -5175,15 +5141,18 @@ gum_exec_block_invalidate (GumExecBlock * block)
   GumExecCtx * ctx = block->ctx;
   GumStalker * stalker = ctx->stalker;
   const gsize trampoline_size = GUM_INVALIDATE_TRAMPOLINE_SIZE;
-
-  gum_stalker_thaw (stalker, block->code_start, trampoline_size);
+  guint8 * trampoline = block->code_start - trampoline_size;
+  gsize size;
 
   if ((block->flags & GUM_EXEC_BLOCK_THUMB) != 0)
   {
     GumThumbWriter * cw = &ctx->thumb_writer;
 
-    gum_thumb_writer_reset (cw, block->code_start);
+    size = trampoline_size + 2;
+    gum_stalker_thaw (stalker, trampoline, size);
+    gum_thumb_writer_reset (cw, trampoline);
 
+    gum_thumb_writer_put_label (cw, trampoline);
     gum_thumb_writer_put_nop (cw);
     gum_thumb_writer_put_push_regs (cw, 2, ARM_REG_R0, ARM_REG_LR);
     gum_thumb_writer_put_bl_imm (cw,
@@ -5192,16 +5161,21 @@ gum_exec_block_invalidate (GumExecBlock * block)
     while (gum_thumb_writer_offset (cw) < trampoline_size)
       gum_thumb_writer_put_nop (cw);
 
+    gum_thumb_writer_put_b_label (cw, trampoline);
+
     gum_thumb_writer_flush (cw);
-    g_assert (gum_thumb_writer_offset (cw) == trampoline_size);
+    g_assert (gum_thumb_writer_offset (cw) == size);
   }
   else
   {
     GumArmWriter * cw = &ctx->arm_writer;
     gpointer spill_lr = &ctx->spill_lr;
 
-    gum_arm_writer_reset (cw, block->code_start);
+    size = trampoline_size + 4;
+    gum_stalker_thaw (stalker, trampoline, size);
+    gum_arm_writer_reset (cw, trampoline);
 
+    gum_arm_writer_put_label (cw, trampoline);
     gum_arm_writer_put_instruction (cw, 0xe59f3008);
     gum_arm_writer_put_instruction (cw, 0xe583e000);
     gum_arm_writer_put_bl_imm (cw,
@@ -5209,11 +5183,13 @@ gum_exec_block_invalidate (GumExecBlock * block)
     gum_arm_writer_put_bytes (cw, (guint8 *) &block, sizeof (GumExecBlock *));
     gum_arm_writer_put_bytes (cw, (guint8 *) &spill_lr, sizeof (gpointer));
 
+    gum_arm_writer_put_b_label (cw, trampoline);
+
     gum_arm_writer_flush (cw);
-    g_assert (gum_arm_writer_offset (cw) == trampoline_size);
+    g_assert (gum_arm_writer_offset (cw) == size);
   }
 
-  gum_stalker_freeze (stalker, block->code_start, trampoline_size);
+  gum_stalker_freeze (stalker, trampoline, size);
 }
 
 static gpointer
@@ -6816,11 +6792,6 @@ gum_exec_block_write_arm_inline_data (GumArmWriter * cw,
 
   g_assert (size % 4 == 0);
 
-  while (gum_arm_writer_offset (cw) < GUM_INVALIDATE_TRAMPOLINE_SIZE)
-  {
-    gum_arm_writer_put_nop (cw);
-  }
-
   gum_arm_writer_put_b_label (cw, after_data);
 
   location = gum_arm_writer_cur (cw);
@@ -6843,11 +6814,6 @@ gum_exec_block_write_thumb_inline_data (GumThumbWriter * cw,
   gconstpointer after_data = cw->code + 1;
 
   g_assert (size % 4 == 0);
-
-  while (gum_thumb_writer_offset (cw) < GUM_INVALIDATE_TRAMPOLINE_SIZE)
-  {
-    gum_thumb_writer_put_nop (cw);
-  }
 
   gum_thumb_writer_put_b_label (cw, after_data);
 
