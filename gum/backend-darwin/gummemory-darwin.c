@@ -359,6 +359,17 @@ gum_memory_read (gconstpointer address,
 }
 
 gboolean
+_gum_memory_read_page_into (gconstpointer address,
+                            gsize len,
+                            guint8 * buffer)
+{
+  mach_vm_size_t n_bytes_read;
+
+  return mach_vm_read_overwrite (mach_task_self (), GUM_ADDRESS (address), len,
+      GUM_ADDRESS (buffer), &n_bytes_read) == KERN_SUCCESS;
+}
+
+gboolean
 gum_memory_write (gpointer address,
                   const guint8 * bytes,
                   gsize len)

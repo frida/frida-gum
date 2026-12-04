@@ -37,6 +37,7 @@ gboolean gum_memory_query_region (gconstpointer address, GumMemoryRange * range,
     GumPageProtection * prot);
 guint8 * gum_memory_read (gconstpointer address, gsize len,
     gsize * n_bytes_read);
+gsize gum_memory_read_into (gconstpointer address, gsize len, guint8 * buffer);
 gboolean gum_memory_write (gpointer address, const guint8 * bytes, gsize len);
 gboolean gum_memory_patch_code (gpointer address, gsize size,
     GumMemoryPatchApplyFunc apply, gpointer apply_data);

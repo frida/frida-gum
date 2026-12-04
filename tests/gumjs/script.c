@@ -416,6 +416,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (cmodule_can_be_used_with_module_map)
     TESTENTRY (cmodule_should_provide_some_builtin_string_functions)
     TESTENTRY (cmodule_should_provide_memory_access_apis)
+    TESTENTRY (cmodule_should_provide_fault_safe_memory_reads)
     TESTENTRY (cmodule_should_support_memory_builtins)
     TESTENTRY (cmodule_should_support_arithmetic_builtins)
     TESTENTRY (cmodule_should_support_floating_point)
@@ -11575,6 +11576,31 @@ TESTCASE (cmodule_should_provide_memory_access_apis)
   g_assert_cmphex (match[2], ==, 0x44);
   g_assert_cmphex (match[3], ==, 0x42);
   g_free (match);
+}
+
+TESTCASE (cmodule_should_provide_fault_safe_memory_reads)
+{
+  gsize (* read_into) (gconstpointer address, guint8 * buffer);
+  const guint8 source[4] = { 0x13, 0x37, 0xca, 0xfe };
+  guint8 buffer[4] = { 0, };
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const m = new CModule(`"
+      "#include <gum/gummemory.h>\\n"
+      "\\n"
+      "gsize\\n"
+      "read_into (gconstpointer address,\\n"
+      "           guint8 * buffer)\\n"
+      "{\\n"
+      "  return gum_memory_read_into (address, 4, buffer);\\n"
+      "}\\n"
+      "`);"
+      "send(m.read_into);");
+
+  read_into = EXPECT_SEND_MESSAGE_WITH_POINTER ();
+  g_assert_cmpuint (read_into (source, buffer), ==, 4);
+  g_assert_cmpmem (buffer, sizeof (buffer), source, sizeof (source));
+  g_assert_cmpuint (read_into (GSIZE_TO_POINTER (0x42), buffer), ==, 0);
 }
 
 TESTCASE (cmodule_should_support_memory_builtins)

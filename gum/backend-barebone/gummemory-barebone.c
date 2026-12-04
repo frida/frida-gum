@@ -101,6 +101,28 @@ gum_memory_read (gconstpointer address,
 }
 
 G_GNUC_WEAK gboolean
+_gum_memory_read_page_into (gconstpointer address,
+                            gsize len,
+                            guint8 * buffer)
+{
+  gboolean success = TRUE;
+  GumExceptor * exceptor;
+  GumExceptorScope scope;
+
+  exceptor = gum_exceptor_obtain ();
+
+  if (gum_exceptor_try (exceptor, &scope))
+    memcpy (buffer, address, len);
+
+  if (gum_exceptor_catch (exceptor, &scope))
+    success = FALSE;
+
+  g_object_unref (exceptor);
+
+  return success;
+}
+
+G_GNUC_WEAK gboolean
 gum_memory_write (gpointer address,
                   const guint8 * bytes,
                   gsize len)

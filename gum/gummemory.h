@@ -138,6 +138,8 @@ GUM_API gboolean gum_memory_query_region (gconstpointer address,
     GumMemoryRange * range, GumPageProtection * prot);
 GUM_API guint8 * gum_memory_read (gconstpointer address, gsize len,
     gsize * n_bytes_read);
+GUM_API gsize gum_memory_read_into (gconstpointer address, gsize len,
+    guint8 * buffer);
 GUM_API gboolean gum_memory_write (gpointer address, const guint8 * bytes,
     gsize len);
 GUM_API gboolean gum_memory_patch_code (gpointer address, gsize size,

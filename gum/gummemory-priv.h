@@ -41,6 +41,8 @@ G_GNUC_INTERNAL gboolean _gum_memory_is_protection_hooked (void);
 G_GNUC_INTERNAL gboolean _gum_memory_protect_via_hooks (gpointer address,
     gsize size, GumPageProtection prot);
 G_GNUC_INTERNAL gint _gum_page_protection_to_posix (GumPageProtection prot);
+G_GNUC_INTERNAL gboolean _gum_memory_read_page_into (gconstpointer address,
+    gsize len, guint8 * buffer);
 #ifdef HAVE_LINUX
 # include <sys/types.h>
 

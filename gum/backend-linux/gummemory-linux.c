@@ -444,6 +444,44 @@ gum_memory_read (gconstpointer address,
 }
 
 gboolean
+_gum_memory_read_page_into (gconstpointer address,
+                            gsize len,
+                            guint8 * buffer)
+{
+  gboolean success;
+  gint saved_errno = errno;
+  struct iovec local = {
+    .iov_base = buffer,
+    .iov_len = len
+  };
+  struct iovec remote = {
+    .iov_base = (void *) address,
+    .iov_len = len
+  };
+  gssize n;
+
+  n = gum_libc_process_vm_readv (getpid (), &local, 1, &remote, 1, 0);
+  if (n == -1 && errno == ENOSYS)
+  {
+    gsize readable_size;
+    GumPageProtection prot;
+
+    success = gum_memory_get_protection (address, len, &readable_size, &prot) &&
+        (prot & GUM_PAGE_READ) != 0;
+    if (success)
+      memcpy (buffer, address, len);
+  }
+  else
+  {
+    success = n == (gssize) len;
+  }
+
+  errno = saved_errno;
+
+  return success;
+}
+
+gboolean
 gum_memory_write (gpointer address,
                   const guint8 * bytes,
                   gsize len)

@@ -106,6 +106,23 @@ gum_memory_read (gconstpointer address,
 }
 
 gboolean
+_gum_memory_read_page_into (gconstpointer address,
+                            gsize len,
+                            guint8 * buffer)
+{
+  gsize readable_size;
+  GumPageProtection prot;
+
+  if (!gum_memory_get_protection (address, len, &readable_size, &prot) ||
+      (prot & GUM_PAGE_READ) == 0)
+    return FALSE;
+
+  memcpy (buffer, address, len);
+
+  return TRUE;
+}
+
+gboolean
 gum_memory_write (gpointer address,
                   const guint8 * bytes,
                   gsize len)

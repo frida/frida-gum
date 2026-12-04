@@ -130,6 +130,24 @@ gum_memory_read (gconstpointer address,
 }
 
 gboolean
+_gum_memory_read_page_into (gconstpointer address,
+                            gsize len,
+                            guint8 * buffer)
+{
+  BOOL success;
+  DWORD saved_error;
+  SIZE_T n;
+
+  saved_error = GetLastError ();
+
+  success = ReadProcessMemory (GetCurrentProcess (), address, buffer, len, &n);
+
+  SetLastError (saved_error);
+
+  return success && n == len;
+}
+
+gboolean
 gum_memory_write (gpointer address,
                   const guint8 * bytes,
                   gsize len)

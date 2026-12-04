@@ -128,6 +128,30 @@ gum_memory_read (gconstpointer address,
 }
 
 gboolean
+_gum_memory_read_page_into (gconstpointer address,
+                            gsize len,
+                            guint8 * buffer)
+{
+  gboolean success = FALSE;
+  gint saved_errno = errno;
+  int fd;
+
+  fd = open ("/proc/self/as", O_RDONLY);
+  if (fd == -1)
+    goto beach;
+
+  if (lseek (fd, GPOINTER_TO_SIZE (address), SEEK_SET) != -1)
+    success = read (fd, buffer, len) == (gssize) len;
+
+  close (fd);
+
+beach:
+  errno = saved_errno;
+
+  return success;
+}
+
+gboolean
 gum_memory_write (gpointer address,
                   const guint8 * bytes,
                   gsize len)

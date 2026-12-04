@@ -14,6 +14,7 @@
 # include "gum/gumwindows.h"
 #endif
 
+#include <errno.h>
 #ifdef HAVE_DARWIN
 # include <unistd.h>
 #endif
@@ -29,6 +30,9 @@ TESTLIST_BEGIN (memory)
   TESTENTRY (read_from_unaligned_address_should_succeed)
   TESTENTRY (read_across_two_pages_should_return_correct_data)
   TESTENTRY (read_beyond_page_should_return_partial_data)
+  TESTENTRY (read_into_should_copy_readable_bytes)
+  TESTENTRY (read_into_should_stop_at_unreadable_page)
+  TESTENTRY (read_into_should_preserve_last_error)
   TESTENTRY (write_to_valid_address_should_succeed)
   TESTENTRY (write_to_invalid_address_should_fail)
   TESTENTRY (match_pattern_from_string_does_proper_validation)
@@ -220,6 +224,55 @@ TESTCASE (read_beyond_page_should_return_partial_data)
   g_free (data);
 
   gum_memory_free (page, 2 * page_size);
+}
+
+TESTCASE (read_into_should_copy_readable_bytes)
+{
+  const guint8 source[5] = { 0x13, 0x37, 0xca, 0xfe, 0x42 };
+  guint8 buffer[5] = { 0, };
+
+  g_assert_cmpuint (gum_memory_read_into (source, sizeof (buffer), buffer), ==,
+      sizeof (buffer));
+  g_assert_cmpmem (buffer, sizeof (buffer), source, sizeof (source));
+}
+
+TESTCASE (read_into_should_stop_at_unreadable_page)
+{
+  guint page_size;
+  guint8 * page;
+  guint8 buffer[16];
+
+  page_size = gum_query_page_size ();
+  page = gum_memory_allocate (NULL, 2 * page_size, page_size, GUM_PAGE_RW);
+  page[page_size - 1] = 42;
+  gum_mprotect (page + page_size, page_size, GUM_PAGE_NO_ACCESS);
+
+  buffer[0] = 0;
+  g_assert_cmpuint (gum_memory_read_into (page + page_size - 1,
+      sizeof (buffer), buffer), ==, 1);
+  g_assert_cmpuint (buffer[0], ==, 42);
+
+  g_assert_cmpuint (gum_memory_read_into (page + page_size, sizeof (buffer),
+      buffer), ==, 0);
+  g_assert_cmpuint (gum_memory_read_into (GSIZE_TO_POINTER (0x42),
+      sizeof (buffer), buffer), ==, 0);
+
+  gum_memory_free (page, 2 * page_size);
+}
+
+TESTCASE (read_into_should_preserve_last_error)
+{
+  guint8 buffer[1];
+
+#ifdef HAVE_WINDOWS
+  SetLastError (ERROR_INVALID_FUNCTION);
+  gum_memory_read_into (GSIZE_TO_POINTER (0x42), sizeof (buffer), buffer);
+  g_assert_cmpuint (GetLastError (), ==, ERROR_INVALID_FUNCTION);
+#else
+  errno = EAGAIN;
+  gum_memory_read_into (GSIZE_TO_POINTER (0x42), sizeof (buffer), buffer);
+  g_assert_cmpint (errno, ==, EAGAIN);
+#endif
 }
 
 TESTCASE (write_to_valid_address_should_succeed)

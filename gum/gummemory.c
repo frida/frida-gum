@@ -434,6 +434,46 @@ gum_memory_query_protection (gconstpointer address,
 }
 
 /**
+ * gum_memory_read_into:
+ * @address: address to read from
+ * @len: number of bytes to read
+ * @buffer: (out caller-allocates) (array length=len): where to copy the bytes
+ *
+ * Like [func@Gum.memory_read], but copies into @buffer instead of allocating.
+ * Copying stops at the first page that cannot be read. On Windows, Apple OSes,
+ * GNU/Linux and Android it also leaves the thread's last error as it found it,
+ * so it may be called from code that runs on behalf of an instrumented thread,
+ * such as a [callback@Gum.StalkerCallout].
+ *
+ * Returns: the number of bytes copied
+ */
+gsize
+gum_memory_read_into (gconstpointer address,
+                      gsize len,
+                      guint8 * buffer)
+{
+  gsize n;
+  gsize page_size;
+
+  n = 0;
+  page_size = gum_query_page_size ();
+
+  while (n != len)
+  {
+    const guint8 * chunk_address = (const guint8 *) address + n;
+    gsize page_offset = GPOINTER_TO_SIZE (chunk_address) & (page_size - 1);
+    gsize chunk_size = MIN (len - n, page_size - page_offset);
+
+    if (!_gum_memory_read_page_into (chunk_address, chunk_size, buffer + n))
+      break;
+
+    n += chunk_size;
+  }
+
+  return n;
+}
+
+/**
  * gum_memory_patch_code:
  * @address: address to modify from
  * @size: number of bytes to modify
