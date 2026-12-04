@@ -1312,7 +1312,13 @@ gpointer
 _gum_interceptor_backend_resolve_redirect (GumInterceptorBackend * self,
                                            gpointer address)
 {
-  return gum_arm64_reader_try_get_relative_jump_target (address);
+  gpointer target;
+
+  target = gum_arm64_reader_try_get_relative_jump_target (address);
+  if (target == NULL)
+    target = gum_arm64_reader_try_get_indirect_jump_target (address);
+
+  return target;
 }
 
 gsize

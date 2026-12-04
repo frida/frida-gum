@@ -12,11 +12,17 @@ TESTLIST_BEGIN (interceptor_arm64)
   TESTENTRY (attach_with_custom_scratch_register)
   TESTENTRY (attach_rejects_scratch_register_used_by_prologue)
   TESTENTRY (attach_to_undecodable_address_fails)
+  TESTENTRY (attach_to_stub_should_resolve_to_target)
+  TESTENTRY (attach_to_plt_entry_should_resolve_to_target)
 TESTLIST_END ()
+
+#define TEST_BTI_C 0xd503245f
 
 typedef struct _GumEmitLrThunkContext GumEmitLrThunkContext;
 typedef struct _GumEmitLrFuncContext GumEmitLrFuncContext;
 typedef struct _GumEmitConstFuncContext GumEmitConstFuncContext;
+typedef struct _GumEmitStubContext GumEmitStubContext;
+typedef enum _GumStubKind GumStubKind;
 
 struct _GumEmitLrThunkContext
 {
@@ -41,9 +47,26 @@ struct _GumEmitConstFuncContext
   gboolean clobber_x7;
 };
 
+enum _GumStubKind
+{
+  GUM_STUB_MACH_O,
+  GUM_STUB_PLT_ENTRY,
+};
+
+struct _GumEmitStubContext
+{
+  gpointer code;
+  GumStubKind kind;
+  gsize (* stub) (void);
+  gsize (* target) (void);
+};
+
 static void gum_emit_lr_thunk (gpointer mem, gpointer user_data);
 static void gum_emit_lr_func (gpointer mem, gpointer user_data);
 static void gum_emit_const_func (gpointer mem, gpointer user_data);
+static void test_attach_to_stub_resolves_to_target (
+    InterceptorFixture * fixture, GumStubKind kind);
+static void gum_emit_stub (gpointer mem, gpointer user_data);
 
 TESTCASE (attach_to_thunk_reading_lr)
 {
@@ -269,4 +292,90 @@ TESTCASE (attach_to_undecodable_address_fails)
 
   g_object_unref (listener);
   gum_memory_free (code, code_size);
+}
+
+TESTCASE (attach_to_stub_should_resolve_to_target)
+{
+  test_attach_to_stub_resolves_to_target (fixture, GUM_STUB_MACH_O);
+}
+
+TESTCASE (attach_to_plt_entry_should_resolve_to_target)
+{
+  test_attach_to_stub_resolves_to_target (fixture, GUM_STUB_PLT_ENTRY);
+}
+
+static void
+test_attach_to_stub_resolves_to_target (InterceptorFixture * fixture,
+                                        GumStubKind kind)
+{
+  gsize page_size;
+  GumEmitStubContext ctx;
+
+  page_size = gum_query_page_size ();
+  ctx.code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  ctx.kind = kind;
+  ctx.stub = NULL;
+  ctx.target = NULL;
+
+  gum_memory_patch_code (ctx.code, page_size, gum_emit_stub, &ctx);
+
+  g_assert_cmphex (ctx.stub (), ==, 1337);
+
+  interceptor_fixture_attach (fixture, 0, ctx.stub, '>', '<');
+  g_assert_cmphex (ctx.target (), ==, 1337);
+  g_assert_cmpstr (fixture->result->str, ==, "><");
+
+  interceptor_fixture_detach (fixture, 0);
+  gum_memory_free (ctx.code, page_size);
+}
+
+static void
+gum_emit_stub (gpointer mem,
+               gpointer user_data)
+{
+  GumEmitStubContext * ctx = user_data;
+  GumArm64Writer aw;
+  GumAddress slot, slot_page;
+  guint slot_offset;
+
+  gum_arm64_writer_init (&aw, mem);
+  aw.pc = GUM_ADDRESS (ctx->code);
+
+  ctx->target = gum_sign_code_pointer (GSIZE_TO_POINTER (aw.pc));
+  gum_arm64_writer_put_ldr_reg_u64 (&aw, ARM64_REG_X0, 1337);
+  gum_arm64_writer_put_nop (&aw);
+  gum_arm64_writer_put_nop (&aw);
+  gum_arm64_writer_put_nop (&aw);
+  gum_arm64_writer_put_ret (&aw);
+  gum_arm64_writer_flush (&aw);
+  if (aw.pc % sizeof (GumAddress) != 0)
+    gum_arm64_writer_put_nop (&aw);
+
+  slot = aw.pc;
+  *((GumAddress *) aw.code) = GUM_ADDRESS (ctx->code);
+  gum_arm64_writer_skip (&aw, sizeof (GumAddress));
+  slot_page = slot & ~G_GUINT64_CONSTANT (0xfff);
+  slot_offset = slot & 0xfff;
+
+  ctx->stub = gum_sign_code_pointer (GSIZE_TO_POINTER (aw.pc));
+  switch (ctx->kind)
+  {
+    case GUM_STUB_MACH_O:
+      gum_arm64_writer_put_adrp_reg_address (&aw, ARM64_REG_X16, slot_page);
+      gum_arm64_writer_put_ldr_reg_reg_offset (&aw, ARM64_REG_X16,
+          ARM64_REG_X16, slot_offset);
+      gum_arm64_writer_put_br_reg (&aw, ARM64_REG_X16);
+      break;
+    case GUM_STUB_PLT_ENTRY:
+      gum_arm64_writer_put_instruction (&aw, TEST_BTI_C);
+      gum_arm64_writer_put_adrp_reg_address (&aw, ARM64_REG_X16, slot_page);
+      gum_arm64_writer_put_ldr_reg_reg_offset (&aw, ARM64_REG_X17,
+          ARM64_REG_X16, slot_offset);
+      gum_arm64_writer_put_add_reg_reg_imm (&aw, ARM64_REG_X16,
+          ARM64_REG_X16, slot_offset);
+      gum_arm64_writer_put_br_reg (&aw, ARM64_REG_X17);
+      break;
+  }
+
+  gum_arm64_writer_clear (&aw);
 }
