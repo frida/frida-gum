@@ -373,6 +373,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (native_callback_is_a_native_pointer)
     TESTENTRY (native_callback_memory_should_be_eagerly_reclaimed)
     TESTENTRY (native_callback_should_be_kept_alive_during_calls)
+    TESTENTRY (native_callback_can_be_collected_in_cycle)
     TESTENTRY (native_callback_can_return_struct)
     TESTENTRY (native_callback_can_return_large_nested_struct)
     TESTENTRY (native_callback_can_receive_struct)
@@ -2472,6 +2473,22 @@ TESTCASE (native_callback_should_be_kept_alive_during_calls)
 
   cb ();
   EXPECT_SEND_MESSAGE_WITH ("\"returning\"");
+  EXPECT_SEND_MESSAGE_WITH ("\"dead\"");
+  EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (native_callback_can_be_collected_in_cycle)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      "function createCallback() {"
+      "  const cb = new NativeCallback(() => cb, 'void', []);"
+      "  Script.bindWeak(cb, onDead);"
+      "}"
+      "function onDead() {"
+      "  send('dead');"
+      "}"
+      "createCallback();"
+      "gc();");
   EXPECT_SEND_MESSAGE_WITH ("\"dead\"");
   EXPECT_NO_MESSAGES ();
 }

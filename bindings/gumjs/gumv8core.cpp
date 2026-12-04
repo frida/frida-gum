@@ -708,7 +708,7 @@ _gum_v8_core_init (GumV8Core * self,
   auto native_callback = _gum_v8_create_class ("NativeCallback",
       gumjs_native_callback_construct, scope, module, isolate);
   native_callback->Inherit (native_pointer);
-  native_callback->InstanceTemplate ()->SetInternalFieldCount (2);
+  native_callback->InstanceTemplate ()->SetInternalFieldCount (3);
 
   auto cc = _gum_v8_create_class ("CallbackContext", nullptr, scope,
       module, isolate);
@@ -3871,6 +3871,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_native_callback_construct)
   callback = g_slice_new0 (GumV8NativeCallback);
   callback->ref_count = 1;
   callback->func = new Global<Function> (isolate, func_value);
+  callback->func->SetWeak ();
   callback->core = core;
 
   if (!gum_v8_ffi_type_get (core, rtype_value, &rtype, &callback->data))
@@ -3922,6 +3923,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_native_callback_construct)
       BigInt::NewFromUnsigned (isolate, GPOINTER_TO_SIZE (func)));
   wrapper->SetInternalField (1, External::New (isolate, callback,
       kExternalPointerTypeTagDefault));
+  wrapper->SetInternalField (2, func_value);
 
   callback->wrapper = new Global<Object> (isolate, wrapper);
   callback->wrapper->SetWeak (callback,
