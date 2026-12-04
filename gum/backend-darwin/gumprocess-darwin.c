@@ -1988,6 +1988,9 @@ gum_collect_images (mach_port_t task,
         file_path_address = info->image_file_path;
       }
 
+      if (load_address == 0 || file_path_address == 0)
+        continue;
+
       if (inprocess)
       {
         header_data = GSIZE_TO_POINTER (load_address);
