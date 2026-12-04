@@ -571,11 +571,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   so.queue_drain_interval = module->queue_drain_interval;
 
   gpointer user_data;
+  GArray * exclusions;
 
-  if (!_gum_v8_args_parse (args, "ZF*?uF?F?pp", &thread_id,
+  if (!_gum_v8_args_parse (args, "ZF*?uF?F?ppR", &thread_id,
       &transformer_callback_js, &transformer_callback_c,
       &so.event_mask, &so.on_receive, &so.on_call_summary,
-      &so.on_event, &user_data))
+      &so.on_event, &user_data, &exclusions))
     return;
 
   so.user_data = user_data;
@@ -597,6 +598,16 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     transformer = gum_stalker_transformer_make_from_callback (
         transformer_callback_c, user_data, NULL);
   }
+
+  if (exclusions->len != 0)
+  {
+    auto excluding_transformer = gum_stalker_transformer_make_excluding (
+        transformer, (const GumMemoryRange *) exclusions->data,
+        exclusions->len);
+    g_clear_object (&transformer);
+    transformer = excluding_transformer;
+  }
+  g_array_free (exclusions, TRUE);
 
   auto sink = gum_v8_event_sink_new (&so);
   if (thread_id == gum_process_get_current_thread_id ())

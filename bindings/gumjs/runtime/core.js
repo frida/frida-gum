@@ -433,6 +433,7 @@ if ('Stalker' in globalThis) {
           onCallSummary = null,
           onEvent = NULL,
           data = NULL,
+          exclude = [],
         } = options;
 
         if (events === null || typeof events !== 'object')
@@ -453,7 +454,7 @@ if ('Stalker' in globalThis) {
           return enabled ? (result | value) : result;
         }, 0);
 
-        Stalker._follow(threadId, transform, eventMask, onReceive, onCallSummary, onEvent, data);
+        Stalker._follow(threadId, transform, eventMask, onReceive, onCallSummary, onEvent, data, exclude);
       }
     },
     parse: {

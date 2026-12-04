@@ -517,6 +517,7 @@ TESTLIST_BEGIN (script)
 #endif
 #if defined (HAVE_I386) || defined (HAVE_ARM64)
     TESTENTRY (call_can_be_probed)
+    TESTENTRY (follow_can_exclude_ranges_of_its_own)
 #endif
     TESTENTRY (stalker_events_can_be_parsed)
   TESTGROUP_END ()
@@ -735,6 +736,7 @@ static gpointer run_stalked_through_block_invalidated_in_callout (
 static gpointer run_stalked_through_block_invalidated_by_request (
     gpointer data);
 static gpointer run_stalked_through_target_function (gpointer data);
+static gpointer run_stalked_through_nested_functions (gpointer data);
 #endif
 
 static gpointer sleeping_dummy (gpointer data);
@@ -6160,6 +6162,79 @@ run_stalked_through_target_function (gpointer data)
   sdc_await_follow_confirmation (channel);
 
   target_function_int (1337);
+
+  return NULL;
+}
+
+TESTCASE (follow_can_exclude_ranges_of_its_own)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_nested_functions, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const targetThreadId = %" G_GSIZE_FORMAT ";"
+      "const funcA = " GUM_PTR_CONST ".strip();"
+      "const funcB = " GUM_PTR_CONST ".strip();"
+      "const resumePoint = " GUM_PTR_CONST ".strip();"
+      "const blocks = new Set();"
+      "Stalker.follow(targetThreadId, {"
+      "  transform(iterator) {"
+      "    let instruction = iterator.next();"
+      "    blocks.add(instruction.address.toString());"
+      "    do {"
+      "      iterator.keep();"
+      "    } while ((instruction = iterator.next()) !== null);"
+      "  },"
+      "  exclude: [{ base: funcA, size: 1 }]"
+      "});"
+      "recv('stop', message => {"
+      "  Stalker.unfollow(targetThreadId);"
+      "  Stalker.flush();"
+      "  send([funcA, funcB, resumePoint].map(f => blocks.has(f.toString())));"
+      "});"
+      "send('ready');",
+      thread_id,
+      target_function_nested_a,
+      target_function_nested_b,
+      sdc_put_run_confirmation);
+  EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
+
+  EXPECT_NO_MESSAGES ();
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("[false,false,true]");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_put_finish_confirmation (&channel);
+
+  g_thread_join (thread);
+
+  sdc_finalize (&channel);
+}
+
+static gpointer
+run_stalked_through_nested_functions (gpointer data)
+{
+  StalkerDummyChannel * channel = data;
+
+  sdc_put_thread_id (channel, gum_process_get_current_thread_id ());
+
+  sdc_await_follow_confirmation (channel);
+
+  target_function_nested_a (42);
+
+  sdc_put_run_confirmation (channel);
+
+  sdc_await_finish_confirmation (channel);
 
   return NULL;
 }

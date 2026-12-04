@@ -542,6 +542,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   GumStalkerTransformerCallback transformer_callback_c;
   GumQuickEventSinkOptions so;
   gpointer user_data;
+  GArray * exclusions;
   GumStalkerTransformer * transformer;
   GumEventSink * sink;
 
@@ -553,9 +554,10 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   so.queue_capacity = parent->queue_capacity;
   so.queue_drain_interval = parent->queue_drain_interval;
 
-  if (!_gum_quick_args_parse (args, "ZF*?uF?F?pp", &thread_id,
+  if (!_gum_quick_args_parse (args, "ZF*?uF?F?ppR", &thread_id,
       &transformer_callback_js, &transformer_callback_c, &so.event_mask,
-      &so.on_receive, &so.on_call_summary, &so.on_event, &user_data))
+      &so.on_receive, &so.on_call_summary, &so.on_event, &user_data,
+      &exclusions))
     return JS_EXCEPTION;
 
   so.user_data = user_data;
@@ -579,6 +581,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   else
   {
     transformer = NULL;
+  }
+
+  if (exclusions->len != 0)
+  {
+    GumStalkerTransformer * excluding_transformer;
+
+    excluding_transformer = gum_stalker_transformer_make_excluding (
+        transformer, (const GumMemoryRange *) exclusions->data,
+        exclusions->len);
+    g_clear_object (&transformer);
+    transformer = excluding_transformer;
   }
 
   sink = gum_quick_event_sink_new (ctx, &so);
