@@ -35,6 +35,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (custom_transformer)
   TESTENTRY (user_data_reg_should_hold_user_data_across_instructions)
   TESTENTRY (user_data_reg_should_not_clobber_target_registers)
+  TESTENTRY (user_data_reg_should_yield_to_insn_touching_both_regs)
   TESTENTRY (user_data_reg_should_hold_target_value_once_released)
   TESTENTRY (callout_should_see_target_regs_while_held)
   TESTENTRY (transformer_should_be_able_to_skip_call)
@@ -1492,6 +1493,50 @@ TESTCASE (user_data_reg_should_not_clobber_target_registers)
   fixture->sink->mask = GUM_NOTHING;
   g_assert_cmpint (test_stalker_fixture_follow_and_invoke (fixture, func, 0),
       ==, 42);
+}
+
+#if GLIB_SIZEOF_VOID_P == 8
+static const guint8 both_regs_code[] = {
+  0x90,                                     /* nop                */
+  0x41, 0x54,                               /* push r12           */
+  0x41, 0x55,                               /* push r13           */
+  0x49, 0xc7, 0xc4, 0x28, 0x00, 0x00, 0x00, /* mov r12, 40        */
+  0x49, 0xc7, 0xc5, 0x02, 0x00, 0x00, 0x00, /* mov r13, 2         */
+  0x4b, 0x8d, 0x04, 0x2c,                   /* lea rax, [r12+r13] */
+  0x41, 0x5d,                               /* pop r13            */
+  0x41, 0x5c,                               /* pop r12            */
+  0xc3                                      /* ret                */
+};
+#else
+static const guint8 both_regs_code[] = {
+  0x90,                                     /* nop                */
+  0x56,                                     /* push esi           */
+  0x57,                                     /* push edi           */
+  0xbe, 0x28, 0x00, 0x00, 0x00,             /* mov esi, 40        */
+  0xbf, 0x02, 0x00, 0x00, 0x00,             /* mov edi, 2         */
+  0x8d, 0x04, 0x3e,                         /* lea eax, [esi+edi] */
+  0x5f,                                     /* pop edi            */
+  0x5e,                                     /* pop esi            */
+  0xc3                                      /* ret                */
+};
+#endif
+
+TESTCASE (user_data_reg_should_yield_to_insn_touching_both_regs)
+{
+  static guint64 slots[2];
+  StalkerTestFunc func;
+
+  slots[1] = 0;
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      store_user_data_reg, slots, NULL);
+
+  func = (StalkerTestFunc) test_stalker_fixture_dup_code (fixture,
+      both_regs_code, sizeof (both_regs_code));
+  fixture->sink->mask = GUM_NOTHING;
+  g_assert_cmpint (test_stalker_fixture_follow_and_invoke (fixture, func, 0),
+      ==, 42);
+
+  g_assert_cmphex (slots[1], ==, GPOINTER_TO_SIZE (slots));
 }
 
 static void

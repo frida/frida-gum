@@ -3363,9 +3363,13 @@ gum_stalker_iterator_keep (GumStalkerIterator * self)
       gum_generator_context_release_user_data_reg (block, gc, gc->code_writer);
       break;
     default:
-      if (gum_x86_reader_insn_is_jcc (insn))
+      if (gum_x86_reader_insn_is_jcc (insn) ||
+          (gc->user_data_reg != GUM_X86_NONE &&
+           gum_instruction_touches_reg (gc, gc->user_data_reg)))
+      {
         gum_generator_context_release_user_data_reg (block, gc,
             gc->code_writer);
+      }
       break;
   }
 
@@ -3675,8 +3679,7 @@ gum_generator_context_pick_user_data_reg (GumGeneratorContext * gc)
       return candidates[i];
   }
 
-  g_assert_not_reached ();
-  return GUM_X86_NONE;
+  return candidates[0];
 }
 
 GumCpuReg
