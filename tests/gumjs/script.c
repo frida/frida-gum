@@ -109,6 +109,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (invocations_provide_context_serializable_to_json)
     TESTENTRY (listener_can_be_detached)
     TESTENTRY (listener_can_be_detached_by_destruction_mid_call)
+    TESTENTRY (listener_callbacks_should_be_released_on_detach)
     TESTENTRY (all_listeners_can_be_detached)
     TESTENTRY (function_can_be_replaced)
     TESTENTRY (function_can_be_replaced_and_called_immediately)
@@ -517,6 +518,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (events_can_be_flushed_from_hook_during_drain)
     TESTENTRY (basic_block_can_be_invalidated_for_current_thread)
     TESTENTRY (basic_block_can_be_invalidated_for_specific_thread)
+    TESTENTRY (transform_should_be_released_after_unfollow)
 #endif
 #if defined (HAVE_I386) || defined (HAVE_ARM64)
     TESTENTRY (call_can_be_probed)
@@ -6114,6 +6116,58 @@ run_stalked_through_block_invalidated_by_request (gpointer data)
   return NULL;
 }
 
+TESTCASE (transform_should_be_released_after_unfollow)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_until_finish_confirmation, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "function onReleased() {"
+      "  send('released');"
+      "}"
+      "function makeTransform() {"
+      "  const state = { blocks: 0 };"
+      "  Script.bindWeak(state, onReleased);"
+      "  return iterator => {"
+      "    state.blocks++;"
+      "    while (iterator.next() !== null)"
+      "      iterator.keep();"
+      "  };"
+      "}"
+      "Stalker.follow(%" G_GSIZE_FORMAT ", { transform: makeTransform() });"
+      "recv('unfollow', message => {"
+      "  Stalker.unfollow(%" G_GSIZE_FORMAT ");"
+      "  send('unfollowed');"
+      "});"
+      "recv('collect', message => {"
+      "  Stalker.garbageCollect();"
+      "  gc();"
+      "});",
+      thread_id,
+      thread_id);
+
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  POST_MESSAGE ("{\"type\":\"unfollow\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"unfollowed\"");
+
+  sdc_put_finish_confirmation (&channel);
+  g_thread_join (thread);
+
+  POST_MESSAGE ("{\"type\":\"collect\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"released\"");
+
+  sdc_finalize (&channel);
+}
+
 static gpointer
 run_stalked_until_finish_confirmation (gpointer data)
 {
@@ -9126,6 +9180,37 @@ invoke_target_function_trigger (gpointer data)
   target_function_trigger (trigger);
 
   return NULL;
+}
+
+TESTCASE (listener_callbacks_should_be_released_on_detach)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      "function onReleased() {"
+      "  send('released');"
+      "}"
+      "function makeCallbacks() {"
+      "  const state = { calls: 0 };"
+      "  Script.bindWeak(state, onReleased);"
+      "  return {"
+      "    onEnter(args) {"
+      "      state.calls++;"
+      "    }"
+      "  };"
+      "}"
+      "let listener = Interceptor.attach(" GUM_PTR_CONST ","
+      "    makeCallbacks());"
+      "recv('detach', message => {"
+      "  listener.detach();"
+      "  listener = null;"
+      "  setTimeout(gc, 0);"
+      "});",
+      target_function_int);
+  EXPECT_NO_MESSAGES ();
+
+  target_function_int (42);
+
+  POST_MESSAGE ("{\"type\":\"detach\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"released\"");
 }
 
 TESTCASE (all_listeners_can_be_detached)
