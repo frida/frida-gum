@@ -4032,6 +4032,7 @@ gum_v8_native_callback_invoke (ffi_cif * cif,
   auto self = (GumV8NativeCallback *) user_data;
   ScriptScope scope (self->core->script);
   auto isolate = self->core->isolate;
+  GumV8StalkerStackScope stack_scope (isolate, NULL);
   auto context = isolate->GetCurrentContext ();
 
   gum_v8_native_callback_ref (self);

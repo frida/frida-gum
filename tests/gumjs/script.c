@@ -411,6 +411,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (cmodule_can_be_used_with_stalker_events)
     TESTENTRY (cmodule_can_be_used_with_stalker_transform)
     TESTENTRY (cmodule_can_be_used_with_stalker_callout)
+    TESTENTRY (cmodule_stalker_callout_can_call_native_callback)
     TESTENTRY (cmodule_can_be_used_with_stalker_call_probe)
     TESTENTRY (cmodule_can_be_used_with_module_map)
     TESTENTRY (cmodule_should_provide_some_builtin_string_functions)
@@ -11192,6 +11193,67 @@ TESTCASE (cmodule_can_be_used_with_stalker_callout)
   EXPECT_NO_MESSAGES ();
   g_assert_true (num_callouts > 0);
   g_assert_cmphex (seen_user_data, ==, 7);
+}
+
+TESTCASE (cmodule_stalker_callout_can_call_native_callback)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_target_function, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "let numCalls = 0;"
+      "const onCallout = new NativeCallback(() => {"
+      "  numCalls++;"
+      "}, 'void', []);"
+      "const m = new CModule('"
+      "#include <gum/gumstalker.h>\\n"
+      "\\n"
+      "extern void on_callout (void);\\n"
+      "\\n"
+      "void\\n"
+      "invoke_callback (GumCpuContext * cpu_context,\\n"
+      "                 gpointer user_data)\\n"
+      "{\\n"
+      "  on_callout ();\\n"
+      "}\\n"
+      "', { on_callout: onCallout });"
+      "let instructionsSeen = 0;"
+      "Stalker.follow(%" G_GSIZE_FORMAT ", {"
+      "  transform(iterator) {"
+      "    let instruction;"
+
+      "    while ((instruction = iterator.next()) !== null) {"
+      "      if (instructionsSeen === 0) {"
+      "        iterator.putCallout(m.invoke_callback);"
+      "      }"
+
+      "      iterator.keep();"
+
+      "      instructionsSeen++;"
+      "    }"
+      "  }"
+      "});"
+      "recv('stop', message => {"
+      "  Stalker.unfollow(%" G_GSIZE_FORMAT ");"
+      "  send(numCalls > 0);"
+      "});",
+      thread_id,
+      thread_id);
+  EXPECT_NO_MESSAGES ();
+  sdc_put_follow_confirmation (&channel);
+  g_thread_join (thread);
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("true");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_finalize (&channel);
 }
 
 TESTCASE (cmodule_can_be_used_with_stalker_call_probe)
