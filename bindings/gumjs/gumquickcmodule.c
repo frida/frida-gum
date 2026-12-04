@@ -11,12 +11,12 @@
 
 #include <string.h>
 
-typedef struct _GumCModuleEntry GumCModuleEntry;
 typedef struct _GumGetBuiltinsOperation GumGetBuiltinsOperation;
 typedef struct _GumAddCSymbolsOperation GumAddCSymbolsOperation;
 
-struct _GumCModuleEntry
+struct _GumQuickCModuleEntry
 {
+  gint ref_count;
   GPtrArray * resources;
   GumCModule * handle;
 };
@@ -49,9 +49,8 @@ static gboolean gum_add_csymbol (const GumCSymbolDetails * details,
 GUMJS_DECLARE_FINALIZER (gumjs_cmodule_finalize)
 GUMJS_DECLARE_FUNCTION (gumjs_cmodule_dispose)
 
-static GumCModuleEntry * gum_cmodule_entry_new (GPtrArray * resources,
+static GumQuickCModuleEntry * gum_cmodule_entry_new (GPtrArray * resources,
     GumCModule * handle);
-static void gum_cmodule_entry_free (GumCModuleEntry * self);
 
 static const JSCFunctionListEntry gumjs_cmodule_module_entries[] =
 {
@@ -80,7 +79,7 @@ _gum_quick_cmodule_init (GumQuickCModule * self,
   self->core = core;
 
   self->cmodules = g_hash_table_new_full (NULL, NULL, NULL,
-      (GDestroyNotify) gum_cmodule_entry_free);
+      (GDestroyNotify) _gum_quick_cmodule_entry_unref);
 
   _gum_quick_core_store_module_data (core, "cmodule", self);
 
@@ -109,6 +108,27 @@ _gum_quick_cmodule_finalize (GumQuickCModule * self)
   g_clear_pointer (&self->cmodules, g_hash_table_unref);
 }
 
+GumQuickCModuleEntry *
+_gum_quick_cmodule_find_entry (GumQuickCModule * self,
+                               gconstpointer address)
+{
+  GumAddress code;
+  GHashTableIter iter;
+  GumQuickCModuleEntry * entry;
+
+  code = GUM_ADDRESS (gum_strip_code_pointer ((gpointer) address));
+
+  g_hash_table_iter_init (&iter, self->cmodules);
+  while (g_hash_table_iter_next (&iter, (gpointer *) &entry, NULL))
+  {
+    if (GUM_MEMORY_RANGE_INCLUDES (gum_cmodule_get_range (entry->handle),
+        code))
+      return entry;
+  }
+
+  return NULL;
+}
+
 static GumQuickCModule *
 gumjs_get_parent_module (GumQuickCore * core)
 {
@@ -119,7 +139,7 @@ static gboolean
 gum_quick_cmodule_get (JSContext * ctx,
                        JSValueConst val,
                        GumQuickCore * core,
-                       GumCModuleEntry ** entry)
+                       GumQuickCModuleEntry ** entry)
 {
   return _gum_quick_unwrap (ctx, val,
       gumjs_get_parent_module (core)->cmodule_class, core,
@@ -195,7 +215,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_cmodule_construct)
   const char * name = NULL;
   JSValue val = JS_NULL;
   GumAddCSymbolsOperation add_op;
-  GumCModuleEntry * entry;
+  GumQuickCModuleEntry * entry;
 
   parent = gumjs_get_parent_module (core);
 
@@ -414,7 +434,7 @@ gum_add_csymbol (const GumCSymbolDetails * details,
 GUMJS_DEFINE_FINALIZER (gumjs_cmodule_finalize)
 {
   GumQuickCModule * parent;
-  GumCModuleEntry * entry;
+  GumQuickCModuleEntry * entry;
 
   parent = gumjs_get_parent_module (core);
 
@@ -427,7 +447,7 @@ GUMJS_DEFINE_FINALIZER (gumjs_cmodule_finalize)
 
 GUMJS_DEFINE_FUNCTION (gumjs_cmodule_dispose)
 {
-  GumCModuleEntry * self;
+  GumQuickCModuleEntry * self;
 
   if (!gum_quick_cmodule_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
@@ -442,24 +462,36 @@ GUMJS_DEFINE_FUNCTION (gumjs_cmodule_dispose)
   return JS_UNDEFINED;
 }
 
-static GumCModuleEntry *
+static GumQuickCModuleEntry *
 gum_cmodule_entry_new (GPtrArray * resources,
                        GumCModule * handle)
 {
-  GumCModuleEntry * entry;
+  GumQuickCModuleEntry * entry;
 
-  entry = g_slice_new (GumCModuleEntry);
+  entry = g_slice_new (GumQuickCModuleEntry);
+  entry->ref_count = 1;
   entry->resources = resources;
   entry->handle = handle;
 
   return entry;
 }
 
-static void
-gum_cmodule_entry_free (GumCModuleEntry * self)
+GumQuickCModuleEntry *
+_gum_quick_cmodule_entry_ref (GumQuickCModuleEntry * self)
 {
+  g_atomic_int_inc (&self->ref_count);
+
+  return self;
+}
+
+void
+_gum_quick_cmodule_entry_unref (GumQuickCModuleEntry * self)
+{
+  if (!g_atomic_int_dec_and_test (&self->ref_count))
+    return;
+
   g_object_unref (self->handle);
   g_ptr_array_unref (self->resources);
 
-  g_slice_free (GumCModuleEntry, self);
+  g_slice_free (GumQuickCModuleEntry, self);
 }

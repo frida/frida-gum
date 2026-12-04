@@ -13,8 +13,9 @@
 
 using namespace v8;
 
-struct GumCModuleEntry
+struct GumV8CModuleEntry
 {
+  gint ref_count;
   Global<Object> * wrapper;
   GPtrArray * resources;
   GumCModule * handle;
@@ -48,11 +49,10 @@ static gboolean gum_add_csymbol (const GumCSymbolDetails * details,
     GumAddCSymbolsOperation * op);
 GUMJS_DECLARE_FUNCTION (gumjs_cmodule_dispose)
 
-static GumCModuleEntry * gum_cmodule_entry_new (Local<Object> wrapper,
+static GumV8CModuleEntry * gum_cmodule_entry_new (Local<Object> wrapper,
     GPtrArray * resources, GumCModule * handle, GumV8CModule * module);
-static void gum_cmodule_entry_free (GumCModuleEntry * self);
 static void gum_cmodule_entry_on_weak_notify (
-    const WeakCallbackInfo<GumCModuleEntry> & info);
+    const WeakCallbackInfo<GumV8CModuleEntry> & info);
 
 static const GumV8Property gumjs_cmodule_module_values[] =
 {
@@ -93,7 +93,7 @@ _gum_v8_cmodule_realize (GumV8CModule * self)
   auto isolate = self->core->isolate;
 
   self->cmodules = g_hash_table_new_full (NULL, NULL, NULL,
-      (GDestroyNotify) gum_cmodule_entry_free);
+      (GDestroyNotify) _gum_v8_cmodule_entry_unref);
 
   self->toolchain_key = new Global<String> (isolate,
       _gum_v8_string_new_ascii (isolate, "toolchain"));
@@ -112,6 +112,25 @@ void
 _gum_v8_cmodule_finalize (GumV8CModule * self)
 {
   g_clear_pointer (&self->cmodules, g_hash_table_unref);
+}
+
+GumV8CModuleEntry *
+_gum_v8_cmodule_find_entry (GumV8CModule * self,
+                            gconstpointer address)
+{
+  auto code = GUM_ADDRESS (gum_strip_code_pointer ((gpointer) address));
+
+  GHashTableIter iter;
+  GumV8CModuleEntry * entry;
+  g_hash_table_iter_init (&iter, self->cmodules);
+  while (g_hash_table_iter_next (&iter, (gpointer *) &entry, NULL))
+  {
+    if (GUM_MEMORY_RANGE_INCLUDES (gum_cmodule_get_range (entry->handle),
+        code))
+      return entry;
+  }
+
+  return NULL;
 }
 
 GUMJS_DEFINE_GETTER (gumjs_cmodule_get_builtins)
@@ -367,7 +386,7 @@ gum_add_csymbol (const GumCSymbolDetails * details,
   return TRUE;
 }
 
-GUMJS_DEFINE_CLASS_METHOD (gumjs_cmodule_dispose, GumCModuleEntry)
+GUMJS_DEFINE_CLASS_METHOD (gumjs_cmodule_dispose, GumV8CModuleEntry)
 {
   if (self != NULL)
   {
@@ -378,7 +397,7 @@ GUMJS_DEFINE_CLASS_METHOD (gumjs_cmodule_dispose, GumCModuleEntry)
   }
 }
 
-static GumCModuleEntry *
+static GumV8CModuleEntry *
 gum_cmodule_entry_new (Local<Object> wrapper,
                        GPtrArray * resources,
                        GumCModule * handle,
@@ -387,7 +406,8 @@ gum_cmodule_entry_new (Local<Object> wrapper,
   auto isolate = module->core->isolate;
   const GumMemoryRange * range;
 
-  auto entry = g_slice_new (GumCModuleEntry);
+  auto entry = g_slice_new (GumV8CModuleEntry);
+  entry->ref_count = 1;
   entry->wrapper = new Global<Object> (isolate, wrapper);
   entry->wrapper->SetWeak (entry, gum_cmodule_entry_on_weak_notify,
       WeakCallbackType::kParameter);
@@ -404,9 +424,20 @@ gum_cmodule_entry_new (Local<Object> wrapper,
   return entry;
 }
 
-static void
-gum_cmodule_entry_free (GumCModuleEntry * self)
+GumV8CModuleEntry *
+_gum_v8_cmodule_entry_ref (GumV8CModuleEntry * self)
 {
+  g_atomic_int_inc (&self->ref_count);
+
+  return self;
+}
+
+void
+_gum_v8_cmodule_entry_unref (GumV8CModuleEntry * self)
+{
+  if (!g_atomic_int_dec_and_test (&self->ref_count))
+    return;
+
   const GumMemoryRange * range;
 
   range = gum_cmodule_get_range (self->handle);
@@ -417,14 +448,15 @@ gum_cmodule_entry_free (GumCModuleEntry * self)
   g_ptr_array_unref (self->resources);
   delete self->wrapper;
 
-  g_slice_free (GumCModuleEntry, self);
+  g_slice_free (GumV8CModuleEntry, self);
 }
 
 static void
 gum_cmodule_entry_on_weak_notify (
-    const WeakCallbackInfo<GumCModuleEntry> & info)
+    const WeakCallbackInfo<GumV8CModuleEntry> & info)
 {
   HandleScope handle_scope (info.GetIsolate ());
   auto self = info.GetParameter ();
+  self->wrapper->Reset ();
   g_hash_table_remove (self->module->cmodules, self);
 }
