@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2009-2023 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2009-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -106,19 +106,30 @@ gpointer
 gum_x86_reader_try_get_indirect_jump_target (gconstpointer address)
 {
   gpointer result = NULL;
+  const guint8 * jmp = address;
   cs_insn * insn;
   cs_x86_op * op;
 
-  insn = gum_x86_reader_disassemble_instruction_at (address);
+  insn = gum_x86_reader_disassemble_instruction_at (jmp);
   if (insn == NULL)
     return NULL;
+
+  if (insn->id == X86_INS_ENDBR64 || insn->id == X86_INS_ENDBR32)
+  {
+    jmp += insn->size;
+
+    cs_free (insn, 1);
+    insn = gum_x86_reader_disassemble_instruction_at (jmp);
+    if (insn == NULL)
+      return NULL;
+  }
 
   op = &insn->detail->x86.operands[0];
   if (insn->id == X86_INS_JMP && op->type == X86_OP_MEM)
   {
     if (op->mem.base == X86_REG_RIP && op->mem.index == X86_REG_INVALID)
     {
-      result = *((gpointer *) ((guint8 *) address + insn->size + op->mem.disp));
+      result = *((gpointer *) (jmp + insn->size + op->mem.disp));
     }
     else if (op->mem.base == X86_REG_INVALID &&
         op->mem.index == X86_REG_INVALID)
