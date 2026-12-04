@@ -34,6 +34,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_unmodified_lr)
   TESTENTRY (arm_excluded_range)
   TESTENTRY (arm_exclusions_can_be_given_per_follow)
+  TESTENTRY (arm_call_through_plt_into_excluded_range_should_run_natively)
   TESTENTRY (thumb_excluded_range)
   TESTENTRY (arm_excluded_range_call_events)
   TESTENTRY (thumb_excluded_range_call_events)
@@ -188,6 +189,7 @@ struct _TestThreadSyncData
   gboolean * done;
 };
 
+static void store_plt_slot (gpointer mem, gpointer user_data);
 static void code_patcher_start (CodePatcher * self);
 static void code_patcher_stop (CodePatcher * self);
 static void patch_code_pointer_on_thread (CodePatcher * patcher,
@@ -870,6 +872,57 @@ TESTCASE (arm_exclusions_can_be_given_per_follow)
   fixture->sink->mask = GUM_EXEC;
   g_assert_cmpuint (FOLLOW_AND_INVOKE (func), ==, 2);
   g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 8);
+}
+
+TESTCODE (arm_call_through_plt,
+  0x00, 0x40, 0x2d, 0xe9, /* stmdb sp!, {lr}      */
+  0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0       */
+  0x01, 0x00, 0x00, 0xeb, /* bl plt_entry         */
+  0x00, 0x40, 0xbd, 0xe8, /* ldm sp!, {lr}        */
+  0x0e, 0xf0, 0xa0, 0xe1, /* mov pc, lr           */
+
+  /* plt_entry:                                   */
+  0x00, 0xc6, 0x8f, 0xe2, /* add ip, pc, 0, 12    */
+  0x00, 0xca, 0x8c, 0xe2, /* add ip, ip, 0, 20    */
+  0x04, 0xf0, 0xbc, 0xe5, /* ldr pc, [ip, 4]!     */
+
+  /* slot:                                        */
+  0x00, 0x00, 0x00, 0x00,
+
+  /* excluded_func:                               */
+  0x2a, 0x00, 0xa0, 0xe3, /* mov r0, 42           */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr           */
+);
+
+TESTCASE (arm_call_through_plt_into_excluded_range_should_run_natively)
+{
+  GumAddress func;
+  guint32 * slot;
+  GumAddress excluded_func;
+  GumMemoryRange excluded_func_range;
+
+  func = DUP_TESTCODE (arm_call_through_plt);
+  slot = GSIZE_TO_POINTER (func + 32);
+  excluded_func = func + 36;
+  gum_memory_patch_code (slot, sizeof (guint32), store_plt_slot,
+      &excluded_func);
+
+  excluded_func_range.base_address = excluded_func;
+  excluded_func_range.size = 8;
+  gum_stalker_exclude (fixture->stalker, &excluded_func_range);
+
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmpuint (FOLLOW_AND_INVOKE (func), ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 5);
+}
+
+static void
+store_plt_slot (gpointer mem,
+                gpointer user_data)
+{
+  const GumAddress * target = user_data;
+
+  *((guint32 *) mem) = *target;
 }
 
 TESTCODE (thumb_excluded_range,

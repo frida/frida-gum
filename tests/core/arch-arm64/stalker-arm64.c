@@ -78,6 +78,9 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (exclude_bl_with_unfollow)
   TESTENTRY (exclude_blr_with_unfollow)
   TESTENTRY (exclusions_can_be_given_per_follow)
+  TESTENTRY (call_through_stub_into_excluded_range_should_run_natively)
+  TESTENTRY (call_through_plt_into_excluded_range_should_run_natively)
+  TESTENTRY (indirect_call_through_stub_into_excluded_range_should_run_natively)
 
   /* BRANCH */
   TESTENTRY (unconditional_branch)
@@ -144,11 +147,25 @@ struct _GumTestStalkerObserver
 
 #endif
 
+typedef enum _TestStubKind TestStubKind;
+typedef enum _TestCallKind TestCallKind;
 typedef struct _StalkedLoop StalkedLoop;
 typedef void (* StalkedLoopFunc) (volatile gint * stop);
 typedef struct _CodePatcher CodePatcher;
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _TestThreadSyncData TestThreadSyncData;
+
+enum _TestStubKind
+{
+  TEST_STUB_DARWIN,
+  TEST_STUB_ELF
+};
+
+enum _TestCallKind
+{
+  TEST_CALL_DIRECT,
+  TEST_CALL_INDIRECT
+};
 
 struct _StalkedLoop
 {
@@ -231,6 +248,8 @@ static void test_forced_branch (TestArm64StalkerFixture * fixture,
     guint32 setup_insn, guint32 branch_insn, gboolean taken_naturally);
 static void force_branch (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static void test_call_through_stub (TestArm64StalkerFixture * fixture,
+    TestStubKind stub_kind, TestCallKind call_kind);
 static gpointer run_stalked_briefly (gpointer data);
 static void follow_and_unfollow_stalked_loop (
     TestArm64StalkerFixture * fixture, StalkedLoopFunc func);
@@ -1844,6 +1863,110 @@ TESTCASE (exclusions_can_be_given_per_follow)
   g_assert_cmpint (test_arm64_stalker_fixture_follow_and_invoke (fixture,
       func, 41), ==, 42);
   g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 6);
+}
+
+TESTCASE (call_through_stub_into_excluded_range_should_run_natively)
+{
+  test_call_through_stub (fixture, TEST_STUB_DARWIN, TEST_CALL_DIRECT);
+}
+
+TESTCASE (call_through_plt_into_excluded_range_should_run_natively)
+{
+  test_call_through_stub (fixture, TEST_STUB_ELF, TEST_CALL_DIRECT);
+}
+
+TESTCASE (indirect_call_through_stub_into_excluded_range_should_run_natively)
+{
+  test_call_through_stub (fixture, TEST_STUB_DARWIN, TEST_CALL_INDIRECT);
+}
+
+static void
+test_call_through_stub (TestArm64StalkerFixture * fixture,
+                        TestStubKind stub_kind,
+                        TestCallKind call_kind)
+{
+  static gpointer stub_slot;
+  GumAddressSpec spec;
+  gsize page_size;
+  guint8 * code;
+  GumArm64Writer cw;
+  gpointer stub;
+  GumAddress slot_page;
+  guint slot_offset;
+  gpointer func_a;
+  gpointer caller;
+  guint caller_insn_count;
+  GumMemoryRange func_a_range;
+  StalkerTestFunc func;
+
+  spec.near_address = &stub_slot;
+  spec.max_distance = G_MAXINT32 / 2;
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate_near (&spec, page_size, page_size, GUM_PAGE_RW);
+  gum_arm64_writer_init (&cw, code);
+
+  stub = gum_arm64_writer_cur (&cw);
+  slot_page = GUM_ADDRESS (&stub_slot) & ~G_GUINT64_CONSTANT (0xfff);
+  slot_offset = GPOINTER_TO_SIZE (&stub_slot) & 0xfff;
+  gum_arm64_writer_put_adrp_reg_address (&cw, ARM64_REG_X16, slot_page);
+  switch (stub_kind)
+  {
+    case TEST_STUB_DARWIN:
+      gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X16,
+          ARM64_REG_X16, slot_offset);
+      gum_arm64_writer_put_br_reg (&cw, ARM64_REG_X16);
+      break;
+    case TEST_STUB_ELF:
+      gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X17,
+          ARM64_REG_X16, slot_offset);
+      gum_arm64_writer_put_add_reg_reg_imm (&cw, ARM64_REG_X16, ARM64_REG_X16,
+          slot_offset);
+      gum_arm64_writer_put_br_reg (&cw, ARM64_REG_X17);
+      break;
+  }
+
+  func_a = gum_arm64_writer_cur (&cw);
+  gum_arm64_writer_put_add_reg_reg_imm (&cw, ARM64_REG_X0, ARM64_REG_X0, 1);
+  gum_arm64_writer_put_ret (&cw);
+
+  caller = gum_arm64_writer_cur (&cw);
+  gum_arm64_writer_put_push_reg_reg (&cw, ARM64_REG_FP, ARM64_REG_LR);
+  switch (call_kind)
+  {
+    case TEST_CALL_DIRECT:
+      gum_arm64_writer_put_bl_imm (&cw, GUM_ADDRESS (stub));
+      caller_insn_count = 4;
+      break;
+    case TEST_CALL_INDIRECT:
+      gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X17,
+          GUM_ADDRESS (stub));
+      gum_arm64_writer_put_blr_reg (&cw, ARM64_REG_X17);
+      caller_insn_count = 5;
+      break;
+  }
+  gum_arm64_writer_put_pop_reg_reg (&cw, ARM64_REG_FP, ARM64_REG_LR);
+  gum_arm64_writer_put_ret (&cw);
+
+  gum_arm64_writer_flush (&cw);
+  gum_memory_mark_code (code, gum_arm64_writer_offset (&cw));
+  gum_arm64_writer_clear (&cw);
+
+  stub_slot = func_a;
+
+  func_a_range.base_address = GUM_ADDRESS (func_a);
+  func_a_range.size = 2 * 4;
+  gum_stalker_exclude (fixture->stalker, &func_a_range);
+
+  func = GUM_POINTER_TO_FUNCPTR (StalkerTestFunc,
+      gum_sign_code_pointer (caller));
+
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmpint (test_arm64_stalker_fixture_follow_and_invoke (fixture,
+      func, 41), ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==,
+      INVOKER_INSN_COUNT + caller_insn_count);
+
+  gum_memory_free (code, page_size);
 }
 
 TESTCASE (unconditional_branch)

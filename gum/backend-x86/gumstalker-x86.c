@@ -2415,6 +2415,29 @@ gum_exec_ctx_is_excluding (GumExecCtx * ctx,
   return FALSE;
 }
 
+static gboolean
+gum_exec_ctx_has_exclusions (GumExecCtx * ctx)
+{
+  return ctx->stalker->exclusions->len != 0 || ctx->n_exclusions != 0;
+}
+
+static gboolean
+gum_exec_ctx_is_excluding_call (GumExecCtx * ctx,
+                                gconstpointer target)
+{
+  gpointer stub_target;
+
+  if (gum_exec_ctx_is_excluding (ctx, target))
+    return TRUE;
+
+  if (!gum_exec_ctx_has_exclusions (ctx))
+    return FALSE;
+
+  stub_target = gum_x86_reader_try_get_indirect_jump_target (target);
+
+  return stub_target != NULL && gum_exec_ctx_is_excluding (ctx, stub_target);
+}
+
 static GumExecCtx *
 gum_exec_ctx_new (GumStalker * stalker,
                   GumThreadId thread_id,
@@ -5067,7 +5090,7 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
         ctx->activation_target == NULL)
     {
       target_is_excluded =
-          gum_exec_ctx_is_excluding (ctx, target.absolute_address);
+          gum_exec_ctx_is_excluding_call (ctx, target.absolute_address);
     }
 
     if (target_is_excluded)

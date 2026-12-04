@@ -735,8 +735,11 @@ static const GumMemoryRange * gum_exec_ctx_query_exclusions (
 static gpointer gum_exec_ctx_query_user_data (
     GumStalkerTransformer * transformer,
     GumThreadId thread_id);
+static gboolean gum_exec_ctx_is_excluding_call (GumExecCtx * ctx,
+    gconstpointer target);
 static gboolean gum_exec_ctx_is_excluding (GumExecCtx * ctx,
     gconstpointer address);
+static gboolean gum_exec_ctx_has_exclusions (GumExecCtx * ctx);
 static void gum_exec_ctx_seed_scratch_shadow (GumExecCtx * ctx,
     const guint64 * scratch_values);
 static void gum_generator_context_release_user_data_reg (
@@ -2254,6 +2257,24 @@ gum_exec_ctx_query_user_data (GumStalkerTransformer * transformer,
 }
 
 static gboolean
+gum_exec_ctx_is_excluding_call (GumExecCtx * ctx,
+                                gconstpointer target)
+{
+  gpointer stub_target;
+
+  if (gum_exec_ctx_is_excluding (ctx, target))
+    return TRUE;
+
+  if (!gum_exec_ctx_has_exclusions (ctx))
+    return FALSE;
+
+  stub_target = gum_strip_code_pointer (
+      gum_arm64_reader_try_get_indirect_jump_target (target));
+
+  return stub_target != NULL && gum_exec_ctx_is_excluding (ctx, stub_target);
+}
+
+static gboolean
 gum_exec_ctx_is_excluding (GumExecCtx * ctx,
                            gconstpointer address)
 {
@@ -2269,6 +2290,12 @@ gum_exec_ctx_is_excluding (GumExecCtx * ctx,
   }
 
   return FALSE;
+}
+
+static gboolean
+gum_exec_ctx_has_exclusions (GumExecCtx * ctx)
+{
+  return ctx->stalker->exclusions->len != 0 || ctx->n_exclusions != 0;
 }
 
 static void
@@ -4079,7 +4106,7 @@ gum_exec_block_check_address_for_exclusion (GumExecBlock * block,
   if (ctx->activation_target != NULL)
     return address;
 
-  if (gum_exec_ctx_is_excluding (ctx, address))
+  if (gum_exec_ctx_is_excluding_call (ctx, address))
     return NULL;
 
   return address;
@@ -4579,7 +4606,7 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
           ctx->activation_target == NULL)
       {
         target_is_excluded =
-            gum_exec_ctx_is_excluding (ctx, target.absolute_address);
+            gum_exec_ctx_is_excluding_call (ctx, target.absolute_address);
       }
 
       if (target_is_excluded)

@@ -28,6 +28,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (ret)
   TESTENTRY (exec)
   TESTENTRY (exclusions_can_be_given_per_follow)
+  TESTENTRY (call_through_stub_into_excluded_range_should_run_natively)
+  TESTENTRY (call_through_ibt_plt_into_excluded_range_should_run_natively)
   TESTENTRY (call_depth)
   TESTENTRY (call_probe)
   TESTENTRY (custom_transformer)
@@ -178,9 +180,16 @@ struct _PrefetchBackpatchContext
 
 #endif
 
+typedef enum _TestStubKind TestStubKind;
 typedef struct _StalkedLoop StalkedLoop;
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _TestThreadSyncData TestThreadSyncData;
+
+enum _TestStubKind
+{
+  TEST_STUB_PLAIN,
+  TEST_STUB_IBT
+};
 
 struct _StalkedLoop
 {
@@ -215,6 +224,8 @@ static void do_patch_instruction (gpointer mem, gpointer user_data);
 #ifndef HAVE_WINDOWS
 static void pretend_workload (const GumMemoryRange * runner_range);
 #endif
+static void test_call_through_stub (TestStalkerFixture * fixture,
+    TestStubKind kind);
 static void insert_extra_increment_after_xor (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void store_xax (GumCpuContext * cpu_context, gpointer user_data);
@@ -851,6 +862,72 @@ TESTCASE (exclusions_can_be_given_per_follow)
   g_assert_cmpint (test_stalker_fixture_follow_and_invoke (fixture, func, 0),
       ==, 42);
   g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 4);
+}
+
+TESTCASE (call_through_stub_into_excluded_range_should_run_natively)
+{
+  test_call_through_stub (fixture, TEST_STUB_PLAIN);
+}
+
+TESTCASE (call_through_ibt_plt_into_excluded_range_should_run_natively)
+{
+  test_call_through_stub (fixture, TEST_STUB_IBT);
+}
+
+static void
+test_call_through_stub (TestStalkerFixture * fixture,
+                        TestStubKind kind)
+{
+  static gpointer stub_slot;
+  GumAddressSpec spec;
+  gsize page_size;
+  guint8 * code;
+  GumX86Writer cw;
+  const gchar * stub_lbl = "stub";
+  const guint8 endbr64[] = { 0xf3, 0x0f, 0x1e, 0xfa };
+  gpointer func_a;
+  GumMemoryRange func_a_range;
+  StalkerTestFunc func;
+
+  spec.near_address = &stub_slot;
+  spec.max_distance = G_MAXINT32 / 2;
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate_near (&spec, page_size, page_size, GUM_PAGE_RW);
+  gum_x86_writer_init (&cw, code);
+
+  gum_x86_writer_put_call_near_label (&cw, stub_lbl);
+  gum_x86_writer_put_ret (&cw);
+
+  gum_x86_writer_put_label (&cw, stub_lbl);
+  if (kind == TEST_STUB_IBT)
+  {
+    gum_x86_writer_put_bytes (&cw, endbr64, sizeof (endbr64));
+    gum_x86_writer_put_u8 (&cw, 0xf2);
+  }
+  gum_x86_writer_put_jmp_near_ptr (&cw, GUM_ADDRESS (&stub_slot));
+
+  func_a = gum_x86_writer_cur (&cw);
+  gum_x86_writer_put_mov_reg_u32 (&cw, GUM_X86_EAX, 42);
+  gum_x86_writer_put_ret (&cw);
+
+  gum_x86_writer_flush (&cw);
+  gum_memory_mark_code (code, gum_x86_writer_offset (&cw));
+  gum_x86_writer_clear (&cw);
+
+  stub_slot = func_a;
+
+  func_a_range.base_address = GUM_ADDRESS (func_a);
+  func_a_range.size = 6;
+  gum_stalker_exclude (fixture->stalker, &func_a_range);
+
+  func = GUM_POINTER_TO_FUNCPTR (StalkerTestFunc, code);
+
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmpint (test_stalker_fixture_follow_and_invoke (fixture, func, 0),
+      ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 2);
+
+  gum_memory_free (code, page_size);
 }
 
 TESTCASE (call_depth)

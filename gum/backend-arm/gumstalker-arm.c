@@ -209,6 +209,7 @@ static void gum_generator_context_put_sub_reg_reg_imm (GumGeneratorContext * gc,
 static gint gum_scratch_shadow_offset (arm_reg reg);
 static gboolean gum_exec_ctx_is_excluding (GumExecCtx * ctx,
     gconstpointer address);
+static gboolean gum_exec_ctx_has_exclusions (GumExecCtx * ctx);
 static void gum_exec_ctx_seed_scratch_shadow_from_cpu_context (
     GumExecCtx * ctx, const GumCpuContext * cpu_context);
 static void gum_exec_ctx_seed_scratch_shadow (GumExecCtx * ctx,
@@ -1400,13 +1401,23 @@ static gboolean
 gum_stalker_is_call_excluding (GumExecCtx * ctx,
                                gconstpointer address)
 {
+  gpointer stub_target;
+
   if (ctx->activation_target != NULL)
     return FALSE;
 
   if (gum_is_kuser_helper (address))
     return TRUE;
 
-  return gum_exec_ctx_is_excluding (ctx, address);
+  if (gum_exec_ctx_is_excluding (ctx, address))
+    return TRUE;
+
+  if (!gum_exec_ctx_has_exclusions (ctx) || gum_is_thumb (address))
+    return FALSE;
+
+  stub_target = gum_arm_reader_try_get_indirect_jump_target (address);
+
+  return stub_target != NULL && gum_exec_ctx_is_excluding (ctx, stub_target);
 }
 
 static gboolean
@@ -1431,6 +1442,12 @@ gum_exec_ctx_is_excluding (GumExecCtx * ctx,
   }
 
   return FALSE;
+}
+
+static gboolean
+gum_exec_ctx_has_exclusions (GumExecCtx * ctx)
+{
+  return ctx->stalker->exclusions->len != 0 || ctx->n_exclusions != 0;
 }
 
 static gboolean
