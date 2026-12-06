@@ -7102,6 +7102,8 @@ gum_find_thread_exit_implementation (void)
 
   pthread = gum_process_find_module_by_name (
       "/usr/lib/system/libsystem_pthread.dylib");
+  if (pthread == NULL)
+    return NULL;
 
   pattern = gum_match_pattern_new_from_string (
 #if GLIB_SIZEOF_VOID_P == 8

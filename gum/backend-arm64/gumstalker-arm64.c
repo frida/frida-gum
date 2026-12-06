@@ -6000,9 +6000,15 @@ static gpointer
 gum_find_thread_exit_implementation (void)
 {
 #if defined (HAVE_DARWIN)
+  GumAddress pthread_exit_impl;
+
+  pthread_exit_impl = gum_module_find_export_by_name (
+      gum_process_get_libc_module (), "pthread_exit");
+  if (pthread_exit_impl == 0)
+    return NULL;
+
   return gum_arm64_reader_find_next_bl_target (GSIZE_TO_POINTER (
-        gum_strip_code_address (gum_module_find_export_by_name (
-            gum_process_get_libc_module (), "pthread_exit"))));
+        gum_strip_code_address (pthread_exit_impl)));
 #elif defined (HAVE_GLIBC)
   return GSIZE_TO_POINTER (gum_module_find_export_by_name (
         gum_process_get_libc_module (),
