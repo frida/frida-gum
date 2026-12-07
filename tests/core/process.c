@@ -103,6 +103,7 @@ TESTLIST_BEGIN (process)
   TESTENTRY (darwin_module_exports_should_support_dyld)
   TESTENTRY (darwin_libsystem_exports_should_contain_chkstk)
   TESTENTRY (darwin_module_resolver_should_resolve_chkstk)
+  TESTENTRY (darwin_libsystem_should_resolve_nested_reexports)
   TESTENTRY (darwin_function_range_starts_at_each_text_symbol)
 #endif
 #if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN)
@@ -1722,6 +1723,26 @@ TESTCASE (darwin_module_resolver_should_resolve_chkstk)
 
   g_object_unref (libsystem);
   g_object_unref (resolver);
+}
+
+TESTCASE (darwin_libsystem_should_resolve_nested_reexports)
+{
+  const gchar * names[] = {
+    "pthread_exit",
+    "pthread_from_mach_thread_np",
+    "pthread_setname_np",
+    "_exit",
+  };
+  GumModule * libsystem;
+  guint i;
+
+  libsystem = gum_process_get_libc_module ();
+
+  for (i = 0; i != G_N_ELEMENTS (names); i++)
+  {
+    g_assert_cmphex (gum_module_find_export_by_name (libsystem, names[i]), !=,
+        0);
+  }
 }
 
 TESTCASE (darwin_function_range_starts_at_each_text_symbol)
