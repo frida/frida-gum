@@ -35,6 +35,11 @@ static GPtrArray * gum_darwin_module_resolver_do_load (
     GumDarwinModuleResolver * self, GError ** error);
 static void gum_darwin_module_resolver_rebuild_indexes (
     GumDarwinModuleResolver * self, GPtrArray * latest_modules);
+static GumMachoModule * gum_darwin_module_resolver_find_reexport_exporting (
+    GumDarwinModuleResolver * self, GumMachoModule * module,
+    const gchar * symbol, GumMachoExportDetails * details);
+static void gum_enqueue_unseen_reexports (GumMachoModule * module,
+    GQueue * pending, GHashTable * seen);
 static GumModule * gum_darwin_module_resolver_find_module_by_name (
     GumModuleResolver * resolver, const gchar * name);
 static GumAddress gum_darwin_module_resolver_find_dynamic_address (
@@ -474,45 +479,95 @@ gum_darwin_module_resolver_find_export_by_mangled_name (
     const gchar * symbol,
     GumExportDetails * details)
 {
-  GumMachoModule * m;
+  gboolean success;
   GumMachoExportDetails d;
-  gboolean found;
+  GumMachoModule * reexport;
 
-  found = gum_macho_module_resolve_export (module, symbol, &d);
-  if (found)
+  if (gum_macho_module_resolve_export (module, symbol, &d))
   {
-    m = module;
+    return gum_darwin_module_resolver_resolve_export (self, module, &d,
+        details);
   }
-  else if (gum_macho_module_get_lacks_exports_for_reexports (module))
-  {
-    GPtrArray * reexports = module->reexports;
-    guint i;
 
-    for (i = 0; !found && i != reexports->len; i++)
-    {
-      GumMachoModule * reexport;
-
-      reexport = gum_darwin_module_resolver_find_macho_module_by_name (self,
-          g_ptr_array_index (reexports, i));
-      if (reexport != NULL)
-      {
-        found = gum_macho_module_resolve_export (reexport, symbol, &d);
-        if (found)
-          m = reexport;
-
-        g_object_unref (reexport);
-      }
-    }
-
-    if (!found)
-      return FALSE;
-  }
-  else
-  {
+  if (!gum_macho_module_get_lacks_exports_for_reexports (module))
     return FALSE;
+
+  reexport = gum_darwin_module_resolver_find_reexport_exporting (self, module,
+      symbol, &d);
+  if (reexport == NULL)
+    return FALSE;
+
+  success = gum_darwin_module_resolver_resolve_export (self, reexport, &d,
+      details);
+
+  g_object_unref (reexport);
+
+  return success;
+}
+
+static GumMachoModule *
+gum_darwin_module_resolver_find_reexport_exporting (
+    GumDarwinModuleResolver * self,
+    GumMachoModule * module,
+    const gchar * symbol,
+    GumMachoExportDetails * details)
+{
+  GumMachoModule * result = NULL;
+  GHashTable * seen;
+  GQueue pending = G_QUEUE_INIT;
+
+  seen = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+
+  gum_enqueue_unseen_reexports (module, &pending, seen);
+
+  while (result == NULL && !g_queue_is_empty (&pending))
+  {
+    GumMachoModule * candidate;
+
+    candidate = gum_darwin_module_resolver_find_macho_module_by_name (self,
+        g_queue_pop_head (&pending));
+    if (candidate == NULL)
+      continue;
+
+    if (gum_macho_module_resolve_export (candidate, symbol, details))
+    {
+      result = candidate;
+    }
+    else
+    {
+      if (gum_macho_module_get_lacks_exports_for_reexports (candidate))
+        gum_enqueue_unseen_reexports (candidate, &pending, seen);
+
+      g_object_unref (candidate);
+    }
   }
 
-  return gum_darwin_module_resolver_resolve_export (self, m, &d, details);
+  g_queue_clear (&pending);
+  g_hash_table_unref (seen);
+
+  return result;
+}
+
+static void
+gum_enqueue_unseen_reexports (GumMachoModule * module,
+                              GQueue * pending,
+                              GHashTable * seen)
+{
+  GPtrArray * reexports = module->reexports;
+  guint i;
+
+  for (i = 0; i != reexports->len; i++)
+  {
+    const gchar * name = g_ptr_array_index (reexports, i);
+    gchar * unseen_name;
+
+    if (g_hash_table_contains (seen, name))
+      continue;
+
+    unseen_name = g_strdup (name);
+    g_hash_table_add (seen, unseen_name);
+    g_queue_push_tail (pending, unseen_name);
+  }
 }
 
 gboolean
