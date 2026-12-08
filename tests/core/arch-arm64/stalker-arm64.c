@@ -120,6 +120,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (follow_syscall)
   TESTENTRY (follow_thread)
   TESTENTRY (follow_thread_at_start_of_mapping)
+  TESTENTRY (follow_thread_at_end_of_mapping)
   TESTENTRY (follow_me_on_many_threads)
   TESTENTRY (follow_many_threads)
 #ifdef HAVE_DARWIN
@@ -3134,6 +3135,41 @@ TESTCASE (follow_thread_at_start_of_mapping)
       GUM_POINTER_TO_FUNCPTR (StalkedLoopFunc, gum_sign_code_pointer (start)));
 
   gum_memory_free (pages, 2 * page_size);
+}
+
+TESTCASE (follow_thread_at_end_of_mapping)
+{
+  const guint32 code[] = {
+    GUINT32_TO_LE (0xd65f03c0), /* ret           */
+    GUINT32_TO_LE (0xb9400008), /* ldr w8, [x0]  */
+    GUINT32_TO_LE (0x35ffffc8), /* cbnz w8, #-8  */
+    GUINT32_TO_LE (0x34ffffc8), /* cbz w8, #-8   */
+  };
+  gsize page_size;
+  guint8 * pages, * start, * guard;
+
+  page_size = gum_query_page_size ();
+  pages = gum_memory_allocate (NULL, 3 * page_size, page_size, GUM_PAGE_RW);
+  start = pages + page_size - sizeof (code);
+  guard = pages + page_size;
+  memcpy (start, code, sizeof (code));
+  gum_memory_mark_code (start, sizeof (code));
+#ifdef HAVE_ANDROID
+  gum_memory_release (guard, page_size);
+#else
+  gum_mprotect (guard, page_size, GUM_PAGE_NO_ACCESS);
+#endif
+
+  follow_and_unfollow_stalked_loop (fixture,
+      GUM_POINTER_TO_FUNCPTR (StalkedLoopFunc,
+          gum_sign_code_pointer (start + sizeof (guint32))));
+
+#ifdef HAVE_ANDROID
+  gum_memory_free (pages, page_size);
+  gum_memory_free (guard + page_size, page_size);
+#else
+  gum_memory_free (pages, 3 * page_size);
+#endif
 }
 
 static void
