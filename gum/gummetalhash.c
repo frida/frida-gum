@@ -239,6 +239,9 @@ gum_metal_hash_table_remove_all_nodes (GumMetalHashTable *hash_table,
   gpointer key;
   gpointer value;
 
+  if (hash_table->noccupied == 0)
+    return;
+
   hash_table->nnodes = 0;
   hash_table->noccupied = 0;
 
