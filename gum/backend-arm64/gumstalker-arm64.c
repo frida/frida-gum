@@ -7734,6 +7734,7 @@ gum_exec_block_write_call_invoke_code (GumExecBlock * block,
     gum_exec_block_write_slab_transfer_code (cws, cw);
 
     /* Fast Path */
+    gum_exec_ctx_write_adjust_depth (ctx, cw, -1);
     gum_exec_ctx_write_begin_call (ctx, cw, gc->instruction->end);
 
     /*
