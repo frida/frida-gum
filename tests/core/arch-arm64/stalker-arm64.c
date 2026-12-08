@@ -163,6 +163,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_serve_blocks_to_later_follow)
     TESTENTRY (cache_should_ignore_stale_blocks)
     TESTENTRY (cache_should_not_change_events)
+    TESTENTRY (cache_should_not_serve_blocks_across_event_masks)
     TESTENTRY (cache_should_serve_custom_transformer)
     TESTENTRY (cache_should_leave_out_transformer_without_key)
     TESTENTRY (cache_should_leave_out_blocks_referencing_heap)
@@ -4932,6 +4933,59 @@ TESTCASE (cache_should_not_change_events)
 {
   test_cache_events (GUM_CALL | GUM_RET);
   test_cache_events (GUM_BLOCK);
+}
+
+TESTCASE (cache_should_not_serve_blocks_across_event_masks)
+{
+  gchar * cache_dir;
+  guint expected_result;
+  GumFakeEventSink * silent_sink, * compiled_sink, * cached_sink;
+  guint n_transforms, n_silent_transforms;
+  GumStalkerTransformer * transformer;
+  guint i;
+
+  cache_dir = make_cache_dir ();
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+
+  silent_sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  silent_sink->mask = GUM_NOTHING;
+  compiled_sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  compiled_sink->mask = GUM_CALL | GUM_RET;
+  cached_sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  cached_sink->mask = GUM_CALL | GUM_RET;
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer,
+      GUM_EVENT_SINK (silent_sink)), ==, expected_result);
+  n_silent_transforms = n_transforms;
+  g_assert_cmpuint (n_silent_transforms, >, 0);
+
+  n_transforms = 0;
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer,
+      GUM_EVENT_SINK (compiled_sink)), ==, expected_result);
+  g_assert_cmpuint (n_transforms, ==, n_silent_transforms);
+
+  n_transforms = 0;
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer,
+      GUM_EVENT_SINK (cached_sink)), ==, expected_result);
+  g_assert_cmpuint (n_transforms, ==, 0);
+
+  g_assert_cmpuint (compiled_sink->events->length, >, 0);
+  g_assert_cmpuint (cached_sink->events->length, ==,
+      compiled_sink->events->length);
+  for (i = 0; i != compiled_sink->events->length; i++)
+  {
+    assert_events_equal (
+        gum_metal_array_element_at (cached_sink->events, i),
+        gum_metal_array_element_at (compiled_sink->events, i));
+  }
+
+  g_object_unref (cached_sink);
+  g_object_unref (compiled_sink);
+  g_object_unref (silent_sink);
+  g_object_unref (transformer);
+  remove_cache_dir (cache_dir);
 }
 
 TESTCASE (cache_should_serve_custom_transformer)
