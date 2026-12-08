@@ -341,6 +341,9 @@ namespace Gum {
 		public int get_trust_threshold ();
 		public void set_trust_threshold (int trust_threshold);
 
+		public unowned string? get_cache_dir ();
+		public void set_cache_dir (string? path);
+
 		public void flush ();
 		public void stop ();
 		public bool garbage_collect ();

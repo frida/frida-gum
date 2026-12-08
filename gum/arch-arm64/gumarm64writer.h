@@ -34,7 +34,10 @@
 G_BEGIN_DECLS
 
 typedef struct _GumArm64Writer GumArm64Writer;
+typedef guint GumArm64Addressing;
 typedef guint GumArm64IndexMode;
+typedef struct _GumArm64Reference GumArm64Reference;
+typedef guint GumArm64ReferenceKind;
 
 /*
  * Valid values:
@@ -68,6 +71,15 @@ struct _GumArm64Writer
   GumMetalArray label_refs;
   GumMetalArray literal_refs;
   const guint32 * earliest_literal_insn;
+
+  GumMetalArray * reference_log;
+  GumArm64Addressing call_addressing;
+};
+
+enum _GumArm64Addressing
+{
+  GUM_ARM64_ADDRESSING_RELATIVE,
+  GUM_ARM64_ADDRESSING_ABSOLUTE,
 };
 
 enum _GumArm64IndexMode
@@ -75,6 +87,20 @@ enum _GumArm64IndexMode
   GUM_INDEX_POST_ADJUST   = 1,
   GUM_INDEX_SIGNED_OFFSET = 2,
   GUM_INDEX_PRE_ADJUST    = 3,
+};
+
+struct _GumArm64Reference
+{
+  GumArm64ReferenceKind kind;
+  guint offset;
+  GumAddress target;
+};
+
+enum _GumArm64ReferenceKind
+{
+  GUM_ARM64_REFERENCE_ADDRESS_LITERAL,
+  GUM_ARM64_REFERENCE_INTEGER_LITERAL,
+  GUM_ARM64_REFERENCE_PC_RELATIVE,
 };
 
 GUM_API GumArm64Writer * gum_arm64_writer_new (gpointer code_address);

@@ -55,6 +55,18 @@ gum_stalker_set_trust_threshold (GumStalker * self,
 {
 }
 
+const gchar *
+gum_stalker_get_cache_dir (GumStalker * self)
+{
+  return NULL;
+}
+
+void
+gum_stalker_set_cache_dir (GumStalker * self,
+                           const gchar * path)
+{
+}
+
 void
 gum_stalker_flush (GumStalker * self)
 {
@@ -235,6 +247,18 @@ gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self)
 
 void
 gum_stalker_iterator_release_user_data_reg (GumStalkerIterator * self)
+{
+}
+
+void
+gum_stalker_iterator_set_cache_data (GumStalkerIterator * self,
+                                     gconstpointer data,
+                                     gsize size)
+{
+}
+
+void
+gum_stalker_iterator_mark_uncacheable (GumStalkerIterator * self)
 {
 }
 

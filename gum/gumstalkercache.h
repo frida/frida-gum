@@ -1,0 +1,62 @@
+/*
+ * Copyright (C) 2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ *
+ * Licence: wxWindows Library Licence, Version 3.1
+ */
+
+#ifndef __GUM_STALKER_CACHE_H__
+#define __GUM_STALKER_CACHE_H__
+
+#include "gummemory.h"
+
+G_BEGIN_DECLS
+
+#define GUM_STALKER_CACHE_UNIT_ID_SIZE 16
+
+typedef struct _GumStalkerCache GumStalkerCache;
+typedef struct _GumStalkerCacheRecipe GumStalkerCacheRecipe;
+typedef struct _GumStalkerCacheUnit GumStalkerCacheUnit;
+typedef struct _GumStalkerCacheRecord GumStalkerCacheRecord;
+typedef struct _GumStalkerCacheBlob GumStalkerCacheBlob;
+
+struct _GumStalkerCacheUnit
+{
+  guint8 id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
+  GumAddress base;
+  gsize size;
+};
+
+struct _GumStalkerCacheRecord
+{
+  gconstpointer data;
+  gsize size;
+  GumStalkerCacheBlob * blob;
+};
+
+G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_new (
+    const gchar * directory);
+G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_ref (
+    GumStalkerCache * self);
+G_GNUC_INTERNAL void _gum_stalker_cache_unref (GumStalkerCache * self);
+
+G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_find_unit (
+    GumStalkerCache * self, GumAddress address);
+G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_find_unit_by_id (
+    GumStalkerCache * self, const guint8 * id);
+
+G_GNUC_INTERNAL GumStalkerCacheRecipe * _gum_stalker_cache_obtain_recipe (
+    GumStalkerCache * self, gconstpointer recipe, gsize size);
+
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_lookup (GumStalkerCache * self,
+    GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
+    guint64 key, GumStalkerCacheRecord * record);
+G_GNUC_INTERNAL void _gum_stalker_cache_record_release (
+    GumStalkerCacheRecord * record);
+G_GNUC_INTERNAL void _gum_stalker_cache_store (GumStalkerCache * self,
+    GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
+    guint64 key, gconstpointer data, gsize size);
+G_GNUC_INTERNAL void _gum_stalker_cache_flush (GumStalkerCache * self);
+
+G_END_DECLS
+
+#endif
