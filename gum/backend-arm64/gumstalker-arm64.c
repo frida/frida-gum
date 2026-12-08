@@ -103,6 +103,7 @@
 #define GUM_STALKER_LOCK(o) g_mutex_lock (&(o)->mutex)
 #define GUM_STALKER_UNLOCK(o) g_mutex_unlock (&(o)->mutex)
 
+typedef guint GumCodeWriteMode;
 typedef struct _GumInfectContext GumInfectContext;
 typedef struct _GumDisinfectContext GumDisinfectContext;
 typedef struct _GumActivation GumActivation;
@@ -210,7 +211,7 @@ struct _GumStalker
 
   gsize page_size;
   GumCpuFeatures cpu_features;
-  gboolean is_rwx_supported;
+  GumCodeWriteMode code_write_mode;
 
   GMutex mutex;
   GSList * contexts;
@@ -228,6 +229,13 @@ struct _GumStalker
   GHashTable * probe_array_by_address;
 
   GumUnwindBroker * unwind_broker;
+};
+
+enum _GumCodeWriteMode
+{
+  GUM_CODE_WRITE_IN_PLACE,
+  GUM_CODE_WRITE_VIA_ALIAS,
+  GUM_CODE_WRITE_WHILE_THAWED,
 };
 
 struct _GumInfectContext
@@ -326,6 +334,7 @@ struct _GumExecCtx
   gconstpointer activation_target;
 
   gpointer thunks;
+  gssize thunks_writable_delta;
   gpointer infect_thunk;
   GumAddress infect_body;
 
@@ -419,6 +428,7 @@ enum _GumExecBlockFlags
 struct _GumSlab
 {
   guint8 * data;
+  gssize writable_delta;
   guint offset;
   guint size;
   guint memory_size;
@@ -712,6 +722,7 @@ struct _GumCacheLoad
   guint8 * ic_tables;
   guint8 * parts[GUM_N_CODE_PARTS];
   gsize part_sizes[GUM_N_CODE_PARTS];
+  gssize writable_deltas[GUM_N_CODE_PARTS];
   gpointer helpers[GUM_N_HELPERS];
 };
 
@@ -769,6 +780,12 @@ static gsize gum_stalker_get_ic_entry_size (GumStalker * self);
 
 static void gum_stalker_thaw (GumStalker * self, gpointer code, gsize size);
 static void gum_stalker_freeze (GumStalker * self, gpointer code, gsize size);
+static gssize gum_stalker_alias_code (GumStalker * self, gpointer code,
+    gsize size);
+static void gum_unalias_code (gpointer code, gsize size,
+    gssize writable_delta);
+static void gum_stalker_freeze_patched (GumStalker * self, gpointer code,
+    gsize thawed_size, gsize patch_size);
 
 static GumAddress gum_stalker_translate_unwind_pc (
     GumUnwindPcTranslator * translator, GumAddress code_address);
@@ -1026,7 +1043,7 @@ static void gum_exec_ctx_write_load_current_ctx (GumExecCtx * ctx,
 static void gum_exec_ctx_note_ctx_load (GumExecCtx * ctx, GumArm64Writer * cw,
     arm64_reg reg);
 static void gum_exec_ctx_rewrite_load_current_ctx (GumExecCtx * ctx,
-    gpointer location, arm64_reg reg);
+    gpointer location, gssize writable_delta, arm64_reg reg);
 #endif
 static gsize gum_scratch_spill_offset (arm64_reg reg);
 static void gum_exec_ctx_write_spill_pair (GumExecCtx * ctx,
@@ -1093,9 +1110,10 @@ static void gum_exec_block_close_prolog_loading_resume_at (
 static GumCodeSlab * gum_code_slab_new (GumExecCtx * ctx);
 static void gum_code_slab_free (GumCodeSlab * code_slab);
 static void gum_code_slab_init (GumCodeSlab * code_slab, gsize slab_size,
-    gsize memory_size, gsize page_size);
+    gsize memory_size, GumStalker * stalker);
+static void gum_slow_slab_free (GumSlowSlab * slow_slab);
 static void gum_slow_slab_init (GumSlowSlab * slow_slab, gsize slab_size,
-    gsize memory_size, gsize page_size);
+    gsize memory_size, GumStalker * stalker);
 
 static GumDataSlab * gum_data_slab_new (GumExecCtx * ctx);
 static void gum_data_slab_free (GumDataSlab * data_slab);
@@ -1111,11 +1129,14 @@ static gsize gum_slab_available (GumSlab * self);
 static gpointer gum_slab_start (GumSlab * self);
 static gpointer gum_slab_end (GumSlab * self);
 static gpointer gum_slab_cursor (GumSlab * self);
+static gpointer gum_slab_writable (GumSlab * self, gconstpointer code);
 static gpointer gum_slab_reserve (GumSlab * self, gsize size);
 static gpointer gum_slab_try_reserve (GumSlab * self, gsize size);
 
 static gpointer gum_find_thread_exit_implementation (void);
 static gsize gum_pick_exec_ctx_cookie (void);
+static void gum_reset_code_writer (GumArm64Writer * cw, gpointer code,
+    gssize writable_delta);
 
 G_DEFINE_TYPE_WITH_CODE (GumStalker, gum_stalker, G_TYPE_OBJECT,
                          G_IMPLEMENT_INTERFACE (GUM_TYPE_UNWIND_PC_TRANSLATOR,
@@ -1223,7 +1244,12 @@ gum_stalker_init (GumStalker * self)
 
   self->page_size = page_size;
   self->cpu_features = gum_query_cpu_features ();
-  self->is_rwx_supported = gum_query_rwx_support () != GUM_RWX_NONE;
+  if (gum_query_rwx_support () != GUM_RWX_NONE)
+    self->code_write_mode = GUM_CODE_WRITE_IN_PLACE;
+  else if (gum_memory_can_alias_writable ())
+    self->code_write_mode = GUM_CODE_WRITE_VIA_ALIAS;
+  else
+    self->code_write_mode = GUM_CODE_WRITE_WHILE_THAWED;
 
   g_mutex_init (&self->mutex);
   self->contexts = NULL;
@@ -1650,7 +1676,7 @@ gum_stalker_infect (GumThreadId thread_id,
 
   gum_stalker_thaw (self, ctx->thunks, self->thunks_size);
   cw = &ctx->code_writer;
-  gum_arm64_writer_reset (cw, ctx->infect_thunk);
+  gum_reset_code_writer (cw, ctx->infect_thunk, ctx->thunks_writable_delta);
 
   /*
    * In case the thread is in a Linux system call we should allow it to be
@@ -1664,7 +1690,7 @@ gum_stalker_infect (GumThreadId thread_id,
         potential_svc_size);
   }
 
-  ctx->infect_body = GUM_ADDRESS (gum_arm64_writer_cur (cw));
+  ctx->infect_body = cw->pc;
 #ifdef HAVE_PTRAUTH
   ctx->infect_body = GPOINTER_TO_SIZE (ptrauth_sign_unauthenticated (
       GSIZE_TO_POINTER (ctx->infect_body), ptrauth_key_process_independent_code,
@@ -1680,7 +1706,7 @@ gum_stalker_infect (GumThreadId thread_id,
       GUM_RESTORATION_PROLOG_SIZE);
 
   gum_arm64_writer_flush (cw);
-  gum_stalker_freeze (self, cw->base, gum_arm64_writer_offset (cw));
+  gum_stalker_freeze (self, ctx->infect_thunk, gum_arm64_writer_offset (cw));
 
   gum_spinlock_release (&ctx->code_lock);
 
@@ -2234,13 +2260,13 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
 
   gum_stalker_thaw (self, ctx->thunks, self->thunks_size);
   cw = &ctx->code_writer;
-  gum_arm64_writer_reset (cw, ctx->infect_thunk);
+  gum_reset_code_writer (cw, ctx->infect_thunk, ctx->thunks_writable_delta);
 
-  cpu_context_copy = GUM_ADDRESS (gum_arm64_writer_cur (cw));
+  cpu_context_copy = cw->pc;
   gum_arm64_writer_put_bytes (cw, (guint8 *) cpu_context,
       sizeof (GumCpuContext));
 
-  ctx->infect_body = GUM_ADDRESS (gum_arm64_writer_cur (cw));
+  ctx->infect_body = cw->pc;
 
 #ifdef HAVE_PTRAUTH
   ctx->infect_body = GPOINTER_TO_SIZE (ptrauth_sign_unauthenticated (
@@ -2275,7 +2301,7 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
   gum_arm64_writer_put_br_reg_no_auth (cw, ARM64_REG_X17);
 
   gum_arm64_writer_flush (cw);
-  gum_stalker_freeze (self, cw->base, gum_arm64_writer_offset (cw));
+  gum_stalker_freeze (self, ctx->infect_thunk, gum_arm64_writer_offset (cw));
 
   gum_spinlock_release (&ctx->code_lock);
 
@@ -2437,7 +2463,7 @@ gum_stalker_thaw (GumStalker * self,
   if (size == 0)
     return;
 
-  if (!self->is_rwx_supported)
+  if (self->code_write_mode == GUM_CODE_WRITE_WHILE_THAWED)
     gum_mprotect (code, size, GUM_PAGE_RW);
 }
 
@@ -2448,7 +2474,7 @@ gum_stalker_freeze (GumStalker * self,
 {
   if (size == 0)
   {
-    if (!self->is_rwx_supported)
+    if (self->code_write_mode == GUM_CODE_WRITE_WHILE_THAWED)
     {
       guint page_offset = GPOINTER_TO_SIZE (code) & (self->page_size - 1);
       if (page_offset != 0)
@@ -2461,10 +2487,51 @@ gum_stalker_freeze (GumStalker * self,
     return;
   }
 
-  if (!self->is_rwx_supported)
+  if (self->code_write_mode == GUM_CODE_WRITE_WHILE_THAWED)
     gum_memory_mark_code (code, size);
 
   gum_clear_cache (code, size);
+}
+
+static gssize
+gum_stalker_alias_code (GumStalker * self,
+                        gpointer code,
+                        gsize size)
+{
+  gpointer writable;
+
+  if (self->code_write_mode != GUM_CODE_WRITE_VIA_ALIAS)
+    return 0;
+
+  gum_mprotect (code, size, GUM_PAGE_RX);
+  writable = gum_memory_try_remap_writable_pages (code,
+      size / self->page_size);
+
+  return (guint8 *) writable - (guint8 *) code;
+}
+
+static void
+gum_unalias_code (gpointer code,
+                  gsize size,
+                  gssize writable_delta)
+{
+  if (writable_delta == 0)
+    return;
+
+  gum_memory_dispose_writable_pages ((guint8 *) code + writable_delta,
+      size / gum_query_page_size ());
+}
+
+static void
+gum_stalker_freeze_patched (GumStalker * self,
+                            gpointer code,
+                            gsize thawed_size,
+                            gsize patch_size)
+{
+  gum_stalker_freeze (self, code,
+      (self->code_write_mode == GUM_CODE_WRITE_VIA_ALIAS)
+          ? patch_size
+          : thawed_size);
 }
 
 static GumAddress
@@ -2529,7 +2596,9 @@ gum_exec_ctx_new (GumStalker * stalker,
   GumDataSlab * data_slab;
 
   base = gum_memory_allocate (NULL, stalker->ctx_size, stalker->page_size,
-      stalker->is_rwx_supported ? GUM_PAGE_RWX : GUM_PAGE_RW);
+      (stalker->code_write_mode == GUM_CODE_WRITE_IN_PLACE)
+          ? GUM_PAGE_RWX
+          : GUM_PAGE_RW);
 
   ctx = (GumExecCtx *) base;
 
@@ -2570,18 +2639,18 @@ gum_exec_ctx_new (GumStalker * stalker,
   ctx->observer = NULL;
 
   ctx->thunks = base + stalker->thunks_offset;
+  ctx->thunks_writable_delta = gum_stalker_alias_code (stalker, ctx->thunks,
+      stalker->thunks_size);
   ctx->infect_thunk = ctx->thunks;
 
   gum_spinlock_init (&ctx->code_lock);
 
   code_slab = (GumCodeSlab *) (base + stalker->code_slab_offset);
-  gum_code_slab_init (code_slab, stalker->code_slab_size_initial, 0,
-      stalker->page_size);
+  gum_code_slab_init (code_slab, stalker->code_slab_size_initial, 0, stalker);
   gum_exec_ctx_add_code_slab (ctx, code_slab);
 
   slow_slab = (GumSlowSlab *) (base + stalker->slow_slab_offset);
-  gum_slow_slab_init (slow_slab, stalker->slow_slab_size_initial, 0,
-      stalker->page_size);
+  gum_slow_slab_init (slow_slab, stalker->slow_slab_size_initial, 0, stalker);
   gum_exec_ctx_add_slow_slab (ctx, slow_slab);
 
   data_slab = (GumDataSlab *) (base + stalker->data_slab_offset);
@@ -2779,6 +2848,7 @@ gum_exec_ctx_free (GumExecCtx * ctx)
 {
   GumStalker * stalker = ctx->stalker;
   GumDataSlab * data_slab;
+  GumSlowSlab * slow_slab;
   GumCodeSlab * code_slab;
 
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -2793,6 +2863,14 @@ gum_exec_ctx_free (GumExecCtx * ctx)
     GumDataSlab * next = (GumDataSlab *) data_slab->slab.next;
     gum_data_slab_free (data_slab);
     data_slab = next;
+  }
+
+  slow_slab = ctx->slow_slab;
+  while (slow_slab != NULL)
+  {
+    GumSlowSlab * next = (GumSlowSlab *) slow_slab->slab.next;
+    gum_slow_slab_free (slow_slab);
+    slow_slab = next;
   }
 
   code_slab = ctx->code_slab;
@@ -2813,9 +2891,11 @@ gum_exec_ctx_free (GumExecCtx * ctx)
   gum_arm64_writer_clear (&ctx->slow_writer);
   gum_arm64_writer_clear (&ctx->code_writer);
 
-  g_object_unref (stalker);
-
+  gum_unalias_code (ctx->thunks, stalker->thunks_size,
+      ctx->thunks_writable_delta);
   gum_memory_free (ctx, stalker->ctx_size);
+
+  g_object_unref (stalker);
 }
 
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -3203,6 +3283,7 @@ gum_exec_ctx_recompile_block (GumExecCtx * ctx,
                               GumExecBlock * block)
 {
   GumStalker * stalker = ctx->stalker;
+  GumSlab * code_slab = &block->code_slab->slab;
   guint8 * internal_code = block->code_start;
   guint8 * scratch_base = ctx->scratch_slab->slab.data;
   guint input_size, output_size, slow_size;
@@ -3225,9 +3306,11 @@ gum_exec_ctx_recompile_block (GumExecCtx * ctx,
     block->real_size = input_size;
     block->code_size = output_size;
 
-    memcpy (internal_code, scratch_base, output_size);
-    memcpy (gum_exec_block_get_snapshot_start (block), block->real_start,
-        new_snapshot_size);
+    memcpy (gum_slab_writable (code_slab, internal_code), scratch_base,
+        output_size);
+    memcpy (gum_slab_writable (code_slab,
+          gum_exec_block_get_snapshot_start (block)),
+        block->real_start, new_snapshot_size);
 
     gum_stalker_freeze (stalker, internal_code, new_block_size);
   }
@@ -3241,20 +3324,23 @@ gum_exec_ctx_recompile_block (GumExecCtx * ctx,
     storage_block = gum_exec_block_new (ctx);
     storage_block->real_start = block->real_start;
     gum_exec_ctx_compile_block (ctx, storage_block, block->real_start,
-        storage_block->code_start, GUM_ADDRESS (storage_block->code_start),
+        gum_slab_writable (&storage_block->code_slab->slab,
+          storage_block->code_start),
+        GUM_ADDRESS (storage_block->code_start),
         &storage_block->real_size, &storage_block->code_size,
         &storage_block->slow_size);
     gum_exec_block_commit (storage_block);
     block->storage_block = storage_block;
 
     gum_stalker_thaw (stalker, internal_code, block->capacity);
-    gum_arm64_writer_reset (cw, internal_code);
+    gum_reset_code_writer (cw, internal_code, code_slab->writable_delta);
 
     gum_exec_ctx_write_block_prefix (ctx, cw);
     gum_exec_ctx_write_jmp_to_block_start (ctx, storage_block->code_start);
 
     gum_arm64_writer_flush (cw);
-    gum_stalker_freeze (stalker, internal_code, block->capacity);
+    gum_stalker_freeze_patched (stalker, internal_code, block->capacity,
+        gum_arm64_writer_offset (cw));
   }
 
   gum_exec_ctx_release_code_lock (ctx);
@@ -3330,7 +3416,8 @@ gum_exec_ctx_build_block (GumExecCtx * ctx,
   }
 #endif
 
-  gum_exec_ctx_compile_block (ctx, block, block->real_start, block->code_start,
+  gum_exec_ctx_compile_block (ctx, block, block->real_start,
+      gum_slab_writable (&block->code_slab->slab, block->code_start),
       GUM_ADDRESS (block->code_start), &block->real_size, &block->code_size,
       &block->slow_size);
 
@@ -3468,8 +3555,10 @@ gum_exec_ctx_place_cached_block (GumExecCtx * ctx,
   if (!gum_cache_load_init (&load, ctx, block, unit, cached))
     return FALSE;
 
-  memcpy (block->code_start, cached->code, header->code_size);
-  memcpy (block->slow_start, cached->slow_code, header->slow_size);
+  memcpy (block->code_start + load.writable_deltas[GUM_CODE_PART_FAST],
+      cached->code, header->code_size);
+  memcpy (block->slow_start + load.writable_deltas[GUM_CODE_PART_SLOW],
+      cached->slow_code, header->slow_size);
 
   for (i = 0; i != header->n_fixups; i++)
   {
@@ -3600,8 +3689,12 @@ gum_cache_load_init (GumCacheLoad * self,
 
   self->parts[GUM_CODE_PART_FAST] = block->code_start;
   self->part_sizes[GUM_CODE_PART_FAST] = header->code_size;
+  self->writable_deltas[GUM_CODE_PART_FAST] =
+      block->code_slab->slab.writable_delta;
   self->parts[GUM_CODE_PART_SLOW] = block->slow_start;
   self->part_sizes[GUM_CODE_PART_SLOW] = header->slow_size;
+  self->writable_deltas[GUM_CODE_PART_SLOW] =
+      block->slow_slab->slab.writable_delta;
 
   gum_exec_ctx_collect_helpers (ctx, self->helpers);
 
@@ -3676,6 +3769,7 @@ gum_cache_load_apply_fixup (GumCacheLoad * self,
 {
   guint8 * part;
   gsize part_size;
+  gssize writable_delta;
   GumAddress value;
 
   if (fixup->part >= GUM_N_CODE_PARTS)
@@ -3683,6 +3777,7 @@ gum_cache_load_apply_fixup (GumCacheLoad * self,
 
   part = self->parts[fixup->part];
   part_size = self->part_sizes[fixup->part];
+  writable_delta = self->writable_deltas[fixup->part];
 
   switch (fixup->kind)
   {
@@ -3696,7 +3791,7 @@ gum_cache_load_apply_fixup (GumCacheLoad * self,
       }
 
       gum_exec_ctx_rewrite_load_current_ctx (self->ctx, part + fixup->offset,
-          ARM64_REG_X0 + fixup->arg);
+          writable_delta, ARM64_REG_X0 + fixup->arg);
 
       return TRUE;
     case GUM_CACHED_FIXUP_SLOT_BLOCK:
@@ -3714,7 +3809,7 @@ gum_cache_load_apply_fixup (GumCacheLoad * self,
       }
 
       value = GUINT64_TO_LE (value);
-      memcpy (part + fixup->offset, &value, sizeof (value));
+      memcpy (part + writable_delta + fixup->offset, &value, sizeof (value));
 
       return TRUE;
     case GUM_CACHED_FIXUP_PCREL_CODE:
@@ -3729,7 +3824,8 @@ gum_cache_load_apply_fixup (GumCacheLoad * self,
         return FALSE;
       }
 
-      return gum_encode_pc_relative ((guint32 *) (part + fixup->offset),
+      return gum_encode_pc_relative (
+          (guint32 *) (part + writable_delta + fixup->offset),
           GUM_ADDRESS (part + fixup->offset), value);
     default:
       return FALSE;
@@ -3957,8 +4053,8 @@ gum_exec_ctx_compile_block (GumExecCtx * ctx,
   gum_arm64_writer_reset (cw, output_code);
   cw->pc = output_pc;
 
-  gum_arm64_writer_reset (cws, block->slow_start);
-  cws->pc = GUM_ADDRESS (block->slow_start);
+  gum_reset_code_writer (cws, block->slow_start,
+      block->slow_slab->slab.writable_delta);
 
   gum_arm64_relocator_reset (rl, input_code, cw);
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -4654,7 +4750,7 @@ gum_stalker_iterator_is_out_of_space (GumStalkerIterator * self)
   GumArm64Writer * cw = self->generator_context->code_writer;
   gsize capacity, snapshot_size, pending_literals_size;
 
-  capacity = (guint8 *) gum_slab_end (slab) -
+  capacity = (guint8 *) gum_slab_writable (slab, gum_slab_end (slab)) -
       (guint8 *) gum_arm64_writer_cur (cw);
 
   snapshot_size = gum_stalker_snapshot_space_needed_for (
@@ -4997,11 +5093,12 @@ gum_exec_ctx_note_ctx_load (GumExecCtx * ctx,
 static void
 gum_exec_ctx_rewrite_load_current_ctx (GumExecCtx * ctx,
                                        gpointer location,
+                                       gssize writable_delta,
                                        arm64_reg reg)
 {
   GumArm64Writer * cw = &ctx->code_writer;
 
-  gum_arm64_writer_reset (cw, location);
+  gum_reset_code_writer (cw, location, writable_delta);
   gum_exec_ctx_write_load_current_ctx (ctx, cw, reg);
   gum_arm64_writer_flush (cw);
 }
@@ -5698,13 +5795,13 @@ gum_exec_ctx_ensure_helper_reachable (GumExecCtx * ctx,
 
   start = gum_slab_cursor (code_slab);
   gum_stalker_thaw (ctx->stalker, start, gum_slab_available (code_slab));
-  gum_arm64_writer_reset (cw, start);
-  *helper_ptr = gum_arm64_writer_cur (cw);
+  gum_reset_code_writer (cw, start, code_slab->writable_delta);
+  *helper_ptr = start;
 
   write (ctx, cw);
 
   gum_arm64_writer_flush (cw);
-  gum_stalker_freeze (ctx->stalker, cw->base, gum_arm64_writer_offset (cw));
+  gum_stalker_freeze (ctx->stalker, start, gum_arm64_writer_offset (cw));
 
   gum_slab_reserve (code_slab, gum_arm64_writer_offset (cw));
 }
@@ -5976,8 +6073,9 @@ gum_exec_block_commit (GumExecBlock * block)
 
   snapshot_size =
       gum_stalker_snapshot_space_needed_for (stalker, block->real_size);
-  memcpy (gum_exec_block_get_snapshot_start (block), block->real_start,
-      snapshot_size);
+  memcpy (gum_slab_writable (&block->code_slab->slab,
+        gum_exec_block_get_snapshot_start (block)),
+      block->real_start, snapshot_size);
 
   block->capacity = block->code_size + snapshot_size;
 
@@ -5994,19 +6092,20 @@ gum_exec_block_invalidate (GumExecBlock * block)
   GumExecCtx * ctx = block->ctx;
   GumStalker * stalker = ctx->stalker;
   GumArm64Writer * cw = &ctx->code_writer;
+  const gssize writable_delta = block->code_slab->slab.writable_delta;
   guint8 * trampoline = block->code_start - GUM_INVALIDATE_TRAMPOLINE_SIZE;
   guint8 * body = block->code_start + GUM_RESTORATION_PROLOG_SIZE;
   const gsize size = body + 4 - trampoline;
 
   gum_stalker_thaw (stalker, trampoline, size);
 
-  gum_arm64_writer_reset (cw, trampoline);
+  gum_reset_code_writer (cw, trampoline, writable_delta);
   gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X22, GUM_ADDRESS (block));
   gum_arm64_writer_put_b_imm (cw, GUM_ADDRESS (block->code_slab->invalidator));
   gum_arm64_writer_flush (cw);
   g_assert (gum_arm64_writer_offset (cw) == GUM_INVALIDATE_TRAMPOLINE_SIZE);
 
-  gum_arm64_writer_reset (cw, body);
+  gum_reset_code_writer (cw, body, writable_delta);
   gum_arm64_writer_put_b_imm (cw, GUM_ADDRESS (trampoline));
   gum_arm64_writer_flush (cw);
 
@@ -6086,9 +6185,10 @@ gum_exec_block_backpatch_call (GumExecBlock * block,
   gum_arm64_writer_flush (cw);
   g_assert (gum_arm64_writer_offset (cw) <= code_max_size);
   gum_stalker_thaw (ctx->stalker, code_start, code_max_size);
-  memcpy (code_start, ctx->scratch_slab->slab.data,
+  memcpy (gum_slab_writable (&from->code_slab->slab, code_start),
+      ctx->scratch_slab->slab.data, gum_arm64_writer_offset (cw));
+  gum_stalker_freeze_patched (ctx->stalker, code_start, code_max_size,
       gum_arm64_writer_offset (cw));
-  gum_stalker_freeze (ctx->stalker, code_start, code_max_size);
 
   gum_exec_ctx_release_code_lock (ctx);
 
@@ -6152,9 +6252,10 @@ gum_exec_block_backpatch_jmp (GumExecBlock * block,
   gum_arm64_writer_flush (cw);
   g_assert (gum_arm64_writer_offset (cw) <= code_max_size);
   gum_stalker_thaw (ctx->stalker, code_start, code_max_size);
-  memcpy (code_start, ctx->scratch_slab->slab.data,
+  memcpy (gum_slab_writable (&from->code_slab->slab, code_start),
+      ctx->scratch_slab->slab.data, gum_arm64_writer_offset (cw));
+  gum_stalker_freeze_patched (ctx->stalker, code_start, code_max_size,
       gum_arm64_writer_offset (cw));
-  gum_stalker_freeze (ctx->stalker, code_start, code_max_size);
 
   gum_exec_ctx_release_code_lock (ctx);
 
@@ -7239,8 +7340,8 @@ gum_exec_block_write_slab_transfer_code (GumArm64Writer * from,
    * undesirable).
    */
   g_assert (gum_arm64_writer_can_branch_directly_between (from, from->pc,
-      GUM_ADDRESS (to->code)));
-  gum_arm64_writer_put_branch_address (from, GUM_ADDRESS (to->code));
+      to->pc));
+  gum_arm64_writer_put_branch_address (from, to->pc);
 }
 
 /*
@@ -7762,14 +7863,15 @@ gum_code_slab_new (GumExecCtx * ctx)
       stalker->slow_slab_size_dynamic;
 
   code_slab = gum_memory_allocate (NULL, total_size, stalker->page_size,
-      stalker->is_rwx_supported ? GUM_PAGE_RWX : GUM_PAGE_RW);
+      (stalker->code_write_mode == GUM_CODE_WRITE_IN_PLACE)
+          ? GUM_PAGE_RWX
+          : GUM_PAGE_RW);
 
   gum_code_slab_init (code_slab, stalker->code_slab_size_dynamic, total_size,
-      stalker->page_size);
+      stalker);
 
   slow_slab = gum_slab_end (&code_slab->slab);
-  gum_slow_slab_init (slow_slab, stalker->slow_slab_size_dynamic, 0,
-      stalker->page_size);
+  gum_slow_slab_init (slow_slab, stalker->slow_slab_size_dynamic, 0, stalker);
 
   return code_slab;
 }
@@ -7784,15 +7886,19 @@ static void
 gum_code_slab_init (GumCodeSlab * code_slab,
                     gsize slab_size,
                     gsize memory_size,
-                    gsize page_size)
+                    GumStalker * stalker)
 {
   /*
    * We don't want to thaw and freeze the header just to update the offset,
    * so we trade a little memory for speed.
    */
-  const gsize header_size = GUM_ALIGN_SIZE (sizeof (GumCodeSlab), page_size);
+  const gsize header_size =
+      GUM_ALIGN_SIZE (sizeof (GumCodeSlab), stalker->page_size);
+  GumSlab * slab = &code_slab->slab;
 
-  gum_slab_init (&code_slab->slab, slab_size, memory_size, header_size);
+  gum_slab_init (slab, slab_size, memory_size, header_size);
+  slab->writable_delta =
+      gum_stalker_alias_code (stalker, gum_slab_start (slab), slab->size);
 
   code_slab->invalidator = NULL;
   code_slab->prolog_minimal = NULL;
@@ -7802,18 +7908,28 @@ gum_code_slab_init (GumCodeSlab * code_slab,
 }
 
 static void
+gum_slow_slab_free (GumSlowSlab * slow_slab)
+{
+  gum_slab_free (&slow_slab->slab);
+}
+
+static void
 gum_slow_slab_init (GumSlowSlab * slow_slab,
                     gsize slab_size,
                     gsize memory_size,
-                    gsize page_size)
+                    GumStalker * stalker)
 {
   /*
    * We don't want to thaw and freeze the header just to update the offset,
    * so we trade a little memory for speed.
    */
-  const gsize header_size = GUM_ALIGN_SIZE (sizeof (GumCodeSlab), page_size);
+  const gsize header_size =
+      GUM_ALIGN_SIZE (sizeof (GumCodeSlab), stalker->page_size);
+  GumSlab * slab = &slow_slab->slab;
 
-  gum_slab_init (&slow_slab->slab, slab_size, memory_size, header_size);
+  gum_slab_init (slab, slab_size, memory_size, header_size);
+  slab->writable_delta =
+      gum_stalker_alias_code (stalker, gum_slab_start (slab), slab->size);
 
   slow_slab->invalidator = NULL;
 }
@@ -7864,6 +7980,8 @@ gum_scratch_slab_init (GumCodeSlab * scratch_slab,
 static void
 gum_slab_free (GumSlab * slab)
 {
+  gum_unalias_code (gum_slab_start (slab), slab->size, slab->writable_delta);
+
   if (slab->memory_size != 0)
     gum_memory_free (slab, slab->memory_size);
 }
@@ -7875,6 +7993,7 @@ gum_slab_init (GumSlab * slab,
                gsize header_size)
 {
   slab->data = (guint8 *) slab + header_size;
+  slab->writable_delta = 0;
   slab->offset = 0;
   slab->size = slab_size - header_size;
   slab->memory_size = memory_size;
@@ -7903,6 +8022,13 @@ static gpointer
 gum_slab_cursor (GumSlab * self)
 {
   return self->data + self->offset;
+}
+
+static gpointer
+gum_slab_writable (GumSlab * self,
+                   gconstpointer code)
+{
+  return (guint8 *) code + self->writable_delta;
 }
 
 static gpointer
@@ -7982,4 +8108,13 @@ gum_pick_exec_ctx_cookie (void)
   lowest_bit = g_random_int_range (16, 24);
 
   return ones << lowest_bit;
+}
+
+static void
+gum_reset_code_writer (GumArm64Writer * cw,
+                       gpointer code,
+                       gssize writable_delta)
+{
+  gum_arm64_writer_reset (cw, (guint8 *) code + writable_delta);
+  cw->pc = GUM_ADDRESS (code);
 }
