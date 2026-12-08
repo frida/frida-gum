@@ -1988,6 +1988,7 @@ gum_stalker_prefetch_backpatch (GumStalker * self,
        */
       gum_exec_block_backpatch_excluded_call (block_from, ctx, backpatch->to,
           from_insn);
+      break;
     }
     default:
       g_assert_not_reached ();
