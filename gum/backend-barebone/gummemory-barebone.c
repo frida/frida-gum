@@ -153,6 +153,12 @@ gum_memory_can_remap_writable (void)
   return FALSE;
 }
 
+G_GNUC_WEAK gboolean
+gum_memory_can_alias_writable (void)
+{
+  return FALSE;
+}
+
 G_GNUC_WEAK gpointer
 gum_memory_try_remap_writable_pages (gpointer first_page,
                                      guint n_pages)

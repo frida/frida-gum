@@ -148,6 +148,7 @@ GUM_API gboolean gum_memory_patch_code_pages (GPtrArray * sorted_addresses,
     gboolean coalesce, GumMemoryPatchPagesApplyFunc apply,
     gpointer apply_data);
 GUM_API gboolean gum_memory_can_remap_writable (void);
+GUM_API gboolean gum_memory_can_alias_writable (void);
 GUM_API gpointer gum_memory_try_remap_writable_pages (gpointer first_page,
     guint n_pages);
 GUM_API void gum_memory_dispose_writable_pages (gpointer first_page,
