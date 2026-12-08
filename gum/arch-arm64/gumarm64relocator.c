@@ -66,6 +66,8 @@ static gboolean gum_arm64_relocator_touches_reg_before (
     GumArm64Relocator * self, arm64_reg reg, guint position);
 static void gum_arm64_relocator_analyze_liveness (GumArm64Relocator * self,
     GumAddress pc, guint64 regs, guint64 * dead, guint64 * live);
+static void gum_arm64_relocator_compute_scannable_range (
+    GumArm64Relocator * self, GumMemoryRange * range);
 static void gum_arm64_relocator_describe_gpr_access (GumArm64Relocator * self,
     const cs_insn * insn, guint64 * read, guint64 * written);
 static gboolean gum_arm64_relocator_insn_is_trap (const cs_insn * insn);
@@ -891,10 +893,13 @@ gum_arm64_relocator_analyze_liveness (GumArm64Relocator * self,
                                       guint64 * dead,
                                       guint64 * live)
 {
+  GumMemoryRange scannable;
   GumLivenessPath paths[GUM_MAX_LIVENESS_PATH_COUNT];
   guint num_paths, budget;
   guint64 unknown;
   cs_insn * insn;
+
+  gum_arm64_relocator_compute_scannable_range (self, &scannable);
 
   *live = 0;
   unknown = 0;
@@ -921,6 +926,9 @@ gum_arm64_relocator_analyze_liveness (GumArm64Relocator * self,
       if (budget == 0)
         break;
       budget--;
+
+      if (!GUM_MEMORY_RANGE_INCLUDES (&scannable, path.pc))
+        break;
 
       size = 4;
       code = gum_arm64_relocator_peek_code (self, path.pc, &size);
@@ -987,6 +995,27 @@ gum_arm64_relocator_analyze_liveness (GumArm64Relocator * self,
   cs_free (insn, 1);
 
   *dead = regs & ~*live & ~unknown;
+}
+
+static void
+gum_arm64_relocator_compute_scannable_range (GumArm64Relocator * self,
+                                             GumMemoryRange * range)
+{
+  GumAddress page_mask, first_page, end_page;
+
+  if (self->code_range.size != 0)
+  {
+    *range = self->code_range;
+    return;
+  }
+
+  page_mask = gum_query_page_size () - 1;
+  first_page = GUM_ADDRESS (self->input_start) & ~page_mask;
+  end_page = (GUM_ADDRESS (self->input_cur) + page_mask) & ~page_mask;
+
+  range->base_address = self->input_pc - GUM_ADDRESS (self->input_cur) +
+      first_page;
+  range->size = end_page - first_page;
 }
 
 static void
