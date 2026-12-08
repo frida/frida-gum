@@ -195,7 +195,12 @@ G_DEFINE_INTERFACE (GumStalkerObserver, gum_stalker_observer, G_TYPE_OBJECT)
  *   the live register state. For hot paths, emitting instrumentation inline is
  *   much cheaper than a callout — see [method@Gum.StalkerIterator.put_callout].
  *
- * Compiled blocks are cached per thread; the trust threshold
+ * Compiled blocks are cached per thread. On Apple platforms, threads whose
+ * transformers have the same cache key (see
+ * [func@Gum.StalkerTransformer.make_cacheable]) and whose event masks,
+ * exclusions and user data match share one cache; so do threads using the
+ * default transformer. Such threads see each other's invalidations, and
+ * transformers run once per block for all of them. The trust threshold
  * ([method@Gum.Stalker.set_trust_threshold]) governs how aggressively that
  * cache is reused in the presence of self-modifying code. Ranges of memory can
  * be left to run uninstrumented with [method@Gum.Stalker.exclude], which is
