@@ -6966,6 +6966,7 @@ gum_exec_block_write_call_invoke_code (GumExecBlock * block,
 
     /* Handle excluded call */
     gum_arm64_writer_put_label (cw, is_excluded);
+    gum_exec_ctx_write_restore_pair (ctx, cw, ARM64_REG_X16, ARM64_REG_X17);
   }
   else
   {
@@ -7063,23 +7064,25 @@ gum_exec_block_write_call_invoke_code (GumExecBlock * block,
     /* Handle excluded calls */
     gum_arm64_writer_put_label (cws, keep_this_blr);
 
-    if (target->reg != ARM64_REG_X2)
-      gum_arm64_writer_put_mov_reg_reg (cws, ARM64_REG_X2, target->reg);
-    gum_write_load_ctx_from_prolog_frame (cws, ARM64_REG_X1);
-
-    /*
-     * Backpatch the excluded call into the same inline cache used for
-     * non-excluded calls above. We set the low bit of the code_address to
-     * denote that this should be handled as an excluded call.
-     */
-    gum_arm64_writer_put_call_address_with_arguments (cws,
-        GUM_ADDRESS (gum_exec_block_backpatch_excluded_call), 4,
-        GUM_ARG_ADDRESS, GUM_ADDRESS (block),
-        GUM_ARG_REGISTER, ARM64_REG_X1,
-        GUM_ARG_REGISTER, ARM64_REG_X2,
-        GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
-
     gc->opened_prolog = second_prolog;
+
+    if (trust_threshold >= 0)
+    {
+      gum_exec_ctx_write_load_branch_target (ctx, target, gc, cws);
+      gum_write_load_ctx_from_prolog_frame (cws, ARM64_REG_X1);
+
+      /*
+       * Backpatch the excluded call into the same inline cache used for
+       * non-excluded calls above. We set the low bit of the code_address to
+       * denote that this should be handled as an excluded call.
+       */
+      gum_arm64_writer_put_call_address_with_arguments (cws,
+          GUM_ADDRESS (gum_exec_block_backpatch_excluded_call), 4,
+          GUM_ARG_ADDRESS, GUM_ADDRESS (block),
+          GUM_ARG_REGISTER, ARM64_REG_X1,
+          GUM_ARG_REGISTER, ARM64_REG_X15,
+          GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
+    }
 
     gum_exec_block_close_prolog (block, gc, cws);
 
@@ -7165,8 +7168,6 @@ gum_exec_block_backpatch_excluded_call (GumExecBlock * block,
     return;
 
   if (!gum_exec_ctx_may_now_backpatch (ctx, block))
-    return;
-  if (!gum_exec_ctx_contains (ctx, target))
     return;
 
   if (!gum_exec_ctx_publish_new_ic_entry (ctx, block->ic_entries, target,

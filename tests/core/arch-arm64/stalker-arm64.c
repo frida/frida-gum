@@ -43,6 +43,8 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
 TESTLIST_BEGIN (stalker)
   TESTENTRY (indirect_call_should_reach_targets_beyond_inline_cache)
   TESTENTRY (blr_through_x16_should_follow_inline_cache)
+  TESTENTRY (blr_through_x8_into_excluded_range_should_use_inline_cache)
+  TESTENTRY (blr_through_x16_into_excluded_range_should_use_inline_cache)
 
 #if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
   TESTGROUP_BEGIN ("ExceptionHandling")
@@ -182,16 +184,15 @@ TESTLIST_BEGIN (stalker)
   TESTGROUP_END ()
 TESTLIST_END ()
 
-#ifdef HAVE_LINUX
-
 struct _GumTestStalkerObserver
 {
   GObject parent;
 
   guint64 total;
-};
 
-#endif
+  gconstpointer backpatch_target;
+  guint n_backpatches_to_target;
+};
 
 typedef enum _TestStubKind TestStubKind;
 typedef enum _TestCallKind TestCallKind;
@@ -445,6 +446,8 @@ static void do_patch_instruction (gpointer mem, gpointer user_data);
 #ifndef HAVE_WINDOWS
 static gpointer increment_integer (gpointer data);
 #endif
+static void test_blr_into_excluded_range (TestArm64StalkerFixture * fixture,
+    arm64_reg target_reg);
 static void pretend_workload (const GumMemoryRange * runner_range);
 static gdouble measure_cold_workload (const GumMemoryRange * runner_range,
     GumEventSink * sink);
@@ -516,6 +519,7 @@ static void prefetch_read_blocks (int fd, GHashTable * table);
 
 static GHashTable * prefetch_compiled = NULL;
 static GHashTable * prefetch_executed = NULL;
+#endif
 
 #define GUM_TYPE_TEST_STALKER_OBSERVER (gum_test_stalker_observer_get_type ())
 G_DECLARE_FINAL_TYPE (GumTestStalkerObserver, gum_test_stalker_observer, GUM,
@@ -528,6 +532,8 @@ static void gum_test_stalker_observer_class_init (
 static void gum_test_stalker_observer_init (GumTestStalkerObserver * self);
 static void gum_test_stalker_observer_increment_total (
     GumStalkerObserver * observer);
+static void gum_test_stalker_observer_notify_backpatch (
+    GumStalkerObserver * observer, const GumBackpatch * backpatch, gsize size);
 
 G_DEFINE_TYPE_EXTENDED (GumTestStalkerObserver,
                         gum_test_stalker_observer,
@@ -535,7 +541,6 @@ G_DEFINE_TYPE_EXTENDED (GumTestStalkerObserver,
                         0,
                         G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_OBSERVER,
                             gum_test_stalker_observer_iface_init))
-#endif
 
 static void run_on_thread (const GumCpuContext * cpu_context,
     gpointer user_data);
@@ -4202,25 +4207,25 @@ TESTCASE (no_writes_below_stack_pointer)
   gum_memory_free (code, page_size);
 }
 
-static char blr_x16_loop_tag;
-static char blr_x16_callee_tag;
+static char blr_loop_tag;
+static char blr_callee_tag;
 
-typedef guint64 (* BlrX16Func) (guint64 arg);
+typedef guint64 (* BlrLoopFunc) (guint64 arg);
 
 static gsize
-put_blr_x16_loop (GumArm64Writer * cw, guint64 callee)
+put_blr_loop (GumArm64Writer * cw, arm64_reg target_reg, guint64 callee)
 {
   gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
   gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X0);
   gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X0, 0);
-  gum_arm64_writer_put_label (cw, &blr_x16_loop_tag);
-  gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X16, callee);
-  gum_arm64_writer_put_blr_reg (cw, ARM64_REG_X16);
+  gum_arm64_writer_put_label (cw, &blr_loop_tag);
+  gum_arm64_writer_put_ldr_reg_u64 (cw, target_reg, callee);
+  gum_arm64_writer_put_blr_reg (cw, target_reg);
   gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_X19, ARM64_REG_X19, 1);
-  gum_arm64_writer_put_cbnz_reg_label (cw, ARM64_REG_X19, &blr_x16_loop_tag);
+  gum_arm64_writer_put_cbnz_reg_label (cw, ARM64_REG_X19, &blr_loop_tag);
   gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
   gum_arm64_writer_put_ret (cw);
-  gum_arm64_writer_put_label (cw, &blr_x16_callee_tag);
+  gum_arm64_writer_put_label (cw, &blr_callee_tag);
   return gum_arm64_writer_offset (cw);
 }
 
@@ -4302,29 +4307,106 @@ TESTCASE (blr_through_x16_should_follow_inline_cache)
   gsize page_size, callee_offset;
   guint8 * code;
   GumArm64Writer cw;
-  BlrX16Func func;
+  BlrLoopFunc func;
   guint64 result;
 
   page_size = gum_query_page_size ();
   code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
 
   gum_arm64_writer_init (&cw, code);
-  callee_offset = put_blr_x16_loop (&cw, 0);
+  callee_offset = put_blr_loop (&cw, ARM64_REG_X16, 0);
   gum_arm64_writer_clear (&cw);
   gum_arm64_writer_init (&cw, code);
-  put_blr_x16_loop (&cw, GPOINTER_TO_SIZE (code) + callee_offset);
+  put_blr_loop (&cw, ARM64_REG_X16, GPOINTER_TO_SIZE (code) + callee_offset);
   gum_arm64_writer_put_add_reg_reg_imm (&cw, ARM64_REG_X0, ARM64_REG_X0, 1);
   gum_arm64_writer_put_ret (&cw);
   gum_arm64_writer_flush (&cw);
   gum_memory_mark_code (code, gum_arm64_writer_offset (&cw));
   gum_arm64_writer_clear (&cw);
 
-  func = GUM_POINTER_TO_FUNCPTR (BlrX16Func, gum_sign_code_pointer (code));
+  func = GUM_POINTER_TO_FUNCPTR (BlrLoopFunc, gum_sign_code_pointer (code));
   gum_stalker_follow_me (fixture->stalker, NULL, NULL);
   result = func (1000);
   gum_stalker_unfollow_me (fixture->stalker);
   g_assert_cmpuint (result, ==, 1000);
 
+  gum_memory_free (code, page_size);
+}
+
+TESTCASE (blr_through_x8_into_excluded_range_should_use_inline_cache)
+{
+  test_blr_into_excluded_range (fixture, ARM64_REG_X8);
+}
+
+TESTCASE (blr_through_x16_into_excluded_range_should_use_inline_cache)
+{
+  test_blr_into_excluded_range (fixture, ARM64_REG_X16);
+}
+
+static void
+test_blr_into_excluded_range (TestArm64StalkerFixture * fixture,
+                              arm64_reg target_reg)
+{
+  gsize page_size, callee_offset;
+  guint8 * code;
+  GumArm64Writer cw;
+  guint8 * callee;
+  GumMemoryRange callee_range;
+  GumTestStalkerObserver * test_observer;
+  GumStalkerObserver * observer;
+  BlrLoopFunc func;
+  guint64 result;
+  guint n_calls_to_callee, i;
+
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+
+  gum_arm64_writer_init (&cw, code);
+  callee_offset = put_blr_loop (&cw, target_reg, 0);
+  gum_arm64_writer_clear (&cw);
+  gum_arm64_writer_init (&cw, code);
+  callee = code + callee_offset;
+  put_blr_loop (&cw, target_reg, GPOINTER_TO_SIZE (callee));
+  gum_arm64_writer_put_add_reg_reg_imm (&cw, ARM64_REG_X0, ARM64_REG_X0, 1);
+  gum_arm64_writer_put_ret (&cw);
+  gum_arm64_writer_flush (&cw);
+  gum_memory_mark_code (code, gum_arm64_writer_offset (&cw));
+  gum_arm64_writer_clear (&cw);
+
+  callee_range.base_address = GUM_ADDRESS (callee);
+  callee_range.size = 2 * 4;
+  gum_stalker_exclude (fixture->stalker, &callee_range);
+
+  test_observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+  test_observer->backpatch_target = callee;
+  observer = GUM_STALKER_OBSERVER (test_observer);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  fixture->sink->mask = GUM_CALL | GUM_RET;
+  func = GUM_POINTER_TO_FUNCPTR (BlrLoopFunc, gum_sign_code_pointer (code));
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  gum_stalker_set_observer (fixture->stalker, observer);
+  result = func (1000);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (result, ==, 1000);
+  g_assert_cmpuint (test_observer->n_backpatches_to_target, ==, 2);
+
+  n_calls_to_callee = 0;
+  for (i = 0; i != fixture->sink->events->length; i++)
+  {
+    const GumEvent * ev = gum_metal_array_element_at (fixture->sink->events, i);
+
+    if (ev->type == GUM_CALL && ev->call.target == callee)
+      n_calls_to_callee++;
+    if (ev->type == GUM_RET)
+      g_assert_true (ev->ret.location != callee + 4);
+  }
+  g_assert_cmpuint (n_calls_to_callee, ==, 1000);
+
+  g_object_unref (test_observer);
   gum_memory_free (code, page_size);
 }
 
@@ -5830,6 +5912,8 @@ TESTCASE (observer)
   g_assert_cmpuint (test_observer->total, !=, 0);
 }
 
+#endif
+
 static void
 gum_test_stalker_observer_iface_init (gpointer g_iface,
                                       gpointer iface_data)
@@ -5837,6 +5921,7 @@ gum_test_stalker_observer_iface_init (gpointer g_iface,
   GumStalkerObserverInterface * iface = g_iface;
 
   iface->increment_total = gum_test_stalker_observer_increment_total;
+  iface->notify_backpatch = gum_test_stalker_observer_notify_backpatch;
 }
 
 static void
@@ -5855,7 +5940,16 @@ gum_test_stalker_observer_increment_total (GumStalkerObserver * observer)
   GUM_TEST_STALKER_OBSERVER (observer)->total++;
 }
 
-#endif
+static void
+gum_test_stalker_observer_notify_backpatch (GumStalkerObserver * observer,
+                                            const GumBackpatch * backpatch,
+                                            gsize size)
+{
+  GumTestStalkerObserver * self = GUM_TEST_STALKER_OBSERVER (observer);
+
+  if (gum_stalker_backpatch_get_to (backpatch) == self->backpatch_target)
+    self->n_backpatches_to_target++;
+}
 
 TESTCASE (run_on_thread_current)
 {
