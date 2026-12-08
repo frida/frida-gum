@@ -48,6 +48,7 @@ TESTLIST_BEGIN (arm64writer)
   TESTENTRY (and_reg_reg_imm)
   TESTENTRY (and_reg_reg_neg_imm)
   TESTENTRY (eor_reg_reg_reg)
+  TESTENTRY (eor_reg_reg_imm)
   TESTENTRY (tst_reg_imm)
   TESTENTRY (cmp_reg_reg)
 
@@ -487,6 +488,21 @@ TESTCASE (eor_reg_reg_reg)
   gum_arm64_writer_put_eor_reg_reg_reg (&fixture->aw, ARM64_REG_W3,
       ARM64_REG_W5, ARM64_REG_W7);
   assert_output_n_equals (1, 0x4a0700a3);
+}
+
+TESTCASE (eor_reg_reg_imm)
+{
+  gum_arm64_writer_put_eor_reg_reg_imm (&fixture->aw, ARM64_REG_X3,
+      ARM64_REG_X5, 63);
+  assert_output_n_equals (0, 0xd24014a3);
+
+  gum_arm64_writer_put_eor_reg_reg_imm (&fixture->aw, ARM64_REG_W3,
+      ARM64_REG_W5, 0xff);
+  assert_output_n_equals (1, 0x52001ca3);
+
+  gum_arm64_writer_put_eor_reg_reg_imm (&fixture->aw, ARM64_REG_X0,
+      ARM64_REG_X0, G_GUINT64_CONSTANT (0xff00000000000000));
+  assert_output_n_equals (2, 0xd2481c00);
 }
 
 TESTCASE (tst_reg_imm)
