@@ -34,6 +34,9 @@
     (gum_fake_event_sink_get_nth_event_as_exec (fixture->sink, N)->location)
 
 #define MANY_CALLOUTS_INSN_COUNT 1500
+#define WORKLOAD_THREAD_COUNT 4
+#define WORKLOAD_INPUT_SIZE 16384
+#define WORKLOAD_OUTPUT_CAPACITY (2 * WORKLOAD_INPUT_SIZE)
 
 typedef struct _TestArm64StalkerFixture
 {
@@ -214,6 +217,7 @@ typedef struct _InvalidationTransformContext InvalidationTransformContext;
 typedef struct _CalloutInvalidationContext CalloutInvalidationContext;
 typedef struct _BranchForcingContext BranchForcingContext;
 typedef struct _InvalidationTarget InvalidationTarget;
+typedef struct _WorkloadThread WorkloadThread;
 
 struct _UnfollowTransformContext
 {
@@ -255,4 +259,16 @@ struct _InvalidationTarget
   GumThreadId thread_id;
   StalkerDummyChannel channel;
   volatile gboolean finished;
+};
+
+struct _WorkloadThread
+{
+  GumStalker * stalker;
+  GumFakeEventSink * sink;
+  GumMemoryRange input;
+
+  GThread * thread;
+  GumThreadId thread_id;
+  StalkerDummyChannel channel;
+  guint32 checksum;
 };
