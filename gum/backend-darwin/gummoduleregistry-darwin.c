@@ -617,7 +617,26 @@ static void
 gum_resident_add_notifier_on_image_event (const struct mach_header * mh,
                                           intptr_t vmaddr_slide)
 {
-  gum_module_registry_synchronize_modules ();
+  GumNativeModule * mod;
+  gboolean is_new;
+
+  mod = gum_make_image_module (mh, NULL);
+
+  gum_module_registry_lock (gum_registry);
+
+  is_new = !g_hash_table_contains (gum_current_modules, mh);
+  if (is_new)
+  {
+    g_hash_table_insert (gum_current_modules, (gpointer) mh,
+        g_object_ref (mod));
+  }
+
+  gum_module_registry_unlock (gum_registry);
+
+  if (is_new)
+    _gum_module_registry_register (gum_registry, GUM_MODULE (mod));
+
+  g_object_unref (mod);
 }
 
 static void
