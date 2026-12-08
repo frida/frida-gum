@@ -157,10 +157,13 @@ static GumAddress gum_arm64_writer_strip (GumArm64Writer * self,
 static gboolean gum_arm64_writer_try_commit_label_refs (GumArm64Writer * self);
 static void gum_arm64_writer_maybe_commit_literals (GumArm64Writer * self);
 static void gum_arm64_writer_commit_literals (GumArm64Writer * self);
+static void gum_arm64_writer_link_literal (GumArm64Writer * self,
+    const GumArm64LiteralRef * r, GumAddress slot_pc,
+    gboolean pool_is_external);
 static void gum_arm64_writer_log_reference_here (GumArm64Writer * self,
     GumArm64ReferenceKind kind, GumAddress target);
 static void gum_arm64_writer_log_reference (GumArm64Writer * self,
-    GumArm64ReferenceKind kind, gconstpointer location, GumAddress target);
+    GumArm64ReferenceKind kind, GumAddress pc, GumAddress target);
 
 static void gum_arm64_writer_describe_reg (GumArm64Writer * self,
     arm64_reg reg, GumArm64RegInfo * ri);
@@ -232,6 +235,8 @@ gum_arm64_writer_init (GumArm64Writer * writer,
 
   writer->reference_log = NULL;
   writer->call_addressing = GUM_ARM64_ADDRESSING_RELATIVE;
+  writer->literal_pool = NULL;
+  writer->literal_pool_pc = 0;
 
   gum_arm64_writer_reset (writer, code_address);
 }
@@ -2133,7 +2138,7 @@ gum_arm64_writer_maybe_commit_literals (GumArm64Writer * self)
   gsize space_used;
   gconstpointer after_literals = self->code;
 
-  if (self->earliest_literal_insn == NULL)
+  if (self->earliest_literal_insn == NULL || self->literal_pool != NULL)
     return;
 
   space_used = (self->code - self->earliest_literal_insn) * sizeof (guint32);
@@ -2152,7 +2157,9 @@ static void
 gum_arm64_writer_commit_literals (GumArm64Writer * self)
 {
   guint num_refs, ref_index;
+  gboolean pool_is_external;
   gpointer first_slot, last_slot;
+  GumAddress first_slot_pc;
   GumArm64DataEndian data_endian;
 
   if (!gum_arm64_writer_has_literal_refs (self))
@@ -2162,7 +2169,18 @@ gum_arm64_writer_commit_literals (GumArm64Writer * self)
   if (num_refs == 0)
     return;
 
-  first_slot = self->code;
+  pool_is_external = self->literal_pool != NULL;
+  if (pool_is_external)
+  {
+    first_slot = GUM_ALIGN_POINTER (gpointer, self->literal_pool, 8);
+    first_slot_pc = self->literal_pool_pc +
+        ((guint8 *) first_slot - (guint8 *) self->literal_pool);
+  }
+  else
+  {
+    first_slot = self->code;
+    first_slot_pc = self->pc;
+  }
   last_slot = first_slot;
 
   data_endian = self->data_endian;
@@ -2170,8 +2188,7 @@ gum_arm64_writer_commit_literals (GumArm64Writer * self)
   for (ref_index = 0; ref_index != num_refs; ref_index++)
   {
     GumArm64LiteralRef * r;
-    gint64 literal, * slot, distance;
-    guint32 insn;
+    gint64 literal, * slot;
 
     r = gum_metal_array_element_at (&self->literal_refs, ref_index);
 
@@ -2197,22 +2214,14 @@ gum_arm64_writer_commit_literals (GumArm64Writer * self)
       last_slot = slot + 1;
     }
 
-    distance = (gint64) GPOINTER_TO_SIZE (slot) -
-        (gint64) GPOINTER_TO_SIZE (r->insn);
-
-    insn = GUINT32_FROM_LE (*r->insn);
-    insn |= ((distance / 4) & GUM_INT19_MASK) << 5;
-    *r->insn = GUINT32_TO_LE (insn);
-
-    gum_arm64_writer_log_reference (self, r->kind, slot, literal);
+    gum_arm64_writer_link_literal (self, r, first_slot_pc +
+        ((guint8 *) slot - (guint8 *) first_slot), pool_is_external);
   }
 
   for (ref_index = 0; ref_index != num_refs; ref_index++)
   {
     GumArm64LiteralRef * r;
     gint32 literal, * slot;
-    gint64 distance;
-    guint32 insn;
 
     r = gum_metal_array_element_at (&self->literal_refs, ref_index);
 
@@ -2238,18 +2247,50 @@ gum_arm64_writer_commit_literals (GumArm64Writer * self)
       last_slot = slot + 1;
     }
 
-    distance = (gint64) GPOINTER_TO_SIZE (slot) -
-        (gint64) GPOINTER_TO_SIZE (r->insn);
-
-    insn = GUINT32_FROM_LE (*r->insn);
-    insn |= ((distance / 4) & GUM_INT19_MASK) << 5;
-    *r->insn = GUINT32_TO_LE (insn);
+    gum_arm64_writer_link_literal (self, r, first_slot_pc +
+        ((guint8 *) slot - (guint8 *) first_slot), pool_is_external);
   }
 
-  self->code = (guint32 *) last_slot;
-  self->pc += (guint8 *) last_slot - (guint8 *) first_slot;
+  if (pool_is_external)
+  {
+    self->literal_pool = last_slot;
+    self->literal_pool_pc = first_slot_pc +
+        ((guint8 *) last_slot - (guint8 *) first_slot);
+  }
+  else
+  {
+    self->code = (guint32 *) last_slot;
+    self->pc += (guint8 *) last_slot - (guint8 *) first_slot;
+  }
 
   gum_metal_array_remove_all (&self->literal_refs);
+}
+
+static void
+gum_arm64_writer_link_literal (GumArm64Writer * self,
+                               const GumArm64LiteralRef * r,
+                               GumAddress slot_pc,
+                               gboolean pool_is_external)
+{
+  GumAddress insn_pc;
+  gint64 distance;
+  guint32 insn;
+
+  insn_pc = self->pc - ((guint8 *) self->code - (guint8 *) r->insn);
+  distance = (gint64) slot_pc - (gint64) insn_pc;
+
+  insn = GUINT32_FROM_LE (*r->insn);
+  insn |= ((distance / 4) & GUM_INT19_MASK) << 5;
+  *r->insn = GUINT32_TO_LE (insn);
+
+  if (pool_is_external)
+  {
+    gum_arm64_writer_log_reference (self, GUM_ARM64_REFERENCE_PC_RELATIVE,
+        insn_pc, slot_pc);
+  }
+
+  if (r->width == GUM_LITERAL_64BIT)
+    gum_arm64_writer_log_reference (self, r->kind, slot_pc, r->val);
 }
 
 static void
@@ -2257,13 +2298,13 @@ gum_arm64_writer_log_reference_here (GumArm64Writer * self,
                                      GumArm64ReferenceKind kind,
                                      GumAddress target)
 {
-  gum_arm64_writer_log_reference (self, kind, self->code, target);
+  gum_arm64_writer_log_reference (self, kind, self->pc, target);
 }
 
 static void
 gum_arm64_writer_log_reference (GumArm64Writer * self,
                                 GumArm64ReferenceKind kind,
-                                gconstpointer location,
+                                GumAddress pc,
                                 GumAddress target)
 {
   GumArm64Reference * reference;
@@ -2273,7 +2314,7 @@ gum_arm64_writer_log_reference (GumArm64Writer * self,
 
   reference = gum_metal_array_append (self->reference_log);
   reference->kind = kind;
-  reference->offset = (const guint8 *) location - (const guint8 *) self->base;
+  reference->pc = pc;
   reference->target = target;
 }
 

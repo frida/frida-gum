@@ -9,6 +9,8 @@
 
 #include "stalker-arm64-fixture.c"
 
+#include "backend-arm64/gumstalker-arm64-priv.h"
+
 #include <lzma.h>
 #include <glib/gstdio.h>
 #ifndef HAVE_WINDOWS
@@ -27,6 +29,9 @@
 #define SHARING_WORKLOAD_ITERATIONS 1000
 #define SHARING_CHURN_THREAD_COUNT 6
 #define SHARING_CHURN_ROUNDS 120
+#define IDENTITY_WORKLOAD_ITERATIONS 200
+#define IDENTITY_HELPER_ENV "GUM_STALKER_IDENTITY_TEST"
+#define IDENTITY_HELPER_RESULT_FORMAT "digest=%64s"
 
 typedef void (* StackProbeFunc) (guint64 * slots);
 typedef void (* ScratchProbeFunc) (guint64 * table);
@@ -173,6 +178,11 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (cached_compile_performance)
 #endif
   TESTENTRY (multithreaded_performance)
+  TESTENTRY (code_should_not_depend_on_store_address)
+#ifndef HAVE_WINDOWS
+  TESTENTRY (code_should_not_depend_on_process)
+  TESTENTRY (identity_helper)
+#endif
 
 #ifdef HAVE_DARWIN
   TESTGROUP_BEGIN ("Cache")
@@ -213,6 +223,8 @@ struct _GumTestStalkerObserver
 
 typedef enum _TestStubKind TestStubKind;
 typedef enum _TestCallKind TestCallKind;
+typedef struct _IdentityRun IdentityRun;
+typedef guint (* IdentityOperation) (guint value, guint i);
 typedef struct _StalkedLoop StalkedLoop;
 typedef void (* StalkedLoopFunc) (volatile gint * stop);
 typedef struct _CodePatcher CodePatcher;
@@ -243,6 +255,18 @@ enum _TestCallKind
 {
   TEST_CALL_DIRECT,
   TEST_CALL_INDIRECT
+};
+
+struct _IdentityRun
+{
+  GumStalker * stalker;
+  GumStalkerTransformer * transformer;
+  GumEventSink * sink;
+  guint callout_count;
+  guint result;
+  GumAddress code_start;
+  GChecksum * checksum;
+  gboolean normalize;
 };
 
 struct _StalkedLoop
@@ -545,6 +569,27 @@ static gdouble measure_cold_workload_with_cache (
 static gdouble measure_workload_on_threads (WorkloadThread * threads,
     GThreadFunc func);
 static gpointer run_workload_directly (gpointer data);
+static void identity_run_init (IdentityRun * self, GumStalker * stalker,
+    gboolean normalize);
+static void identity_run_clear (IdentityRun * self);
+static gpointer identity_run_on_other_thread (gpointer data);
+static void identity_run_start (IdentityRun * self);
+static void identity_run_finish (IdentityRun * self);
+static void add_identity_callout (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void count_identity_callout (GumCpuContext * cpu_context,
+    gpointer user_data);
+static gboolean hash_code_range (const GumRangeDetails * details,
+    gpointer user_data);
+static void normalize_ctx_loads (guint32 * code, gsize n);
+static guint identity_workload (guint n);
+static gint compare_identity_values (gconstpointer a, gconstpointer b);
+static guint identity_add (guint value, guint i);
+static guint identity_mix (guint value, guint i);
+static guint identity_rotate (guint value, guint i);
+#ifndef HAVE_WINDOWS
+static gchar * run_identity_helper (void);
+#endif
 #ifdef HAVE_DARWIN
 static void test_cache_events (GumEventType mask);
 static void assert_events_equal (const GumEvent * actual,
@@ -5485,6 +5530,293 @@ run_workload_directly (gpointer data)
   self->checksum = compress_and_checksum (&self->input);
 
   return NULL;
+}
+
+static const IdentityOperation identity_operations[] = {
+  identity_add,
+  identity_mix,
+  identity_rotate,
+};
+
+TESTCASE (code_should_not_depend_on_store_address)
+{
+  IdentityRun main_run, other_run;
+  GThread * thread;
+
+  identity_run_init (&main_run, fixture->stalker, FALSE);
+  identity_run_init (&other_run, fixture->stalker, FALSE);
+
+  identity_run_start (&main_run);
+  thread = g_thread_new ("stalker-identity", identity_run_on_other_thread,
+      &other_run);
+  g_thread_join (thread);
+  identity_run_finish (&main_run);
+
+  g_assert_cmpuint (main_run.result, ==, identity_workload (
+      IDENTITY_WORKLOAD_ITERATIONS));
+  g_assert_cmpuint (other_run.result, ==, main_run.result);
+  g_assert_cmpuint (main_run.callout_count, >, 0);
+  g_assert_cmpuint (other_run.callout_count, ==, main_run.callout_count);
+  g_assert_cmphex (other_run.code_start, !=, main_run.code_start);
+  g_assert_cmpstr (g_checksum_get_string (other_run.checksum), ==,
+      g_checksum_get_string (main_run.checksum));
+
+  identity_run_clear (&other_run);
+  identity_run_clear (&main_run);
+}
+
+#ifndef HAVE_WINDOWS
+
+TESTCASE (code_should_not_depend_on_process)
+{
+  IdentityRun run;
+  gchar * other_digest;
+
+  identity_run_init (&run, fixture->stalker, TRUE);
+  identity_run_start (&run);
+  identity_run_finish (&run);
+
+  other_digest = run_identity_helper ();
+  g_assert_cmpstr (other_digest, ==, g_checksum_get_string (run.checksum));
+
+  g_free (other_digest);
+  identity_run_clear (&run);
+}
+
+TESTCASE (identity_helper)
+{
+  IdentityRun run;
+
+  if (g_getenv (IDENTITY_HELPER_ENV) == NULL)
+    return;
+
+  identity_run_init (&run, fixture->stalker, TRUE);
+  identity_run_start (&run);
+  identity_run_finish (&run);
+
+  g_print ("<digest=%s> ", g_checksum_get_string (run.checksum));
+
+  identity_run_clear (&run);
+}
+
+static gchar *
+run_identity_helper (void)
+{
+  const gchar * argv[] = {
+    gum_module_get_path (gum_process_get_main_module ()),
+    "-p", "/Core/Stalker/identity_helper",
+    NULL
+  };
+  gchar ** envp;
+  gchar * output = NULL;
+  gint wait_status;
+  GError * error = NULL;
+  const gchar * line;
+  gchar digest[65];
+
+  envp = g_environ_setenv (g_get_environ (), IDENTITY_HELPER_ENV, "1", TRUE);
+
+  g_assert_true (g_spawn_sync (NULL, (gchar **) argv, envp,
+      G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &output, NULL, &wait_status,
+      &error));
+  g_assert_no_error (error);
+  if (!g_spawn_check_wait_status (wait_status, NULL))
+    g_error ("Identity helper failed:\n%s", output);
+
+  line = strchr (output, '<');
+  g_assert_nonnull (line);
+  g_assert_cmpint (sscanf (line + 1, IDENTITY_HELPER_RESULT_FORMAT, digest),
+      ==, 1);
+
+  g_free (output);
+  g_strfreev (envp);
+
+  return g_strdup (digest);
+}
+
+#endif
+
+static void
+identity_run_init (IdentityRun * self,
+                   GumStalker * stalker,
+                   gboolean normalize)
+{
+  GumFakeEventSink * sink;
+
+  self->stalker = stalker;
+  self->transformer = gum_stalker_transformer_make_from_callback (
+      add_identity_callout, self, NULL);
+  sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  sink->mask = GUM_CALL | GUM_RET;
+  self->sink = GUM_EVENT_SINK (sink);
+  self->callout_count = 0;
+  self->result = 0;
+  self->code_start = 0;
+  self->checksum = g_checksum_new (G_CHECKSUM_SHA256);
+  self->normalize = normalize;
+
+  identity_workload (IDENTITY_WORKLOAD_ITERATIONS);
+}
+
+static void
+identity_run_clear (IdentityRun * self)
+{
+  g_checksum_free (self->checksum);
+  g_object_unref (self->sink);
+  g_object_unref (self->transformer);
+}
+
+static gpointer
+identity_run_on_other_thread (gpointer data)
+{
+  IdentityRun * self = data;
+
+  identity_run_start (self);
+  identity_run_finish (self);
+
+  return NULL;
+}
+
+GUM_NOINLINE static void
+identity_run_start (IdentityRun * self)
+{
+  gum_stalker_follow_me (self->stalker, self->transformer, self->sink);
+  self->result = identity_workload (IDENTITY_WORKLOAD_ITERATIONS);
+  gum_stalker_deactivate (self->stalker);
+
+  _gum_stalker_enumerate_current_code (hash_code_range, self);
+}
+
+static void
+identity_run_finish (IdentityRun * self)
+{
+  gum_stalker_unfollow_me (self->stalker);
+}
+
+static void
+add_identity_callout (GumStalkerIterator * iterator,
+                      GumStalkerOutput * output,
+                      gpointer user_data)
+{
+  IdentityRun * self = user_data;
+  gboolean is_first = TRUE;
+
+  while (gum_stalker_iterator_next (iterator, NULL))
+  {
+    if (is_first)
+    {
+      gum_stalker_iterator_put_callout (iterator, count_identity_callout,
+          self, NULL);
+      is_first = FALSE;
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+count_identity_callout (GumCpuContext * cpu_context,
+                        gpointer user_data)
+{
+  IdentityRun * self = user_data;
+
+  self->callout_count++;
+}
+
+static gboolean
+hash_code_range (const GumRangeDetails * details,
+                 gpointer user_data)
+{
+  IdentityRun * self = user_data;
+  const GumMemoryRange * range = details->range;
+  guint32 * code;
+
+  if (self->code_start == 0)
+    self->code_start = range->base_address;
+
+  code = g_memdup2 (GSIZE_TO_POINTER (range->base_address), range->size);
+  if (self->normalize)
+    normalize_ctx_loads (code, range->size / sizeof (guint32));
+  g_checksum_update (self->checksum, (const guchar *) code, range->size);
+  g_free (code);
+
+  return TRUE;
+}
+
+static void
+normalize_ctx_loads (guint32 * code,
+                     gsize n)
+{
+  gsize i;
+
+  for (i = 0; i + 3 < n; i++)
+  {
+    guint32 ldr, eor;
+
+    if ((GUINT32_FROM_LE (code[i]) & 0xffffffe0) != 0xd53bd060)
+      continue;
+
+    ldr = GUINT32_FROM_LE (code[i + 2]);
+    eor = GUINT32_FROM_LE (code[i + 3]);
+    if ((ldr & 0xffc00000) != 0xf9400000 || (eor & 0xff800000) != 0xd2000000)
+      continue;
+
+    code[i + 2] = GUINT32_TO_LE (ldr & ~0x003ffc00);
+    code[i + 3] = GUINT32_TO_LE (eor & ~0x007ffc00);
+  }
+}
+
+GUM_NOINLINE static guint
+identity_workload (guint n)
+{
+  guint values[16];
+  guint value, i;
+
+  value = 1;
+  for (i = 0; i != n; i++)
+  {
+    value = identity_operations[value % G_N_ELEMENTS (identity_operations)] (
+        value, i);
+    values[i % G_N_ELEMENTS (values)] = value;
+  }
+
+  qsort (values, G_N_ELEMENTS (values), sizeof (guint),
+      compare_identity_values);
+
+  return value ^ values[0];
+}
+
+static gint
+compare_identity_values (gconstpointer a,
+                         gconstpointer b)
+{
+  guint x = *((const guint *) a);
+  guint y = *((const guint *) b);
+
+  return (x > y) - (x < y);
+}
+
+GUM_NOINLINE static guint
+identity_add (guint value,
+              guint i)
+{
+  return value + i;
+}
+
+GUM_NOINLINE static guint
+identity_mix (guint value,
+              guint i)
+{
+  return (value * 2654435761U) ^ i;
+}
+
+GUM_NOINLINE static guint
+identity_rotate (guint value,
+                 guint i)
+{
+  guint shift = 1 + (i % 7);
+
+  return (value << shift) | (value >> (32 - shift));
 }
 
 #ifdef HAVE_DARWIN
