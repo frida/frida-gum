@@ -8,8 +8,28 @@
 
 #include <capstone.h>
 
-static gboolean gum_is_add_imm_to_self (const cs_insn * insn, arm64_reg reg);
+#define GUM_INDIRECT_JUMP_STUB_MAX_INSNS 5
+#define GUM_ZR_OR_SP 31
+
 static gboolean gum_is_bl_imm (guint32 insn);
+static gboolean gum_is_bti (guint32 insn);
+static gboolean gum_is_adrp_to_general_register (guint32 insn);
+static GumAddress gum_decode_adrp_page (guint32 insn, GumAddress pc);
+static gboolean gum_is_add_imm_to_self (guint32 insn, guint reg);
+static guint64 gum_decode_add_imm (guint32 insn);
+static gboolean gum_is_ldr_x_from_base (guint32 insn, guint base_reg);
+static guint gum_decode_ldr_x_offset (guint32 insn);
+static gboolean gum_is_indirect_jump_through (guint32 insn, guint target_reg,
+    guint base_reg);
+static gboolean gum_is_br (guint32 insn);
+static gboolean gum_is_braaz (guint32 insn);
+static gboolean gum_is_braa (guint32 insn);
+
+static guint gum_decode_rd (guint32 insn);
+static guint gum_decode_rt (guint32 insn);
+static guint gum_decode_rn (guint32 insn);
+static guint gum_decode_pac_modifier (guint32 insn);
+static gint64 gum_sign_extend (guint32 value, guint width);
 
 gpointer
 gum_arm64_reader_find_next_bl_target (gconstpointer address)
@@ -61,91 +81,42 @@ gum_arm64_reader_try_get_relative_jump_target (gconstpointer address)
 gpointer
 gum_arm64_reader_try_get_indirect_jump_target (gconstpointer address)
 {
-  gpointer result = NULL;
-  csh capstone;
-  cs_insn * insn;
-  const uint8_t * code;
-  size_t size;
-  uint64_t pc;
-  const cs_arm64_op * ops;
-  arm64_reg base_reg;
+  const guint32 * code = address;
+  const guint32 * code_end = code + GUM_INDIRECT_JUMP_STUB_MAX_INSNS;
+  guint base_reg, target_reg;
   GumAddress slot;
-  arm64_reg target_reg;
 
-  cs_arch_register_arm64 ();
-  cs_open (CS_ARCH_ARM64, GUM_DEFAULT_CS_ENDIAN, &capstone);
-  cs_option (capstone, CS_OPT_DETAIL, CS_OPT_ON);
+  if (gum_is_bti (*code))
+    code++;
 
-  insn = cs_malloc (capstone);
+  if (!gum_is_adrp_to_general_register (*code))
+    return NULL;
+  base_reg = gum_decode_rd (*code);
+  slot = gum_decode_adrp_page (*code, GUM_ADDRESS (code));
+  code++;
 
-  code = address;
-  size = 5 * 4;
-  pc = GPOINTER_TO_SIZE (address);
-
-#define GUM_DISASM_NEXT() \
-    if (!cs_disasm_iter (capstone, &code, &size, &pc, insn)) \
-      goto beach; \
-    ops = insn->detail->arm64.operands
-#define GUM_CHECK_ID(i) \
-    if (insn->id != G_PASTE (ARM64_INS_, i)) \
-      goto beach
-#define GUM_CHECK_OP_TYPE(n, t) \
-    if (ops[n].type != G_PASTE (ARM64_OP_, t)) \
-      goto beach
-
-  GUM_DISASM_NEXT ();
-  if (insn->id == ARM64_INS_BTI)
+  if (gum_is_add_imm_to_self (*code, base_reg))
   {
-    GUM_DISASM_NEXT ();
+    slot += gum_decode_add_imm (*code);
+    code++;
   }
 
-  GUM_CHECK_ID (ADRP);
-  base_reg = ops[0].reg;
-  slot = ops[1].imm;
+  if (!gum_is_ldr_x_from_base (*code, base_reg))
+    return NULL;
+  target_reg = gum_decode_rt (*code);
+  slot += gum_decode_ldr_x_offset (*code);
+  code++;
 
-  GUM_DISASM_NEXT ();
-  if (gum_is_add_imm_to_self (insn, base_reg))
+  if (gum_is_add_imm_to_self (*code, base_reg))
+    code++;
+
+  if (code == code_end ||
+      !gum_is_indirect_jump_through (*code, target_reg, base_reg))
   {
-    slot += ops[2].imm;
-    GUM_DISASM_NEXT ();
+    return NULL;
   }
 
-  GUM_CHECK_ID (LDR);
-  GUM_CHECK_OP_TYPE (1, MEM);
-  if (ops[1].mem.base != base_reg || ops[1].mem.index != ARM64_REG_INVALID)
-    goto beach;
-  target_reg = ops[0].reg;
-  slot += ops[1].mem.disp;
-
-  GUM_DISASM_NEXT ();
-  if (gum_is_add_imm_to_self (insn, base_reg))
-  {
-    GUM_DISASM_NEXT ();
-  }
-
-  switch (insn->id)
-  {
-    case ARM64_INS_BR:
-    case ARM64_INS_BRAAZ:
-      break;
-    case ARM64_INS_BRAA:
-      if (ops[1].reg != base_reg)
-        goto beach;
-      break;
-    default:
-      goto beach;
-  }
-  if (ops[0].reg != target_reg)
-    goto beach;
-
-  result = *((gpointer *) GSIZE_TO_POINTER (slot));
-
-beach:
-  cs_free (insn, 1);
-
-  cs_close (&capstone);
-
-  return result;
+  return *((gpointer *) GSIZE_TO_POINTER (slot));
 }
 
 cs_insn *
@@ -166,19 +137,133 @@ gum_arm64_reader_disassemble_instruction_at (gconstpointer address)
 }
 
 static gboolean
-gum_is_add_imm_to_self (const cs_insn * insn,
-                        arm64_reg reg)
-{
-  const cs_arm64_op * ops = insn->detail->arm64.operands;
-
-  return insn->id == ARM64_INS_ADD &&
-      ops[0].reg == reg &&
-      ops[1].reg == reg &&
-      ops[2].type == ARM64_OP_IMM;
-}
-
-static gboolean
 gum_is_bl_imm (guint32 insn)
 {
   return (insn & ~GUM_INT26_MASK) == 0x94000000;
+}
+
+static gboolean
+gum_is_bti (guint32 insn)
+{
+  return (insn & 0xffffff3f) == 0xd503241f;
+}
+
+static gboolean
+gum_is_adrp_to_general_register (guint32 insn)
+{
+  return (insn & 0x9f000000) == 0x90000000 &&
+      gum_decode_rd (insn) != GUM_ZR_OR_SP;
+}
+
+static GumAddress
+gum_decode_adrp_page (guint32 insn,
+                      GumAddress pc)
+{
+  guint32 immlo, immhi;
+  gint64 pages;
+
+  immlo = (insn >> 29) & 0x3;
+  immhi = (insn >> 5) & 0x7ffff;
+  pages = gum_sign_extend ((immhi << 2) | immlo, 21);
+
+  return (pc & ~G_GUINT64_CONSTANT (0xfff)) + ((guint64) pages << 12);
+}
+
+static gboolean
+gum_is_add_imm_to_self (guint32 insn,
+                        guint reg)
+{
+  return (insn & 0xff800000) == 0x91000000 &&
+      gum_decode_rd (insn) == reg &&
+      gum_decode_rn (insn) == reg;
+}
+
+static guint64
+gum_decode_add_imm (guint32 insn)
+{
+  guint64 imm;
+  gboolean shifted;
+
+  imm = (insn >> 10) & 0xfff;
+  shifted = (insn & (1 << 22)) != 0;
+
+  return shifted ? imm << 12 : imm;
+}
+
+static gboolean
+gum_is_ldr_x_from_base (guint32 insn,
+                        guint base_reg)
+{
+  return (insn & 0xffc00000) == 0xf9400000 &&
+      gum_decode_rn (insn) == base_reg;
+}
+
+static guint
+gum_decode_ldr_x_offset (guint32 insn)
+{
+  return ((insn >> 10) & 0xfff) * sizeof (guint64);
+}
+
+static gboolean
+gum_is_indirect_jump_through (guint32 insn,
+                              guint target_reg,
+                              guint base_reg)
+{
+  if (gum_decode_rn (insn) != target_reg)
+    return FALSE;
+
+  return gum_is_br (insn) ||
+      gum_is_braaz (insn) ||
+      (gum_is_braa (insn) && gum_decode_pac_modifier (insn) == base_reg);
+}
+
+static gboolean
+gum_is_br (guint32 insn)
+{
+  return (insn & 0xfffffc1f) == 0xd61f0000;
+}
+
+static gboolean
+gum_is_braaz (guint32 insn)
+{
+  return (insn & 0xfffffc1f) == 0xd61f081f;
+}
+
+static gboolean
+gum_is_braa (guint32 insn)
+{
+  return (insn & 0xfffffc00) == 0xd71f0800;
+}
+
+static guint
+gum_decode_rd (guint32 insn)
+{
+  return insn & 0x1f;
+}
+
+static guint
+gum_decode_rt (guint32 insn)
+{
+  return insn & 0x1f;
+}
+
+static guint
+gum_decode_rn (guint32 insn)
+{
+  return (insn >> 5) & 0x1f;
+}
+
+static guint
+gum_decode_pac_modifier (guint32 insn)
+{
+  return insn & 0x1f;
+}
+
+static gint64
+gum_sign_extend (guint32 value,
+                 guint width)
+{
+  guint shift = 64 - width;
+
+  return ((gint64) ((guint64) value << shift)) >> shift;
 }
