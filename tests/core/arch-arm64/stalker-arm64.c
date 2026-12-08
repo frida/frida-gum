@@ -99,6 +99,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (follow_syscall)
   TESTENTRY (follow_thread)
   TESTENTRY (follow_thread_at_start_of_mapping)
+  TESTENTRY (follow_me_on_many_threads)
+  TESTENTRY (follow_many_threads)
   TESTENTRY (unfollow_should_handle_terminated_thread)
   TESTENTRY (unfollow_should_take_effect_in_chained_code)
 #ifndef HAVE_WINDOWS
@@ -132,6 +134,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (svc_should_not_write_below_stack_pointer)
 #endif
   TESTENTRY (performance)
+  TESTENTRY (compile_performance)
+  TESTENTRY (multithreaded_performance)
 
 #ifdef HAVE_LINUX
   TESTENTRY (prefetch)
@@ -327,6 +331,14 @@ static gpointer run_stalked_briefly (gpointer data);
 static void follow_and_unfollow_stalked_loop (
     TestArm64StalkerFixture * fixture, StalkedLoopFunc func);
 static gpointer run_stalked_loop (gpointer data);
+static GumMemoryRange make_workload_input (
+    const GumMemoryRange * runner_range);
+static guint32 compress_and_checksum (const GumMemoryRange * input);
+static void workload_thread_init (WorkloadThread * self, GumStalker * stalker,
+    const GumMemoryRange * input);
+static void workload_thread_clear (WorkloadThread * self);
+static gpointer run_workload_following_self (gpointer data);
+static gpointer run_workload_when_released (gpointer data);
 static gpointer run_stalked_into_termination (gpointer data);
 static void test_unfollow_of_looping_thread (TestArm64StalkerFixture * fixture,
     TestWaitKind kind);
@@ -350,6 +362,11 @@ static void do_patch_instruction (gpointer mem, gpointer user_data);
 static gpointer increment_integer (gpointer data);
 #endif
 static void pretend_workload (const GumMemoryRange * runner_range);
+static gdouble measure_cold_workload (const GumMemoryRange * runner_range,
+    GumEventSink * sink);
+static gdouble measure_workload_on_threads (WorkloadThread * threads,
+    GThreadFunc func);
+static gpointer run_workload_directly (gpointer data);
 
 volatile gboolean stalker_invalidation_test_is_finished = FALSE;
 volatile gint stalker_invalidation_magic_number = 42;
@@ -2843,6 +2860,178 @@ run_stalked_loop (gpointer data)
   return NULL;
 }
 
+TESTCASE (follow_me_on_many_threads)
+{
+  GumMemoryRange input;
+  guint32 expected_checksum;
+  WorkloadThread threads[WORKLOAD_THREAD_COUNT];
+  guint i;
+
+  input = make_workload_input (fixture->runner_range);
+  expected_checksum = compress_and_checksum (&input);
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+  {
+    WorkloadThread * t = &threads[i];
+
+    workload_thread_init (t, fixture->stalker, &input);
+    t->sink->mask = GUM_COMPILE;
+    t->thread = g_thread_new ("stalker-test-worker",
+        run_workload_following_self, t);
+  }
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+  {
+    WorkloadThread * t = &threads[i];
+
+    g_thread_join (t->thread);
+    g_assert_cmphex (t->checksum, ==, expected_checksum);
+    g_assert_cmpuint (t->sink->events->length, >, 0);
+    workload_thread_clear (t);
+  }
+}
+
+TESTCASE (follow_many_threads)
+{
+  GumMemoryRange input;
+  guint32 expected_checksum;
+  WorkloadThread threads[WORKLOAD_THREAD_COUNT];
+  guint i;
+
+  input = make_workload_input (fixture->runner_range);
+  expected_checksum = compress_and_checksum (&input);
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+  {
+    WorkloadThread * t = &threads[i];
+
+    workload_thread_init (t, fixture->stalker, &input);
+    t->sink->mask = GUM_COMPILE;
+    t->thread = g_thread_new ("stalker-test-worker",
+        run_workload_when_released, t);
+  }
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+  {
+    WorkloadThread * t = &threads[i];
+
+    t->thread_id = sdc_await_thread_id (&t->channel);
+    gum_stalker_follow (fixture->stalker, t->thread_id, NULL,
+        GUM_EVENT_SINK (t->sink));
+  }
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+    sdc_put_follow_confirmation (&threads[i].channel);
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+  {
+    WorkloadThread * t = &threads[i];
+
+    sdc_await_run_confirmation (&t->channel);
+    gum_stalker_unfollow (fixture->stalker, t->thread_id);
+    sdc_put_unfollow_confirmation (&t->channel);
+  }
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+  {
+    WorkloadThread * t = &threads[i];
+
+    g_thread_join (t->thread);
+    g_assert_cmphex (t->checksum, ==, expected_checksum);
+    g_assert_cmpuint (t->sink->events->length, >, 0);
+    workload_thread_clear (t);
+  }
+}
+
+static GumMemoryRange
+make_workload_input (const GumMemoryRange * runner_range)
+{
+  GumMemoryRange input;
+
+  input.base_address = runner_range->base_address;
+  input.size = MIN (runner_range->size, WORKLOAD_INPUT_SIZE);
+
+  return input;
+}
+
+GUM_NOINLINE static guint32
+compress_and_checksum (const GumMemoryRange * input)
+{
+  lzma_stream stream = LZMA_STREAM_INIT;
+  lzma_ret ret;
+  guint8 output[WORKLOAD_OUTPUT_CAPACITY];
+  guint32 checksum;
+
+  ret = lzma_easy_encoder (&stream, 1, LZMA_CHECK_CRC64);
+  g_assert_cmpint (ret, ==, LZMA_OK);
+
+  stream.next_in = GSIZE_TO_POINTER (input->base_address);
+  stream.avail_in = input->size;
+  stream.next_out = output;
+  stream.avail_out = sizeof (output);
+
+  ret = lzma_code (&stream, LZMA_FINISH);
+  g_assert_cmpint (ret, ==, LZMA_STREAM_END);
+
+  checksum = lzma_crc32 (output, stream.total_out, 0);
+
+  lzma_end (&stream);
+
+  return checksum;
+}
+
+static void
+workload_thread_init (WorkloadThread * self,
+                      GumStalker * stalker,
+                      const GumMemoryRange * input)
+{
+  self->stalker = stalker;
+  self->sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  self->input = *input;
+
+  self->thread = NULL;
+  self->thread_id = 0;
+  sdc_init (&self->channel);
+  self->checksum = 0;
+}
+
+static void
+workload_thread_clear (WorkloadThread * self)
+{
+  sdc_finalize (&self->channel);
+  g_object_unref (self->sink);
+}
+
+static gpointer
+run_workload_following_self (gpointer data)
+{
+  WorkloadThread * self = data;
+
+  gum_stalker_follow_me (self->stalker, NULL, GUM_EVENT_SINK (self->sink));
+  self->checksum = compress_and_checksum (&self->input);
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
+static gpointer
+run_workload_when_released (gpointer data)
+{
+  WorkloadThread * self = data;
+
+  sdc_put_thread_id (&self->channel, gum_process_get_current_thread_id ());
+
+  sdc_await_follow_confirmation (&self->channel);
+
+  self->checksum = compress_and_checksum (&self->input);
+
+  sdc_put_run_confirmation (&self->channel);
+
+  sdc_await_unfollow_confirmation (&self->channel);
+
+  return NULL;
+}
+
 TESTCASE (unfollow_should_handle_terminated_thread)
 {
   guint i;
@@ -4110,6 +4299,121 @@ pretend_workload (const GumMemoryRange * runner_range)
   lzma_end (&stream);
 
   free (outbuf);
+}
+
+TESTCASE (compile_performance)
+{
+  GTimer * timer;
+  gdouble duration_direct, duration_cold;
+  guint i;
+  gdouble duration;
+
+  timer = g_timer_new ();
+  pretend_workload (fixture->runner_range);
+
+  g_timer_reset (timer);
+  pretend_workload (fixture->runner_range);
+  duration_direct = g_timer_elapsed (timer, NULL);
+
+  g_timer_destroy (timer);
+
+  fixture->sink->mask = GUM_NOTHING;
+
+  duration_cold = G_MAXDOUBLE;
+  for (i = 0; i != 3; i++)
+  {
+    duration = measure_cold_workload (fixture->runner_range,
+        GUM_EVENT_SINK (fixture->sink));
+    duration_cold = MIN (duration_cold, duration);
+  }
+
+  g_print ("<duration_direct=%f duration_cold=%f ratio=%f> ",
+      duration_direct, duration_cold, duration_cold / duration_direct);
+}
+
+static gdouble
+measure_cold_workload (const GumMemoryRange * runner_range,
+                       GumEventSink * sink)
+{
+  GumStalker * stalker;
+  GTimer * timer;
+  gdouble duration;
+
+  stalker = gum_stalker_new ();
+  gum_stalker_set_trust_threshold (stalker, 0);
+
+  timer = g_timer_new ();
+  gum_stalker_follow_me (stalker, NULL, sink);
+  pretend_workload (runner_range);
+  gum_stalker_unfollow_me (stalker);
+  duration = g_timer_elapsed (timer, NULL);
+  g_timer_destroy (timer);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+
+  return duration;
+}
+
+TESTCASE (multithreaded_performance)
+{
+  GumMemoryRange input;
+  WorkloadThread threads[WORKLOAD_THREAD_COUNT];
+  guint i;
+  gdouble duration_direct, duration_stalked;
+
+  input = make_workload_input (fixture->runner_range);
+  compress_and_checksum (&input);
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+  {
+    workload_thread_init (&threads[i], fixture->stalker, &input);
+    threads[i].sink->mask = GUM_NOTHING;
+  }
+
+  duration_direct = measure_workload_on_threads (threads,
+      run_workload_directly);
+  duration_stalked = measure_workload_on_threads (threads,
+      run_workload_following_self);
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+    workload_thread_clear (&threads[i]);
+
+  g_print ("<duration_direct=%f duration_stalked=%f ratio=%f> ",
+      duration_direct, duration_stalked, duration_stalked / duration_direct);
+}
+
+static gdouble
+measure_workload_on_threads (WorkloadThread * threads,
+                             GThreadFunc func)
+{
+  GTimer * timer;
+  guint i;
+  gdouble duration;
+
+  timer = g_timer_new ();
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+    threads[i].thread = g_thread_new ("stalker-test-worker", func, &threads[i]);
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+    g_thread_join (threads[i].thread);
+
+  duration = g_timer_elapsed (timer, NULL);
+  g_timer_destroy (timer);
+
+  return duration;
+}
+
+static gpointer
+run_workload_directly (gpointer data)
+{
+  WorkloadThread * self = data;
+
+  self->checksum = compress_and_checksum (&self->input);
+
+  return NULL;
 }
 
 #ifdef HAVE_LINUX
