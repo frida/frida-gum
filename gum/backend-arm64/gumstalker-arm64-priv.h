@@ -13,6 +13,8 @@ G_BEGIN_DECLS
 
 G_GNUC_INTERNAL void _gum_stalker_enumerate_current_code (
     GumFoundRangeFunc func, gpointer user_data);
+G_GNUC_INTERNAL void _gum_stalker_set_code_range_size (GumStalker * self,
+    gsize size);
 
 G_END_DECLS
 

@@ -10,6 +10,7 @@
 #include "stalker-arm64-fixture.c"
 
 #include "backend-arm64/gumstalker-arm64-priv.h"
+#include "gumcloak.h"
 
 #include <lzma.h>
 #include <glib/gstdio.h>
@@ -31,6 +32,8 @@
 #define SHARING_WORKLOAD_ITERATIONS 1000
 #define SHARING_CHURN_THREAD_COUNT 6
 #define SHARING_CHURN_ROUNDS 120
+#define BLOCK_CHAIN_LENGTH 16384
+#define TINY_CODE_RANGE_SIZE (2 * 1024 * 1024)
 #define IDENTITY_WORKLOAD_ITERATIONS 200
 #define IDENTITY_HELPER_ENV "GUM_STALKER_IDENTITY_TEST"
 #define IDENTITY_HELPER_RESULT_FORMAT "digest=%64s"
@@ -169,6 +172,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (pthread_create)
 #endif
   TESTENTRY (heap_api)
+  TESTENTRY (store_should_grow_while_followed_code_holds_cloak_lock)
+  TESTENTRY (store_should_chain_ranges_when_exhausted)
   TESTENTRY (no_register_clobber)
   TESTENTRY (no_vector_register_clobber)
   TESTENTRY (follow_me_should_restore_link_register)
@@ -235,6 +240,8 @@ struct _GumTestStalkerObserver
 typedef struct _UserDataSession UserDataSession;
 typedef enum _TestStubKind TestStubKind;
 typedef enum _TestCallKind TestCallKind;
+typedef struct _BlockChain BlockChain;
+typedef struct _BlockChainProgress BlockChainProgress;
 typedef struct _IdentityRun IdentityRun;
 typedef guint (* IdentityOperation) (guint value, guint i);
 typedef struct _StalkedLoop StalkedLoop;
@@ -280,13 +287,29 @@ enum _TestCallKind
   TEST_CALL_INDIRECT
 };
 
+struct _BlockChain
+{
+  gpointer code;
+  gsize size;
+  GumCloakLockedFunc run;
+};
+
+struct _BlockChainProgress
+{
+  guint64 n_blocks_run;
+  guint64 stop_halfway;
+};
+
 struct _IdentityRun
 {
   GumStalker * stalker;
   GumStalkerTransformer * transformer;
   GumEventSink * sink;
+  BlockChain chain;
   guint callout_count;
   guint result;
+  BlockChainProgress progress;
+  guint n_units;
   GumAddress code_start;
   GChecksum * checksum;
   gboolean normalize;
@@ -598,6 +621,11 @@ static void do_patch_instruction (gpointer mem, gpointer user_data);
 #ifndef HAVE_WINDOWS
 static gpointer increment_integer (gpointer data);
 #endif
+static void block_chain_init (BlockChain * self, guint length);
+static void block_chain_clear (BlockChain * self);
+static guint count_code_store_units (void);
+static gboolean count_code_range (const GumRangeDetails * details,
+    gpointer user_data);
 static void test_blr_into_excluded_range (TestArm64StalkerFixture * fixture,
     arm64_reg target_reg);
 static void pretend_workload (const GumMemoryRange * runner_range);
@@ -614,6 +642,7 @@ static void identity_run_init (IdentityRun * self, GumStalker * stalker,
 static void identity_run_clear (IdentityRun * self);
 static gpointer identity_run_on_other_thread (gpointer data);
 static void identity_run_start (IdentityRun * self);
+static void identity_run_resume (IdentityRun * self);
 static void identity_run_finish (IdentityRun * self);
 static void add_identity_callout (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
@@ -4868,6 +4897,116 @@ TESTCASE (heap_api)
   g_assert_cmpuint (fixture->sink->events->length, >, 0);
 }
 
+TESTCASE (store_should_grow_while_followed_code_holds_cloak_lock)
+{
+  BlockChain chain;
+  BlockChainProgress progress = { 0, FALSE };
+  guint n_units;
+
+  block_chain_init (&chain, BLOCK_CHAIN_LENGTH);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_cloak_with_lock_held (chain.run, &progress);
+  gum_stalker_deactivate (fixture->stalker);
+  n_units = count_code_store_units ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (progress.n_blocks_run, ==, BLOCK_CHAIN_LENGTH);
+  g_assert_cmpuint (n_units, >=, 2);
+
+  block_chain_clear (&chain);
+}
+
+TESTCASE (store_should_chain_ranges_when_exhausted)
+{
+  BlockChain chain;
+  BlockChainProgress progress = { 0, FALSE };
+  guint n_units;
+
+  _gum_stalker_set_code_range_size (fixture->stalker, TINY_CODE_RANGE_SIZE);
+  block_chain_init (&chain, BLOCK_CHAIN_LENGTH);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  chain.run (&progress);
+  gum_stalker_invalidate (fixture->stalker, chain.code);
+  chain.run (&progress);
+  gum_stalker_deactivate (fixture->stalker);
+  n_units = count_code_store_units ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (progress.n_blocks_run, ==, BLOCK_CHAIN_LENGTH);
+  g_assert_cmpuint (n_units, >=, 2);
+
+  block_chain_clear (&chain);
+}
+
+static void
+block_chain_init (BlockChain * self,
+                  guint length)
+{
+  gsize page_size;
+  GumArm64Writer cw;
+  const gchar * end_label = "end";
+  guint i;
+
+  page_size = gum_query_page_size ();
+  self->size = GUM_ALIGN_SIZE ((length + 5) * 2 * sizeof (guint32), page_size);
+  self->code = gum_memory_allocate (NULL, self->size, page_size, GUM_PAGE_RW);
+
+  gum_arm64_writer_init (&cw, self->code);
+  gum_arm64_writer_put_sub_reg_reg_reg (&cw, ARM64_REG_X9, ARM64_REG_X9,
+      ARM64_REG_X9);
+  for (i = 0; i != length; i++)
+  {
+    if (i == length / 2)
+    {
+      gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X10,
+          ARM64_REG_X0, G_STRUCT_OFFSET (BlockChainProgress, stop_halfway));
+      gum_arm64_writer_put_cbnz_reg_label (&cw, ARM64_REG_X10, end_label);
+    }
+
+    gum_arm64_writer_put_add_reg_reg_imm (&cw, ARM64_REG_X9, ARM64_REG_X9, 1);
+    gum_arm64_writer_put_b_imm (&cw, cw.pc + sizeof (guint32));
+  }
+  gum_arm64_writer_put_label (&cw, end_label);
+  gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X9, ARM64_REG_X0,
+      G_STRUCT_OFFSET (BlockChainProgress, n_blocks_run));
+  gum_arm64_writer_put_ret (&cw);
+  gum_arm64_writer_flush (&cw);
+  gum_memory_mark_code (self->code, gum_arm64_writer_offset (&cw));
+  gum_arm64_writer_clear (&cw);
+
+  self->run = GUM_POINTER_TO_FUNCPTR (GumCloakLockedFunc,
+      gum_sign_code_pointer (self->code));
+}
+
+static void
+block_chain_clear (BlockChain * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static guint
+count_code_store_units (void)
+{
+  guint n_ranges = 0;
+
+  _gum_stalker_enumerate_current_code (count_code_range, &n_ranges);
+
+  return (n_ranges / 2) - 1;
+}
+
+static gboolean
+count_code_range (const GumRangeDetails * details,
+                  gpointer user_data)
+{
+  guint * n_ranges = user_data;
+
+  (*n_ranges)++;
+
+  return TRUE;
+}
+
 typedef void (* ClobberFunc) (GumCpuContext * ctx);
 typedef void (* VectorClobberFunc) (const GumArm64VectorReg * input,
     GumArm64VectorReg * output);
@@ -5914,11 +6053,16 @@ TESTCASE (code_should_not_depend_on_store_address)
   thread = g_thread_new ("stalker-identity", identity_run_on_other_thread,
       &other_run);
   g_thread_join (thread);
+  identity_run_resume (&main_run);
   identity_run_finish (&main_run);
 
   g_assert_cmpuint (main_run.result, ==, identity_workload (
       IDENTITY_WORKLOAD_ITERATIONS));
   g_assert_cmpuint (other_run.result, ==, main_run.result);
+  g_assert_cmpuint (main_run.progress.n_blocks_run, ==, BLOCK_CHAIN_LENGTH);
+  g_assert_cmpuint (other_run.progress.n_blocks_run, ==, BLOCK_CHAIN_LENGTH);
+  g_assert_cmpuint (main_run.n_units, >=, 2);
+  g_assert_cmpuint (other_run.n_units, ==, main_run.n_units);
   g_assert_cmpuint (main_run.callout_count, >, 0);
   g_assert_cmpuint (other_run.callout_count, ==, main_run.callout_count);
   g_assert_cmphex (other_run.code_start, !=, main_run.code_start);
@@ -5938,7 +6082,11 @@ TESTCASE (code_should_not_depend_on_process)
 
   identity_run_init (&run, fixture->stalker, TRUE);
   identity_run_start (&run);
+  identity_run_resume (&run);
   identity_run_finish (&run);
+
+  g_assert_cmpuint (run.progress.n_blocks_run, ==, BLOCK_CHAIN_LENGTH);
+  g_assert_cmpuint (run.n_units, >=, 2);
 
   other_digest = run_identity_helper ();
   g_assert_cmpstr (other_digest, ==, g_checksum_get_string (run.checksum));
@@ -5956,6 +6104,7 @@ TESTCASE (identity_helper)
 
   identity_run_init (&run, fixture->stalker, TRUE);
   identity_run_start (&run);
+  identity_run_resume (&run);
   identity_run_finish (&run);
 
   g_print ("<digest=%s> ", g_checksum_get_string (run.checksum));
@@ -6013,8 +6162,12 @@ identity_run_init (IdentityRun * self,
   sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
   sink->mask = GUM_CALL | GUM_RET;
   self->sink = GUM_EVENT_SINK (sink);
+  block_chain_init (&self->chain, BLOCK_CHAIN_LENGTH);
   self->callout_count = 0;
   self->result = 0;
+  self->progress.n_blocks_run = 0;
+  self->progress.stop_halfway = TRUE;
+  self->n_units = 0;
   self->code_start = 0;
   self->checksum = g_checksum_new (G_CHECKSUM_SHA256);
   self->normalize = normalize;
@@ -6026,6 +6179,7 @@ static void
 identity_run_clear (IdentityRun * self)
 {
   g_checksum_free (self->checksum);
+  block_chain_clear (&self->chain);
   g_object_unref (self->sink);
   g_object_unref (self->transformer);
 }
@@ -6036,6 +6190,7 @@ identity_run_on_other_thread (gpointer data)
   IdentityRun * self = data;
 
   identity_run_start (self);
+  identity_run_resume (self);
   identity_run_finish (self);
 
   return NULL;
@@ -6046,9 +6201,21 @@ identity_run_start (IdentityRun * self)
 {
   gum_stalker_follow_me (self->stalker, self->transformer, self->sink);
   self->result = identity_workload (IDENTITY_WORKLOAD_ITERATIONS);
+  self->chain.run (&self->progress);
+  gum_stalker_deactivate (self->stalker);
+}
+
+GUM_NOINLINE static void
+identity_run_resume (IdentityRun * self)
+{
+  self->progress.stop_halfway = FALSE;
+
+  gum_stalker_activate (self->stalker, self->chain.code);
+  self->chain.run (&self->progress);
   gum_stalker_deactivate (self->stalker);
 
   _gum_stalker_enumerate_current_code (hash_code_range, self);
+  self->n_units = count_code_store_units ();
 }
 
 static void
