@@ -82,18 +82,12 @@
 
 #define GUM_INVALIDATE_TRAMPOLINE_SIZE     16
 #define GUM_RESTORATION_PROLOG_SIZE        (GUM_LOAD_CURRENT_CTX_SIZE + 8)
-#define GUM_BACKPATCH_PADDING_SIZE         128
+#define GUM_FAR_LINK_STUB_MAX_SIZE         64
 #define GUM_EXCLUSIVE_ACCESS_MAX_DEPTH     8
-
-#if defined (__LP64__) || defined (_WIN64)
-# define GUM_IC_MAGIC_EMPTY         G_GUINT64_CONSTANT (0xbaadd00ddeadface)
-#else
-# define GUM_IC_MAGIC_EMPTY         0xbaadd00dU
-#endif
 
 #define GUM_INSTRUCTION_OFFSET_NONE (-1)
 
-#define GUM_CACHED_BLOCK_FORMAT_VERSION 1
+#define GUM_CACHED_BLOCK_FORMAT_VERSION 2
 #define GUM_CACHED_BLOCK_MAX_UNITS      32
 #define GUM_CACHED_BLOCK_MAX_REGIONS    32
 #define GUM_CACHE_CONSTANT_LIMIT        (1024 * 1024)
@@ -312,7 +306,6 @@ struct _GumExecCtx
   guint64 scratch_shadow[GUM_SCRATCH_REG_COUNT];
   gpointer follow_return_address;
   guint64 scratch_spill[GUM_SCRATCH_SPILL_COUNT];
-  guint64 scratch_nzcv;
   gpointer stack_base;
   gpointer stack_top;
   gpointer prolog_sp;
@@ -406,15 +399,15 @@ struct _GumExecBlock
   guint8 * slow_start;
   guint real_size;
   guint code_size;
-  guint code_insn_size;
   guint slow_size;
   guint capacity;
   guint last_callout_offset;
 
   GumExecBlockFlags flags;
   gint recycle_count;
+  gboolean invalidated;
 
-  GumIcEntry * ic_entries;
+  GumIcEntry ** ic_entries;
 };
 
 enum _GumExecBlockFlags
@@ -440,10 +433,6 @@ struct _GumCodeSlab
   GumSlab slab;
 
   gpointer invalidator;
-  gpointer prolog_minimal;
-  gpointer epilog_minimal;
-  gpointer prolog_full;
-  gpointer epilog_full;
 };
 
 struct _GumSlowSlab
@@ -645,7 +634,6 @@ struct _GumCachedBlockHeader
 {
   guint32 real_size;
   guint32 code_size;
-  guint32 code_insn_size;
   guint32 slow_size;
   guint32 last_callout_offset;
   guint32 flags;
@@ -784,8 +772,6 @@ static gssize gum_stalker_alias_code (GumStalker * self, gpointer code,
     gsize size);
 static void gum_unalias_code (gpointer code, gsize size,
     gssize writable_delta);
-static void gum_stalker_freeze_patched (GumStalker * self, gpointer code,
-    gsize thawed_size, gsize patch_size);
 
 static GumAddress gum_stalker_translate_unwind_pc (
     GumUnwindPcTranslator * translator, GumAddress code_address);
@@ -821,6 +807,8 @@ static void gum_exec_ctx_query_block_switch_callback (GumExecCtx * ctx,
 static GumExecBlock * gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
     gpointer real_address, gpointer * code_address);
 static void gum_exec_ctx_recompile_block (GumExecCtx * ctx,
+    GumExecBlock * block);
+static void gum_exec_ctx_do_recompile_block (GumExecCtx * ctx,
     GumExecBlock * block);
 static void gum_exec_ctx_write_scratch_slab (GumExecCtx * ctx,
     GumExecBlock * block, guint * input_size, guint * output_size,
@@ -951,9 +939,28 @@ static void gum_exec_ctx_load_real_register_from_full_frame_into (
     GumExecCtx * ctx, arm64_reg target_register, arm64_reg source_register,
     GumGeneratorContext * gc, GumArm64Writer * cw);
 
+static gboolean gum_exec_ctx_link (GumExecCtx * ctx, GumExecBlock * from,
+    gsize code_offset, gpointer target);
+static gpointer gum_exec_ctx_write_far_link_stub (GumExecCtx * ctx,
+    gconstpointer link_site, gpointer target);
+static void gum_exec_ctx_write_jmp_to_block_start (GumExecCtx * ctx,
+    gpointer block_start);
+static void gum_exec_ctx_patch_branch (GumExecCtx * ctx, GumSlab * slab,
+    gpointer location, gconstpointer target);
+static gboolean gum_exec_ctx_publish_ic_entry (GumExecCtx * ctx,
+    GumIcEntry ** table, GumIcEntry * entry);
+static gboolean gum_exec_ctx_publish_new_ic_entry (GumExecCtx * ctx,
+    GumIcEntry ** table, gpointer real_start, gpointer code_start);
+static gboolean gum_exec_ctx_ic_table_contains (GumExecCtx * ctx,
+    GumIcEntry ** table, gconstpointer real_start);
+static void gum_exec_ctx_insert_ic_entry (GumExecCtx * ctx, GumIcEntry ** table,
+    GumIcEntry * entry);
+
 static GumExecBlock * gum_exec_block_new (GumExecCtx * ctx);
 static void gum_exec_block_maybe_create_new_code_slabs (GumExecCtx * ctx);
 static void gum_exec_block_maybe_create_new_data_slab (GumExecCtx * ctx);
+static void gum_exec_block_write_invalidation_trampoline (GumExecBlock * block);
+static gpointer gum_exec_block_get_trampoline (GumExecBlock * block);
 static void gum_exec_block_clear (GumExecBlock * block);
 static void gum_exec_block_release_callouts (GumExecBlock * block,
     const guint8 * code);
@@ -961,24 +968,25 @@ static gconstpointer gum_exec_ctx_check_address_for_exclusion (
     GumExecCtx * ctx, gconstpointer address);
 static void gum_exec_block_commit (GumExecBlock * block);
 static void gum_exec_block_invalidate (GumExecBlock * block);
+static void gum_exec_block_redirect_to_storage (GumExecBlock * block);
+static void gum_exec_block_patch_entry (GumExecBlock * block,
+    gconstpointer target);
+static gpointer gum_exec_block_get_patch_point (GumExecBlock * block);
 static gpointer gum_exec_block_get_snapshot_start (GumExecBlock * block);
 static GumCalloutEntry * gum_exec_block_get_last_callout_entry (
     const GumExecBlock * block);
 static void gum_exec_block_set_last_callout_entry (GumExecBlock * block,
     GumCalloutEntry * entry);
 
-static void gum_exec_ctx_write_jmp_to_block_start (GumExecCtx * ctx,
-    gpointer block_start);
-
 static void gum_exec_block_backpatch_call (GumExecBlock * block,
     GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn,
-    gsize code_offset, GumPrologType opened_prolog,
-    gpointer ret_real_address);
+    gsize code_offset, gpointer ret_real_address);
 static void gum_exec_block_backpatch_jmp (GumExecBlock * block,
     GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn,
-    gsize code_offset, GumPrologType opened_prolog);
+    gsize code_offset);
 static void gum_exec_block_backpatch_inline_cache (GumExecBlock * block,
     GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn);
+static GumIcEntry * gum_exec_block_get_ic_entry (GumExecBlock * block);
 
 static GumVirtualizationRequirements gum_exec_block_virtualize_branch_insn (
     GumExecBlock * block, GumGeneratorContext * gc);
@@ -1052,7 +1060,7 @@ static void gum_exec_ctx_write_restore_pair (GumExecCtx * ctx,
     GumArm64Writer * cw, arm64_reg reg_a, arm64_reg reg_b);
 static void gum_exec_ctx_write_block_prefix (GumExecCtx * ctx,
     GumArm64Writer * cw);
-static void gum_exec_block_write_backpatch_padding (GumArm64Writer * cw);
+static void gum_exec_block_write_patch_point (GumArm64Writer * cw);
 static void gum_exec_block_write_jmp_transfer_code (GumExecBlock * block,
     const GumBranchTarget * target, GumExecCtxReplaceCurrentBlockFunc func,
     GumGeneratorContext * gc);
@@ -1073,9 +1081,10 @@ static void gum_exec_ctx_write_adjust_depth (GumExecCtx * ctx,
 static arm64_reg gum_exec_block_write_inline_cache_code (
     GumExecBlock * block, arm64_reg target_reg, GumArm64Writer * cw,
     GumArm64Writer * cws);
-static GumIcEntry * gum_exec_ctx_new_ic_table (GumExecCtx * ctx);
+static void gum_write_restore_ic_scratch_regs (GumArm64Writer * cw);
+static GumIcEntry ** gum_exec_ctx_new_ic_table (GumExecCtx * ctx);
 #ifdef GUM_HAVE_STALKER_CACHE
-static void gum_exec_ctx_note_ic_table (GumExecCtx * ctx, GumIcEntry * table);
+static void gum_exec_ctx_note_ic_table (GumExecCtx * ctx, GumIcEntry ** table);
 #endif
 
 static void gum_exec_block_write_call_event_code (GumExecBlock * block,
@@ -1953,14 +1962,14 @@ gum_stalker_prefetch_backpatch (GumStalker * self,
     {
       const GumBackpatchCall * call = &backpatch->call;
       gum_exec_block_backpatch_call (block_to, ctx, block_from, from_insn,
-          call->code_offset, call->opened_prolog, call->ret_real_address);
+          call->code_offset, call->ret_real_address);
       break;
     }
     case GUM_BACKPATCH_JMP:
     {
       const GumBackpatchJmp * jmp = &backpatch->jmp;
       gum_exec_block_backpatch_jmp (block_to, ctx, block_from, from_insn,
-          jmp->code_offset, jmp->opened_prolog);
+          jmp->code_offset);
       break;
     }
     case GUM_BACKPATCH_INLINE_CACHE:
@@ -2452,7 +2461,7 @@ gum_stalker_snapshot_space_needed_for (GumStalker * self,
 static gsize
 gum_stalker_get_ic_entry_size (GumStalker * self)
 {
-  return self->ic_entries * sizeof (GumIcEntry);
+  return self->ic_entries * sizeof (GumIcEntry *);
 }
 
 static void
@@ -2520,18 +2529,6 @@ gum_unalias_code (gpointer code,
 
   gum_memory_dispose_writable_pages ((guint8 *) code + writable_delta,
       size / gum_query_page_size ());
-}
-
-static void
-gum_stalker_freeze_patched (GumStalker * self,
-                            gpointer code,
-                            gsize thawed_size,
-                            gsize patch_size)
-{
-  gum_stalker_freeze (self, code,
-      (self->code_write_mode == GUM_CODE_WRITE_VIA_ALIAS)
-          ? patch_size
-          : thawed_size);
 }
 
 static GumAddress
@@ -2773,7 +2770,7 @@ gum_exec_ctx_setup_cache (GumExecCtx * ctx)
       sizeof (GumArm64Reference));
   gum_metal_array_init (&recorder->slow_references,
       sizeof (GumArm64Reference));
-  gum_metal_array_init (&recorder->ic_tables, sizeof (GumIcEntry *));
+  gum_metal_array_init (&recorder->ic_tables, sizeof (GumIcEntry **));
   gum_metal_array_init (&recorder->excluded_calls,
       sizeof (GumCachedExcludedCall));
   gum_metal_array_init (&recorder->cache_data, sizeof (guint8));
@@ -3203,14 +3200,26 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
                                          GumExecBlock * block)
 {
   const gpointer start_address = block->real_start;
+  gboolean still_invalidated;
 
   if (gum_exec_ctx_maybe_unfollow (ctx, start_address))
     return;
 
-  gum_exec_ctx_recompile_block (ctx, block);
+  gum_spinlock_acquire (&ctx->code_lock);
+
+  still_invalidated = block->invalidated;
+  if (still_invalidated)
+    gum_exec_ctx_do_recompile_block (ctx, block);
 
   ctx->current_block = block;
-  ctx->resume_at = block->code_start;
+  ctx->resume_at = (block->storage_block != NULL)
+      ? block->storage_block->code_start
+      : block->code_start;
+
+  gum_exec_ctx_release_code_lock (ctx);
+
+  if (still_invalidated)
+    gum_exec_ctx_maybe_emit_compile_event (ctx, block);
 
   if (start_address == ctx->activation_target)
   {
@@ -3282,42 +3291,49 @@ static void
 gum_exec_ctx_recompile_block (GumExecCtx * ctx,
                               GumExecBlock * block)
 {
+  gum_spinlock_acquire (&ctx->code_lock);
+  gum_exec_ctx_do_recompile_block (ctx, block);
+  gum_exec_ctx_release_code_lock (ctx);
+
+  gum_exec_ctx_maybe_emit_compile_event (ctx, block);
+}
+
+static void
+gum_exec_ctx_do_recompile_block (GumExecCtx * ctx,
+                                 GumExecBlock * block)
+{
   GumStalker * stalker = ctx->stalker;
-  GumSlab * code_slab = &block->code_slab->slab;
   guint8 * internal_code = block->code_start;
+  GumSlab * code_slab = &block->code_slab->slab;
   guint8 * scratch_base = ctx->scratch_slab->slab.data;
   guint input_size, output_size, slow_size;
-  gsize new_block_size, new_snapshot_size;
-
-  gum_spinlock_acquire (&ctx->code_lock);
+  gsize new_snapshot_size, new_block_size;
 
   gum_exec_ctx_write_scratch_slab (ctx, block, &input_size, &output_size,
       &slow_size);
+  block->invalidated = FALSE;
 
   new_snapshot_size =
       gum_stalker_snapshot_space_needed_for (stalker, input_size);
 
   new_block_size = output_size + new_snapshot_size;
 
-  gum_stalker_thaw (stalker, internal_code, block->capacity);
-
   if (new_block_size <= block->capacity)
   {
     block->real_size = input_size;
     block->code_size = output_size;
 
+    gum_stalker_thaw (stalker, internal_code, block->capacity);
     memcpy (gum_slab_writable (code_slab, internal_code), scratch_base,
         output_size);
     memcpy (gum_slab_writable (code_slab,
           gum_exec_block_get_snapshot_start (block)),
         block->real_start, new_snapshot_size);
-
     gum_stalker_freeze (stalker, internal_code, new_block_size);
   }
   else
   {
     GumExecBlock * storage_block;
-    GumArm64Writer * cw = &ctx->code_writer;
 
     gum_exec_block_release_callouts (block, scratch_base);
 
@@ -3332,20 +3348,8 @@ gum_exec_ctx_recompile_block (GumExecCtx * ctx,
     gum_exec_block_commit (storage_block);
     block->storage_block = storage_block;
 
-    gum_stalker_thaw (stalker, internal_code, block->capacity);
-    gum_reset_code_writer (cw, internal_code, code_slab->writable_delta);
-
-    gum_exec_ctx_write_block_prefix (ctx, cw);
-    gum_exec_ctx_write_jmp_to_block_start (ctx, storage_block->code_start);
-
-    gum_arm64_writer_flush (cw);
-    gum_stalker_freeze_patched (stalker, internal_code, block->capacity,
-        gum_arm64_writer_offset (cw));
+    gum_exec_block_redirect_to_storage (block);
   }
-
-  gum_exec_ctx_release_code_lock (ctx);
-
-  gum_exec_ctx_maybe_emit_compile_event (ctx, block);
 }
 
 static void
@@ -3571,7 +3575,6 @@ gum_exec_ctx_place_cached_block (GumExecCtx * ctx,
 
   block->real_size = header->real_size;
   block->code_size = header->code_size;
-  block->code_insn_size = header->code_insn_size;
   block->slow_size = header->slow_size;
   block->last_callout_offset = header->last_callout_offset;
 
@@ -3613,12 +3616,8 @@ gum_cache_load_init (GumCacheLoad * self,
   if (header->real_size == 0 || header->real_size > unit->size - real_offset)
     return FALSE;
 
-  if (header->code_insn_size > header->code_size ||
-      header->code_size % 4 != 0 ||
-      header->slow_size % 4 != 0)
-  {
+  if (header->code_size % 4 != 0 || header->slow_size % 4 != 0)
     return FALSE;
-  }
 
   if (header->last_callout_offset != 0 &&
       (header->last_callout_offset > header->code_size ||
@@ -4087,6 +4086,7 @@ gum_exec_ctx_compile_block (GumExecCtx * ctx,
   output.encoding = GUM_INSTRUCTION_DEFAULT;
 
   gum_exec_ctx_write_block_prefix (ctx, cw);
+  gum_exec_block_write_patch_point (cw);
 
   gum_exec_block_maybe_write_call_probe_code (block, &gc);
 
@@ -4109,8 +4109,6 @@ gum_exec_ctx_compile_block (GumExecCtx * ctx,
   }
 
   gum_arm64_writer_put_brk_imm (cw, 14);
-
-  block->code_insn_size = gum_arm64_writer_offset (cw);
 
   all_labels_resolved = gum_arm64_writer_flush (cw);
   if (!all_labels_resolved)
@@ -4362,8 +4360,8 @@ gum_exec_ctx_find_ic_table (GumExecCtx * ctx,
 
   for (i = 0; i != tables->length; i++)
   {
-    GumAddress table =
-        GUM_ADDRESS (*((GumIcEntry **) gum_metal_array_element_at (tables, i)));
+    GumIcEntry *** element = gum_metal_array_element_at (tables, i);
+    GumAddress table = GUM_ADDRESS (*element);
 
     if (address >= table && address - table <= ic_size)
     {
@@ -4498,7 +4496,7 @@ gum_exec_ctx_serialize_block (GumExecCtx * ctx,
   GumBlockRecorder * recorder = &ctx->recorder;
   guint call_target_unit = 0;
   guint64 call_target_offset = 0;
-  GumCachedBlockHeader header;
+  GumCachedBlockHeader header = { 0, };
   guint i;
   guint64 size;
   guint8 * cursor;
@@ -4521,7 +4519,6 @@ gum_exec_ctx_serialize_block (GumExecCtx * ctx,
 
   header.real_size = block->real_size;
   header.code_size = block->code_size;
-  header.code_insn_size = block->code_insn_size;
   header.slow_size = block->slow_size;
   header.last_callout_offset = block->last_callout_offset;
   header.flags = recorder->flags;
@@ -5371,30 +5368,6 @@ gum_exec_ctx_write_spill_pair (GumExecCtx * ctx,
 }
 
 static void
-gum_exec_ctx_write_save_nzcv (GumExecCtx * ctx,
-                              GumArm64Writer * cw)
-{
-  gum_arm64_writer_put_mov_reg_nzcv (cw, ARM64_REG_X16);
-  gum_exec_ctx_write_load_current_ctx (ctx, cw, ARM64_REG_X21);
-  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X16, ARM64_REG_X21,
-      G_STRUCT_OFFSET (GumExecCtx, scratch_nzcv));
-  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X21, ARM64_REG_X21,
-      gum_scratch_shadow_offset (ARM64_REG_X21));
-}
-
-static void
-gum_exec_ctx_write_restore_nzcv (GumExecCtx * ctx,
-                                 GumArm64Writer * cw)
-{
-  gum_exec_ctx_write_load_current_ctx (ctx, cw, ARM64_REG_X21);
-  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X16, ARM64_REG_X21,
-      G_STRUCT_OFFSET (GumExecCtx, scratch_nzcv));
-  gum_arm64_writer_put_mov_nzcv_reg (cw, ARM64_REG_X16);
-  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X21, ARM64_REG_X21,
-      gum_scratch_shadow_offset (ARM64_REG_X21));
-}
-
-static void
 gum_exec_ctx_write_restore_pair (GumExecCtx * ctx,
                                  GumArm64Writer * cw,
                                  arm64_reg reg_a,
@@ -5421,12 +5394,9 @@ gum_exec_ctx_write_block_prefix (GumExecCtx * ctx,
 }
 
 static void
-gum_exec_block_write_backpatch_padding (GumArm64Writer * cw)
+gum_exec_block_write_patch_point (GumArm64Writer * cw)
 {
-  guint i;
-
-  for (i = 0; i != GUM_BACKPATCH_PADDING_SIZE / 4; i++)
-    gum_arm64_writer_put_nop (cw);
+  gum_arm64_writer_put_nop (cw);
 }
 
 static void
@@ -5576,17 +5546,6 @@ gum_exec_ctx_ensure_inline_helpers_reachable (GumExecCtx * ctx)
       &ctx->last_invalidator, gum_exec_ctx_write_invalidator);
   ctx->code_slab->invalidator = ctx->last_invalidator;
   ctx->slow_slab->invalidator = ctx->last_invalidator;
-
-  /*
-   * Remember the helpers reachable from this code slab, so that any future
-   * backpatching of a call/jump emitted into it (which may happen long after
-   * ctx->last_* has moved on to a slab too far away for a direct branch) can
-   * still reach a prolog/epilog helper using an immediate branch.
-   */
-  ctx->code_slab->prolog_minimal = ctx->last_prolog_minimal;
-  ctx->code_slab->epilog_minimal = ctx->last_epilog_minimal;
-  ctx->code_slab->prolog_full = ctx->last_prolog_full;
-  ctx->code_slab->epilog_full = ctx->last_epilog_full;
 }
 
 static void
@@ -5942,15 +5901,204 @@ gum_exec_ctx_load_real_register_from_full_frame_into (GumExecCtx * ctx,
   }
 }
 
+static gboolean
+gum_exec_ctx_link (GumExecCtx * ctx,
+                   GumExecBlock * from,
+                   gsize code_offset,
+                   gpointer target)
+{
+  guint8 * link_site = from->code_start + code_offset;
+  const GumAddress body = GUM_ADDRESS (target) + GUM_RESTORATION_PROLOG_SIZE;
+  gboolean linked;
+  gpointer destination;
+
+  gum_spinlock_acquire (&ctx->code_lock);
+
+  if (gum_arm64_writer_can_branch_directly_between (&ctx->code_writer,
+        GUM_ADDRESS (link_site), body))
+  {
+    destination = GSIZE_TO_POINTER (body);
+  }
+  else
+  {
+    destination = gum_exec_ctx_write_far_link_stub (ctx, link_site, target);
+  }
+
+  linked = destination != NULL;
+  if (linked)
+  {
+    gum_exec_ctx_patch_branch (ctx, &from->code_slab->slab, link_site,
+        destination);
+  }
+
+  gum_exec_ctx_release_code_lock (ctx);
+
+  return linked;
+}
+
+static gpointer
+gum_exec_ctx_write_far_link_stub (GumExecCtx * ctx,
+                                  gconstpointer link_site,
+                                  gpointer target)
+{
+  GumStalker * stalker = ctx->stalker;
+  GumArm64Writer * cw = &ctx->code_writer;
+  GumSlab * slab;
+
+  for (slab = &ctx->code_slab->slab; slab != NULL; slab = slab->next)
+  {
+    gpointer stub = gum_slab_cursor (slab);
+
+    if (gum_slab_available (slab) < GUM_FAR_LINK_STUB_MAX_SIZE ||
+        !gum_arm64_writer_can_branch_directly_between (cw,
+          GUM_ADDRESS (link_site), GUM_ADDRESS (stub)))
+    {
+      continue;
+    }
+
+    gum_stalker_thaw (stalker, stub, GUM_FAR_LINK_STUB_MAX_SIZE);
+    gum_reset_code_writer (cw, stub, slab->writable_delta);
+    gum_exec_ctx_write_jmp_to_block_start (ctx, target);
+    gum_arm64_writer_flush (cw);
+    gum_stalker_freeze (stalker, stub, gum_arm64_writer_offset (cw));
+
+    gum_slab_reserve (slab, gum_arm64_writer_offset (cw));
+
+    return stub;
+  }
+
+  return NULL;
+}
+
+static void
+gum_exec_ctx_write_jmp_to_block_start (GumExecCtx * ctx,
+                                       gpointer block_start)
+{
+  GumArm64Writer * cw = &ctx->code_writer;
+  const GumAddress address = GUM_ADDRESS (block_start);
+  const GumAddress body_address = address + GUM_RESTORATION_PROLOG_SIZE;
+
+  if (gum_arm64_writer_can_branch_directly_between (cw, cw->pc, body_address))
+  {
+    gum_arm64_writer_put_b_imm (cw, body_address);
+  }
+  else
+  {
+    gum_exec_ctx_write_spill_pair (ctx, cw, ARM64_REG_X16, ARM64_REG_X17);
+    gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X17, address);
+    gum_arm64_writer_put_br_reg_no_auth (cw, ARM64_REG_X17);
+  }
+}
+
+static void
+gum_exec_ctx_patch_branch (GumExecCtx * ctx,
+                           GumSlab * slab,
+                           gpointer location,
+                           gconstpointer target)
+{
+  GumStalker * stalker = ctx->stalker;
+  GumArm64Writer * cw = &ctx->code_writer;
+  guint32 insn;
+
+  gum_arm64_writer_reset (cw, &insn);
+  cw->pc = GUM_ADDRESS (location);
+  gum_arm64_writer_put_b_imm (cw, GUM_ADDRESS (target));
+
+  gum_stalker_thaw (stalker, location, sizeof (insn));
+  g_atomic_int_set ((gint *) gum_slab_writable (slab, location), insn);
+  gum_stalker_freeze (stalker, location, sizeof (insn));
+}
+
+static gboolean
+gum_exec_ctx_publish_ic_entry (GumExecCtx * ctx,
+                               GumIcEntry ** table,
+                               GumIcEntry * entry)
+{
+  gboolean published;
+
+  gum_spinlock_acquire (&ctx->code_lock);
+
+  published = !gum_exec_ctx_ic_table_contains (ctx, table, entry->real_start);
+  if (published)
+    gum_exec_ctx_insert_ic_entry (ctx, table, entry);
+
+  gum_exec_ctx_release_code_lock (ctx);
+
+  return published;
+}
+
+static gboolean
+gum_exec_ctx_publish_new_ic_entry (GumExecCtx * ctx,
+                                   GumIcEntry ** table,
+                                   gpointer real_start,
+                                   gpointer code_start)
+{
+  GumIcEntry * entry = NULL;
+  gboolean table_has_room;
+
+  gum_spinlock_acquire (&ctx->code_lock);
+
+  table_has_room = table[ctx->stalker->ic_entries - 1] == NULL;
+  if (table_has_room &&
+      !gum_exec_ctx_ic_table_contains (ctx, table, real_start))
+  {
+    entry = gum_slab_try_reserve (&ctx->data_slab->slab, sizeof (GumIcEntry));
+    if (entry != NULL)
+    {
+      entry->real_start = real_start;
+      entry->code_start = code_start;
+      gum_exec_ctx_insert_ic_entry (ctx, table, entry);
+    }
+  }
+
+  gum_exec_ctx_release_code_lock (ctx);
+
+  return entry != NULL;
+}
+
+static gboolean
+gum_exec_ctx_ic_table_contains (GumExecCtx * ctx,
+                                GumIcEntry ** table,
+                                gconstpointer real_start)
+{
+  const guint n = ctx->stalker->ic_entries;
+  guint i;
+
+  for (i = 0; i != n && table[i] != NULL; i++)
+  {
+    if (table[i]->real_start == real_start)
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+static void
+gum_exec_ctx_insert_ic_entry (GumExecCtx * ctx,
+                              GumIcEntry ** table,
+                              GumIcEntry * entry)
+{
+  guint i;
+
+  for (i = ctx->stalker->ic_entries - 1; i != 0; i--)
+  {
+    if (table[i - 1] != NULL)
+      g_atomic_pointer_set (&table[i], table[i - 1]);
+  }
+
+  g_atomic_pointer_set (&table[0], entry);
+}
+
 static GumExecBlock *
 gum_exec_block_new (GumExecCtx * ctx)
 {
   GumStalker * stalker = ctx->stalker;
+  GumExecBlock * block;
   GumCodeSlab * code_slab;
   GumSlowSlab * slow_slab;
   GumDataSlab * data_slab;
+  gpointer trampoline;
   gsize code_available, slow_available;
-  GumExecBlock * block;
 
   gum_exec_block_maybe_create_new_code_slabs (ctx);
   gum_exec_block_maybe_create_new_data_slab (ctx);
@@ -5959,7 +6107,8 @@ gum_exec_block_new (GumExecCtx * ctx)
   slow_slab = ctx->slow_slab;
   data_slab = ctx->data_slab;
 
-  gum_slab_reserve (&code_slab->slab, GUM_INVALIDATE_TRAMPOLINE_SIZE);
+  trampoline =
+      gum_slab_reserve (&code_slab->slab, GUM_INVALIDATE_TRAMPOLINE_SIZE);
 
   code_available = gum_slab_available (&code_slab->slab);
   slow_available = gum_slab_available (&slow_slab->slab);
@@ -5976,8 +6125,11 @@ gum_exec_block_new (GumExecCtx * ctx)
   block->code_start = gum_slab_cursor (&code_slab->slab);
   block->slow_start = gum_slab_cursor (&slow_slab->slab);
 
-  gum_stalker_thaw (stalker, block->code_start, code_available);
+  gum_stalker_thaw (stalker, trampoline,
+      GUM_INVALIDATE_TRAMPOLINE_SIZE + code_available);
   gum_stalker_thaw (stalker, block->slow_start, slow_available);
+
+  gum_exec_block_write_invalidation_trampoline (block);
 
   return block;
 }
@@ -6022,6 +6174,24 @@ gum_exec_block_maybe_create_new_data_slab (GumExecCtx * ctx)
     return;
 
   data_slab = gum_exec_ctx_add_data_slab (ctx, gum_data_slab_new (ctx));
+}
+
+static void
+gum_exec_block_write_invalidation_trampoline (GumExecBlock * block)
+{
+  GumArm64Writer * cw = &block->ctx->code_writer;
+
+  gum_reset_code_writer (cw, gum_exec_block_get_trampoline (block),
+      block->code_slab->slab.writable_delta);
+  gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X22, GUM_ADDRESS (block));
+  gum_arm64_writer_put_b_imm (cw, GUM_ADDRESS (block->code_slab->invalidator));
+  gum_arm64_writer_flush (cw);
+}
+
+static gpointer
+gum_exec_block_get_trampoline (GumExecBlock * block)
+{
+  return block->code_start - GUM_INVALIDATE_TRAMPOLINE_SIZE;
 }
 
 static void
@@ -6080,7 +6250,8 @@ gum_exec_block_commit (GumExecBlock * block)
   block->capacity = block->code_size + snapshot_size;
 
   gum_slab_reserve (&block->code_slab->slab, block->capacity);
-  gum_stalker_freeze (stalker, block->code_start, block->code_size);
+  gum_stalker_freeze (stalker, gum_exec_block_get_trampoline (block),
+      GUM_INVALIDATE_TRAMPOLINE_SIZE + block->code_size);
 
   gum_slab_reserve (&block->slow_slab->slab, block->slow_size);
   gum_stalker_freeze (stalker, block->slow_start, block->slow_size);
@@ -6089,27 +6260,40 @@ gum_exec_block_commit (GumExecBlock * block)
 static void
 gum_exec_block_invalidate (GumExecBlock * block)
 {
-  GumExecCtx * ctx = block->ctx;
-  GumStalker * stalker = ctx->stalker;
-  GumArm64Writer * cw = &ctx->code_writer;
-  const gssize writable_delta = block->code_slab->slab.writable_delta;
-  guint8 * trampoline = block->code_start - GUM_INVALIDATE_TRAMPOLINE_SIZE;
-  guint8 * body = block->code_start + GUM_RESTORATION_PROLOG_SIZE;
-  const gsize size = body + 4 - trampoline;
+  block->invalidated = TRUE;
+  gum_exec_block_patch_entry (block, gum_exec_block_get_trampoline (block));
+}
 
-  gum_stalker_thaw (stalker, trampoline, size);
+static void
+gum_exec_block_redirect_to_storage (GumExecBlock * block)
+{
+  gpointer patch_point = gum_exec_block_get_patch_point (block);
+  gpointer storage_body =
+      gum_exec_block_get_patch_point (block->storage_block);
 
-  gum_reset_code_writer (cw, trampoline, writable_delta);
-  gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X22, GUM_ADDRESS (block));
-  gum_arm64_writer_put_b_imm (cw, GUM_ADDRESS (block->code_slab->invalidator));
-  gum_arm64_writer_flush (cw);
-  g_assert (gum_arm64_writer_offset (cw) == GUM_INVALIDATE_TRAMPOLINE_SIZE);
+  if (gum_arm64_writer_can_branch_directly_between (&block->ctx->code_writer,
+        GUM_ADDRESS (patch_point), GUM_ADDRESS (storage_body)))
+  {
+    gum_exec_block_patch_entry (block, storage_body);
+  }
+  else
+  {
+    gum_exec_block_patch_entry (block, gum_exec_block_get_trampoline (block));
+  }
+}
 
-  gum_reset_code_writer (cw, body, writable_delta);
-  gum_arm64_writer_put_b_imm (cw, GUM_ADDRESS (trampoline));
-  gum_arm64_writer_flush (cw);
+static void
+gum_exec_block_patch_entry (GumExecBlock * block,
+                            gconstpointer target)
+{
+  gum_exec_ctx_patch_branch (block->ctx, &block->code_slab->slab,
+      gum_exec_block_get_patch_point (block), target);
+}
 
-  gum_stalker_freeze (stalker, trampoline, size);
+static gpointer
+gum_exec_block_get_patch_point (GumExecBlock * block)
+{
+  return block->code_start + GUM_RESTORATION_PROLOG_SIZE;
 }
 
 static gpointer
@@ -6142,14 +6326,10 @@ gum_exec_block_backpatch_call (GumExecBlock * block,
                                GumExecBlock * from,
                                gpointer from_insn,
                                gsize code_offset,
-                               GumPrologType opened_prolog,
                                gpointer ret_real_address)
 {
   gboolean just_unfollowed;
   gpointer target;
-  guint8 * code_start = from->code_start + code_offset;
-  const gsize code_max_size = from->code_insn_size - code_offset;
-  GumArm64Writer * cw;
 
   just_unfollowed = block == NULL;
   if (just_unfollowed)
@@ -6162,35 +6342,8 @@ gum_exec_block_backpatch_call (GumExecBlock * block,
   gum_exec_ctx_query_block_switch_callback (ctx, block, block->real_start,
       from_insn, &target);
 
-  gum_spinlock_acquire (&ctx->code_lock);
-
-  cw = &ctx->code_writer;
-  gum_arm64_writer_reset (cw, ctx->scratch_slab->slab.data);
-  cw->pc = GUM_ADDRESS (code_start);
-
-  if (opened_prolog != GUM_PROLOG_NONE)
-  {
-    gpointer epilog = (opened_prolog == GUM_PROLOG_MINIMAL)
-        ? from->code_slab->epilog_minimal
-        : from->code_slab->epilog_full;
-    gum_exec_ctx_write_epilog_with_helper (epilog, cw);
-  }
-
-  gum_exec_ctx_write_adjust_depth (ctx, cw, 1);
-
-  gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_LR,
-      GUM_ADDRESS (ret_real_address));
-  gum_exec_ctx_write_jmp_to_block_start (ctx, target);
-
-  gum_arm64_writer_flush (cw);
-  g_assert (gum_arm64_writer_offset (cw) <= code_max_size);
-  gum_stalker_thaw (ctx->stalker, code_start, code_max_size);
-  memcpy (gum_slab_writable (&from->code_slab->slab, code_start),
-      ctx->scratch_slab->slab.data, gum_arm64_writer_offset (cw));
-  gum_stalker_freeze_patched (ctx->stalker, code_start, code_max_size,
-      gum_arm64_writer_offset (cw));
-
-  gum_exec_ctx_release_code_lock (ctx);
+  if (!gum_exec_ctx_link (ctx, from, code_offset, target))
+    return;
 
   if (ctx->observer != NULL)
   {
@@ -6201,7 +6354,7 @@ gum_exec_block_backpatch_call (GumExecBlock * block,
     p.from = from->real_start;
     p.from_insn = from_insn;
     p.call.code_offset = code_offset;
-    p.call.opened_prolog = opened_prolog;
+    p.call.opened_prolog = GUM_PROLOG_NONE;
     p.call.ret_real_address = ret_real_address;
 
     gum_stalker_observer_notify_backpatch (ctx->observer, &p, sizeof (p));
@@ -6213,14 +6366,10 @@ gum_exec_block_backpatch_jmp (GumExecBlock * block,
                               GumExecCtx * ctx,
                               GumExecBlock * from,
                               gpointer from_insn,
-                              gsize code_offset,
-                              GumPrologType opened_prolog)
+                              gsize code_offset)
 {
   gboolean just_unfollowed;
   gpointer target;
-  guint8 * code_start = from->code_start + code_offset;
-  const gsize code_max_size = from->code_insn_size - code_offset;
-  GumArm64Writer * cw;
 
   just_unfollowed = block == NULL;
   if (just_unfollowed)
@@ -6233,31 +6382,8 @@ gum_exec_block_backpatch_jmp (GumExecBlock * block,
   gum_exec_ctx_query_block_switch_callback (ctx, block, block->real_start,
       from_insn, &target);
 
-  gum_spinlock_acquire (&ctx->code_lock);
-
-  cw = &ctx->code_writer;
-  gum_arm64_writer_reset (cw, ctx->scratch_slab->slab.data);
-  cw->pc = GUM_ADDRESS (code_start);
-
-  if (opened_prolog != GUM_PROLOG_NONE)
-  {
-    gpointer epilog = (opened_prolog == GUM_PROLOG_MINIMAL)
-        ? from->code_slab->epilog_minimal
-        : from->code_slab->epilog_full;
-    gum_exec_ctx_write_epilog_with_helper (epilog, cw);
-  }
-
-  gum_exec_ctx_write_jmp_to_block_start (ctx, target);
-
-  gum_arm64_writer_flush (cw);
-  g_assert (gum_arm64_writer_offset (cw) <= code_max_size);
-  gum_stalker_thaw (ctx->stalker, code_start, code_max_size);
-  memcpy (gum_slab_writable (&from->code_slab->slab, code_start),
-      ctx->scratch_slab->slab.data, gum_arm64_writer_offset (cw));
-  gum_stalker_freeze_patched (ctx->stalker, code_start, code_max_size,
-      gum_arm64_writer_offset (cw));
-
-  gum_exec_ctx_release_code_lock (ctx);
+  if (!gum_exec_ctx_link (ctx, from, code_offset, target))
+    return;
 
   if (ctx->observer != NULL)
   {
@@ -6268,38 +6394,9 @@ gum_exec_block_backpatch_jmp (GumExecBlock * block,
     p.from = from->real_start;
     p.from_insn = from_insn;
     p.jmp.code_offset = code_offset;
-    p.jmp.opened_prolog = opened_prolog;
+    p.jmp.opened_prolog = GUM_PROLOG_NONE;
 
     gum_stalker_observer_notify_backpatch (ctx->observer, &p, sizeof (p));
-  }
-}
-
-/*
- * In AArch64, we are limited to 28-bit signed offsets for immediate branches.
- * If we need to branch a larger distance, then we must clobber a register to
- *
- *
- *
- * transformer, this anomaly goes largely unnoticed by the user. However, care
- * must be taken when using the switch-block callback to take this into account.
- */
-static void
-gum_exec_ctx_write_jmp_to_block_start (GumExecCtx * ctx,
-                                       gpointer block_start)
-{
-  GumArm64Writer * cw = &ctx->code_writer;
-  const GumAddress address = GUM_ADDRESS (block_start);
-  const GumAddress body_address = address + GUM_RESTORATION_PROLOG_SIZE;
-
-  if (gum_arm64_writer_can_branch_directly_between (cw, cw->pc, body_address))
-  {
-    gum_arm64_writer_put_b_imm (cw, body_address);
-  }
-  else
-  {
-    gum_exec_ctx_write_spill_pair (ctx, cw, ARM64_REG_X16, ARM64_REG_X17);
-    gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X17, address);
-    gum_arm64_writer_put_br_reg_no_auth (cw, ARM64_REG_X17);
   }
 }
 
@@ -6311,8 +6408,7 @@ gum_exec_block_backpatch_inline_cache (GumExecBlock * block,
 {
   gboolean just_unfollowed;
   gpointer target;
-  GumIcEntry * ic_entries;
-  guint num_ic_entries, i;
+  gboolean published;
 
   just_unfollowed = block == NULL;
   if (just_unfollowed)
@@ -6325,34 +6421,21 @@ gum_exec_block_backpatch_inline_cache (GumExecBlock * block,
   gum_exec_ctx_query_block_switch_callback (ctx, block, block->real_start,
       from_insn, &target);
 
-  ic_entries = from->ic_entries;
-  if (ic_entries == NULL)
+  if (from->ic_entries == NULL)
     return;
 
-  num_ic_entries = ctx->stalker->ic_entries;
-
-  for (i = 0; i != num_ic_entries; i++)
+  if (target == block->code_start)
   {
-    if (ic_entries[i].real_start == NULL)
-      break;
-    if (ic_entries[i].real_start == block->real_start)
-      return;
+    published = gum_exec_ctx_publish_ic_entry (ctx, from->ic_entries,
+        gum_exec_block_get_ic_entry (block));
   }
-
-  gum_spinlock_acquire (&ctx->code_lock);
-
-  /*
-   * Shift all of the entries in the inline cache down one space and insert
-   * our new entry at the beginning. If the inline cache is full, then the last
-   * entry in the list is effectively removed.
-   */
-  memmove (&ic_entries[1], &ic_entries[0],
-      (num_ic_entries - 1) * sizeof (GumIcEntry));
-
-  ic_entries[0].real_start = block->real_start;
-  ic_entries[0].code_start = target;
-
-  gum_exec_ctx_release_code_lock (ctx);
+  else
+  {
+    published = gum_exec_ctx_publish_new_ic_entry (ctx, from->ic_entries,
+        block->real_start, target);
+  }
+  if (!published)
+    return;
 
   if (ctx->observer != NULL)
   {
@@ -6365,6 +6448,16 @@ gum_exec_block_backpatch_inline_cache (GumExecBlock * block,
 
     gum_stalker_observer_notify_backpatch (ctx->observer, &p, sizeof (p));
   }
+}
+
+static GumIcEntry *
+gum_exec_block_get_ic_entry (GumExecBlock * block)
+{
+  G_STATIC_ASSERT (G_STRUCT_OFFSET (GumExecBlock, code_start) ==
+      G_STRUCT_OFFSET (GumExecBlock, real_start) +
+      G_STRUCT_OFFSET (GumIcEntry, code_start));
+
+  return (GumIcEntry *) &block->real_start;
 }
 
 static GumVirtualizationRequirements
@@ -6826,25 +6919,32 @@ gum_exec_block_write_call_invoke_code (GumExecBlock * block,
   const gint trust_threshold = stalker->trust_threshold;
   GumArm64Writer * cw = gc->code_writer;
   GumArm64Writer * cws = gc->slow_writer;
-  const GumAddress call_code_start = cw->pc;
-  const GumPrologType opened_prolog = gc->opened_prolog;
-  gboolean can_backpatch_statically;
   GumAddress ret_real_address = GUM_ADDRESS (gc->instruction->end);
-  GumPrologType second_prolog;
-  GumExecCtxReplaceCurrentBlockFunc entry_func;
   gconstpointer is_excluded = cw->code + 1;
   gconstpointer keep_this_blr = cw->code + 2;
+  gboolean can_backpatch_statically;
+  GumAddress link_site;
+  GumPrologType second_prolog;
+  GumExecCtxReplaceCurrentBlockFunc entry_func;
 
   can_backpatch_statically =
       trust_threshold >= 0 &&
       target->reg == ARM64_REG_INVALID;
 
-  gum_exec_ctx_write_adjust_depth (ctx, cw, 1);
+  if (can_backpatch_statically)
+  {
+    gum_exec_block_close_prolog (block, gc, cw);
+    gum_exec_ctx_write_adjust_depth (ctx, cw, 1);
+    gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_LR, ret_real_address);
 
-  if (trust_threshold >= 0 && !can_backpatch_statically)
+    link_site = cw->pc;
+    gum_exec_block_write_slab_transfer_code (cw, cws);
+  }
+  else if (trust_threshold >= 0)
   {
     arm64_reg result_reg;
 
+    gum_exec_ctx_write_adjust_depth (ctx, cw, 1);
     gum_exec_block_close_prolog (block, gc, cw);
 
     /*
@@ -6868,20 +6968,8 @@ gum_exec_block_write_call_invoke_code (GumExecBlock * block,
   }
   else
   {
-    /*
-     * If we don't have an inline cache (the branch is immediate or the code
-     * isn't trusted), then we jump directly to the slow slab. If an indirect
-     * branch is backpatched, then this will be overwritten along with the
-     * subsequent padding with code to carry out a direct branch to the relevant
-     * instrumented block.
-     */
+    gum_exec_ctx_write_adjust_depth (ctx, cw, 1);
     gum_exec_block_write_slab_transfer_code (cw, cws);
-
-    /*
-     * We need some padding so the backpatching doesn't overwrite the return
-     * handling logic below.
-     */
-    gum_exec_block_write_backpatch_padding (cw);
   }
 
   /* Slow Path */
@@ -6936,13 +7024,12 @@ gum_exec_block_write_call_invoke_code (GumExecBlock * block,
   if (can_backpatch_statically)
   {
     gum_arm64_writer_put_call_address_with_arguments (cws,
-        GUM_ADDRESS (gum_exec_block_backpatch_call), 7,
+        GUM_ADDRESS (gum_exec_block_backpatch_call), 6,
         GUM_ARG_REGISTER, ARM64_REG_X0,
         GUM_ARG_REGISTER, ARM64_REG_X1,
         GUM_ARG_ADDRESS, GUM_ADDRESS (block),
         GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start),
-        GUM_ARG_ADDRESS, call_code_start - GUM_ADDRESS (block->code_start),
-        GUM_ARG_ADDRESS, GUM_ADDRESS (opened_prolog),
+        GUM_ARG_ADDRESS, link_site - GUM_ADDRESS (block->code_start),
         GUM_ARG_ADDRESS, ret_real_address);
   }
   else if (trust_threshold >= 0)
@@ -6957,7 +7044,11 @@ gum_exec_block_write_call_invoke_code (GumExecBlock * block,
 
   /* Branch to the target block */
   gum_exec_block_close_prolog_loading_resume_at (block, gc, cws);
-  gum_arm64_writer_put_ldr_reg_address (cws, ARM64_REG_LR, ret_real_address);
+  if (!can_backpatch_statically)
+  {
+    gum_arm64_writer_put_ldr_reg_address (cws, ARM64_REG_LR,
+        ret_real_address);
+  }
   gum_arm64_writer_put_br_reg_no_auth (cws, ARM64_REG_X17);
 
   if (target->reg != ARM64_REG_INVALID)
@@ -7067,8 +7158,6 @@ gum_exec_block_backpatch_excluded_call (GumExecBlock * block,
                                         gpointer from_insn)
 {
   gboolean just_unfollowed;
-  GumIcEntry * ic_entries;
-  guint num_ic_entries, i;
 
   just_unfollowed = block == NULL;
   if (just_unfollowed)
@@ -7079,25 +7168,11 @@ gum_exec_block_backpatch_excluded_call (GumExecBlock * block,
   if (!gum_exec_ctx_contains (ctx, target))
     return;
 
-  ic_entries = block->ic_entries;
-  g_assert (ic_entries != NULL);
-  num_ic_entries = ctx->stalker->ic_entries;
-
-  for (i = 0; i != num_ic_entries; i++)
+  if (!gum_exec_ctx_publish_new_ic_entry (ctx, block->ic_entries, target,
+        (guint8 *) target + 1))
   {
-    if (ic_entries[i].real_start == target)
-      return;
+    return;
   }
-
-  gum_spinlock_acquire (&ctx->code_lock);
-
-  memmove (&ic_entries[1], &ic_entries[0],
-      (num_ic_entries - 1) * sizeof (GumIcEntry));
-
-  ic_entries[0].real_start = target;
-  ic_entries[0].code_start = (guint8 *) target + 1;
-
-  gum_exec_ctx_release_code_lock (ctx);
 
   /*
    * We can prefetch backpatches to excluded calls since we are dealing with
@@ -7131,15 +7206,21 @@ gum_exec_block_write_jmp_transfer_code (GumExecBlock * block,
   const gint trust_threshold = stalker->trust_threshold;
   GumArm64Writer * cw = gc->code_writer;
   GumArm64Writer * cws = gc->slow_writer;
-  const GumAddress code_start = cw->pc;
-  const GumPrologType opened_prolog = gc->opened_prolog;
   gboolean can_backpatch_statically;
+  GumAddress link_site;
 
   can_backpatch_statically =
       trust_threshold >= 0 &&
       target->reg == ARM64_REG_INVALID;
 
-  if (trust_threshold >= 0 && !can_backpatch_statically)
+  if (can_backpatch_statically)
+  {
+    gum_exec_block_close_prolog (block, gc, cw);
+
+    link_site = cw->pc;
+    gum_exec_block_write_slab_transfer_code (cw, cws);
+  }
+  else if (trust_threshold >= 0)
   {
     arm64_reg result_reg;
 
@@ -7155,16 +7236,7 @@ gum_exec_block_write_jmp_transfer_code (GumExecBlock * block,
   }
   else
   {
-    /*
-     * If we don't have an inline cache (the branch is immediate or the code
-     * isn't trusted), then we jump directly to the slow slab. If an indirect
-     * branch is backpatched, then this will be overwritten along with the
-     * subsequent padding with code to carry out a direct branch to the relevant
-     * instrumented block.
-     */
     gum_exec_block_write_slab_transfer_code (cw, cws);
-
-    gum_exec_block_write_backpatch_padding (cw);
   }
 
   gum_exec_block_open_prolog (block, GUM_PROLOG_MINIMAL, gc, cws);
@@ -7189,13 +7261,12 @@ gum_exec_block_write_jmp_transfer_code (GumExecBlock * block,
   if (can_backpatch_statically)
   {
     gum_arm64_writer_put_call_address_with_arguments (cws,
-        GUM_ADDRESS (gum_exec_block_backpatch_jmp), 6,
+        GUM_ADDRESS (gum_exec_block_backpatch_jmp), 5,
         GUM_ARG_REGISTER, ARM64_REG_X0,
         GUM_ARG_REGISTER, ARM64_REG_X1,
         GUM_ARG_ADDRESS, GUM_ADDRESS (block),
         GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start),
-        GUM_ARG_ADDRESS, code_start - GUM_ADDRESS (block->code_start),
-        GUM_ARG_ADDRESS, GUM_ADDRESS (opened_prolog));
+        GUM_ARG_ADDRESS, link_site - GUM_ADDRESS (block->code_start));
   }
   else if (trust_threshold >= 0)
   {
@@ -7359,8 +7430,6 @@ gum_exec_block_backpatch_slab (GumExecBlock * block,
                                gpointer target)
 {
   gboolean just_unfollowed;
-  GumIcEntry * ic_entries;
-  guint num_ic_entries, i;
 
   just_unfollowed = block == NULL;
   if (just_unfollowed)
@@ -7371,25 +7440,7 @@ gum_exec_block_backpatch_slab (GumExecBlock * block,
   if (!gum_exec_ctx_contains (ctx, target))
     return;
 
-  ic_entries = block->ic_entries;
-  g_assert (ic_entries != NULL);
-  num_ic_entries = ctx->stalker->ic_entries;
-
-  for (i = 0; i != num_ic_entries; i++)
-  {
-    if (ic_entries[i].real_start == target)
-      return;
-  }
-
-  gum_spinlock_acquire (&ctx->code_lock);
-
-  memmove (&ic_entries[1], &ic_entries[0],
-      (num_ic_entries - 1) * sizeof (GumIcEntry));
-
-  ic_entries[0].real_start = target;
-  ic_entries[0].code_start = target;
-
-  gum_exec_ctx_release_code_lock (ctx);
+  gum_exec_ctx_publish_new_ic_entry (ctx, block->ic_entries, target, target);
 }
 
 static void
@@ -7490,78 +7541,92 @@ gum_exec_block_write_inline_cache_code (GumExecBlock * block,
                                         GumArm64Writer * cw,
                                         GumArm64Writer * cws)
 {
-  GumStalker * stalker = block->ctx->stalker;
+  GumExecCtx * ctx = block->ctx;
+  GumStalker * stalker = ctx->stalker;
+  GumIcEntry ** table;
+  gconstpointer miss, hit;
+  arm64_reg lookup_reg;
   guint i;
-  gconstpointer done;
-  arm64_reg lookup_reg = target_reg;
 
-  block->ic_entries = gum_exec_ctx_new_ic_table (block->ctx);
+  table = gum_exec_ctx_new_ic_table (ctx);
+  block->ic_entries = table;
 #ifdef GUM_HAVE_STALKER_CACHE
-  gum_exec_ctx_note_ic_table (block->ctx, block->ic_entries);
+  gum_exec_ctx_note_ic_table (ctx, table);
 #endif
 
-  done = &block->ic_entries[stalker->ic_entries];
+  miss = table;
+  hit = (guint8 *) table + 1;
 
-  gum_exec_ctx_write_spill_pair (block->ctx, cw, ARM64_REG_X16, ARM64_REG_X17);
+  gum_exec_ctx_write_load_current_ctx (ctx, cw, ARM64_REG_X21);
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X16, ARM64_REG_X21,
+      gum_scratch_spill_offset (ARM64_REG_X16));
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X17, ARM64_REG_X21,
+      gum_scratch_spill_offset (ARM64_REG_X17));
 
-  if (target_reg == ARM64_REG_X16 ||
+  lookup_reg = target_reg;
+  if (target_reg == ARM64_REG_X21)
+  {
+    gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X17, ARM64_REG_X21,
+        gum_scratch_shadow_offset (ARM64_REG_X21));
+    lookup_reg = ARM64_REG_X17;
+  }
+  else if (target_reg == ARM64_REG_X16 || target_reg == ARM64_REG_X22 ||
       (stalker->cpu_features & GUM_CPU_PTRAUTH) != 0)
   {
     gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X17, target_reg);
-    if ((stalker->cpu_features & GUM_CPU_PTRAUTH) != 0)
-      gum_arm64_writer_put_xpaci_reg (cw, ARM64_REG_X17);
     lookup_reg = ARM64_REG_X17;
   }
-
-  gum_exec_ctx_write_save_nzcv (block->ctx, cw);
+  if ((stalker->cpu_features & GUM_CPU_PTRAUTH) != 0)
+    gum_arm64_writer_put_xpaci_reg (cw, ARM64_REG_X17);
 
   for (i = 0; i != stalker->ic_entries; i++)
   {
-    gconstpointer next = &block->ic_entries[i];
-
     gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X16,
-        GUM_ADDRESS (&block->ic_entries[i].real_start));
+        GUM_ADDRESS (&table[i]));
     gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X16,
         ARM64_REG_X16, 0);
-    gum_arm64_writer_put_cmp_reg_reg (cw, ARM64_REG_X16, lookup_reg);
-    gum_arm64_writer_put_b_cond_label (cw, ARM64_CC_NE, next);
-
-    gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X17,
-        GUM_ADDRESS (&block->ic_entries[i].code_start));
-    gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X17,
-        ARM64_REG_X17, 0);
-    gum_exec_ctx_write_restore_nzcv (block->ctx, cw);
-    gum_arm64_writer_put_b_label (cw, done);
-
-    gum_arm64_writer_put_label (cw, next);
+    gum_arm64_writer_put_cbz_reg_label (cw, ARM64_REG_X16, miss);
+    gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X22,
+        ARM64_REG_X16, G_STRUCT_OFFSET (GumIcEntry, real_start));
+    gum_arm64_writer_put_eor_reg_reg_reg (cw, ARM64_REG_X22, ARM64_REG_X22,
+        lookup_reg);
+    gum_arm64_writer_put_cbz_reg_label (cw, ARM64_REG_X22, hit);
   }
 
-  gum_exec_ctx_write_restore_nzcv (block->ctx, cw);
+  gum_arm64_writer_put_label (cw, miss);
+  gum_write_restore_ic_scratch_regs (cw);
   gum_exec_block_write_slab_transfer_code (cw, cws);
-  gum_exec_ctx_write_restore_pair (block->ctx, cws, ARM64_REG_X16,
-      ARM64_REG_X17);
+  gum_exec_ctx_write_restore_pair (ctx, cws, ARM64_REG_X16, ARM64_REG_X17);
 
-  gum_arm64_writer_put_label (cw, done);
+  gum_arm64_writer_put_label (cw, hit);
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X17, ARM64_REG_X16,
+      G_STRUCT_OFFSET (GumIcEntry, code_start));
+  gum_write_restore_ic_scratch_regs (cw);
 
   return ARM64_REG_X17;
 }
 
-static GumIcEntry *
+static void
+gum_write_restore_ic_scratch_regs (GumArm64Writer * cw)
+{
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X22, ARM64_REG_X21,
+      gum_scratch_shadow_offset (ARM64_REG_X22));
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X21, ARM64_REG_X21,
+      gum_scratch_shadow_offset (ARM64_REG_X21));
+}
+
+static GumIcEntry **
 gum_exec_ctx_new_ic_table (GumExecCtx * ctx)
 {
   GumStalker * stalker = ctx->stalker;
-  const gsize empty_val = GUM_IC_MAGIC_EMPTY;
-  GumIcEntry * table;
+  GumIcEntry ** table;
   guint i;
 
   table = gum_slab_reserve (&ctx->data_slab->slab,
       gum_stalker_get_ic_entry_size (stalker));
 
   for (i = 0; i != stalker->ic_entries; i++)
-  {
-    table[i].real_start = NULL;
-    table[i].code_start = GSIZE_TO_POINTER (empty_val);
-  }
+    table[i] = NULL;
 
   return table;
 }
@@ -7570,14 +7635,14 @@ gum_exec_ctx_new_ic_table (GumExecCtx * ctx)
 
 static void
 gum_exec_ctx_note_ic_table (GumExecCtx * ctx,
-                            GumIcEntry * table)
+                            GumIcEntry ** table)
 {
   GumBlockRecorder * recorder = &ctx->recorder;
 
   if (!recorder->active)
     return;
 
-  *((GumIcEntry **) gum_metal_array_append (&recorder->ic_tables)) = table;
+  *((GumIcEntry ***) gum_metal_array_append (&recorder->ic_tables)) = table;
 }
 
 #endif
@@ -7901,10 +7966,6 @@ gum_code_slab_init (GumCodeSlab * code_slab,
       gum_stalker_alias_code (stalker, gum_slab_start (slab), slab->size);
 
   code_slab->invalidator = NULL;
-  code_slab->prolog_minimal = NULL;
-  code_slab->epilog_minimal = NULL;
-  code_slab->prolog_full = NULL;
-  code_slab->epilog_full = NULL;
 }
 
 static void

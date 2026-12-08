@@ -41,6 +41,7 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
 #endif
 
 TESTLIST_BEGIN (stalker)
+  TESTENTRY (indirect_call_should_reach_targets_beyond_inline_cache)
   TESTENTRY (blr_through_x16_should_follow_inline_cache)
 
 #if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
@@ -85,6 +86,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (invalidation_for_specific_thread_should_be_supported)
   TESTENTRY (invalidation_should_allow_block_to_grow)
   TESTENTRY (invalidation_should_release_callouts_of_grown_block)
+  TESTENTRY (invalidation_should_apply_to_linked_block_repeatedly)
+  TESTENTRY (invalidation_should_allow_linked_block_to_grow)
   TESTENTRY (invalidation_should_leave_pending_return_intact)
   TESTENTRY (conditional_branch_can_be_forced)
 
@@ -386,6 +389,9 @@ static void put_n_callouts (GumStalkerIterator * iterator,
 static void count_callout_invocation (GumCpuContext * cpu_context,
     gpointer user_data);
 static void count_callout_release (gpointer data);
+static gint sum_magic_numbers (guint n);
+static void add_n_to_return_value (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static void blocking_call_loop_start (BlockingCallLoop * self,
     TestArm64StalkerFixture * fixture);
 static void blocking_call_loop_stop (BlockingCallLoop * self);
@@ -1717,6 +1723,102 @@ count_callout_release (gpointer data)
   CalloutInvalidationContext * ctx = data;
 
   ctx->num_callouts_released++;
+}
+
+TESTCASE (invalidation_should_apply_to_linked_block_repeatedly)
+{
+  InvalidationTransformContext ctx;
+  guint round;
+
+  ctx.stalker = fixture->stalker;
+  ctx.target_function = get_magic_number;
+  ctx.n = 0;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      add_n_to_return_value, &ctx, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+
+  g_assert_cmpint (sum_magic_numbers (10), ==, 10 * 42);
+
+  for (round = 1; round != 20; round++)
+  {
+    ctx.n = round;
+    gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+    g_assert_cmpint (sum_magic_numbers (10), ==, 10 * (42 + round));
+  }
+
+  gum_stalker_unfollow_me (fixture->stalker);
+}
+
+static gint GUM_NOINLINE
+sum_magic_numbers (guint n)
+{
+  gint sum = 0;
+  guint i;
+
+  for (i = 0; i != n; i++)
+    sum += get_magic_number ();
+
+  return sum;
+}
+
+static void
+add_n_to_return_value (GumStalkerIterator * iterator,
+                       GumStalkerOutput * output,
+                       gpointer user_data)
+{
+  InvalidationTransformContext * ctx = user_data;
+  guint i;
+  const cs_insn * insn;
+  gboolean in_target_function = FALSE;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0)
+    {
+      in_target_function =
+          insn->address == gum_strip_code_address (
+              GUM_ADDRESS (ctx->target_function));
+    }
+
+    if (insn->id == ARM64_INS_RET && in_target_function)
+    {
+      gum_arm64_writer_put_add_reg_reg_imm (output->writer.arm64,
+          ARM64_REG_W0, ARM64_REG_W0, ctx->n);
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+TESTCASE (invalidation_should_allow_linked_block_to_grow)
+{
+  InvalidationTransformContext ctx;
+  guint n;
+
+  ctx.stalker = fixture->stalker;
+  ctx.target_function = get_magic_number;
+  ctx.n = 0;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      add_n_return_value_increments, &ctx, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+
+  g_assert_cmpint (sum_magic_numbers (10), ==, 10 * 42);
+
+  for (n = 1; n != 5; n++)
+  {
+    ctx.n = n;
+    gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+    g_assert_cmpint (sum_magic_numbers (10), ==, 10 * (42 + n));
+    g_assert_cmpint (sum_magic_numbers (10), ==, 10 * (42 + n));
+  }
+
+  gum_stalker_unfollow_me (fixture->stalker);
 }
 
 TESTCASE (invalidation_should_leave_pending_return_intact)
@@ -4120,6 +4222,79 @@ put_blr_x16_loop (GumArm64Writer * cw, guint64 callee)
   gum_arm64_writer_put_ret (cw);
   gum_arm64_writer_put_label (cw, &blr_x16_callee_tag);
   return gum_arm64_writer_offset (cw);
+}
+
+typedef gint (* IndirectTargetFunc) (void);
+
+static gint GUM_NOINLINE
+return_one (void)
+{
+  return 1;
+}
+
+static gint GUM_NOINLINE
+return_ten (void)
+{
+  return 10;
+}
+
+static gint GUM_NOINLINE
+return_hundred (void)
+{
+  return 100;
+}
+
+static gint GUM_NOINLINE
+return_thousand (void)
+{
+  return 1000;
+}
+
+static gint GUM_NOINLINE
+return_ten_thousand (void)
+{
+  return 10000;
+}
+
+static gint GUM_NOINLINE
+call_round_robin (const IndirectTargetFunc * targets,
+                  guint n_targets,
+                  guint n_calls)
+{
+  gint sum = 0;
+  guint i;
+
+  for (i = 0; i != n_calls; i++)
+    sum += targets[i % n_targets] ();
+
+  return sum;
+}
+
+TESTCASE (indirect_call_should_reach_targets_beyond_inline_cache)
+{
+  const IndirectTargetFunc targets[] = {
+    return_one,
+    return_ten,
+    return_hundred,
+    return_thousand,
+    return_ten_thousand,
+  };
+  guint ic_entries;
+
+  g_object_get (fixture->stalker, "ic-entries", &ic_entries, NULL);
+  g_assert_cmpuint (ic_entries, <, G_N_ELEMENTS (targets));
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+
+  g_assert_cmpint (call_round_robin (targets, G_N_ELEMENTS (targets), 100),
+      ==, 20 * 11111);
+  g_assert_cmpint (call_round_robin (targets, 1, 10), ==, 10);
+  g_assert_cmpint (call_round_robin (targets, G_N_ELEMENTS (targets), 100),
+      ==, 20 * 11111);
+  g_assert_cmpint (call_round_robin (targets, 1, 10), ==, 10);
+
+  gum_stalker_unfollow_me (fixture->stalker);
 }
 
 TESTCASE (blr_through_x16_should_follow_inline_cache)
