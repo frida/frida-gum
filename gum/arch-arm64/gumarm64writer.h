@@ -74,6 +74,8 @@ struct _GumArm64Writer
 
   GumMetalArray * reference_log;
   GumArm64Addressing call_addressing;
+  gpointer literal_pool;
+  GumAddress literal_pool_pc;
 };
 
 enum _GumArm64Addressing
@@ -92,7 +94,7 @@ enum _GumArm64IndexMode
 struct _GumArm64Reference
 {
   GumArm64ReferenceKind kind;
-  guint offset;
+  GumAddress pc;
   GumAddress target;
 };
 
