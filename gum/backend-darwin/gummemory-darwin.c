@@ -64,6 +64,7 @@ static gboolean gum_jailbreak_protect (gpointer address, gsize size,
 static gboolean gum_jailbreak_patch_code (gpointer address,
     gconstpointer data, gsize size, gpointer user_data);
 #endif
+static gboolean gum_probe_writable_alias (void);
 static kern_return_t gum_mach_vm_protect (vm_map_t target_task,
     mach_vm_address_t address, mach_vm_size_t size, boolean_t set_maximum,
     vm_prot_t new_protection);
@@ -464,6 +465,55 @@ gum_memory_can_remap_writable (void)
     return FALSE;
 
   return gum_darwin_is_debugger_mapping_enforced ();
+}
+
+gboolean
+gum_memory_can_alias_writable (void)
+{
+  static gsize cached_result = 0;
+
+  if (_gum_memory_is_protection_hooked ())
+    return FALSE;
+
+  if (g_once_init_enter (&cached_result))
+    g_once_init_leave (&cached_result, gum_probe_writable_alias () + 1);
+
+  return cached_result - 1;
+}
+
+static gboolean
+gum_probe_writable_alias (void)
+{
+  gboolean aliased;
+  mach_port_t task;
+  guint page_size;
+  mach_vm_address_t page;
+  guint32 * alias;
+  const guint32 magic = 1337;
+
+  task = mach_task_self ();
+  page_size = gum_query_page_size ();
+
+  page = 0;
+  mach_vm_allocate (task, &page, page_size, VM_FLAGS_ANYWHERE);
+
+  aliased = FALSE;
+
+  if (gum_try_mprotect (GSIZE_TO_POINTER (page), page_size, GUM_PAGE_RX))
+  {
+    alias = gum_memory_try_remap_writable_pages (GSIZE_TO_POINTER (page), 1);
+    if (alias != NULL)
+    {
+      *alias = magic;
+      aliased = *((const guint32 *) GSIZE_TO_POINTER (page)) == magic;
+
+      gum_memory_dispose_writable_pages (alias, 1);
+    }
+  }
+
+  mach_vm_deallocate (task, page, page_size);
+
+  return aliased;
 }
 
 gpointer
