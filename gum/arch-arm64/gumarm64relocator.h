@@ -36,6 +36,7 @@ struct _GumArm64Relocator
 
   arm64_reg scratch_reg;
   GumMemoryRange code_range;
+  GumArm64Addressing addressing;
 };
 
 GUM_API GumArm64Relocator * gum_arm64_relocator_new (gconstpointer input_code,

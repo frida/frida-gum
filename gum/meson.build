@@ -170,6 +170,7 @@ if host_os_family == 'darwin'
     'backend-darwin' / 'gumunwindbroker-darwin.c',
     'backend-darwin' / 'gummachomapper.c',
     'backend-darwin' / 'gumdarwinmoduleresolver.c',
+    'gumstalkercache.c',
   ]
   if have_ptrauth
     gum_sources += 'backend-posix' / 'gumexceptor-arm64e.S'

@@ -23,6 +23,7 @@ TESTLIST_BEGIN (arm64relocator)
   TESTENTRY (b_should_be_rewritten)
   TESTENTRY (b_to_far_target_is_rewritten_via_register)
   TESTENTRY (bl_should_be_rewritten)
+  TESTENTRY (absolute_addressing_avoids_pc_relative_references)
   TESTENTRY (cannot_relocate_with_early_br)
   TESTENTRY (cannot_relocate_with_internal_cbz_target)
   TESTENTRY (scratch_reg_may_be_written_before_read)
@@ -38,6 +39,8 @@ TESTLIST_BEGIN (arm64relocator)
   TESTENTRY (eob_and_eoi_on_br)
   TESTENTRY (eob_and_eoi_on_ret)
 TESTLIST_END ()
+
+static void assert_logged_address (GumMetalArray * log, GumAddress address);
 
 TESTCASE (one_to_one)
 {
@@ -351,6 +354,67 @@ TESTCASE (bl_should_be_rewritten)
   gum_arm64_writer_flush (&fixture->aw);
   g_assert_cmpint (memcmp (fixture->output, expected_output,
       sizeof (expected_output)), ==, 0);
+}
+
+TESTCASE (absolute_addressing_avoids_pc_relative_references)
+{
+  const guint32 input[] = {
+    GUINT32_TO_LE (0x58000050), /* ldr x16, [pc, #8]    */
+    GUINT32_TO_LE (0xd000a723), /* adrp x3, 0x14e6000   */
+    GUINT32_TO_LE (0x97ffff5a), /* bl #-664             */
+    GUINT32_TO_LE (0x17ffff5a)  /* b #-664              */
+  };
+  GumMetalArray log;
+  guint i;
+
+  gum_metal_array_init (&log, sizeof (GumArm64Reference));
+  fixture->aw.reference_log = &log;
+
+  SETUP_RELOCATOR_WITH (input);
+  fixture->rl.addressing = GUM_ARM64_ADDRESSING_ABSOLUTE;
+
+  for (i = 0; i != G_N_ELEMENTS (input); i++)
+  {
+    g_assert_cmpuint (gum_arm64_relocator_read_one (&fixture->rl, NULL), !=,
+        0);
+    g_assert_true (gum_arm64_relocator_write_one (&fixture->rl));
+  }
+  gum_arm64_writer_flush (&fixture->aw);
+
+  fixture->aw.reference_log = NULL;
+
+  for (i = 0; i != log.length; i++)
+  {
+    const GumArm64Reference * ref = gum_metal_array_element_at (&log, i);
+
+    g_assert_cmpuint (ref->kind, !=, GUM_ARM64_REFERENCE_PC_RELATIVE);
+  }
+  assert_logged_address (&log, 2048 + 8);
+  assert_logged_address (&log, 0x14e6000);
+  assert_logged_address (&log, 2048 + 8 - 664);
+  assert_logged_address (&log, 2048 + 12 - 664);
+
+  gum_metal_array_free (&log);
+}
+
+static void
+assert_logged_address (GumMetalArray * log,
+                       GumAddress address)
+{
+  guint i;
+
+  for (i = 0; i != log->length; i++)
+  {
+    const GumArm64Reference * ref = gum_metal_array_element_at (log, i);
+
+    if (ref->kind == GUM_ARM64_REFERENCE_ADDRESS_LITERAL &&
+        ref->target == address)
+    {
+      return;
+    }
+  }
+
+  g_error ("Address 0x%" G_GINT64_MODIFIER "x not logged", address);
 }
 
 TESTCASE (cannot_relocate_with_early_br)

@@ -212,6 +212,7 @@ struct _GumStalker
 
   GArray * exclusions;
   gint trust_threshold;
+  gchar * cache_dir;
   volatile gboolean any_probes_attached;
   volatile gint last_probe_id;
   GumSpinlock probe_lock;
@@ -1107,6 +1108,7 @@ gum_stalker_finalize (GObject * object)
   g_hash_table_unref (self->probe_target_by_id);
 
   g_array_free (self->exclusions, TRUE);
+  g_free (self->cache_dir);
 
   g_assert (self->contexts == NULL);
   g_mutex_clear (&self->mutex);
@@ -1198,6 +1200,20 @@ gum_stalker_set_trust_threshold (GumStalker * self,
                                  gint trust_threshold)
 {
   self->trust_threshold = trust_threshold;
+}
+
+const gchar *
+gum_stalker_get_cache_dir (GumStalker * self)
+{
+  return self->cache_dir;
+}
+
+void
+gum_stalker_set_cache_dir (GumStalker * self,
+                           const gchar * path)
+{
+  g_free (self->cache_dir);
+  self->cache_dir = g_strdup (path);
 }
 
 void
@@ -3714,6 +3730,18 @@ gum_stalker_iterator_release_user_data_reg (GumStalkerIterator * self)
 
   gum_generator_context_release_user_data_reg (self->exec_block, gc,
       gc->code_writer);
+}
+
+void
+gum_stalker_iterator_set_cache_data (GumStalkerIterator * self,
+                                     gconstpointer data,
+                                     gsize size)
+{
+}
+
+void
+gum_stalker_iterator_mark_uncacheable (GumStalkerIterator * self)
+{
 }
 
 static void

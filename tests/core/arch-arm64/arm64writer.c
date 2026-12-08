@@ -53,11 +53,16 @@ TESTLIST_BEGIN (arm64writer)
   TESTENTRY (cmp_reg_reg)
 
   TESTENTRY (call_reg)
+
+  TESTENTRY (reference_log)
+  TESTENTRY (absolute_calls)
 TESTLIST_END ()
 
 #ifdef HAVE_ARM64
 static void gum_emit_ldr_in_large_block (gpointer mem, gpointer user_data);
 #endif
+static void assert_reference_equals (const GumArm64Reference * reference,
+    GumArm64ReferenceKind kind, guint offset, GumAddress target);
 
 TESTCASE (call_reg)
 {
@@ -518,4 +523,70 @@ TESTCASE (cmp_reg_reg)
 {
   gum_arm64_writer_put_cmp_reg_reg (&fixture->aw, ARM64_REG_X3, ARM64_REG_X5);
   assert_output_n_equals (0, 0xeb05007f);
+}
+
+TESTCASE (reference_log)
+{
+  GumArm64Writer * aw = &fixture->aw;
+  GumMetalArray log;
+
+  gum_metal_array_init (&log, sizeof (GumArm64Reference));
+  aw->reference_log = &log;
+  aw->pc = 0x10000;
+
+  gum_arm64_writer_put_b_imm (aw, 0x20000);
+  gum_arm64_writer_put_ldr_reg_address (aw, ARM64_REG_X0, 0x123456789abc);
+  gum_arm64_writer_put_ldr_reg_u64 (aw, ARM64_REG_X1, 0x42);
+  gum_arm64_writer_put_cbz_reg_imm (aw, ARM64_REG_X2, 0x10100);
+  gum_arm64_writer_put_cbz_reg_label (aw, ARM64_REG_X3, "beach");
+  gum_arm64_writer_put_adrp_reg_address (aw, ARM64_REG_X4, 0x30000);
+  gum_arm64_writer_put_label (aw, "beach");
+  gum_arm64_writer_flush (aw);
+
+  aw->reference_log = NULL;
+
+  g_assert_cmpuint (log.length, ==, 5);
+  assert_reference_equals (gum_metal_array_element_at (&log, 0),
+      GUM_ARM64_REFERENCE_PC_RELATIVE, 0, 0x20000);
+  assert_reference_equals (gum_metal_array_element_at (&log, 1),
+      GUM_ARM64_REFERENCE_PC_RELATIVE, 12, 0x10100);
+  assert_reference_equals (gum_metal_array_element_at (&log, 2),
+      GUM_ARM64_REFERENCE_PC_RELATIVE, 20, 0x30000);
+  assert_reference_equals (gum_metal_array_element_at (&log, 3),
+      GUM_ARM64_REFERENCE_ADDRESS_LITERAL, 24, 0x123456789abc);
+  assert_reference_equals (gum_metal_array_element_at (&log, 4),
+      GUM_ARM64_REFERENCE_INTEGER_LITERAL, 32, 0x42);
+
+  g_assert_cmphex (*((guint64 *) ((guint8 *) fixture->output + 24)), ==,
+      0x123456789abc);
+  g_assert_cmphex (*((guint64 *) ((guint8 *) fixture->output + 32)), ==,
+      0x42);
+
+  gum_metal_array_free (&log);
+}
+
+static void
+assert_reference_equals (const GumArm64Reference * reference,
+                         GumArm64ReferenceKind kind,
+                         guint offset,
+                         GumAddress target)
+{
+  g_assert_cmpuint (reference->kind, ==, kind);
+  g_assert_cmpuint (reference->offset, ==, offset);
+  g_assert_cmphex (reference->target, ==, target);
+}
+
+TESTCASE (absolute_calls)
+{
+  GumArm64Writer * aw = &fixture->aw;
+
+  aw->pc = 0x10000;
+  aw->call_addressing = GUM_ARM64_ADDRESSING_ABSOLUTE;
+  gum_arm64_writer_put_call_address_with_arguments (aw, 0x10100, 0);
+  gum_arm64_writer_flush (aw);
+
+  assert_output_n_equals (0, 0x58000040); /* ldr x0, #8 */
+  assert_output_n_equals (1, 0xd63f0000); /* blr x0 */
+  g_assert_cmphex (*((guint64 *) ((guint8 *) fixture->output + 8)), ==,
+      0x10100);
 }
