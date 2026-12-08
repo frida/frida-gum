@@ -379,6 +379,7 @@ struct _GumCodeStoreKey
   const GumMemoryRange * exclusions;
   guint n_exclusions;
   GumEventType sink_mask;
+  GumStalkerUserDataUse user_data_use;
   gpointer user_data;
   gint trust_class;
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -688,6 +689,7 @@ struct _GumCacheRecipe
   guint32 format_version;
   guint8 libgum_id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
   guint32 sink_mask;
+  guint32 user_data_use;
   guint32 ic_entries;
   gint32 trust_class;
   guint32 cpu_features;
@@ -2834,8 +2836,8 @@ gum_exec_ctx_new (GumStalker * stalker,
   gum_code_store_key_init (&key, stalker, transformer, ctx->sink_mask,
       thread_id);
   ctx->transformer = g_object_ref (key.transformer);
+  ctx->user_data = key.user_data;
   gum_stalker_join_code_store (stalker, ctx, &key);
-  ctx->user_data = ctx->store->key.user_data;
 
   ctx->depth = 0;
 
@@ -4226,7 +4228,8 @@ gum_exec_ctx_classify_address (GumExecCtx * ctx,
     return !is_signed;
   }
 
-  if (store->key.user_data != NULL &&
+  if (store->key.user_data_use == GUM_STALKER_USER_DATA_EMBEDDED &&
+      store->key.user_data != NULL &&
       value == GUM_ADDRESS (store->key.user_data))
   {
     fixup->kind = GUM_CACHED_FIXUP_SLOT_USER_DATA;
@@ -5683,6 +5686,7 @@ gum_code_store_setup_cache (GumCodeStore * store)
   recipe.format_version = GUM_CACHED_BLOCK_FORMAT_VERSION;
   memcpy (recipe.libgum_id, libgum->id, sizeof (recipe.libgum_id));
   recipe.sink_mask = key->sink_mask;
+  recipe.user_data_use = key->user_data_use;
   recipe.ic_entries = stalker->ic_entries;
   recipe.trust_class = key->trust_class;
   recipe.cpu_features = stalker->cpu_features & GUM_CPU_PTRAUTH;
@@ -6550,6 +6554,9 @@ gum_code_store_key_init (GumCodeStoreKey * self,
 
   self->sink_mask = sink_mask & (GUM_EXEC | GUM_CALL | GUM_RET | GUM_BLOCK);
 
+  self->user_data_use = (iface->get_user_data_use != NULL)
+      ? iface->get_user_data_use (self->transformer)
+      : GUM_STALKER_USER_DATA_EMBEDDED;
   self->user_data = (iface->get_user_data != NULL)
       ? iface->get_user_data (self->transformer, thread_id)
       : NULL;
@@ -6600,7 +6607,9 @@ gum_code_store_key_equals (const GumCodeStoreKey * self,
   return gum_memory_ranges_equal (self->exclusions, self->n_exclusions,
           other->exclusions, other->n_exclusions) &&
       self->sink_mask == other->sink_mask &&
-      self->user_data == other->user_data &&
+      self->user_data_use == other->user_data_use &&
+      (self->user_data_use == GUM_STALKER_USER_DATA_INDIRECT ||
+       self->user_data == other->user_data) &&
       self->trust_class == other->trust_class
 #ifdef GUM_HAVE_STALKER_CACHE
       && self->cache == other->cache
