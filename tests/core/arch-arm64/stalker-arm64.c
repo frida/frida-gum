@@ -142,6 +142,7 @@ TESTLIST_BEGIN (stalker)
 
   /* PROBES */
   TESTENTRY (call_probe)
+  TESTENTRY (call_probe_should_support_unfollow_from_excluded_code)
 
   /* TRANSFORMERS */
   TESTENTRY (custom_transformer)
@@ -1652,6 +1653,50 @@ probe_func_a_invocation (GumCallDetails * details,
   g_assert_cmphex (cpu_context->x[2], ==, 0x33);
   g_assert_cmphex (cpu_context->x[3], ==, 0x44);
   g_assert_cmphex (cpu_context->x[19], ==, 0xaa);
+}
+
+static void keep_instructions (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void probe_target (guint * calls);
+static void ignore_call (GumCallDetails * details, gpointer user_data);
+
+TESTCASE (call_probe_should_support_unfollow_from_excluded_code)
+{
+  guint calls = 0;
+  GumProbeId probe_id;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      keep_instructions, NULL, NULL);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  probe_target (&calls);
+  gum_stalker_unfollow_me (fixture->stalker);
+  g_assert_cmpuint (calls, ==, 1);
+
+  probe_id = gum_stalker_add_call_probe (fixture->stalker, probe_target,
+      ignore_call, NULL, NULL);
+  gum_stalker_remove_call_probe (fixture->stalker, probe_id);
+}
+
+static void
+keep_instructions (GumStalkerIterator * iterator,
+                   GumStalkerOutput * output,
+                   gpointer user_data)
+{
+  while (gum_stalker_iterator_next (iterator, NULL))
+    gum_stalker_iterator_keep (iterator);
+}
+
+STALKED_CODE static void
+probe_target (guint * calls)
+{
+  (*calls)++;
+}
+
+static void
+ignore_call (GumCallDetails * details,
+             gpointer user_data)
+{
 }
 
 TESTCASE (custom_transformer)
