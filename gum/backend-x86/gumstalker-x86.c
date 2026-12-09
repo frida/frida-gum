@@ -1965,7 +1965,7 @@ gum_stalker_do_invalidate (GumExecCtx * ctx,
     {
       gum_exec_block_invalidate (block);
     }
-    else
+    else if (g_atomic_int_get (&ctx->state) != GUM_EXEC_CTX_DESTROY_PENDING)
     {
       gum_process_modify_thread (ctx->thread_id,
           gum_stalker_invalidate_block_owned_by_thread, block,

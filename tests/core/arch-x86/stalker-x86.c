@@ -32,6 +32,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (call_through_ibt_plt_into_excluded_range_should_run_natively)
   TESTENTRY (call_depth)
   TESTENTRY (call_probe)
+  TESTENTRY (call_probe_should_support_unfollow_from_excluded_code)
   TESTENTRY (custom_transformer)
   TESTENTRY (user_data_reg_should_hold_user_data_across_instructions)
   TESTENTRY (user_data_reg_should_not_clobber_target_registers)
@@ -1372,6 +1373,36 @@ invoke_jumpy (TestStalkerFixture * fixture,
   g_assert_cmpint (ret, ==, 1);
 
   return func;
+}
+
+static void probe_target (guint * calls);
+static void ignore_call (GumCallDetails * details, gpointer user_data);
+
+TESTCASE (call_probe_should_support_unfollow_from_excluded_code)
+{
+  guint calls = 0;
+  GumProbeId probe_id;
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  probe_target (&calls);
+  gum_stalker_unfollow_me (fixture->stalker);
+  g_assert_cmpuint (calls, ==, 1);
+
+  probe_id = gum_stalker_add_call_probe (fixture->stalker, probe_target,
+      ignore_call, NULL, NULL);
+  gum_stalker_remove_call_probe (fixture->stalker, probe_id);
+}
+
+STALKED_CODE static void
+probe_target (guint * calls)
+{
+  (*calls)++;
+}
+
+static void
+ignore_call (GumCallDetails * details,
+             gpointer user_data)
+{
 }
 
 TESTCASE (custom_transformer)
