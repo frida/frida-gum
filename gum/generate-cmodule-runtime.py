@@ -11,9 +11,10 @@ def main(argv):
         input_dir,
         gum_dir,
         capstone_incdir,
+        libc_incdir,
         libtcc_incdir,
-    ) = [Path(d).resolve() if d else None for d in argv[1:6]]
-    arch = argv[6]
+    ) = [Path(d).resolve() if d else None for d in argv[1:7]]
+    arch = argv[7]
 
     try:
         generate_runtime(
@@ -22,6 +23,7 @@ def main(argv):
             input_dir,
             gum_dir,
             capstone_incdir,
+            libc_incdir,
             libtcc_incdir,
             arch,
         )
@@ -44,7 +46,14 @@ cpp_comment_pattern = re.compile(r"\s+?\/\/.+")
 
 
 def generate_runtime(
-    output_dir, output, input_dir, gum_dir, capstone_incdir, libtcc_incdir, arch
+    output_dir,
+    output,
+    input_dir,
+    gum_dir,
+    capstone_incdir,
+    libc_incdir,
+    libtcc_incdir,
+    arch,
 ):
     if arch.startswith("x86") or arch == "x64":
         writer_arch = "x86"
@@ -114,15 +123,18 @@ def generate_runtime(
             "GUM_CHEADER_FRIDA",
         ),
     ]
-    if libtcc_incdir is not None:
+    if libc_incdir is not None:
         inputs += [
             (
-                input_dir / "runtime" / "cmodule-tcc",
+                libc_incdir,
                 None,
                 is_header,
                 identity_transform,
                 "GUM_CHEADER_TCC",
             ),
+        ]
+    if libtcc_incdir is not None:
+        inputs += [
             (
                 libtcc_incdir,
                 None,

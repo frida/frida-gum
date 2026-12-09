@@ -397,7 +397,7 @@ TESTLIST_BEGIN (script)
   TESTGROUP_END ()
 
   TESTGROUP_BEGIN ("CModule")
-#ifdef HAVE_TINYCC
+#if defined (HAVE_CFABRIC) || defined (HAVE_TINYCC)
     TESTENTRY (cmodule_can_be_defined)
     TESTENTRY (cmodule_can_be_defined_with_toolchain)
     TESTENTRY (cmodule_can_be_created_from_prebuilt_binary)
@@ -10721,7 +10721,7 @@ TESTCASE (ansi_string_can_be_allocated_in_code_page_1252)
 
 #endif
 
-#ifdef HAVE_TINYCC
+#if defined (HAVE_CFABRIC) || defined (HAVE_TINYCC)
 
 TESTCASE (cmodule_can_be_defined)
 {
@@ -10860,20 +10860,32 @@ TESTCASE (cmodule_symbols_can_be_provided)
 
 TESTCASE (cmodule_should_report_parsing_errors)
 {
+  const gchar * expected_message =
+#ifdef HAVE_CFABRIC
+      "Error: compilation failed: module.c:1: "
+      "expected ')' after parameter list";
+#else
+      "Error: compilation failed: module.c:1: error: "
+      "',' expected (got '<eof>')";
+#endif
+
   COMPILE_AND_LOAD_SCRIPT ("new CModule('void foo (int a');");
-  EXPECT_ERROR_MESSAGE_MATCHING (ANY_LINE_NUMBER,
-      "Error: compilation failed.+");
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, expected_message);
 }
 
 TESTCASE (cmodule_should_report_linking_errors)
 {
   const gchar * expected_message =
+#ifdef HAVE_CFABRIC
+      "^Error: linking failed: undefined symbol: v$";
+#else
       "(Error: linking failed: tcc: error: "
       "(undefined symbol|unresolved reference to) '_?"
-#ifdef HAVE_DARWIN
+# ifdef HAVE_DARWIN
       "_"
-#endif
+# endif
       "v'|undefined reference to `v')";
+#endif
 
   COMPILE_AND_LOAD_SCRIPT ("new CModule('"
       "extern int v; int f (void) { return v; }');");
@@ -12232,7 +12244,7 @@ TESTCASE (system_error_unaffected_by_native_callback_from_cmodule)
 #endif
 }
 
-#else /* !HAVE_TINYCC */
+#else /* !(HAVE_CFABRIC || HAVE_TINYCC) */
 
 TESTCASE (cmodule_constructor_should_throw_not_available)
 {

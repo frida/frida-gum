@@ -393,11 +393,11 @@ if libdwarf_dep.found()
 endif
 
 gum_cmodule_runtime_sources = [
-  'runtime' / 'cmodule-tcc' / 'inttypes.h',
-  'runtime' / 'cmodule-tcc' / 'stdint.h',
-  'runtime' / 'cmodule-tcc' / 'stdio.h',
-  'runtime' / 'cmodule-tcc' / 'stdlib.h',
-  'runtime' / 'cmodule-tcc' / 'string.h',
+  'runtime' / 'cmodule-libc' / 'inttypes.h',
+  'runtime' / 'cmodule-libc' / 'stdint.h',
+  'runtime' / 'cmodule-libc' / 'stdio.h',
+  'runtime' / 'cmodule-libc' / 'stdlib.h',
+  'runtime' / 'cmodule-libc' / 'string.h',
   'runtime' / 'cmodule' / 'glib.h',
   'runtime' / 'cmodule' / 'gum' / 'gumdefs.h',
   'runtime' / 'cmodule' / 'gum' / 'gumprocess.h',
@@ -412,6 +412,12 @@ gum_cmodule_runtime_sources = [
   'runtime' / 'cmodule' / 'gum' / 'gumtls.h',
   'runtime' / 'cmodule' / 'json-glib' / 'json-glib.h',
 ]
+
+if libcfabric_dep.found() or libtcc_dep.found()
+  cmodule_libc_incdir = meson.current_source_dir() / 'runtime' / 'cmodule-libc'
+else
+  cmodule_libc_incdir = ''
+endif
 
 if libtcc_dep.found()
   if libtcc_dep.type_name() == 'internal'
@@ -433,6 +439,7 @@ gum_cmodule_runtime = custom_target('gum-cmodule-runtime',
     meson.current_source_dir(),
     meson.project_source_root() / 'gum',
     capstone_dep.get_variable('includedir') / 'capstone',
+    cmodule_libc_incdir,
     libtcc_incdir,
     host_arch,
   ],
@@ -459,6 +466,9 @@ gum_enums_dep = declare_dependency(sources: [gum_enum_h])
 gum_public_deps = [glib_dep, gobject_dep, capstone_dep, gum_enums_dep]
 gum_internal_deps = [glib_dep, gobject_dep, gio_dep, gio_os_package_dep, json_glib_dep,
   capstone_dep, threads_dep]
+if libcfabric_dep.found()
+  gum_internal_deps += libcfabric_dep
+endif
 if libtcc_dep.found()
   gum_internal_deps += libtcc_dep
 endif

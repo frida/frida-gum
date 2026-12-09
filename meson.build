@@ -451,11 +451,22 @@ if lzma_dep.found()
   extra_requires_private += 'liblzma'
 endif
 
-libtcc_dep = dependency('libtcc',
-  required: (host_abi in ['arm', 'arm64'] and host_machine.endian() == 'little')
-            or (host_abi not in ['arm', 'arm64'] and host_arch not in ['mips', 'mips64']),
-  default_options: ['default_library=static'],
-)
+use_cfabric = ((host_os_family == 'windows' and host_arch in ['x86_64', 'arm64'])
+               or (host_os_family in ['darwin', 'linux']
+                   and host_arch in ['x86_64', 'arm64']
+                   and host_machine.endian() == 'little'))
+if use_cfabric
+  libcfabric_dep = dependency('libcfabric', default_options: ['default_library=static'])
+  libtcc_dep = dependency('', required: false)
+else
+  libcfabric_dep = dependency('', required: false)
+  libtcc_dep = dependency('libtcc',
+    required: (host_abi in ['arm', 'arm64'] and host_machine.endian() == 'little')
+              or (host_abi not in ['arm', 'arm64'] and host_arch not in ['mips', 'mips64']),
+    default_options: ['default_library=static'],
+  )
+endif
+cdata.set('HAVE_CFABRIC', libcfabric_dep.found())
 cdata.set('HAVE_TINYCC', libtcc_dep.found())
 
 json_glib_dep = dependency('json-glib-1.0', default_options: [

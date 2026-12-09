@@ -227,7 +227,7 @@ main (gint argc, gchar * argv[])
   TESTLIST_REGISTER (arm64reader);
 #endif
   TESTLIST_REGISTER (interceptor);
-#ifdef HAVE_TINYCC
+#if defined (HAVE_CFABRIC) || defined (HAVE_TINYCC)
   TESTLIST_REGISTER_WITH_DATA (cmodule,
       GUINT_TO_POINTER (GUM_CMODULE_TOOLCHAIN_INTERNAL));
 #endif
