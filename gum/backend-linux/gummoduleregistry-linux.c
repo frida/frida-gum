@@ -443,13 +443,13 @@ void
 _gum_module_registry_enumerate_rtld_notifiers (GumFoundRtldNotifierFunc func,
                                                gpointer user_data)
 {
-  struct r_debug * dbg = NULL;
+  struct r_debug * dbg;
   const guint * offsets;
   guint n_offsets;
   GumAddress linker_base;
   GumRtldNotifierDetails notifier;
 
-  _gum_module_registry_enumerate_loaded_modules (gum_find_r_debug, &dbg);
+  dbg = _gum_module_registry_find_r_debug ();
   if (dbg == NULL)
     return;
 
@@ -599,6 +599,16 @@ gum_emit_rtld_notifier_call_sites_in_segment (
 }
 
 #endif
+
+struct r_debug *
+_gum_module_registry_find_r_debug (void)
+{
+  struct r_debug * dbg = NULL;
+
+  _gum_module_registry_enumerate_loaded_modules (gum_find_r_debug, &dbg);
+
+  return dbg;
+}
 
 static gboolean
 gum_find_r_debug (GumModule * module,

@@ -4,19 +4,17 @@
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
-#include "gumstalkercache.h"
+#include "gumstalkercache-priv.h"
 
 #include "gummemory-priv.h"
 #include "gummetalarray.h"
 #include "gummetalhash.h"
-#include "gum/gumdarwin.h"
 
 #include <fcntl.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <mach-o/dyld_images.h>
-#include <mach-o/loader.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -51,9 +49,10 @@ struct _GumStalkerCache
 
   GumMetalHashTable * units;
   GumMetalArray loaded_units;
-  const struct dyld_all_image_infos * image_infos;
-  GumStalkerCacheUnit * shared_cache_unit;
-  guint32 image_count;
+  GumMetalArray anonymous_modules;
+  GumStalkerCacheModuleTracker * tracker;
+  GumMetalArray discovered_units;
+  GumMetalArray discovered_anonymous_modules;
   gint unit_generation;
 
   GumMetalArray recipes;
@@ -135,11 +134,12 @@ struct _GumStalkerCacheImageHeader
 
 static guint gum_hash_unit_id (gconstpointer id);
 static gboolean gum_unit_ids_equal (gconstpointer a, gconstpointer b);
-static void gum_stalker_cache_add_shared_cache_unit (GumStalkerCache * self,
-    const GumDarwinAllImageInfos * infos);
 static void gum_stalker_cache_discover_units (GumStalkerCache * self);
+static void gum_stalker_cache_collect_module (
+    const GumStalkerCacheModule * module, gpointer user_data);
 static void gum_stalker_cache_flush_files (GumStalkerCache * self);
-static gboolean gum_stalker_cache_units_changed (GumStalkerCache * self);
+static gboolean gum_stalker_cache_has_anonymous_module_at (
+    GumStalkerCache * self, GumAddress address);
 static gboolean gum_stalker_cache_unit_is_loaded (GumStalkerCache * self,
     GumStalkerCacheUnit * unit);
 static GumStalkerCacheUnit * gum_stalker_cache_lookup_loaded_unit (
@@ -150,9 +150,8 @@ static GumStalkerCacheFile * gum_stalker_cache_obtain_file (
 static gboolean gum_stalker_cache_format_path (GumStalkerCache * self,
     GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
     const gchar * suffix, gchar * path);
-static void gum_stalker_cache_add_image (GumStalkerCache * self,
-    const struct mach_header_64 * header);
 static gint gum_compare_units (gconstpointer a, gconstpointer b);
+static gint gum_compare_ranges (gconstpointer a, gconstpointer b);
 static GumStalkerCacheUnit * gum_stalker_cache_obtain_unit (
     GumStalkerCache * self, const guint8 * id);
 
@@ -214,7 +213,6 @@ GumStalkerCache *
 _gum_stalker_cache_new (const gchar * directory)
 {
   GumStalkerCache * self;
-  GumDarwinAllImageInfos infos;
 
   self = g_new0 (GumStalkerCache, 1);
   self->ref_count = 1;
@@ -226,13 +224,13 @@ _gum_stalker_cache_new (const gchar * directory)
   self->units = gum_metal_hash_table_new_full (gum_hash_unit_id,
       gum_unit_ids_equal, NULL, gum_internal_free);
   gum_metal_array_init (&self->loaded_units, sizeof (GumStalkerCacheUnit *));
+  gum_metal_array_init (&self->anonymous_modules, sizeof (GumMemoryRange));
+  self->tracker = _gum_stalker_cache_module_tracker_new ();
+  gum_metal_array_init (&self->discovered_units, sizeof (GumStalkerCacheUnit));
+  gum_metal_array_init (&self->discovered_anonymous_modules,
+      sizeof (GumMemoryRange));
 
-  if (gum_darwin_query_all_image_infos (mach_task_self (), &infos, NULL))
-  {
-    self->image_infos = GSIZE_TO_POINTER (infos.dyld_all_image_infos_address);
-    gum_stalker_cache_add_shared_cache_unit (self, &infos);
-    gum_stalker_cache_discover_units (self);
-  }
+  gum_stalker_cache_discover_units (self);
 
   gum_metal_array_init (&self->recipes, sizeof (GumStalkerCacheRecipe *));
 
@@ -264,6 +262,10 @@ _gum_stalker_cache_unref (GumStalkerCache * self)
   }
   gum_metal_array_free (&self->recipes);
 
+  gum_metal_array_free (&self->discovered_anonymous_modules);
+  gum_metal_array_free (&self->discovered_units);
+  _gum_stalker_cache_module_tracker_free (self->tracker);
+  gum_metal_array_free (&self->anonymous_modules);
   gum_metal_array_free (&self->loaded_units);
   gum_metal_hash_table_unref (self->units);
 
@@ -282,7 +284,9 @@ _gum_stalker_cache_find_unit (GumStalkerCache * self,
   g_mutex_lock (&self->mutex);
 
   unit = gum_stalker_cache_lookup_loaded_unit (self, address);
-  if (unit == NULL && gum_stalker_cache_units_changed (self))
+  if (unit == NULL &&
+      !gum_stalker_cache_has_anonymous_module_at (self, address) &&
+      _gum_stalker_cache_module_tracker_has_changed (self->tracker))
   {
     gum_stalker_cache_discover_units (self);
     unit = gum_stalker_cache_lookup_loaded_unit (self, address);
@@ -303,7 +307,7 @@ _gum_stalker_cache_find_unit_by_id (GumStalkerCache * self,
 
   unit = gum_metal_hash_table_lookup (self->units, id);
   if ((unit == NULL || !gum_stalker_cache_unit_is_loaded (self, unit)) &&
-      gum_stalker_cache_units_changed (self))
+      _gum_stalker_cache_module_tracker_has_changed (self->tracker))
   {
     gum_stalker_cache_discover_units (self);
     unit = gum_metal_hash_table_lookup (self->units, id);
@@ -493,51 +497,72 @@ gum_unit_ids_equal (gconstpointer a,
 }
 
 static void
-gum_stalker_cache_add_shared_cache_unit (GumStalkerCache * self,
-                                         const GumDarwinAllImageInfos * infos)
-{
-  GumStalkerCacheUnit * unit;
-
-  if (infos->shared_cache_base_address == 0)
-    return;
-
-  unit = gum_stalker_cache_obtain_unit (self, infos->shared_cache_uuid);
-  unit->base = infos->shared_cache_base_address;
-  unit->size = 0;
-
-  self->shared_cache_unit = unit;
-}
-
-static void
 gum_stalker_cache_discover_units (GumStalkerCache * self)
 {
-  const struct dyld_image_info * images;
-  guint32 count, i;
+  GumMetalArray anonymous_modules;
+  guint i;
 
-  images = self->image_infos->infoArray;
-  count = self->image_infos->infoArrayCount;
-  if (images == NULL)
+  gum_metal_array_remove_all (&self->discovered_units);
+  gum_metal_array_remove_all (&self->discovered_anonymous_modules);
+
+  if (!_gum_stalker_cache_module_tracker_enumerate_modules (self->tracker,
+      gum_stalker_cache_collect_module, self))
+  {
     return;
+  }
 
   gum_metal_array_remove_all (&self->loaded_units);
 
-  if (self->shared_cache_unit != NULL)
+  for (i = 0; i != self->discovered_units.length; i++)
   {
-    *((GumStalkerCacheUnit **) gum_metal_array_append (&self->loaded_units)) =
-        self->shared_cache_unit;
-  }
+    const GumStalkerCacheUnit * discovered =
+        gum_metal_array_element_at (&self->discovered_units, i);
+    GumStalkerCacheUnit * unit;
 
-  for (i = 0; i != count; i++)
-  {
-    gum_stalker_cache_add_image (self,
-        (const struct mach_header_64 *) images[i].imageLoadAddress);
+    unit = gum_stalker_cache_obtain_unit (self, discovered->id);
+    unit->base = discovered->base;
+    unit->size = discovered->size;
+
+    *((GumStalkerCacheUnit **) gum_metal_array_append (&self->loaded_units)) =
+        unit;
   }
 
   qsort (self->loaded_units.data, self->loaded_units.length,
       sizeof (GumStalkerCacheUnit *), gum_compare_units);
 
-  self->image_count = count;
+  anonymous_modules = self->anonymous_modules;
+  self->anonymous_modules = self->discovered_anonymous_modules;
+  self->discovered_anonymous_modules = anonymous_modules;
+
+  qsort (self->anonymous_modules.data, self->anonymous_modules.length,
+      sizeof (GumMemoryRange), gum_compare_ranges);
+
   g_atomic_int_inc (&self->unit_generation);
+}
+
+static void
+gum_stalker_cache_collect_module (const GumStalkerCacheModule * module,
+                                  gpointer user_data)
+{
+  GumStalkerCache * self = user_data;
+
+  if (module->id != NULL)
+  {
+    GumStalkerCacheUnit * unit =
+        gum_metal_array_append (&self->discovered_units);
+
+    memcpy (unit->id, module->id, sizeof (unit->id));
+    unit->base = module->base;
+    unit->size = module->size;
+  }
+  else
+  {
+    GumMemoryRange * range =
+        gum_metal_array_append (&self->discovered_anonymous_modules);
+
+    range->base_address = module->base;
+    range->size = module->size;
+  }
 }
 
 static void
@@ -562,10 +587,28 @@ gum_stalker_cache_flush_files (GumStalkerCache * self)
 }
 
 static gboolean
-gum_stalker_cache_units_changed (GumStalkerCache * self)
+gum_stalker_cache_has_anonymous_module_at (GumStalkerCache * self,
+                                           GumAddress address)
 {
-  return self->image_infos != NULL &&
-      self->image_infos->infoArrayCount != self->image_count;
+  const GumMemoryRange * ranges = self->anonymous_modules.data;
+  guint low, high;
+
+  low = 0;
+  high = self->anonymous_modules.length;
+  while (low != high)
+  {
+    guint middle = low + ((high - low) / 2);
+    const GumMemoryRange * range = &ranges[middle];
+
+    if (address < range->base_address)
+      high = middle;
+    else if (address >= range->base_address + range->size)
+      low = middle + 1;
+    else
+      return TRUE;
+  }
+
+  return FALSE;
 }
 
 static gboolean
@@ -659,72 +702,6 @@ gum_stalker_cache_format_path (GumStalkerCache * self,
   return TRUE;
 }
 
-static void
-gum_stalker_cache_add_image (GumStalkerCache * self,
-                             const struct mach_header_64 * header)
-{
-  const guint8 * command;
-  guint32 i;
-  const guint8 * id = NULL;
-  GumAddress text_vmaddr = 0;
-  gboolean have_text = FALSE;
-  GumAddress end_vmaddr = 0;
-  GumStalkerCacheUnit * unit;
-
-  command = (const guint8 *) (header + 1);
-  for (i = 0; i != header->ncmds; i++)
-  {
-    const struct load_command * lc = (const struct load_command *) command;
-
-    if (lc->cmd == LC_UUID)
-    {
-      id = ((const struct uuid_command *) lc)->uuid;
-    }
-    else if (lc->cmd == LC_SEGMENT_64)
-    {
-      const struct segment_command_64 * segment =
-          (const struct segment_command_64 *) lc;
-
-      if (segment->initprot != 0 || segment->maxprot != 0)
-      {
-        if (strcmp (segment->segname, "__TEXT") == 0)
-        {
-          text_vmaddr = segment->vmaddr;
-          have_text = TRUE;
-        }
-
-        end_vmaddr = MAX (end_vmaddr, segment->vmaddr + segment->vmsize);
-      }
-    }
-
-    command += lc->cmdsize;
-  }
-
-  if (!have_text)
-    return;
-
-  if ((header->flags & MH_DYLIB_IN_CACHE) != 0)
-  {
-    unit = self->shared_cache_unit;
-    if (unit != NULL && GUM_ADDRESS (header) >= unit->base)
-    {
-      unit->size = MAX (unit->size,
-          GUM_ADDRESS (header) + (end_vmaddr - text_vmaddr) - unit->base);
-    }
-    return;
-  }
-
-  if (id == NULL)
-    return;
-
-  unit = gum_stalker_cache_obtain_unit (self, id);
-  unit->base = GUM_ADDRESS (header);
-  unit->size = end_vmaddr - text_vmaddr;
-
-  *((GumStalkerCacheUnit **) gum_metal_array_append (&self->loaded_units)) =
-      unit;
-}
-
 static gint
 gum_compare_units (gconstpointer a,
                    gconstpointer b)
@@ -735,6 +712,20 @@ gum_compare_units (gconstpointer a,
   if (unit_a->base < unit_b->base)
     return -1;
   if (unit_a->base > unit_b->base)
+    return 1;
+  return 0;
+}
+
+static gint
+gum_compare_ranges (gconstpointer a,
+                    gconstpointer b)
+{
+  const GumMemoryRange * range_a = a;
+  const GumMemoryRange * range_b = b;
+
+  if (range_a->base_address < range_b->base_address)
+    return -1;
+  if (range_a->base_address > range_b->base_address)
     return 1;
   return 0;
 }
@@ -993,7 +984,9 @@ gum_stalker_cache_file_flush (GumStalkerCacheFile * self)
 
   if (pwrite (self->fd, buffer, buffer_size, index_position -
         (cursor - buffer)) == (gssize) buffer_size &&
-      pwrite (self->fd, &header.committed_size, 2 * sizeof (guint64),
+      pwrite (self->fd, (guint8 *) &header +
+          G_STRUCT_OFFSET (GumStalkerCacheFileHeader, committed_size),
+        2 * sizeof (guint64),
         G_STRUCT_OFFSET (GumStalkerCacheFileHeader, committed_size)) ==
         2 * sizeof (guint64))
   {
