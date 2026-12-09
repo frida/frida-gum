@@ -190,6 +190,12 @@ struct _PrefetchBackpatchContext
 
 #endif
 
+#if defined (HAVE_DARWIN)
+# define WORKLOAD_MODULE_FILENAME "stalker-workload.dylib"
+#elif !defined (HAVE_WINDOWS)
+# define WORKLOAD_MODULE_FILENAME "stalker-workload.so"
+#endif
+
 typedef enum _TestStubKind TestStubKind;
 typedef struct _StalkedLoop StalkedLoop;
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
@@ -198,6 +204,8 @@ typedef enum _BlockingCallPhase BlockingCallPhase;
 typedef struct _BlockingCallLoop BlockingCallLoop;
 typedef enum _TestWaitKind TestWaitKind;
 typedef struct _WaitLoop WaitLoop;
+typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
+    guint32 preset, guint32 * checksum);
 
 enum _TestStubKind
 {
@@ -291,6 +299,7 @@ static void patch_code (gpointer code, gconstpointer new_code, gsize size);
 static void do_patch_instruction (gpointer mem, gpointer user_data);
 #ifndef HAVE_WINDOWS
 static void pretend_workload (const GumMemoryRange * runner_range);
+static WorkloadCompressFunc get_workload_compress_func (void);
 #endif
 static void test_call_through_stub (TestStalkerFixture * fixture,
     TestStubKind kind);
@@ -774,7 +783,7 @@ run_wait_loop (gpointer data)
   return NULL;
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 wait_loop_wait (WaitLoop * self)
 {
   switch (self->kind)
@@ -973,54 +982,47 @@ TESTCASE (performance)
       duration_direct, duration_stalked, duration_stalked / duration_direct);
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 pretend_workload (const GumMemoryRange * runner_range)
 {
-  lzma_stream stream = LZMA_STREAM_INIT;
-  const uint32_t preset = 9 | LZMA_PRESET_EXTREME;
-  lzma_ret ret;
-  guint8 * outbuf;
-  gsize outbuf_size;
-  const gsize outbuf_size_increment = 1024 * 1024;
+  WorkloadCompressFunc compress;
+  guint32 checksum;
+  gint ret;
 
-  ret = lzma_easy_encoder (&stream, preset, LZMA_CHECK_CRC64);
-  g_assert_cmpint (ret, ==, LZMA_OK);
+  compress = get_workload_compress_func ();
+  ret = compress (GSIZE_TO_POINTER (runner_range->base_address),
+      MIN (runner_range->size, 65536), 9 | LZMA_PRESET_EXTREME, &checksum);
+  g_assert_cmpint (ret, ==, LZMA_STREAM_END);
+}
 
-  outbuf_size = outbuf_size_increment;
-  outbuf = malloc (outbuf_size);
+static WorkloadCompressFunc
+get_workload_compress_func (void)
+{
+  static gsize cached_func = 0;
 
-  stream.next_in = GSIZE_TO_POINTER (runner_range->base_address);
-  stream.avail_in = MIN (runner_range->size, 65536);
-  stream.next_out = outbuf;
-  stream.avail_out = outbuf_size;
-
-  while (TRUE)
+  if (g_once_init_enter (&cached_func))
   {
-    ret = lzma_code (&stream, LZMA_FINISH);
+    gchar * data_dir, * path;
+    GumModule * module;
+    GError * error = NULL;
+    GumAddress func;
 
-    if (stream.avail_out == 0)
-    {
-      gsize compressed_size;
+    data_dir = test_util_get_data_dir ();
+    path = g_build_filename (data_dir, WORKLOAD_MODULE_FILENAME, NULL);
 
-      compressed_size = outbuf_size;
+    module = gum_module_load (path, &error);
+    g_assert_no_error (error);
+    func = gum_module_find_export_by_name (module, "stalker_workload_compress");
+    g_assert_cmpuint (func, !=, 0);
 
-      outbuf_size += outbuf_size_increment;
-      outbuf = realloc (outbuf, outbuf_size);
+    g_free (path);
+    g_free (data_dir);
 
-      stream.next_out = outbuf + compressed_size;
-      stream.avail_out = outbuf_size - compressed_size;
-    }
-
-    if (ret != LZMA_OK)
-    {
-      g_assert_cmpint (ret, ==, LZMA_STREAM_END);
-      break;
-    }
+    g_once_init_leave (&cached_func, func);
   }
 
-  lzma_end (&stream);
-
-  free (outbuf);
+  return GUM_POINTER_TO_FUNCPTR (WorkloadCompressFunc,
+      GSIZE_TO_POINTER (cached_func));
 }
 
 #endif
@@ -2266,6 +2268,8 @@ TESTCASE (invalidation_should_release_callouts_of_grown_block)
   g_assert_cmpint (get_magic_number (), ==, 42);
 
   gum_stalker_unfollow_me (fixture->stalker);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
 
   g_assert_cmpuint (ctx.num_callouts_invoked, ==, 4);
   g_assert_cmpuint (ctx.num_callouts_released, ==, ctx.num_callouts_put);
@@ -2500,7 +2504,7 @@ run_blocking_call_loop (gpointer data)
   return NULL;
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 blocking_call_target (BlockingCallLoop * self)
 {
   self->target_runs++;
@@ -3999,13 +4003,13 @@ TESTCASE (win32_follow_callback_to_kernel_to_user)
   destroy_test_window (window);
 }
 
-static void
+STALKED_CODE static void
 do_follow (TestWindow * window, gpointer user_data)
 {
   gum_stalker_follow_me (window->stalker, NULL, GUM_EVENT_SINK (user_data));
 }
 
-static void
+STALKED_CODE static void
 do_unfollow (TestWindow * window, gpointer user_data)
 {
   gum_stalker_unfollow_me (window->stalker);
@@ -4054,7 +4058,7 @@ destroy_test_window (TestWindow * window)
   g_slice_free (TestWindow, window);
 }
 
-static void
+STALKED_CODE static void
 send_message_and_pump_messages_briefly (TestWindow * window,
                                         TestWindowMessageHandler handler,
                                         gpointer user_data)
@@ -4073,7 +4077,7 @@ send_message_and_pump_messages_briefly (TestWindow * window,
   }
 }
 
-static LRESULT CALLBACK
+STALKED_CODE static LRESULT CALLBACK
 test_window_proc (HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
   if (msg == WM_USER)
@@ -4127,6 +4131,8 @@ TESTCASE (prefetch)
     g_print ("<skipping, run in slow mode> ");
     return;
   }
+
+  get_workload_compress_func ();
 
   /* Initialize Stalker */
   gum_stalker_set_trust_threshold (fixture->stalker, 3);
@@ -4291,7 +4297,7 @@ prefetch_run_child (GumStalker * stalker,
   g_assert_cmpint (WEXITSTATUS (status), ==, 0);
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 prefetch_activation_target (void)
 {
   /* Avoid calls being optimized out */
@@ -4480,7 +4486,7 @@ prefetch_on_fork (void)
   return fork ();
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 prefetch_backpatch_simple_workload (const GumMemoryRange * runner_range)
 {
   const guint8 * buf;
@@ -4603,6 +4609,7 @@ TESTCASE (ic_var)
   stalker = g_object_new (GUM_TYPE_STALKER,
       "ic-entries", 32,
       NULL);
+  test_util_exclude_runner_code (stalker);
 
   gum_stalker_follow_me (stalker, NULL, NULL);
   pretend_workload (fixture->runner_range);

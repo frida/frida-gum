@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2014 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2014-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -68,6 +68,7 @@ TESTCASE (cocoa_performance)
       duration_direct, duration_stalked, duration_stalked / duration_direct);
 }
 
+STALKED_CODE
 static void
 configure_app (void)
 {
@@ -88,6 +89,7 @@ configure_app (void)
   [menu_item setSubmenu:app_menu];
 }
 
+STALKED_CODE
 static void
 create_and_destroy_window (void)
 {
