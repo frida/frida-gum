@@ -931,6 +931,58 @@ static void * gum_tcc_cmodule_resolve_symbol (void * opaque, const char * name);
 static void gum_add_abi_symbols (TCCState * state);
 static const gchar * gum_undecorate_name (const gchar * name);
 
+#if defined (HAVE_WINDOWS) && defined (HAVE_I386)
+static const gchar gum_tcc_stack_probe_source[] =
+# if GLIB_SIZEOF_VOID_P == 4
+    "__asm__ (\n"
+    "  \".globl __chkstk\\n\"\n"
+    "  \"__chkstk:\\n\"\n"
+    "  \"  push %ecx\\n\"\n"
+    "  \"  push %edx\\n\"\n"
+    "  \"  mov 8(%esp), %edx\\n\"\n"
+    "  \"  mov %ebp, 8(%esp)\\n\"\n"
+    "  \"  lea 8(%esp), %ebp\\n\"\n"
+    "  \"  mov %ebp, %ecx\\n\"\n"
+    "  \"1:\\n\"\n"
+    "  \"  cmp $4096, %eax\\n\"\n"
+    "  \"  jb 2f\\n\"\n"
+    "  \"  sub $4096, %ecx\\n\"\n"
+    "  \"  test %ecx, (%ecx)\\n\"\n"
+    "  \"  sub $4096, %eax\\n\"\n"
+    "  \"  jmp 1b\\n\"\n"
+    "  \"2:\\n\"\n"
+    "  \"  sub %eax, %ecx\\n\"\n"
+    "  \"  test %ecx, (%ecx)\\n\"\n"
+    "  \"  mov %edx, -12(%ebp)\\n\"\n"
+    "  \"  mov -8(%ebp), %edx\\n\"\n"
+    "  \"  mov %ecx, %esp\\n\"\n"
+    "  \"  mov -4(%ebp), %ecx\\n\"\n"
+    "  \"  jmp *-12(%ebp)\\n\"\n"
+    ");\n";
+# else
+    "__asm__ (\n"
+    "  \".globl __chkstk\\n\"\n"
+    "  \"__chkstk:\\n\"\n"
+    "  \"  mov (%rsp), %r11\\n\"\n"
+    "  \"  mov %rbp, (%rsp)\\n\"\n"
+    "  \"  mov %rsp, %rbp\\n\"\n"
+    "  \"  mov %rsp, %r10\\n\"\n"
+    "  \"1:\\n\"\n"
+    "  \"  cmp $4096, %rax\\n\"\n"
+    "  \"  jb 2f\\n\"\n"
+    "  \"  sub $4096, %r10\\n\"\n"
+    "  \"  test %r10, (%r10)\\n\"\n"
+    "  \"  sub $4096, %rax\\n\"\n"
+    "  \"  jmp 1b\\n\"\n"
+    "  \"2:\\n\"\n"
+    "  \"  sub %rax, %r10\\n\"\n"
+    "  \"  test %r10, (%r10)\\n\"\n"
+    "  \"  mov %r10, %rsp\\n\"\n"
+    "  \"  jmp *%r11\\n\"\n"
+    ");\n";
+# endif
+#endif
+
 G_DEFINE_TYPE (GumTccCModule, gum_tcc_cmodule, GUM_TYPE_CMODULE)
 
 static void
@@ -993,6 +1045,9 @@ gum_tcc_cmodule_new (const gchar * source,
   combined_source = g_strconcat ("#line 1 \"module.c\"\n", source, NULL);
 
   tcc_compile_string (state, combined_source);
+#if defined (HAVE_WINDOWS) && defined (HAVE_I386)
+  tcc_compile_string (state, gum_tcc_stack_probe_source);
+#endif
 
   g_free (combined_source);
 
