@@ -21,6 +21,9 @@
 #include "gumspinlock.h"
 #include "gumstalker-arm64-priv.h"
 #include "gumstalker-priv.h"
+#ifdef GUM_HAVE_STALKER_CACHE
+# include "gumstalkercache-priv.h"
+#endif
 #include "gumtls.h"
 #include "gumunwindbroker.h"
 
@@ -325,6 +328,7 @@ struct _GumStalker
   GumStalkerCache * cache;
   gsize cache_image_span_size;
   gsize cache_journal_threshold;
+  GumStalkerCacheLoadMode cache_load_mode;
 #endif
   volatile gboolean any_probes_attached;
   volatile gint last_probe_id;
@@ -635,6 +639,9 @@ struct _GumSlab
   guint offset;
   guint size;
   GumSlab * next;
+#ifdef GUM_HAVE_STALKER_CACHE
+  gboolean is_mapped;
+#endif
 };
 
 struct _GumCodeSlab
@@ -1598,9 +1605,21 @@ static GumStoreRange * gum_code_store_find_image_range (GumCodeStore * store,
     gsize code_size, gsize data_size);
 static void gum_code_store_place_image_data_group (GumCodeStore * store,
     const GumCacheImageDataGroup * entry, GumStoreImageDataGroup * group);
+static gboolean gum_code_store_map_image_spans (GumCodeStore * store,
+    GumStoreImage * image, const GumCacheImageHeader * header,
+    const GumCacheImageSpan * entries);
+static guint8 * gum_code_store_map_image_span (GumCodeStore * store,
+    GumStoreImage * image, const GumCacheImageHeader * header,
+    const GumCacheImageSpan * entry);
+static gboolean gum_store_image_protect_span (guint8 * code,
+    const GumCacheImageHeader * header, const GumCacheImageSpan * entry);
 static void gum_code_store_place_image_span (GumCodeStore * store,
     GumStoreImage * image, const GumCacheImageHeader * header,
     const GumCacheImageSpan * entry, GumStoreImageSpan * span);
+static void gum_store_image_span_init (GumStoreImageSpan * self,
+    GumCodeStore * store, const GumCacheImageHeader * header,
+    const GumCacheImageSpan * entry, guint8 * code, gssize writable_delta,
+    gboolean is_mapped);
 static void gum_code_store_apply_image_slots (GumCodeStore * store,
     GumStoreImage * image, const GumCacheImageHeader * header);
 static gboolean gum_code_store_call_verdict_holds (GumCodeStore * store,
@@ -2237,6 +2256,7 @@ gum_stalker_init (GumStalker * self)
   self->private_code_range_size = GUM_PRIVATE_CODE_RANGE_SIZE;
 #ifdef GUM_HAVE_STALKER_CACHE
   self->cache_image_span_size = GUM_DIRECT_BRANCH_REACH;
+  self->cache_load_mode = GUM_STALKER_CACHE_LOAD_AUTOMATIC;
 #endif
   self->range_header_size = GUM_ALIGN_SIZE (sizeof (GumStoreRange), page_size);
   self->store_header_size = GUM_ALIGN_SIZE (sizeof (GumCodeStore), page_size);
@@ -3640,6 +3660,13 @@ _gum_stalker_set_cache_journal_threshold (GumStalker * self,
 }
 
 void
+_gum_stalker_set_cache_load_mode (GumStalker * self,
+                                  GumStalkerCacheLoadMode mode)
+{
+  self->cache_load_mode = mode;
+}
+
+void
 _gum_stalker_enumerate_current_cache_spans (GumFoundStalkerCacheSpanFunc func,
                                             gpointer user_data)
 {
@@ -3668,6 +3695,7 @@ _gum_stalker_enumerate_current_cache_spans (GumFoundStalkerCacheSpanFunc func,
       details.code = span->code;
       details.code_offset = span->code - span->origin;
       details.size = span->size;
+      details.mapped = span->code_slab.slab.is_mapped;
 
       carry_on = func (&details, user_data);
     }
@@ -6675,6 +6703,12 @@ gum_store_image_link_late (GumStoreImage * self,
   span = gum_store_image_find_span (self, self->late_links[i].cell);
   cell = (gpointer *) (span->origin + self->late_links[i].cell);
 
+  if (span->code_slab.slab.is_mapped)
+  {
+    g_atomic_pointer_set (cell, target);
+    return TRUE;
+  }
+
   gum_stalker_thaw (store->stalker, cell, sizeof (gpointer));
   g_atomic_pointer_set (
       (gpointer *) gum_slab_writable (&span->code_slab.slab, cell), target);
@@ -7231,16 +7265,21 @@ gum_code_store_load_image (GumCodeStore * store,
         &image->data_groups[i]);
   }
 
+  image->writable_code = !gum_exec_ctx_may_link_image (ctx);
+
   span_entries =
       gum_cache_image_section_data (header, GUM_CACHE_IMAGE_SECTION_SPANS);
   image->n_spans = gum_cache_image_section_length (header,
       GUM_CACHE_IMAGE_SECTION_SPANS, sizeof (GumCacheImageSpan));
   image->spans = gum_internal_calloc (image->n_spans,
       sizeof (GumStoreImageSpan));
-  for (i = 0; i != image->n_spans; i++)
+  if (!gum_code_store_map_image_spans (store, image, header, span_entries))
   {
-    gum_code_store_place_image_span (store, image, header, &span_entries[i],
-        &image->spans[i]);
+    for (i = 0; i != image->n_spans; i++)
+    {
+      gum_code_store_place_image_span (store, image, header, &span_entries[i],
+          &image->spans[i]);
+    }
   }
 
   gum_code_store_apply_image_slots (store, image, header);
@@ -7250,7 +7289,6 @@ gum_code_store_load_image (GumCodeStore * store,
   gum_store_image_divert_failed_blocks (image, store);
   gum_store_image_route_activation_targets (image, store);
 
-  image->writable_code = !gum_exec_ctx_may_link_image (ctx);
   if (image->writable_code)
     gum_store_image_unlink (image, header);
   else
@@ -7259,6 +7297,9 @@ gum_code_store_load_image (GumCodeStore * store,
   for (i = 0; i != image->n_spans; i++)
   {
     const GumStoreImageSpan * span = &image->spans[i];
+
+    if (span->code_slab.slab.is_mapped)
+      continue;
 
     gum_stalker_seal_code (stalker, span->code, span->size);
     gum_stalker_freeze (stalker, span->code, span->size);
@@ -7357,6 +7398,116 @@ gum_code_store_place_image_data_group (GumCodeStore * store,
   group->ic_tables = data + (entry->n_blocks * sizeof (GumExecBlock));
 }
 
+static gboolean
+gum_code_store_map_image_spans (GumCodeStore * store,
+                                GumStoreImage * image,
+                                const GumCacheImageHeader * header,
+                                const GumCacheImageSpan * entries)
+{
+  GumStalker * stalker = store->stalker;
+  guint8 ** codes;
+  gboolean mapped;
+  guint i;
+
+  if (image->writable_code ||
+      stalker->cache_load_mode != GUM_STALKER_CACHE_LOAD_AUTOMATIC ||
+      GUM_CACHE_IMAGE_PAGE_SIZE % stalker->page_size != 0)
+  {
+    return FALSE;
+  }
+
+  codes = gum_internal_calloc (image->n_spans, sizeof (guint8 *));
+
+  for (i = 0; i != image->n_spans; i++)
+  {
+    codes[i] = gum_code_store_map_image_span (store, image, header,
+        &entries[i]);
+    if (codes[i] == NULL)
+      break;
+  }
+
+  mapped = i == image->n_spans;
+  if (mapped)
+  {
+    for (i = 0; i != image->n_spans; i++)
+    {
+      gum_store_image_span_init (&image->spans[i], store, header, &entries[i],
+          codes[i], 0, TRUE);
+    }
+  }
+
+  gum_internal_free (codes);
+
+  return mapped;
+}
+
+static guint8 *
+gum_code_store_map_image_span (GumCodeStore * store,
+                               GumStoreImage * image,
+                               const GumCacheImageHeader * header,
+                               const GumCacheImageSpan * entry)
+{
+  GumStoreRange * range;
+  guint8 * code;
+
+  range = gum_code_store_find_image_range (store, entry->code_size, 0);
+
+  code = _gum_stalker_cache_record_map_private (&image->file,
+      (const guint8 *) gum_cache_image_section_data (header,
+        GUM_CACHE_IMAGE_SECTION_CODE) + entry->code_offset,
+      entry->code_size, range->base + range->code_used);
+  if (code == NULL)
+    return NULL;
+
+  range->code_used += entry->code_size;
+
+  if (!gum_store_image_protect_span (code, header, entry))
+    return NULL;
+
+  return code;
+}
+
+static gboolean
+gum_store_image_protect_span (guint8 * code,
+                              const GumCacheImageHeader * header,
+                              const GumCacheImageSpan * entry)
+{
+  const GumCacheImageDataRun * runs;
+  guint32 cursor;
+  guint i;
+
+  runs = (const GumCacheImageDataRun *) gum_cache_image_section_data (header,
+      GUM_CACHE_IMAGE_SECTION_DATA_RUNS) + entry->first_data_run;
+  cursor = 0;
+  for (i = 0; i <= entry->n_data_runs; i++)
+  {
+    guint32 run_start, run_end;
+
+    if (i != entry->n_data_runs)
+    {
+      run_start = runs[i].offset - entry->code_offset;
+      run_end = run_start + runs[i].size;
+    }
+    else
+    {
+      run_start = entry->code_size;
+      run_end = entry->code_size;
+    }
+
+    if ((run_start != cursor && !_gum_stalker_cache_fs_protect (code + cursor,
+          run_start - cursor, GUM_STALKER_CACHE_FS_CODE)) ||
+        (run_end != run_start && !_gum_stalker_cache_fs_protect (
+          code + run_start, run_end - run_start, GUM_STALKER_CACHE_FS_DATA)))
+    {
+      return FALSE;
+    }
+
+    cursor = run_end;
+  }
+
+  return TRUE;
+}
+
 static void
 gum_code_store_place_image_span (GumCodeStore * store,
                                  GumStoreImage * image,
@@ -7365,45 +7516,64 @@ gum_code_store_place_image_span (GumCodeStore * store,
                                  GumStoreImageSpan * span)
 {
   GumStoreRange * range;
-  GumSlab * code = &span->code_slab.slab;
-  GumSlab * slow = &span->slow_slab.slab;
-  GumSlab * pool = &span->pool.slab;
-  GumSlab * head = &store->code_slab->slab;
-  gpointer invalidator;
+  guint8 * code;
 
   range = gum_code_store_find_image_range (store, entry->code_size, 0);
 
-  span->code = gum_store_range_take_code (range, entry->code_size);
-  span->origin = span->code - entry->code_offset;
-  span->size = entry->code_size;
+  code = gum_store_range_take_code (range, entry->code_size);
 
-  memcpy (span->code + range->writable_delta,
+  memcpy (code + range->writable_delta,
       (const guint8 *) gum_cache_image_section_data (header,
         GUM_CACHE_IMAGE_SECTION_CODE) + entry->code_offset,
       entry->code_size);
 
-  invalidator = span->code + header->helpers[GUM_INVALIDATOR_HELPER];
+  gum_store_image_span_init (span, store, header, entry, code,
+      range->writable_delta, FALSE);
+}
 
-  pool->data = span->code;
+static void
+gum_store_image_span_init (GumStoreImageSpan * self,
+                           GumCodeStore * store,
+                           const GumCacheImageHeader * header,
+                           const GumCacheImageSpan * entry,
+                           guint8 * code,
+                           gssize writable_delta,
+                           gboolean is_mapped)
+{
+  GumSlab * code_slab = &self->code_slab.slab;
+  GumSlab * slow = &self->slow_slab.slab;
+  GumSlab * pool = &self->pool.slab;
+  GumSlab * head = &store->code_slab->slab;
+  gpointer invalidator;
+
+  self->code = code;
+  self->origin = code - entry->code_offset;
+  self->size = entry->code_size;
+
+  invalidator = code + header->helpers[GUM_INVALIDATOR_HELPER];
+
+  pool->data = code;
   pool->writable_delta = 0;
   pool->offset = 0;
   pool->size = 0;
   pool->next = NULL;
+  pool->is_mapped = is_mapped;
 
-  code->data = span->code;
-  code->writable_delta = range->writable_delta;
-  code->offset = entry->code_size;
-  code->size = entry->code_size;
-  span->code_slab.pool = &span->pool;
-  span->code_slab.invalidator = invalidator;
+  code_slab->data = code;
+  code_slab->writable_delta = writable_delta;
+  code_slab->offset = entry->code_size;
+  code_slab->size = entry->code_size;
+  code_slab->is_mapped = is_mapped;
+  self->code_slab.pool = &self->pool;
+  self->code_slab.invalidator = invalidator;
 
-  *slow = *code;
+  *slow = *code_slab;
   slow->next = NULL;
-  span->slow_slab.pool = &span->pool;
-  span->slow_slab.invalidator = invalidator;
+  self->slow_slab.pool = &self->pool;
+  self->slow_slab.invalidator = invalidator;
 
-  code->next = head->next;
-  head->next = code;
+  code_slab->next = head->next;
+  head->next = code_slab;
 }
 
 static void
@@ -12045,7 +12215,10 @@ gum_code_store_write_insn (GumCodeStore * store,
                            gpointer location,
                            guint32 insn)
 {
-  gum_stalker_thaw (store->stalker, location, sizeof (insn));
+#ifdef GUM_HAVE_STALKER_CACHE
+  if (!slab->is_mapped)
+#endif
+    gum_stalker_thaw (store->stalker, location, sizeof (insn));
   gum_code_store_write_code (slab, location, insn);
 }
 
@@ -12054,6 +12227,21 @@ gum_code_store_write_code (GumSlab * slab,
                            gconstpointer location,
                            guint32 insn)
 {
+#ifdef GUM_HAVE_STALKER_CACHE
+  if (slab->is_mapped)
+  {
+    const gsize page_size = gum_query_page_size ();
+
+    if (*((const guint32 *) location) == insn)
+      return;
+
+    _gum_stalker_cache_fs_patch_code (
+        GSIZE_TO_POINTER (GPOINTER_TO_SIZE (location) & ~(page_size - 1)),
+        page_size, (guint32 *) location, insn);
+    return;
+  }
+#endif
+
   g_atomic_int_set ((gint *) gum_slab_writable (slab, (gpointer) location),
       insn);
 }
@@ -14531,6 +14719,9 @@ gum_slab_init (GumSlab * slab,
   slab->offset = 0;
   slab->size = slab_size - header_size;
   slab->next = NULL;
+#ifdef GUM_HAVE_STALKER_CACHE
+  slab->is_mapped = FALSE;
+#endif
 }
 
 static gsize

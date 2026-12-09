@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <string.h>
 #include <unistd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -22,6 +23,7 @@ _gum_stalker_cache_fs_open (const gchar * path,
   switch (mode)
   {
     case GUM_STALKER_CACHE_FS_READ:
+    case GUM_STALKER_CACHE_FS_EXECUTE:
       flags = O_RDONLY;
       break;
     case GUM_STALKER_CACHE_FS_UPDATE:
@@ -106,6 +108,59 @@ _gum_stalker_cache_fs_unmap (gpointer data,
                              gsize size)
 {
   munmap (data, size);
+}
+
+gpointer
+_gum_stalker_cache_fs_map_private (GumStalkerCacheFsHandle handle,
+                                   guint64 offset,
+                                   gsize size,
+                                   gpointer address)
+{
+#ifdef HAVE_DARWIN
+  return NULL;
+#else
+  gpointer data;
+
+  data = mmap (address, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, handle,
+      offset);
+
+  return (data != MAP_FAILED) ? data : NULL;
+#endif
+}
+
+gboolean
+_gum_stalker_cache_fs_protect (gpointer address,
+                               gsize size,
+                               GumStalkerCacheFsAccess access)
+{
+  return mprotect (address, size, (access == GUM_STALKER_CACHE_FS_CODE)
+      ? PROT_READ | PROT_EXEC
+      : PROT_READ | PROT_WRITE) == 0;
+}
+
+void
+_gum_stalker_cache_fs_patch_code (gpointer page,
+                                  gsize page_size,
+                                  guint32 * location,
+                                  guint32 insn)
+{
+#ifdef HAVE_LINUX
+  guint8 * copy;
+
+  copy = mmap (NULL, page_size, PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  memcpy (copy, page, page_size);
+  *((guint32 *) (copy + ((guint8 *) location - (guint8 *) page))) = insn;
+  __builtin___clear_cache ((gchar *) copy, (gchar *) copy + page_size);
+  mprotect (copy, page_size, PROT_READ | PROT_EXEC);
+
+  mremap (copy, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, page);
+#else
+  mprotect (page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
+  g_atomic_int_set ((gint *) location, insn);
+  mprotect (page, page_size, PROT_READ | PROT_EXEC);
+#endif
+  __builtin___clear_cache ((gchar *) location, (gchar *) (location + 1));
 }
 
 gboolean

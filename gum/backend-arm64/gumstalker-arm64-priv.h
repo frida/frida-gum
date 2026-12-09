@@ -24,9 +24,16 @@
 G_BEGIN_DECLS
 
 #ifdef GUM_HAVE_STALKER_CACHE
+typedef enum _GumStalkerCacheLoadMode GumStalkerCacheLoadMode;
 typedef struct _GumStalkerCacheSpanDetails GumStalkerCacheSpanDetails;
 typedef gboolean (* GumFoundStalkerCacheSpanFunc) (
     const GumStalkerCacheSpanDetails * details, gpointer user_data);
+
+enum _GumStalkerCacheLoadMode
+{
+  GUM_STALKER_CACHE_LOAD_AUTOMATIC,
+  GUM_STALKER_CACHE_LOAD_COPY,
+};
 
 struct _GumStalkerCacheSpanDetails
 {
@@ -34,6 +41,7 @@ struct _GumStalkerCacheSpanDetails
   gconstpointer code;
   guint32 code_offset;
   guint32 size;
+  gboolean mapped;
 };
 #endif
 
@@ -47,6 +55,8 @@ G_GNUC_INTERNAL void _gum_stalker_set_cache_image_span_size (
     GumStalker * self, gsize size);
 G_GNUC_INTERNAL void _gum_stalker_set_cache_journal_threshold (
     GumStalker * self, gsize size);
+G_GNUC_INTERNAL void _gum_stalker_set_cache_load_mode (GumStalker * self,
+    GumStalkerCacheLoadMode mode);
 G_GNUC_INTERNAL void _gum_stalker_enumerate_current_cache_spans (
     GumFoundStalkerCacheSpanFunc func, gpointer user_data);
 #endif
