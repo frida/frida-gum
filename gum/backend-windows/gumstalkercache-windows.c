@@ -135,12 +135,15 @@ static guint64 gum_mix_module_digest (guint64 digest,
 static gboolean gum_identify_image (gconstpointer base, guint8 * id);
 static gboolean gum_read_codeview_identity (gconstpointer base,
     const IMAGE_NT_HEADERS * nt, guint8 * id);
+static gboolean gum_identify_mapped_module (GumAddress base, guint8 * id);
 static gboolean gum_widen_path (const gchar * path, WCHAR * wide_path);
 static gboolean gum_delete_file (const WCHAR * path);
 static gboolean gum_file_is_delete_pending (const WCHAR * path);
 static void gum_overlapped_init (OVERLAPPED * overlapped, guint64 offset);
 static gpointer gum_find_free_area_near (gpointer address, gsize size,
     const SYSTEM_INFO * info);
+
+extern IMAGE_DOS_HEADER __ImageBase;
 
 GumStalkerCacheModuleTracker *
 _gum_stalker_cache_module_tracker_new (void)
@@ -409,6 +412,13 @@ _gum_stalker_cache_module_tracker_identify_module (
     GumAddress base,
     guint8 * id)
 {
+  return gum_identify_mapped_module (base, id);
+}
+
+static gboolean
+gum_identify_mapped_module (GumAddress base,
+                            guint8 * id)
+{
   WCHAR path[GUM_GLOBALROOT_PREFIX_LENGTH + GUM_MAPPED_FILE_NAME_CAPACITY];
   DWORD length;
   HANDLE file;
@@ -447,6 +457,21 @@ _gum_stalker_cache_module_tracker_identify_module (
   _gum_stalker_cache_hash_identity (&identity, sizeof (identity), id);
 
   return TRUE;
+}
+
+gboolean
+_gum_stalker_cache_identify_own_unit (GumStalkerCacheUnit * unit)
+{
+  const IMAGE_NT_HEADERS * nt;
+
+  nt = (const IMAGE_NT_HEADERS *)
+      ((const guint8 *) &__ImageBase + __ImageBase.e_lfanew);
+
+  unit->base = GUM_ADDRESS (&__ImageBase);
+  unit->size = nt->OptionalHeader.SizeOfImage;
+
+  return gum_identify_image (&__ImageBase, unit->id) ||
+      gum_identify_mapped_module (unit->base, unit->id);
 }
 
 void

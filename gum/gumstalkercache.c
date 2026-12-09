@@ -10,6 +10,7 @@
 #include "gummetalarray.h"
 #include "gummetalhash.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -62,6 +63,7 @@ struct _GumStalkerCache
   gsize journal_threshold;
 
   GumMetalHashTable * units;
+  GumStalkerCacheUnit * own_unit;
   GumMetalArray loaded_units;
   GumMetalArray unidentified_modules;
   GumStalkerCacheModuleTracker * tracker;
@@ -347,21 +349,34 @@ static guint64 gum_mix (guint64 value);
 static gsize gum_pad_size (gsize size);
 
 GumStalkerCache *
-_gum_stalker_cache_new (const gchar * directory)
+_gum_stalker_cache_new (const gchar * directory,
+                        const GumStalkerCacheUnit * own_unit,
+                        GError ** error)
 {
   GumStalkerCache * self;
+
+  if (g_mkdir_with_parents (directory, 0700) != 0)
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
+        "Unable to create cache directory: %s", g_strerror (errno));
+    return NULL;
+  }
 
   self = g_new0 (GumStalkerCache, 1);
   self->ref_count = 1;
 
   g_mutex_init (&self->mutex);
   self->directory = g_strdup (directory);
-  g_mkdir_with_parents (directory, 0700);
   _gum_stalker_cache_query_target (&self->target);
 
   self->units = gum_metal_hash_table_new_full (gum_hash_unit_id,
       gum_unit_ids_equal, NULL, gum_internal_free);
+  self->own_unit = gum_stalker_cache_obtain_unit (self, own_unit->id);
+  self->own_unit->base = own_unit->base;
+  self->own_unit->size = own_unit->size;
   gum_metal_array_init (&self->loaded_units, sizeof (GumStalkerCacheUnit *));
+  *((GumStalkerCacheUnit **) gum_metal_array_append (&self->loaded_units)) =
+      self->own_unit;
   gum_metal_array_init (&self->unidentified_modules,
       sizeof (GumStalkerCacheUnidentifiedModule));
   self->tracker = _gum_stalker_cache_module_tracker_new ();
@@ -421,6 +436,12 @@ _gum_stalker_cache_set_journal_threshold (GumStalkerCache * self,
   g_mutex_lock (&self->mutex);
   self->journal_threshold = size;
   g_mutex_unlock (&self->mutex);
+}
+
+const GumStalkerCacheUnit *
+_gum_stalker_cache_get_own_unit (GumStalkerCache * self)
+{
+  return self->own_unit;
 }
 
 const GumStalkerCacheUnit *
@@ -673,6 +694,8 @@ gum_stalker_cache_discover_units (GumStalkerCache * self)
   }
 
   gum_metal_array_remove_all (&self->loaded_units);
+  *((GumStalkerCacheUnit **) gum_metal_array_append (&self->loaded_units)) =
+      self->own_unit;
 
   for (i = 0; i != self->discovered_units.length; i++)
   {
@@ -707,6 +730,13 @@ gum_stalker_cache_collect_module (const GumStalkerCacheModule * module,
                                   gpointer user_data)
 {
   GumStalkerCache * self = user_data;
+  GumStalkerCacheUnit * own_unit = self->own_unit;
+
+  if (own_unit->base >= module->base &&
+      own_unit->base < module->base + module->size)
+  {
+    return;
+  }
 
   if (module->id != NULL)
   {

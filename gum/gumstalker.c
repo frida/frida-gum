@@ -328,6 +328,7 @@ G_DEFINE_INTERFACE (GumStalkerObserver, gum_stalker_observer, G_TYPE_OBJECT)
  * @self: a #GumStalker
  * @path: (nullable): directory to keep the code cache in, or %NULL to stop
  *   using one
+ * @error: return location for a #GError
  *
  * Lets Stalker keep the code it compiles for each block in files below @path,
  * so that a later run, or another process, can load a block instead of
@@ -337,10 +338,28 @@ G_DEFINE_INTERFACE (GumStalkerObserver, gum_stalker_observer, G_TYPE_OBJECT)
  *
  * Only threads followed with a transformer that has a cache key take part;
  * see [func@Gum.StalkerTransformer.make_cacheable]. The default transformer
- * has one. Blocks are only cached where they belong to a loaded image, and
- * only on platforms where Stalker supports this; elsewhere this setting has no
- * effect. The directory is created if missing. Takes effect for threads
- * followed after the call.
+ * has one. Blocks are only cached where they belong to a loaded image. The
+ * directory is created if missing. Takes effect for threads followed after the
+ * call.
+ *
+ * Fails, leaving the current setting in place, when the code cache cannot work
+ * in this process; see [method@Gum.Stalker.check_cache_support].
+ *
+ * Returns: %TRUE on success, %FALSE if @path cannot be used
+ */
+
+/**
+ * gum_stalker_check_cache_support:
+ * @self: a #GumStalker
+ * @error: return location for a #GError
+ *
+ * Checks whether the code cache can work in this process, before following
+ * anything. It cannot on platforms where Stalker does not support it, nor when
+ * Stalker cannot locate its per-thread state in a way that holds across
+ * processes, nor when the image containing Gum can be identified neither by a
+ * unique ID, such as a build ID, nor by the file it was mapped from.
+ *
+ * Returns: %TRUE if the code cache can work, %FALSE otherwise
  */
 
 /**

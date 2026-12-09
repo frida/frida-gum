@@ -342,7 +342,8 @@ namespace Gum {
 		public void set_trust_threshold (int trust_threshold);
 
 		public unowned string? get_cache_dir ();
-		public void set_cache_dir (string? path);
+		public bool set_cache_dir (string? path) throws Gum.Error;
+		public bool check_cache_support () throws Gum.Error;
 
 		public void flush ();
 		public void stop ();

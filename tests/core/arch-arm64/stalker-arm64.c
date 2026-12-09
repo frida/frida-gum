@@ -10,6 +10,7 @@
 #include "stalker-arm64-fixture.c"
 
 #include "backend-arm64/gumstalker-arm64-priv.h"
+#include "gumstalkercache-priv.h"
 #ifdef HAVE_DARWIN
 # include "gummachomodule-priv.h"
 
@@ -290,6 +291,11 @@ TESTLIST_BEGIN (stalker)
 
 #ifdef GUM_HAVE_STALKER_CACHE
   TESTGROUP_BEGIN ("Cache")
+    TESTENTRY (cache_own_unit_should_match_module_tracker)
+    TESTENTRY (cache_support_should_be_reported)
+    TESTENTRY (cache_dir_should_be_refused_without_exec_ctx_slot_layout)
+    TESTENTRY (cache_dir_should_be_refused_without_own_unit)
+    TESTENTRY (cache_dir_should_be_refused_when_uncreatable)
     TESTENTRY (cache_should_serve_blocks_to_later_follow)
     TESTENTRY (cache_should_keep_returns_off_slow_path)
     TESTENTRY (cache_should_keep_indirect_branches_off_slow_path)
@@ -491,6 +497,7 @@ typedef struct _VersioningState VersioningState;
 typedef struct _VersionedCallout VersionedCallout;
 #endif
 #ifdef GUM_HAVE_STALKER_CACHE
+typedef struct _OwnUnitMatch OwnUnitMatch;
 typedef struct _CacheTestState CacheTestState;
 typedef struct _InvalidationTestState InvalidationTestState;
 typedef struct _SpinLoop SpinLoop;
@@ -725,6 +732,13 @@ struct _VersioningState
 #endif
 
 #ifdef GUM_HAVE_STALKER_CACHE
+
+struct _OwnUnitMatch
+{
+  GumStalkerCacheUnit own_unit;
+  GumStalkerCacheModuleTracker * tracker;
+  guint n_matches;
+};
 
 struct _InvalidationTestState
 {
@@ -1529,6 +1543,10 @@ static guint indirect_branch_rotate (guint x);
 static void count_leaf_call (GumInvocationContext * ic, gpointer user_data);
 static void assert_cache_growth (goffset size_before, goffset size_after,
     guint n_transforms);
+static void check_own_unit_match (const GumStalkerCacheModule * module,
+    gpointer user_data);
+static void assert_cache_dir_refused (GumStalkerCacheObstacle obstacle,
+    const gchar * reason);
 static gchar * make_cache_dir (void);
 static GumStalker * make_cache_stalker (const gchar * cache_dir,
     gsize journal_threshold);
@@ -8476,7 +8494,7 @@ measure_cold_workload_with_cache (const GumMemoryRange * runner_range,
   test_util_exclude_runner_code (stalker);
   gum_stalker_set_trust_threshold (stalker, 0);
   _gum_stalker_set_cache_load_mode (stalker, cache_load_mode);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  g_assert_true (gum_stalker_set_cache_dir (stalker, cache_dir, NULL));
 
   timer = g_timer_new ();
   gum_stalker_follow_me (stalker, NULL, sink);
@@ -8963,6 +8981,90 @@ identity_rotate (guint value,
 }
 
 #ifdef GUM_HAVE_STALKER_CACHE
+
+TESTCASE (cache_own_unit_should_match_module_tracker)
+{
+  OwnUnitMatch match;
+  GumModule * module;
+
+  g_assert_true (_gum_stalker_cache_identify_own_unit (&match.own_unit));
+
+  module = gum_process_find_module_by_address (GUM_ADDRESS (gum_stalker_new));
+  g_assert_cmphex (match.own_unit.base, ==,
+      gum_module_get_range (module)->base_address);
+  g_object_unref (module);
+
+  match.tracker = _gum_stalker_cache_module_tracker_new ();
+  match.n_matches = 0;
+  g_assert_true (_gum_stalker_cache_module_tracker_enumerate_modules (
+      match.tracker, check_own_unit_match, &match));
+  _gum_stalker_cache_module_tracker_free (match.tracker);
+
+  g_assert_cmpuint (match.n_matches, ==, 1);
+}
+
+TESTCASE (cache_support_should_be_reported)
+{
+  GumStalker * stalker;
+  GError * error = NULL;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  stalker = gum_stalker_new ();
+
+  g_assert_true (gum_stalker_check_cache_support (stalker, &error));
+  g_assert_no_error (error);
+
+  g_assert_true (gum_stalker_set_cache_dir (stalker, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_null (gum_stalker_get_cache_dir (stalker));
+
+  g_object_unref (stalker);
+}
+
+TESTCASE (cache_dir_should_be_refused_without_exec_ctx_slot_layout)
+{
+  assert_cache_dir_refused (GUM_STALKER_CACHE_OBSTACLE_EXEC_CTX_SLOT_LAYOUT,
+      "unable to discover the thread-local storage layout");
+}
+
+TESTCASE (cache_dir_should_be_refused_without_own_unit)
+{
+  assert_cache_dir_refused (GUM_STALKER_CACHE_OBSTACLE_OWN_UNIT,
+      "unable to identify the image containing Gum");
+}
+
+TESTCASE (cache_dir_should_be_refused_when_uncreatable)
+{
+  gchar * cache_dir, * blocker, * path;
+  GumStalker * stalker;
+  GError * error = NULL;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  blocker = g_build_filename (cache_dir, "blocker", NULL);
+  g_assert_true (g_file_set_contents (blocker, "", 0, NULL));
+  path = g_build_filename (blocker, "cache", NULL);
+
+  stalker = gum_stalker_new ();
+
+  g_assert_false (gum_stalker_set_cache_dir (stalker, path, &error));
+  g_assert_error (error, GUM_ERROR, GUM_ERROR_FAILED);
+  g_assert_true (g_str_has_prefix (error->message,
+      "Unable to create cache directory"));
+  g_assert_null (gum_stalker_get_cache_dir (stalker));
+  g_clear_error (&error);
+
+  g_object_unref (stalker);
+
+  g_free (path);
+  g_assert_cmpint (g_unlink (blocker), ==, 0);
+  g_free (blocker);
+  remove_cache_dir (cache_dir);
+}
 
 TESTCASE (cache_should_serve_blocks_to_later_follow)
 {
@@ -10513,7 +10615,7 @@ TESTCASE (cache_should_replace_changed_image_blocks)
   stalker = gum_stalker_new ();
   test_util_exclude_runner_code (stalker);
   _gum_stalker_set_cache_load_mode (stalker, cache_load_mode);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  g_assert_true (gum_stalker_set_cache_dir (stalker, cache_dir, NULL));
   gum_stalker_follow_me (stalker, transformer, NULL);
   g_assert_cmpuint (cache_workload (iterations), ==, expected_result);
   gum_stalker_unfollow_me (stalker);
@@ -11649,7 +11751,7 @@ TESTCASE (cache_should_recompile_invalidated_image_blocks)
   stalker = gum_stalker_new ();
   test_util_exclude_runner_code (stalker);
   _gum_stalker_set_cache_load_mode (stalker, cache_load_mode);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  g_assert_true (gum_stalker_set_cache_dir (stalker, cache_dir, NULL));
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   gum_stalker_set_observer (stalker, GUM_STALKER_OBSERVER (observer));
@@ -13115,7 +13217,7 @@ make_span_stalker (const gchar * cache_dir,
   _gum_stalker_set_code_range_size (stalker, TINY_CODE_RANGE_SIZE);
   _gum_stalker_set_cache_image_span_size (stalker, span_size);
   _gum_stalker_set_cache_load_mode (stalker, cache_load_mode);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  g_assert_true (gum_stalker_set_cache_dir (stalker, cache_dir, NULL));
 
   return stalker;
 }
@@ -13295,7 +13397,7 @@ run_cache_workload_from_image_beside_peer (const gchar * cache_dir,
   run.stalker = gum_stalker_new ();
   test_util_exclude_runner_code (run.stalker);
   _gum_stalker_set_cache_load_mode (run.stalker, cache_load_mode);
-  gum_stalker_set_cache_dir (run.stalker, cache_dir);
+  g_assert_true (gum_stalker_set_cache_dir (run.stalker, cache_dir, NULL));
   run.transformer = transformer;
   run.sink = sink;
   run.result = 0;
@@ -13410,7 +13512,7 @@ spin_loop_start (SpinLoop * self,
   self->stalker = gum_stalker_new ();
   test_util_exclude_runner_code (self->stalker);
   _gum_stalker_set_cache_load_mode (self->stalker, cache_load_mode);
-  gum_stalker_set_cache_dir (self->stalker, cache_dir);
+  g_assert_true (gum_stalker_set_cache_dir (self->stalker, cache_dir, NULL));
   self->transformer = transformer;
 
   self->thread_id = 0;
@@ -13907,7 +14009,7 @@ make_cache_stalker (const gchar * cache_dir,
   test_util_exclude_runner_code (stalker);
   _gum_stalker_set_cache_journal_threshold (stalker, journal_threshold);
   _gum_stalker_set_cache_load_mode (stalker, cache_load_mode);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  g_assert_true (gum_stalker_set_cache_dir (stalker, cache_dir, NULL));
 
   return stalker;
 }
@@ -16614,6 +16716,62 @@ block_starts_contain (GArray * starts,
   return FALSE;
 }
 
+static void
+check_own_unit_match (const GumStalkerCacheModule * module,
+                      gpointer user_data)
+{
+  OwnUnitMatch * match = user_data;
+  const GumStalkerCacheUnit * own_unit = &match->own_unit;
+  guint8 id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
+
+  if (module->base != own_unit->base)
+    return;
+
+  g_assert_cmpuint (module->size, ==, own_unit->size);
+
+  if (module->id != NULL)
+  {
+    memcpy (id, module->id, sizeof (id));
+  }
+  else
+  {
+    g_assert_true (_gum_stalker_cache_module_tracker_identify_module (
+        match->tracker, module->base, id));
+  }
+  g_assert_cmpmem (id, sizeof (id), own_unit->id, sizeof (own_unit->id));
+
+  match->n_matches++;
+}
+
+static void
+assert_cache_dir_refused (GumStalkerCacheObstacle obstacle,
+                          const gchar * reason)
+{
+  gchar * cache_dir;
+  GumStalker * stalker;
+  GError * error = NULL;
+
+  cache_dir = make_cache_dir ();
+
+  stalker = gum_stalker_new ();
+  _gum_stalker_set_cache_obstacle (stalker, obstacle);
+
+  g_assert_false (gum_stalker_check_cache_support (stalker, &error));
+  g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
+  g_assert_nonnull (strstr (error->message, reason));
+  g_clear_error (&error);
+
+  g_assert_false (gum_stalker_set_cache_dir (stalker, cache_dir, &error));
+  g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
+  g_assert_nonnull (strstr (error->message, reason));
+  g_clear_error (&error);
+  g_assert_null (gum_stalker_get_cache_dir (stalker));
+
+  g_object_unref (stalker);
+
+  remove_cache_dir (cache_dir);
+}
+
 static gboolean
 skip_if_cache_is_unavailable (void)
 {
@@ -16979,7 +17137,7 @@ run_module_helper_workload (const gchar * cache_dir,
   stalker = gum_stalker_new ();
   test_util_exclude_runner_code (stalker);
   _gum_stalker_set_cache_load_mode (stalker, cache_load_mode);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  g_assert_true (gum_stalker_set_cache_dir (stalker, cache_dir, NULL));
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   result = func ();

@@ -217,7 +217,10 @@ GUM_API void gum_stalker_set_trust_threshold (GumStalker * self,
     gint trust_threshold);
 
 GUM_API const gchar * gum_stalker_get_cache_dir (GumStalker * self);
-GUM_API void gum_stalker_set_cache_dir (GumStalker * self, const gchar * path);
+GUM_API gboolean gum_stalker_set_cache_dir (GumStalker * self,
+    const gchar * path, GError ** error);
+GUM_API gboolean gum_stalker_check_cache_support (GumStalker * self,
+    GError ** error);
 
 GUM_API void gum_stalker_flush (GumStalker * self);
 GUM_API void gum_stalker_stop (GumStalker * self);

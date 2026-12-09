@@ -61,10 +61,24 @@ gum_stalker_get_cache_dir (GumStalker * self)
   return NULL;
 }
 
-void
+gboolean
 gum_stalker_set_cache_dir (GumStalker * self,
-                           const gchar * path)
+                           const gchar * path,
+                           GError ** error)
 {
+  if (path != NULL)
+    return gum_stalker_check_cache_support (self, error);
+
+  return TRUE;
+}
+
+gboolean
+gum_stalker_check_cache_support (GumStalker * self,
+                                 GError ** error)
+{
+  g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+      "Stalker's code cache is not supported on this platform");
+  return FALSE;
 }
 
 void

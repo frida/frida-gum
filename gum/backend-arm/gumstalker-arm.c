@@ -121,7 +121,6 @@ struct _GumStalker
 
   GArray * exclusions;
   gint trust_threshold;
-  gchar * cache_dir;
   volatile gboolean any_probes_attached;
   volatile gint last_probe_id;
   GumSpinlock probe_lock;
@@ -1377,7 +1376,6 @@ gum_stalker_finalize (GObject * object)
   g_hash_table_unref (self->probe_target_by_id);
 
   g_array_free (self->exclusions, TRUE);
-  g_free (self->cache_dir);
 
   g_assert (self->contexts == NULL);
   g_mutex_clear (&self->mutex);
@@ -1474,15 +1472,27 @@ gum_stalker_set_trust_threshold (GumStalker * self,
 const gchar *
 gum_stalker_get_cache_dir (GumStalker * self)
 {
-  return self->cache_dir;
+  return NULL;
 }
 
-void
+gboolean
 gum_stalker_set_cache_dir (GumStalker * self,
-                           const gchar * path)
+                           const gchar * path,
+                           GError ** error)
 {
-  g_free (self->cache_dir);
-  self->cache_dir = g_strdup (path);
+  if (path != NULL)
+    return gum_stalker_check_cache_support (self, error);
+
+  return TRUE;
+}
+
+gboolean
+gum_stalker_check_cache_support (GumStalker * self,
+                                 GError ** error)
+{
+  g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+      "Stalker's code cache is not supported on this platform");
+  return FALSE;
 }
 
 void
