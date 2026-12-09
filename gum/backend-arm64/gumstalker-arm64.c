@@ -38,6 +38,9 @@
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef HAVE_DARWIN
+# include <pthread.h>
+#endif
 #ifdef HAVE_LINUX
 # include <unwind.h>
 # include <sys/syscall.h>
@@ -85,10 +88,12 @@
 
 #ifdef HAVE_DARWIN
 # define GUM_LOAD_CURRENT_CTX_SIZE         16
+# define GUM_PREFERRED_EXEC_CTX_KEY        700
 #else
 # define GUM_LOAD_CURRENT_CTX_SIZE         4
 #endif
 
+#define GUM_EXEC_CTX_COOKIE                G_GUINT64_CONSTANT (0xffffffffff0000)
 #define GUM_INVALIDATE_TRAMPOLINE_SIZE     16
 #define GUM_RESTORATION_PROLOG_SIZE        (GUM_LOAD_CURRENT_CTX_SIZE + 8)
 #define GUM_FAR_LINK_STUB_MAX_SIZE         64
@@ -98,7 +103,7 @@
 
 #define GUM_INSTRUCTION_OFFSET_NONE (-1)
 
-#define GUM_CACHED_BLOCK_FORMAT_VERSION 5
+#define GUM_CACHED_BLOCK_FORMAT_VERSION 6
 #define GUM_CACHED_BLOCK_MAX_UNITS      32
 #define GUM_CACHED_BLOCK_MAX_REGIONS    32
 #define GUM_CACHE_CONSTANT_LIMIT        (1024 * 1024)
@@ -379,7 +384,6 @@ struct _GumExecCtxSlot
 #else
   GPrivate * private;
 #endif
-  gsize cookie;
 };
 
 enum _GumExecCtxState
@@ -761,6 +765,8 @@ struct _GumCacheRecipe
   guint32 ic_entries;
   gint32 trust_class;
   guint32 cpu_features;
+  guint32 exec_ctx_key;
+  guint64 exec_ctx_cookie;
 };
 
 struct _GumCachedBlockHeader
@@ -800,7 +806,6 @@ struct _GumCachedFixup
 enum _GumCachedFixupKind
 {
   GUM_CACHED_FIXUP_NONE,
-  GUM_CACHED_FIXUP_LOAD_CTX,
   GUM_CACHED_FIXUP_SLOT_BLOCK,
   GUM_CACHED_FIXUP_SLOT_IC,
   GUM_CACHED_FIXUP_SLOT_CODE,
@@ -836,7 +841,6 @@ struct _GumCachedBlock
 
 struct _GumCacheLoad
 {
-  GumExecCtx * ctx;
   GumCodeStore * store;
   GumExecBlock * block;
   const GumCachedBlock * cached;
@@ -908,8 +912,7 @@ static GumExecCtx * gum_stalker_get_exec_ctx (void);
 static void gum_exec_ctx_slot_set_value (const GumExecCtxSlot * self,
     GumExecCtx * ctx);
 static GumExecCtx * gum_exec_ctx_slot_get_value (const GumExecCtxSlot * self);
-static gpointer gum_exec_ctx_slot_mask (const GumExecCtxSlot * self,
-    gpointer ctx);
+static gpointer gum_mask_exec_ctx (gpointer ctx);
 static GumExecCtx * gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
     GumThreadId thread_id);
 
@@ -981,7 +984,7 @@ static guint64 gum_cached_block_measure (const GumCachedBlockHeader * header);
 static gboolean gum_exec_ctx_place_cached_block (GumExecCtx * ctx,
     GumExecBlock * block, const GumStalkerCacheUnit * unit,
     const GumCachedBlock * cached);
-static gboolean gum_cache_load_init (GumCacheLoad * self, GumExecCtx * ctx,
+static gboolean gum_cache_load_init (GumCacheLoad * self,
     GumExecBlock * block, const GumStalkerCacheUnit * unit,
     const GumCachedBlock * cached);
 static gboolean gum_cache_load_resolve_units (GumCacheLoad * self);
@@ -1032,8 +1035,6 @@ static void gum_exec_ctx_write_load_current_ctx (GumExecCtx * ctx,
     GumArm64Writer * cw, arm64_reg reg);
 static gboolean gum_generated_code_is_thread_agnostic (void);
 #ifdef GUM_HAVE_STALKER_CACHE
-static void gum_exec_ctx_rewrite_load_current_ctx (GumExecCtx * ctx,
-    gpointer location, gssize writable_delta, arm64_reg reg);
 static void gum_block_recorder_add_address (GumBlockRecorder * self,
     GumAddress pc, GumAddress address);
 #endif
@@ -1142,8 +1143,6 @@ static void gum_code_store_serialize_block (GumCodeStore * store,
     GumExecBlock * block);
 static void gum_code_store_maybe_store_block (GumCodeStore * store,
     GumExecBlock * block);
-static void gum_code_store_note_ctx_load (GumCodeStore * store,
-    GumArm64Writer * cw, arm64_reg reg);
 static void gum_code_store_note_callout (GumCodeStore * store,
     GumAddress location, const GumCalloutEntry * entry);
 #endif
@@ -1359,7 +1358,9 @@ static gboolean gum_store_range_contains_code (GumStoreRange * self,
     gconstpointer address);
 
 static gpointer gum_find_thread_exit_implementation (void);
-static gsize gum_pick_exec_ctx_cookie (void);
+#ifdef HAVE_DARWIN
+static GumTlsKey gum_claim_exec_ctx_key (void);
+#endif
 static void gum_reset_code_writer (GumArm64Writer * cw, gpointer code,
     gssize writable_delta, GumDataSlab * pool);
 static void gum_sync_literal_pool (GumArm64Writer * cw, GumDataSlab * pool);
@@ -1411,11 +1412,10 @@ gum_stalker_class_init (GumStalkerClass * klass)
   gum_thread_exit_address = gum_find_thread_exit_implementation ();
 
 #ifdef HAVE_DARWIN
-  gum_stalker_exec_ctx_slot.key = gum_tls_key_new ();
+  gum_stalker_exec_ctx_slot.key = gum_claim_exec_ctx_key ();
 #else
   gum_stalker_exec_ctx_slot.private = &gum_stalker_exec_ctx_private;
 #endif
-  gum_stalker_exec_ctx_slot.cookie = gum_pick_exec_ctx_cookie ();
 }
 
 static void
@@ -2692,7 +2692,7 @@ gum_exec_ctx_slot_set_value (const GumExecCtxSlot * self,
 {
   gpointer masked_ctx;
 
-  masked_ctx = (ctx != NULL) ? gum_exec_ctx_slot_mask (self, ctx) : NULL;
+  masked_ctx = (ctx != NULL) ? gum_mask_exec_ctx (ctx) : NULL;
 
 #ifdef HAVE_DARWIN
   gum_tls_key_set_value (self->key, masked_ctx);
@@ -2714,14 +2714,13 @@ gum_exec_ctx_slot_get_value (const GumExecCtxSlot * self)
   if (masked_ctx == NULL)
     return NULL;
 
-  return gum_exec_ctx_slot_mask (self, masked_ctx);
+  return gum_mask_exec_ctx (masked_ctx);
 }
 
 static gpointer
-gum_exec_ctx_slot_mask (const GumExecCtxSlot * self,
-                        gpointer ctx)
+gum_mask_exec_ctx (gpointer ctx)
 {
-  return GSIZE_TO_POINTER (GPOINTER_TO_SIZE (ctx) ^ self->cookie);
+  return GSIZE_TO_POINTER (GPOINTER_TO_SIZE (ctx) ^ GUM_EXEC_CTX_COOKIE);
 }
 
 gboolean
@@ -3699,7 +3698,7 @@ gum_exec_ctx_place_cached_block (GumExecCtx * ctx,
   GumCacheLoad load;
   guint i;
 
-  if (!gum_cache_load_init (&load, ctx, block, unit, cached))
+  if (!gum_cache_load_init (&load, block, unit, cached))
     return FALSE;
 
   memcpy (block->code_start + load.writable_deltas[GUM_CODE_PART_FAST],
@@ -3746,7 +3745,6 @@ gum_exec_ctx_place_cached_block (GumExecCtx * ctx,
 
 static gboolean
 gum_cache_load_init (GumCacheLoad * self,
-                     GumExecCtx * ctx,
                      GumExecBlock * block,
                      const GumStalkerCacheUnit * unit,
                      const GumCachedBlock * cached)
@@ -3758,7 +3756,6 @@ gum_cache_load_init (GumCacheLoad * self,
   GumAddress real_offset;
   guint i;
 
-  self->ctx = ctx;
   self->store = store;
   self->block = block;
   self->cached = cached;
@@ -3945,19 +3942,6 @@ gum_cache_load_apply_fixup (GumCacheLoad * self,
 
   switch (fixup->kind)
   {
-    case GUM_CACHED_FIXUP_LOAD_CTX:
-      if (fixup->offset % 4 != 0 ||
-          fixup->offset > part_size ||
-          part_size - fixup->offset < GUM_LOAD_CURRENT_CTX_SIZE ||
-          fixup->arg > ARM64_REG_X28 - ARM64_REG_X0)
-      {
-        return FALSE;
-      }
-
-      gum_exec_ctx_rewrite_load_current_ctx (self->ctx, part + fixup->offset,
-          writable_delta, ARM64_REG_X0 + fixup->arg);
-
-      return TRUE;
     case GUM_CACHED_FIXUP_SLOT_BLOCK:
     case GUM_CACHED_FIXUP_SLOT_IC:
     case GUM_CACHED_FIXUP_SLOT_CODE:
@@ -4899,12 +4883,11 @@ gum_exec_ctx_write_load_current_ctx (GumExecCtx * ctx,
 #ifdef HAVE_DARWIN
   const GumExecCtxSlot * slot = ctx->store->ctx_slot;
 
-  gum_code_store_note_ctx_load (ctx->store, cw, reg);
   gum_arm64_writer_put_mrs (cw, reg, GUM_ARM64_SYSREG_TPIDRRO_EL0);
   gum_arm64_writer_put_and_reg_reg_imm (cw, reg, reg, (guint64) -8);
   gum_arm64_writer_put_ldr_reg_reg_offset (cw, reg, reg,
       slot->key * sizeof (gpointer));
-  gum_arm64_writer_put_eor_reg_reg_imm (cw, reg, reg, slot->cookie);
+  gum_arm64_writer_put_eor_reg_reg_imm (cw, reg, reg, GUM_EXEC_CTX_COOKIE);
 #else
   gum_arm64_writer_put_ldr_reg_address (cw, reg, GUM_ADDRESS (ctx));
 #endif
@@ -4919,23 +4902,6 @@ gum_generated_code_is_thread_agnostic (void)
   return FALSE;
 #endif
 }
-
-#ifdef GUM_HAVE_STALKER_CACHE
-
-static void
-gum_exec_ctx_rewrite_load_current_ctx (GumExecCtx * ctx,
-                                       gpointer location,
-                                       gssize writable_delta,
-                                       arm64_reg reg)
-{
-  GumArm64Writer * cw = &ctx->store->code_writer;
-
-  gum_reset_code_writer (cw, location, writable_delta, NULL);
-  gum_exec_ctx_write_load_current_ctx (ctx, cw, reg);
-  gum_arm64_writer_flush (cw);
-}
-
-#endif
 
 GumMemoryAccess
 gum_stalker_iterator_get_memory_access (GumStalkerIterator * self)
@@ -5872,6 +5838,8 @@ gum_code_store_setup_cache (GumCodeStore * store)
   recipe.ic_entries = stalker->ic_entries;
   recipe.trust_class = key->trust_class;
   recipe.cpu_features = stalker->cpu_features & GUM_CPU_PTRAUTH;
+  recipe.exec_ctx_key = store->ctx_slot->key;
+  recipe.exec_ctx_cookie = GUM_EXEC_CTX_COOKIE;
 
   recipe_bytes = g_byte_array_new ();
   g_byte_array_append (recipe_bytes, (const guint8 *) &recipe,
@@ -6411,9 +6379,6 @@ gum_code_store_serialize_block (GumCodeStore * store,
 
     switch (fixup->kind)
     {
-      case GUM_CACHED_FIXUP_LOAD_CTX:
-        memset (location, 0, GUM_LOAD_CURRENT_CTX_SIZE);
-        break;
       case GUM_CACHED_FIXUP_PCREL_CODE:
       case GUM_CACHED_FIXUP_PCREL_HELPER:
       case GUM_CACHED_FIXUP_PCREL_IMAGE:
@@ -6449,33 +6414,6 @@ gum_code_store_maybe_store_block (GumCodeStore * store,
       recorder->record.data, recorder->record.length);
 
   recorder->record.length = 0;
-}
-
-static void
-gum_code_store_note_ctx_load (GumCodeStore * store,
-                              GumArm64Writer * cw,
-                              arm64_reg reg)
-{
-  GumBlockRecorder * recorder = &store->recorder;
-  GumCachedFixup * fixup;
-
-  if (!recorder->active)
-    return;
-
-  if (cw != &store->code_writer && cw != &store->slow_writer)
-  {
-    recorder->cacheable = FALSE;
-    return;
-  }
-
-  fixup = gum_metal_array_append (&recorder->fixups);
-  fixup->kind = GUM_CACHED_FIXUP_LOAD_CTX;
-  fixup->part = (cw == &store->slow_writer)
-      ? GUM_CODE_PART_SLOW
-      : GUM_CODE_PART_FAST;
-  fixup->arg = reg - ARM64_REG_X0;
-  fixup->offset = gum_arm64_writer_offset (cw);
-  fixup->value = 0;
 }
 
 static void
@@ -9375,17 +9313,35 @@ gum_find_thread_exit_implementation (void)
 #endif
 }
 
-static gsize
-gum_pick_exec_ctx_cookie (void)
+#ifdef HAVE_DARWIN
+
+static GumTlsKey
+gum_claim_exec_ctx_key (void)
 {
-  guint64 ones;
-  guint lowest_bit;
+  GumTlsKey key;
+  GArray * skipped;
+  pthread_key_t candidate;
+  gboolean claimed;
+  guint i;
 
-  ones = (G_GUINT64_CONSTANT (1) << g_random_int_range (24, 41)) - 1;
-  lowest_bit = g_random_int_range (16, 24);
+  skipped = g_array_new (FALSE, FALSE, sizeof (pthread_key_t));
 
-  return ones << lowest_bit;
+  while ((claimed = pthread_key_create (&candidate, NULL) == 0) &&
+      candidate < GUM_PREFERRED_EXEC_CTX_KEY)
+  {
+    g_array_append_val (skipped, candidate);
+  }
+
+  for (i = 0; i != skipped->len; i++)
+    pthread_key_delete (g_array_index (skipped, pthread_key_t, i));
+  g_array_free (skipped, TRUE);
+
+  key = claimed ? candidate : gum_tls_key_new ();
+
+  return key;
 }
+
+#endif
 
 static void
 gum_reset_code_writer (GumArm64Writer * cw,

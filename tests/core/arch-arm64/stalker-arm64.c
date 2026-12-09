@@ -390,7 +390,6 @@ struct _IdentityRun
   guint n_units;
   GumAddress code_start;
   GChecksum * checksum;
-  gboolean normalize;
 };
 
 struct _StalkedLoop
@@ -815,8 +814,7 @@ static gdouble measure_cold_workload_with_cache (
 static gdouble measure_workload_on_threads (WorkloadThread * threads,
     GThreadFunc func);
 static gpointer run_workload_directly (gpointer data);
-static void identity_run_init (IdentityRun * self, GumStalker * stalker,
-    gboolean normalize);
+static void identity_run_init (IdentityRun * self, GumStalker * stalker);
 static void identity_run_clear (IdentityRun * self);
 static gpointer identity_run_on_other_thread (gpointer data);
 static void identity_run_start (IdentityRun * self);
@@ -828,7 +826,6 @@ static void count_identity_callout (GumCpuContext * cpu_context,
     gpointer user_data);
 static gboolean hash_code_range (const GumRangeDetails * details,
     gpointer user_data);
-static void normalize_ctx_loads (guint32 * code, gsize n);
 static guint identity_workload (guint n);
 static gint compare_identity_values (gconstpointer a, gconstpointer b);
 static guint identity_add (guint value, guint i);
@@ -7459,8 +7456,8 @@ TESTCASE (code_should_not_depend_on_store_address)
   IdentityRun main_run, other_run;
   GThread * thread;
 
-  identity_run_init (&main_run, fixture->stalker, FALSE);
-  identity_run_init (&other_run, fixture->stalker, FALSE);
+  identity_run_init (&main_run, fixture->stalker);
+  identity_run_init (&other_run, fixture->stalker);
 
   identity_run_start (&main_run);
   thread = g_thread_new ("stalker-identity", identity_run_on_other_thread,
@@ -7493,7 +7490,7 @@ TESTCASE (code_should_not_depend_on_process)
   IdentityRun run;
   gchar * other_digest;
 
-  identity_run_init (&run, fixture->stalker, TRUE);
+  identity_run_init (&run, fixture->stalker);
   identity_run_start (&run);
   identity_run_resume (&run);
   identity_run_finish (&run);
@@ -7515,7 +7512,7 @@ TESTCASE (identity_helper)
   if (g_getenv (IDENTITY_HELPER_ENV) == NULL)
     return;
 
-  identity_run_init (&run, fixture->stalker, TRUE);
+  identity_run_init (&run, fixture->stalker);
   identity_run_start (&run);
   identity_run_resume (&run);
   identity_run_finish (&run);
@@ -7564,8 +7561,7 @@ run_identity_helper (void)
 
 static void
 identity_run_init (IdentityRun * self,
-                   GumStalker * stalker,
-                   gboolean normalize)
+                   GumStalker * stalker)
 {
   GumFakeEventSink * sink;
 
@@ -7583,7 +7579,6 @@ identity_run_init (IdentityRun * self,
   self->n_units = 0;
   self->code_start = 0;
   self->checksum = g_checksum_new (G_CHECKSUM_SHA256);
-  self->normalize = normalize;
 
   identity_workload (IDENTITY_WORKLOAD_ITERATIONS);
 }
@@ -7673,41 +7668,14 @@ hash_code_range (const GumRangeDetails * details,
 {
   IdentityRun * self = user_data;
   const GumMemoryRange * range = details->range;
-  guint32 * code;
 
   if (self->code_start == 0)
     self->code_start = range->base_address;
 
-  code = g_memdup2 (GSIZE_TO_POINTER (range->base_address), range->size);
-  if (self->normalize)
-    normalize_ctx_loads (code, range->size / sizeof (guint32));
-  g_checksum_update (self->checksum, (const guchar *) code, range->size);
-  g_free (code);
+  g_checksum_update (self->checksum,
+      GSIZE_TO_POINTER (range->base_address), range->size);
 
   return TRUE;
-}
-
-static void
-normalize_ctx_loads (guint32 * code,
-                     gsize n)
-{
-  gsize i;
-
-  for (i = 0; i + 3 < n; i++)
-  {
-    guint32 ldr, eor;
-
-    if ((GUINT32_FROM_LE (code[i]) & 0xffffffe0) != 0xd53bd060)
-      continue;
-
-    ldr = GUINT32_FROM_LE (code[i + 2]);
-    eor = GUINT32_FROM_LE (code[i + 3]);
-    if ((ldr & 0xffc00000) != 0xf9400000 || (eor & 0xff800000) != 0xd2000000)
-      continue;
-
-    code[i + 2] = GUINT32_TO_LE (ldr & ~0x003ffc00);
-    code[i + 3] = GUINT32_TO_LE (eor & ~0x007ffc00);
-  }
 }
 
 GUM_NOINLINE static guint
