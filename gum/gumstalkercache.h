@@ -21,8 +21,8 @@ typedef struct _GumStalkerCacheRecord GumStalkerCacheRecord;
 typedef struct _GumStalkerCacheBlob GumStalkerCacheBlob;
 typedef struct _GumStalkerCacheEntry GumStalkerCacheEntry;
 typedef void (* GumStalkerCacheBuildImageFunc) (gconstpointer recipe,
-    gsize recipe_size, GumStalkerCacheEntry * entries, guint n_entries,
-    GumMetalArray * image);
+    gsize recipe_size, const guint8 * unit_id, GumStalkerCacheEntry * entries,
+    guint n_entries, GumMetalArray * image);
 
 struct _GumStalkerCacheUnit
 {
@@ -70,6 +70,8 @@ G_GNUC_INTERNAL void _gum_stalker_cache_record_release (
 G_GNUC_INTERNAL void _gum_stalker_cache_store (GumStalkerCache * self,
     GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
     guint64 key, gconstpointer data, gsize size);
+G_GNUC_INTERNAL void _gum_stalker_cache_outdate_image (GumStalkerCache * self,
+    GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit);
 G_GNUC_INTERNAL void _gum_stalker_cache_flush (GumStalkerCache * self);
 
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_map_image (GumStalkerCache * self,
