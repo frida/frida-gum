@@ -119,6 +119,8 @@ G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_new (
 G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_ref (
     GumStalkerCache * self);
 G_GNUC_INTERNAL void _gum_stalker_cache_unref (GumStalkerCache * self);
+G_GNUC_INTERNAL void _gum_stalker_cache_set_journal_threshold (
+    GumStalkerCache * self, gsize size);
 
 G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_find_unit (
     GumStalkerCache * self, GumAddress address);
@@ -146,6 +148,8 @@ G_GNUC_INTERNAL void _gum_stalker_cache_flush (GumStalkerCache * self);
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_map_image (GumStalkerCache * self,
     GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
     GumStalkerCacheRecord * image);
+G_GNUC_INTERNAL void _gum_stalker_cache_reject_image (GumStalkerCache * self,
+    GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit);
 
 G_END_DECLS
 
