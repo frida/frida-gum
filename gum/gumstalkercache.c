@@ -147,6 +147,7 @@ struct _GumStalkerCacheBlob
   gpointer data;
   gsize size;
   GumStalkerCacheFsHandle handle;
+  gboolean code_mappable;
 };
 
 struct _GumStalkerCacheRecordHeader
@@ -555,7 +556,7 @@ _gum_stalker_cache_record_map_private (const GumStalkerCacheRecord * record,
 {
   const GumStalkerCacheBlob * blob = record->blob;
 
-  if (blob->handle == GUM_STALKER_CACHE_FS_INVALID_HANDLE)
+  if (!blob->code_mappable)
     return NULL;
 
   return _gum_stalker_cache_fs_map_private (blob->handle,
@@ -971,6 +972,7 @@ gum_stalker_cache_map_image_file (const gchar * path,
   GumStalkerCacheFsHandle handle;
   guint64 size;
   gpointer data;
+  GumStalkerCacheBlob * blob;
 
   handle = _gum_stalker_cache_fs_open (path, GUM_STALKER_CACHE_FS_EXECUTE);
   if (handle == GUM_STALKER_CACHE_FS_INVALID_HANDLE)
@@ -995,7 +997,11 @@ gum_stalker_cache_map_image_file (const gchar * path,
     return NULL;
   }
 
-  return gum_stalker_cache_blob_new_mapping (handle, data, size);
+  blob = gum_stalker_cache_blob_new_mapping (handle, data, size);
+  blob->code_mappable =
+      GUM_STALKER_CACHE_CONTAINER.prepare_mapping (handle, data, size);
+
+  return blob;
 }
 
 static gint
@@ -2556,6 +2562,7 @@ gum_stalker_cache_blob_new_copy (gconstpointer data,
   blob->data = blob + 1;
   blob->size = size;
   blob->handle = GUM_STALKER_CACHE_FS_INVALID_HANDLE;
+  blob->code_mappable = FALSE;
   memcpy (blob->data, data, size);
 
   return blob;
@@ -2574,6 +2581,7 @@ gum_stalker_cache_blob_new_mapping (GumStalkerCacheFsHandle handle,
   blob->data = data;
   blob->size = size;
   blob->handle = handle;
+  blob->code_mappable = FALSE;
 
   return blob;
 }

@@ -70,11 +70,14 @@ static gboolean gum_elf_find_cache_header (gconstpointer file, gsize size,
     GumStalkerCacheImageHeader * header);
 static gboolean gum_elf_notes_find_cache_header (const guint8 * notes,
     gsize size, GumStalkerCacheImageHeader * header);
+static gboolean gum_elf_prepare_mapping (GumStalkerCacheFsHandle handle,
+    gconstpointer file, gsize size);
 
 const GumStalkerCacheContainer _gum_stalker_cache_elf_container =
 {
   gum_elf_wrap_cache_image,
   gum_elf_find_cache_header,
+  gum_elf_prepare_mapping,
 };
 
 static void
@@ -500,4 +503,12 @@ gum_elf_notes_find_cache_header (const guint8 * notes,
   }
 
   return FALSE;
+}
+
+static gboolean
+gum_elf_prepare_mapping (GumStalkerCacheFsHandle handle,
+                         gconstpointer file,
+                         gsize size)
+{
+  return TRUE;
 }
