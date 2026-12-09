@@ -6,8 +6,10 @@
 
 #include "gumstalkercache-priv.h"
 
-#ifdef HAVE_DARWIN
+#if defined (HAVE_DARWIN)
 # include "gum/gumdarwin.h"
+#elif defined (HAVE_LINUX)
+# include "backend-linux/gumlinux-priv.h"
 #endif
 
 #include <errno.h>
