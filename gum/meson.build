@@ -74,6 +74,7 @@ gum_sources = [
   'gumleb.c',
   'gumlibc.c',
   'gummachomodule.c',
+  'gummachowriter.c',
   'gummapper.c',
   'gummemory.c',
   'gummemoryaccessmonitor.c',

@@ -15,7 +15,11 @@
 #define GUM_MH_MAGIC_32                0xfeedface
 #define GUM_MH_MAGIC_64                0xfeedfacf
 #define GUM_MH_EXECUTE                        0x2
+#define GUM_MH_BUNDLE                         0x8
+#define GUM_MH_NOUNDEFS                       0x1
+#define GUM_MH_DYLDLINK                       0x4
 #define GUM_MH_PREBOUND                      0x10
+#define GUM_MH_TWOLEVEL                      0x80
 #define GUM_MH_HAS_TLV_DESCRIPTORS       0x800000
 
 #define GUM_LC_REQ_DYLD                0x80000000
@@ -43,6 +47,8 @@
 #define GUM_BIND_SPECIAL_DYLIB_FLAT_LOOKUP     -2
 #define GUM_BIND_SPECIAL_DYLIB_WEAK_LOOKUP     -3
 
+#define GUM_DICE_KIND_DATA 1
+
 G_BEGIN_DECLS
 
 typedef struct _GumFatHeader GumFatHeader;
@@ -57,12 +63,14 @@ typedef struct _GumDylibCommand GumDylibCommand;
 typedef struct _GumDylinkerCommand GumDylinkerCommand;
 typedef struct _GumUUIDCommand GumUUIDCommand;
 typedef struct _GumSourceVersionCommand GumSourceVersionCommand;
+typedef struct _GumBuildVersionCommand GumBuildVersionCommand;
 typedef struct _GumDylib GumDylib;
 typedef struct _GumLinkeditDataCommand GumLinkeditDataCommand;
 typedef struct _GumSection32 GumSection32;
 typedef struct _GumSection64 GumSection64;
 typedef struct _GumNList32 GumNList32;
 typedef struct _GumNList64 GumNList64;
+typedef struct _GumDataInCodeEntry GumDataInCodeEntry;
 typedef struct _GumTlvThunk32 GumTlvThunk32;
 typedef struct _GumTlvThunk64 GumTlvThunk64;
 
@@ -125,6 +133,7 @@ enum _GumLoadCommandType
   GUM_LC_SOURCE_VERSION           = 0x2a,
   GUM_LC_DYLIB_CODE_SIGN_DRS      = 0x2b,
   GUM_LC_LINKER_OPTIMIZATION_HINT = 0x2e,
+  GUM_LC_BUILD_VERSION            = 0x32,
   GUM_LC_DYLD_EXPORTS_TRIE        = (0x33 | GUM_LC_REQ_DYLD),
   GUM_LC_DYLD_CHAINED_FIXUPS      = (0x34 | GUM_LC_REQ_DYLD),
 };
@@ -228,6 +237,26 @@ struct _GumSourceVersionCommand
   guint32 cmdsize;
 
   guint64 version;
+};
+
+enum _GumBuildPlatform
+{
+  GUM_PLATFORM_MACOS   =  1,
+  GUM_PLATFORM_IOS     =  2,
+  GUM_PLATFORM_WATCHOS =  4,
+  GUM_PLATFORM_TVOS    =  3,
+  GUM_PLATFORM_XROS    = 11,
+};
+
+struct _GumBuildVersionCommand
+{
+  guint32 cmd;
+  guint32 cmdsize;
+
+  guint32 platform;
+  guint32 minos;
+  guint32 sdk;
+  guint32 ntools;
 };
 
 struct _GumDyldInfoCommand
@@ -367,6 +396,13 @@ struct _GumNList64
   guint8 n_sect;
   guint16 n_desc;
   guint64 n_value;
+};
+
+struct _GumDataInCodeEntry
+{
+  guint32 offset;
+  guint16 length;
+  guint16 kind;
 };
 
 enum _GumRebaseOpcode

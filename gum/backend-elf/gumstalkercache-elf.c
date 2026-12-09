@@ -12,11 +12,13 @@
 
 #include <elf.h>
 #include <link.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/utsname.h>
 
 #define GUM_ELF_MAX_PHDRS 32
 #define GUM_ELF_MAX_NOTES_SIZE 1024
@@ -105,6 +107,19 @@ static void gum_hash_file_identity (const GumFileIdentity * identity,
     guint8 * id);
 static guint64 gum_finalize_hash (guint64 hash);
 static guint64 gum_rotate_left (guint64 value, guint n);
+
+static void gum_flat_wrap_cache_image (const GumStalkerCacheImage * image,
+    const GumStalkerCacheImageHeader * header,
+    const GumStalkerCacheTarget * target, const guint8 * id,
+    GumMetalArray * prefix, GumMetalArray * suffix, guint64 * suffix_offset);
+static gboolean gum_flat_find_cache_header (gconstpointer file, gsize size,
+    GumStalkerCacheImageHeader * header);
+
+const GumStalkerCacheContainer _gum_stalker_cache_flat_container =
+{
+  gum_flat_wrap_cache_image,
+  gum_flat_find_cache_header,
+};
 
 GumStalkerCacheModuleTracker *
 _gum_stalker_cache_module_tracker_new (void)
@@ -585,4 +600,51 @@ gum_rotate_left (guint64 value,
                  guint n)
 {
   return (value << n) | (value >> (64 - n));
+}
+
+void
+_gum_stalker_cache_query_target (GumStalkerCacheTarget * target)
+{
+  struct utsname name;
+  guint major, minor, patch;
+
+  uname (&name);
+
+  major = 0;
+  minor = 0;
+  patch = 0;
+  sscanf (name.release, "%u.%u.%u", &major, &minor, &patch);
+
+  target->os = gum_process_get_native_os ();
+  target->os_version = (major << 16) | ((minor & 0xff) << 8) | (patch & 0xff);
+}
+
+static void
+gum_flat_wrap_cache_image (const GumStalkerCacheImage * image,
+                           const GumStalkerCacheImageHeader * header,
+                           const GumStalkerCacheTarget * target,
+                           const guint8 * id,
+                           GumMetalArray * prefix,
+                           GumMetalArray * suffix,
+                           guint64 * suffix_offset)
+{
+  gum_metal_array_ensure_capacity (prefix, header->payload_offset);
+  prefix->length = header->payload_offset;
+  memset (prefix->data, 0, prefix->length);
+  memcpy (prefix->data, header, sizeof (GumStalkerCacheImageHeader));
+
+  *suffix_offset = 0;
+}
+
+static gboolean
+gum_flat_find_cache_header (gconstpointer file,
+                            gsize size,
+                            GumStalkerCacheImageHeader * header)
+{
+  if (size < sizeof (GumStalkerCacheImageHeader))
+    return FALSE;
+
+  memcpy (header, file, sizeof (GumStalkerCacheImageHeader));
+
+  return TRUE;
 }

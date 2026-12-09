@@ -11,6 +11,9 @@
 
 #include "backend-arm64/gumstalker-arm64-priv.h"
 #include "gumcloak.h"
+#ifdef HAVE_DARWIN
+# include "gummachomodule-priv.h"
+#endif
 
 #include <lzma.h>
 #include <glib/gstdio.h>
@@ -77,7 +80,8 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
 # define CACHE_HELPER_MODULE_ENV "GUM_STALKER_CACHE_TEST_MODULE"
 # define CACHE_RECORDS_SUFFIX ".cache"
 # define CACHE_IMAGE_SUFFIX ".image"
-# define CACHE_IMAGE_CODE_SIZE_OFFSET ((16 * 1024) + 108)
+# define CACHE_IMAGE_N_HELPERS 5
+# define CACHE_IMAGE_SECTION_CODE 9
 # define CACHE_HELPER_RESULT_FORMAT "lzma_transforms=%u transforms=%u " \
     "blocks=%" G_GUINT64_FORMAT " callouts=%" G_GUINT64_FORMAT
 # define CACHE_MODULE_HELPER_RESULT_FORMAT "module_transforms=%u"
@@ -266,6 +270,9 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_not_serve_changed_blocks_from_image)
     TESTENTRY (cache_should_ignore_image_with_damaged_header)
     TESTENTRY (cache_should_rebuild_image_after_growth)
+#ifdef HAVE_DARWIN
+    TESTENTRY (cache_should_write_image_as_mach_o_bundle)
+#endif
     TESTENTRY (cache_should_restore_blocks_from_image)
     TESTENTRY (cache_should_recompile_invalidated_image_blocks)
     TESTENTRY (cache_should_not_change_events_when_serving_from_image)
@@ -384,6 +391,13 @@ typedef guint (* CacheWorkloadRunFunc) (const gchar * cache_dir,
 typedef enum _HeapReferenceKind HeapReferenceKind;
 typedef struct _CacheHelperResult CacheHelperResult;
 typedef struct _HeapReferenceState HeapReferenceState;
+typedef struct _CacheImageFileHeader CacheImageFileHeader;
+typedef struct _CacheImageSection CacheImageSection;
+typedef struct _CacheImageHeader CacheImageHeader;
+typedef struct _CacheImageBlock CacheImageBlock;
+# ifdef HAVE_DARWIN
+typedef struct _CacheImageSnapshot CacheImageSnapshot;
+# endif
 # ifdef HAVE_LINUX
 typedef void (* ModuleChangeFunc) (const gchar * path);
 typedef gint (* DataModuleFunc) (void);
@@ -644,6 +658,62 @@ struct _HeapReferenceState
   guint n_callouts;
   guint * heap_counter;
 };
+
+struct _CacheImageFileHeader
+{
+  guint32 magic;
+  guint32 version;
+  guint64 records_size;
+  guint64 payload_offset;
+  guint64 payload_size;
+};
+
+struct _CacheImageSection
+{
+  guint32 offset;
+  guint32 size;
+};
+
+struct _CacheImageHeader
+{
+  guint32 magic;
+  guint32 format_version;
+  guint32 helpers[CACHE_IMAGE_N_HELPERS];
+  guint32 n_ic_tables;
+  CacheImageSection sections[CACHE_IMAGE_SECTION_CODE + 1];
+};
+
+struct _CacheImageBlock
+{
+  guint64 real_offset;
+  guint64 call_target_offset;
+  guint64 unit_mask;
+  guint64 region_mask;
+  guint32 real_size;
+  guint32 code_offset;
+  guint32 code_size;
+  guint32 slow_offset;
+  guint32 slow_size;
+  guint32 last_callout_offset;
+  guint32 first_ic_table;
+  guint32 n_ic_tables;
+  guint32 flags;
+  guint32 call_target_unit;
+  guint32 first_excluded_call;
+  guint32 n_excluded_calls;
+  guint32 cache_data_offset;
+  guint32 cache_data_size;
+};
+
+# ifdef HAVE_DARWIN
+
+struct _CacheImageSnapshot
+{
+  GBytes * content;
+  gchar * uuid;
+};
+
+# endif
 
 #endif
 
@@ -1026,7 +1096,32 @@ static void remove_cache_records (const gchar * cache_dir);
 static void remove_cache_images (const gchar * cache_dir);
 static void remove_cache_files (const gchar * cache_dir, const gchar * suffix);
 static void damage_cache_images (const gchar * cache_dir);
+static goffset locate_cache_image_header (const gchar * path);
 static GHashTable * snapshot_cache_image_inodes (const gchar * cache_dir);
+# ifdef HAVE_DARWIN
+static GumMachoModule * load_cache_image (const gchar * path);
+static gboolean find_cache_image_section (GumMachoModule * module,
+    const gchar * segment_name, const gchar * section_name,
+    GumMachoSectionDetails * details);
+static gboolean match_cache_image_section (
+    const GumMachoSectionDetails * details, gpointer user_data);
+static GHashTable * snapshot_cache_images (const gchar * cache_dir);
+static void cache_image_snapshot_free (CacheImageSnapshot * snapshot);
+static void compare_cache_image_snapshots (GHashTable * before,
+    GHashTable * after, guint * n_identical, guint * n_changed);
+static void assert_cache_images_are_mach_o_bundles (const gchar * cache_dir);
+static void assert_cache_image_is_mach_o_bundle (const gchar * path);
+static void assert_cache_image_segment (GumMachoModule * module, gsize index,
+    const gchar * name, GumDarwinPageProtection protection);
+static void assert_cache_image_section (GumMachoModule * module,
+    const gchar * segment_name, const gchar * section_name,
+    GumDarwinPageProtection protection);
+static void assert_cache_image_function_starts (GumMachoModule * module,
+    const guint8 * file);
+static gboolean collect_function_starts (
+    const GumMachoFunctionStartsDetails * details, gpointer user_data);
+static gint compare_function_starts (gconstpointer a, gconstpointer b);
+# endif
 static goffset measure_cache_records (const gchar * cache_dir);
 static GumStalkerTransformer * make_recording_transformer (GArray * starts);
 static void record_and_keep (GumStalkerIterator * iterator,
@@ -8662,6 +8757,59 @@ TESTCASE (cache_should_rebuild_image_after_growth)
   remove_cache_dir (cache_dir);
 }
 
+#ifdef HAVE_DARWIN
+
+TESTCASE (cache_should_write_image_as_mach_o_bundle)
+{
+  gchar * cache_dir;
+  guint expected_result, n_transforms;
+  GumMemoryRange input;
+  guint32 expected_checksum;
+  GumStalkerTransformer * transformer;
+  GHashTable * first, * rebuilt, * grown;
+  guint n_identical, n_changed;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+  input = make_workload_input (fixture->runner_range);
+  expected_checksum = compress_and_checksum (&input);
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
+      ==, expected_result);
+  assert_cache_images_are_mach_o_bundles (cache_dir);
+  first = snapshot_cache_images (cache_dir);
+
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
+      ==, expected_result);
+  rebuilt = snapshot_cache_images (cache_dir);
+
+  g_assert_cmpuint (run_workload_keeping_images (cache_dir, transformer, NULL,
+      &input), ==, expected_checksum);
+  assert_cache_images_are_mach_o_bundles (cache_dir);
+  grown = snapshot_cache_images (cache_dir);
+
+  g_object_unref (transformer);
+
+  compare_cache_image_snapshots (first, rebuilt, &n_identical, &n_changed);
+  g_assert_cmpuint (n_identical, >, 0);
+
+  compare_cache_image_snapshots (rebuilt, grown, &n_identical, &n_changed);
+  g_assert_cmpuint (n_changed, >, 0);
+
+  g_hash_table_unref (grown);
+  g_hash_table_unref (rebuilt);
+  g_hash_table_unref (first);
+  remove_cache_dir (cache_dir);
+}
+
+#endif
+
 TESTCASE (cache_should_restore_blocks_from_image)
 {
   gchar * cache_dir;
@@ -10243,7 +10391,9 @@ damage_cache_images (const gchar * cache_dir)
     fd = open (path, O_WRONLY);
     g_assert_cmpint (fd, !=, -1);
     g_assert_cmpint (pwrite (fd, &bogus_size, sizeof (bogus_size),
-        CACHE_IMAGE_CODE_SIZE_OFFSET), ==, sizeof (bogus_size));
+        locate_cache_image_header (path) +
+        G_STRUCT_OFFSET (CacheImageHeader,
+          sections[CACHE_IMAGE_SECTION_CODE].size)), ==, sizeof (bogus_size));
     close (fd);
     g_free (path);
 
@@ -10252,6 +10402,33 @@ damage_cache_images (const gchar * cache_dir)
   g_dir_close (dir);
 
   g_assert_cmpuint (n_damaged, >, 0);
+}
+
+static goffset
+locate_cache_image_header (const gchar * path)
+{
+#ifdef HAVE_DARWIN
+  GumMachoModule * module;
+  GumMachoSectionDetails header;
+
+  module = load_cache_image (path);
+  g_assert_true (find_cache_image_section (module, "__TEXT", "__header",
+      &header));
+  g_object_unref (module);
+
+  return header.file_offset;
+#else
+  gchar * content;
+  gsize size;
+  CacheImageFileHeader header;
+
+  g_assert_true (g_file_get_contents (path, &content, &size, NULL));
+  g_assert_cmpuint (size, >=, sizeof (header));
+  memcpy (&header, content, sizeof (header));
+  g_free (content);
+
+  return header.payload_offset;
+#endif
 }
 
 static GHashTable *
@@ -10283,6 +10460,356 @@ snapshot_cache_image_inodes (const gchar * cache_dir)
 
   return inodes;
 }
+
+#ifdef HAVE_DARWIN
+
+static GumMachoModule *
+load_cache_image (const gchar * path)
+{
+  GumMachoModule * module;
+  GError * error = NULL;
+
+  module = gum_macho_module_new_from_file (path, GUM_CPU_ARM64,
+      GUM_PTRAUTH_INVALID, GUM_MACHO_MODULE_FLAGS_NONE, &error);
+  g_assert_no_error (error);
+
+  return module;
+}
+
+static gboolean
+find_cache_image_section (GumMachoModule * module,
+                          const gchar * segment_name,
+                          const gchar * section_name,
+                          GumMachoSectionDetails * details)
+{
+  memset (details, 0, sizeof (GumMachoSectionDetails));
+  g_strlcpy (details->segment_name, segment_name,
+      sizeof (details->segment_name));
+  g_strlcpy (details->section_name, section_name,
+      sizeof (details->section_name));
+
+  gum_macho_module_enumerate_sections (module, match_cache_image_section,
+      details);
+
+  return details->size != 0;
+}
+
+static gboolean
+match_cache_image_section (const GumMachoSectionDetails * details,
+                           gpointer user_data)
+{
+  GumMachoSectionDetails * wanted = user_data;
+
+  if (strcmp (details->segment_name, wanted->segment_name) != 0 ||
+      strcmp (details->section_name, wanted->section_name) != 0)
+  {
+    return TRUE;
+  }
+
+  *wanted = *details;
+
+  return FALSE;
+}
+
+static GHashTable *
+snapshot_cache_images (const gchar * cache_dir)
+{
+  GHashTable * snapshots;
+  GDir * dir;
+  const gchar * name;
+
+  snapshots = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
+      (GDestroyNotify) cache_image_snapshot_free);
+
+  dir = g_dir_open (cache_dir, 0, NULL);
+  while ((name = g_dir_read_name (dir)) != NULL)
+  {
+    gchar * path, * content;
+    gsize size;
+    CacheImageSnapshot * snapshot;
+    GumMachoModule * module;
+
+    if (!g_str_has_suffix (name, CACHE_IMAGE_SUFFIX))
+      continue;
+
+    path = g_build_filename (cache_dir, name, NULL);
+
+    g_assert_true (g_file_get_contents (path, &content, &size, NULL));
+
+    snapshot = g_slice_new (CacheImageSnapshot);
+    snapshot->content = g_bytes_new_take (content, size);
+
+    module = load_cache_image (path);
+    snapshot->uuid = g_strdup (module->uuid);
+    g_object_unref (module);
+
+    g_hash_table_insert (snapshots, g_strdup (name), snapshot);
+
+    g_free (path);
+  }
+  g_dir_close (dir);
+
+  g_assert_cmpuint (g_hash_table_size (snapshots), >, 0);
+
+  return snapshots;
+}
+
+static void
+cache_image_snapshot_free (CacheImageSnapshot * snapshot)
+{
+  g_free (snapshot->uuid);
+  g_bytes_unref (snapshot->content);
+
+  g_slice_free (CacheImageSnapshot, snapshot);
+}
+
+static void
+compare_cache_image_snapshots (GHashTable * before,
+                               GHashTable * after,
+                               guint * n_identical,
+                               guint * n_changed)
+{
+  GHashTableIter iter;
+  gpointer name;
+  CacheImageSnapshot * a;
+
+  *n_identical = 0;
+  *n_changed = 0;
+
+  g_hash_table_iter_init (&iter, before);
+  while (g_hash_table_iter_next (&iter, &name, (gpointer *) &a))
+  {
+    CacheImageSnapshot * b;
+    gboolean same_content, same_uuid;
+
+    b = g_hash_table_lookup (after, name);
+    if (b == NULL)
+      continue;
+
+    same_content = g_bytes_equal (a->content, b->content);
+    same_uuid = strcmp (a->uuid, b->uuid) == 0;
+    g_assert_true (same_uuid == same_content);
+
+    if (same_content)
+      (*n_identical)++;
+    else
+      (*n_changed)++;
+  }
+}
+
+static void
+assert_cache_images_are_mach_o_bundles (const gchar * cache_dir)
+{
+  guint n_checked = 0;
+  GDir * dir;
+  const gchar * name;
+
+  dir = g_dir_open (cache_dir, 0, NULL);
+  while ((name = g_dir_read_name (dir)) != NULL)
+  {
+    gchar * path;
+
+    if (!g_str_has_suffix (name, CACHE_IMAGE_SUFFIX))
+      continue;
+
+    path = g_build_filename (cache_dir, name, NULL);
+    assert_cache_image_is_mach_o_bundle (path);
+    g_free (path);
+
+    n_checked++;
+  }
+  g_dir_close (dir);
+
+  g_assert_cmpuint (n_checked, >, 0);
+}
+
+static void
+assert_cache_image_is_mach_o_bundle (const gchar * path)
+{
+  const GumDarwinPageProtection rx = GUM_VM_PROT_READ | GUM_VM_PROT_EXECUTE;
+  const GumDarwinPageProtection r = GUM_VM_PROT_READ;
+  static const gchar * table_names[] = {
+    "__blocks",
+    "__units",
+    "__region_names",
+    "__region_extents",
+    "__excluded_calls",
+    "__links",
+    "__cache_data",
+    "__slot_groups",
+    "__slots",
+  };
+  GumMachoModule * module;
+  guint i;
+  gchar * content;
+  gsize size;
+
+  module = load_cache_image (path);
+
+  g_assert_cmpuint (module->filetype, ==, GUM_MH_BUNDLE);
+  g_assert_nonnull (module->uuid);
+
+  assert_cache_image_segment (module, 0, "__TEXT", rx);
+  assert_cache_image_segment (module, 1, "__GUM_TABLES", r);
+  assert_cache_image_segment (module, 2, "__LINKEDIT", r);
+  g_assert_null (gum_macho_module_get_nth_segment (module, 3));
+
+  assert_cache_image_section (module, "__TEXT", "__gum_cache", rx);
+  assert_cache_image_section (module, "__TEXT", "__header", rx);
+  assert_cache_image_section (module, "__TEXT", "__text", rx);
+  for (i = 0; i != G_N_ELEMENTS (table_names); i++)
+  {
+    GumMachoSectionDetails details;
+
+    if (find_cache_image_section (module, "__GUM_TABLES", table_names[i],
+        &details))
+    {
+      g_assert_cmpint (details.protection, ==, r);
+    }
+  }
+  assert_cache_image_section (module, "__GUM_TABLES", "__blocks", r);
+
+  g_assert_true (g_file_get_contents (path, &content, &size, NULL));
+  assert_cache_image_function_starts (module, (const guint8 *) content);
+  g_free (content);
+
+  g_object_unref (module);
+}
+
+static void
+assert_cache_image_segment (GumMachoModule * module,
+                            gsize index,
+                            const gchar * name,
+                            GumDarwinPageProtection protection)
+{
+  const GumMachoSegment * segment;
+
+  segment = gum_macho_module_get_nth_segment (module, index);
+  g_assert_nonnull (segment);
+  g_assert_cmpstr (segment->name, ==, name);
+  g_assert_cmpint (segment->protection, ==, protection);
+}
+
+static void
+assert_cache_image_section (GumMachoModule * module,
+                            const gchar * segment_name,
+                            const gchar * section_name,
+                            GumDarwinPageProtection protection)
+{
+  GumMachoSectionDetails details;
+
+  g_assert_true (find_cache_image_section (module, segment_name, section_name,
+      &details));
+  g_assert_cmpint (details.protection, ==, protection);
+}
+
+static void
+assert_cache_image_function_starts (GumMachoModule * module,
+                                    const guint8 * file)
+{
+  GumMachoSectionDetails header_section, text, blocks_section;
+  const CacheImageHeader * header;
+  const CacheImageBlock * blocks;
+  guint n_blocks, i;
+  GArray * expected, * actual;
+  GumMachoFunctionStartsDetails starts;
+  const guint8 * cursor, * end;
+  guint64 start;
+
+  g_assert_true (find_cache_image_section (module, "__TEXT", "__header",
+      &header_section));
+  g_assert_true (find_cache_image_section (module, "__TEXT", "__text", &text));
+  g_assert_true (find_cache_image_section (module, "__GUM_TABLES", "__blocks",
+      &blocks_section));
+
+  header = (const CacheImageHeader *) (file + header_section.file_offset);
+  blocks = (const CacheImageBlock *) (file + blocks_section.file_offset);
+  n_blocks = blocks_section.size / sizeof (CacheImageBlock);
+  g_assert_cmpuint (n_blocks, >, 0);
+
+  expected = g_array_new (FALSE, FALSE, sizeof (guint64));
+  for (i = 0; i != CACHE_IMAGE_N_HELPERS; i++)
+  {
+    start = text.file_offset + header->helpers[i];
+    g_array_append_val (expected, start);
+  }
+  for (i = 0; i != n_blocks; i++)
+  {
+    const CacheImageBlock * block = &blocks[i];
+
+    start = text.file_offset + block->code_offset;
+    g_array_append_val (expected, start);
+
+    if (block->slow_size != 0)
+    {
+      start = text.file_offset + block->slow_offset;
+      g_array_append_val (expected, start);
+    }
+  }
+  g_array_sort (expected, compare_function_starts);
+
+  memset (&starts, 0, sizeof (starts));
+  gum_macho_module_enumerate_function_starts (module, collect_function_starts,
+      &starts);
+  g_assert_cmpuint (starts.size, >, 0);
+
+  actual = g_array_new (FALSE, FALSE, sizeof (guint64));
+  cursor = file + starts.file_offset;
+  end = cursor + starts.size;
+  start = 0;
+  while (cursor != end && *cursor != 0)
+  {
+    guint64 delta = 0;
+    guint shift = 0;
+
+    do
+    {
+      delta |= (guint64) (*cursor & 0x7f) << shift;
+      shift += 7;
+    }
+    while ((*cursor++ & 0x80) != 0);
+
+    start += delta;
+    g_array_append_val (actual, start);
+  }
+
+  g_assert_cmpuint (actual->len, ==, expected->len);
+  for (i = 0; i != expected->len; i++)
+  {
+    g_assert_cmphex (g_array_index (actual, guint64, i), ==,
+        g_array_index (expected, guint64, i));
+  }
+
+  g_array_free (actual, TRUE);
+  g_array_free (expected, TRUE);
+}
+
+static gboolean
+collect_function_starts (const GumMachoFunctionStartsDetails * details,
+                         gpointer user_data)
+{
+  GumMachoFunctionStartsDetails * starts = user_data;
+
+  *starts = *details;
+
+  return FALSE;
+}
+
+static gint
+compare_function_starts (gconstpointer a,
+                         gconstpointer b)
+{
+  guint64 start_a = *((const guint64 *) a);
+  guint64 start_b = *((const guint64 *) b);
+
+  if (start_a < start_b)
+    return -1;
+  if (start_a > start_b)
+    return 1;
+  return 0;
+}
+
+#endif
 
 static goffset
 measure_cache_records (const gchar * cache_dir)
