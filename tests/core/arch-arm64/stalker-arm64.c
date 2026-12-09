@@ -838,7 +838,8 @@ static void return_site_code_init (ReturnSiteCode * self,
     ReturnSiteCalleeKind callee_kind);
 static void return_site_code_clear (ReturnSiteCode * self);
 static void prefetch_recorded_backpatches (GumStalker * stalker,
-    const guint8 * backpatches, gsize size);
+    const guint8 * backpatches, gsize size, const guint8 * code,
+    gsize code_size);
 static void test_prefetched_indirect_site (TestArm64StalkerFixture * fixture,
     IndirectSiteKind kind);
 static void test_switch_callback_edges (TestArm64StalkerFixture * fixture,
@@ -6258,7 +6259,7 @@ TESTCASE (prefetched_return_targets_should_bypass_slow_path)
   gum_stalker_follow_me (stalker, NULL, NULL);
   gum_stalker_deactivate (stalker);
   prefetch_recorded_backpatches (stalker, recorder->recorded_backpatches,
-      recorder->recorded_size);
+      recorder->recorded_size, code.code, code.size);
   gum_stalker_set_observer (stalker, observer);
   gum_stalker_activate (stalker, code.recurse);
   code.recurse (0);
@@ -6420,17 +6421,23 @@ return_site_code_clear (ReturnSiteCode * self)
 static void
 prefetch_recorded_backpatches (GumStalker * stalker,
                                const guint8 * backpatches,
-                               gsize size)
+                               gsize size,
+                               const guint8 * code,
+                               gsize code_size)
 {
   gsize offset, backpatch_size;
+  const GumBackpatch * backpatch;
+  const guint8 * to;
 
   for (offset = 0;
       offset != size;
       offset += GUM_ALIGN_SIZE (sizeof (gsize) + backpatch_size, 8))
   {
     memcpy (&backpatch_size, backpatches + offset, sizeof (gsize));
-    gum_stalker_prefetch_backpatch (stalker,
-        (const GumBackpatch *) (backpatches + offset + sizeof (gsize)));
+    backpatch = (const GumBackpatch *) (backpatches + offset + sizeof (gsize));
+    to = gum_stalker_backpatch_get_to (backpatch);
+    if (to >= code && to < code + code_size)
+      gum_stalker_prefetch_backpatch (stalker, backpatch);
   }
 }
 
@@ -6621,7 +6628,7 @@ test_prefetched_indirect_site (TestArm64StalkerFixture * fixture,
   gum_stalker_follow_me (stalker, NULL, NULL);
   gum_stalker_deactivate (stalker);
   prefetch_recorded_backpatches (stalker, recorder->recorded_backpatches,
-      recorder->recorded_size);
+      recorder->recorded_size, code.code, code.size);
   gum_stalker_set_observer (stalker, observer);
   gum_stalker_activate (stalker, code.activate);
   code.activate (0);
