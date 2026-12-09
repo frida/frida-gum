@@ -6411,10 +6411,18 @@ run_stalked_through_nested_functions (gpointer data)
     "void\n" \
     "restore (const GumStalkerCachedBlock * available_blocks,\n" \
     "         guint n_blocks,\n" \
+    "         const GumStalkerCachedBlock * requested_block,\n" \
     "         GumStalkerRestoreResult * results,\n" \
     "         gpointer user_data)\n" \
     "{\n" \
     "  guint i;\n" \
+    "\n" \
+    "  if (requested_block != NULL &&\n" \
+    "      (requested_block < available_blocks ||\n" \
+    "       requested_block >= available_blocks + n_blocks))\n" \
+    "  {\n" \
+    "    numMismatches++;\n" \
+    "  }\n" \
     "\n" \
     "  for (i = 0; i != n_blocks; i++)\n" \
     "  {\n" \

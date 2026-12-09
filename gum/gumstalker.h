@@ -67,6 +67,7 @@ typedef guint GumStalkerUserDataUse;
 typedef guint GumStalkerRestoreResult;
 typedef void (* GumStalkerRestoreBlocksFunc) (
     const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
     GumStalkerRestoreResult * results, gpointer user_data);
 
 typedef guint GumProbeId;
@@ -94,6 +95,7 @@ struct _GumStalkerTransformerInterface
   GumStalkerUserDataUse (* get_user_data_use) (GumStalkerTransformer * self);
   void (* restore_blocks) (GumStalkerTransformer * self,
       const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+      const GumStalkerCachedBlock * requested_block,
       GumStalkerRestoreResult * results);
 };
 
