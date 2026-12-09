@@ -2000,6 +2000,7 @@ gum_external_cmodule_build (GumExternalCModule * self,
   g_ptr_array_add (argv, g_strdup ("-fPIC"));
   g_ptr_array_add (argv, g_strdup ("-nostdlib"));
   gum_external_cmodule_add_common_args (self, argv);
+  g_ptr_array_add (argv, g_strdup ("-lgcc"));
   g_ptr_array_add (argv, NULL);
 
   success = gum_external_cmodule_run_tool (self, argv, error);
