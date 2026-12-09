@@ -4,6 +4,8 @@
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
+static int stalker_cache_target_counter;
+
 #ifdef _WIN32
 __declspec (dllexport)
 #endif
@@ -18,4 +20,13 @@ stalker_cache_target_function (void)
     acc = (acc * 3) ^ i;
 
   return acc;
+}
+
+#ifdef _WIN32
+__declspec (dllexport)
+#endif
+int *
+stalker_cache_target_get_counter (void)
+{
+  return &stalker_cache_target_counter;
 }

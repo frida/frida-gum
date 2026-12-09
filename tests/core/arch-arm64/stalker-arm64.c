@@ -91,6 +91,8 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
 # define CACHE_HELPER_MODULE_ENV "GUM_STALKER_CACHE_TEST_MODULE"
 # define CACHE_HELPER_PRESET_ENV "GUM_STALKER_CACHE_TEST_PRESET"
 # define CACHE_HELPER_MAP_ENV "GUM_STALKER_CACHE_TEST_MAP"
+# define CACHE_HELPER_DUPLICATE_ENV "GUM_STALKER_CACHE_TEST_DUPLICATE"
+# define CACHE_HELPER_THRESHOLD_ENV "GUM_STALKER_CACHE_TEST_THRESHOLD"
 # define CACHE_RECORDS_SUFFIX ".journal"
 # define CACHE_HEAD_SUFFIX ".head"
 # define CACHE_HEAD_MAGIC 0x64616568
@@ -114,6 +116,16 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
     "blocks=%" G_GUINT64_FORMAT " callouts=%" G_GUINT64_FORMAT
 # define CACHE_MODULE_HELPER_RESULT_FORMAT "module_transforms=%u"
 # define CACHE_MAP_HELPER_RESULT_FORMAT "result=%u spans=%u mapped_spans=%u"
+# define CACHE_DUPLICATE_HELPER_RESULT_FORMAT "copy_transforms=%u,%u"
+# if defined (HAVE_WINDOWS)
+#  define CACHE_DUPLICATE_FILENAME "stalker-cache-target.dll"
+# elif defined (HAVE_DARWIN)
+#  define CACHE_DUPLICATE_FILENAME "stalker-cache-target.dylib"
+# else
+#  define CACHE_DUPLICATE_FILENAME "stalker-cache-target.so"
+# endif
+# define CACHE_DUPLICATE_FUNCTION "stalker_cache_target_get_counter"
+# define CACHE_DUPLICATE_N_COPIES 2
 # define PAGEMAP_PRESENT (G_GUINT64_CONSTANT (1) << 63)
 # define PAGEMAP_FILE (G_GUINT64_CONSTANT (1) << 61)
 # define CACHE_DOOR_STRESS_PASSES 50
@@ -296,6 +308,8 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_dir_should_be_refused_without_exec_ctx_slot_layout)
     TESTENTRY (cache_dir_should_be_refused_without_own_unit)
     TESTENTRY (cache_dir_should_be_refused_when_uncreatable)
+    TESTENTRY (cache_should_serve_each_copy_of_duplicated_module)
+    TESTENTRY (cache_should_serve_each_copy_of_duplicated_module_from_image)
     TESTENTRY (cache_should_serve_blocks_to_later_follow)
     TESTENTRY (cache_should_keep_returns_off_slow_path)
     TESTENTRY (cache_should_keep_indirect_branches_off_slow_path)
@@ -405,6 +419,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_helper)
     TESTENTRY (cache_preset_helper)
     TESTENTRY (cache_map_helper)
+    TESTENTRY (cache_duplicate_helper)
 #if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
     TESTENTRY (cache_module_helper)
 #endif
@@ -539,6 +554,7 @@ typedef struct _CacheImageSignature CacheImageSignature;
 typedef void (* CacheTestFunc) (TestArm64StalkerFixture * fixture,
     gconstpointer data);
 typedef void (* CacheHeadDamageFunc) (const gchar * prefix);
+typedef gint * (* CounterFunc) (void);
 # if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
 typedef void (* ModuleChangeFunc) (const gchar * path);
 typedef gint (* DataModuleFunc) (void);
@@ -1547,6 +1563,13 @@ static void check_own_unit_match (const GumStalkerCacheModule * module,
     gpointer user_data);
 static void assert_cache_dir_refused (GumStalkerCacheObstacle obstacle,
     const gchar * reason);
+static void test_cache_of_duplicated_module (gsize journal_threshold);
+static void copy_duplicated_module (const gchar * directory);
+static gchar * make_duplicate_path (const gchar * directory, guint index);
+static void run_cache_duplicate_helper (const gchar * cache_dir,
+    gsize journal_threshold, const gchar * module_dir, guint * n_transforms);
+static void run_duplicated_module_workload (const gchar * cache_dir,
+    gsize journal_threshold, const gchar * module_dir, guint * n_transforms);
 static gchar * make_cache_dir (void);
 static GumStalker * make_cache_stalker (const gchar * cache_dir,
     gsize journal_threshold);
@@ -9066,6 +9089,22 @@ TESTCASE (cache_dir_should_be_refused_when_uncreatable)
   remove_cache_dir (cache_dir);
 }
 
+TESTCASE (cache_should_serve_each_copy_of_duplicated_module)
+{
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_cache_of_duplicated_module (CACHE_KEEP_JOURNAL);
+}
+
+TESTCASE (cache_should_serve_each_copy_of_duplicated_module_from_image)
+{
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_cache_of_duplicated_module (CACHE_BUILD_IMAGES);
+}
+
 TESTCASE (cache_should_serve_blocks_to_later_follow)
 {
   gchar * cache_dir;
@@ -12410,6 +12449,24 @@ TESTCASE (cache_map_helper)
 
   g_print ("<" CACHE_MAP_HELPER_RESULT_FORMAT "> ", run.result, run.n_spans,
       run.n_mapped_spans);
+}
+
+TESTCASE (cache_duplicate_helper)
+{
+  const gchar * cache_dir, * module_dir, * threshold;
+  guint n_transforms[CACHE_DUPLICATE_N_COPIES];
+
+  cache_dir = g_getenv (CACHE_HELPER_DIR_ENV);
+  module_dir = g_getenv (CACHE_HELPER_DUPLICATE_ENV);
+  threshold = g_getenv (CACHE_HELPER_THRESHOLD_ENV);
+  if (cache_dir == NULL || module_dir == NULL || threshold == NULL)
+    return;
+
+  run_duplicated_module_workload (cache_dir,
+      g_ascii_strtoull (threshold, NULL, 10), module_dir, n_transforms);
+
+  g_print ("<" CACHE_DUPLICATE_HELPER_RESULT_FORMAT "> ", n_transforms[0],
+      n_transforms[1]);
 }
 
 #if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
@@ -16770,6 +16827,164 @@ assert_cache_dir_refused (GumStalkerCacheObstacle obstacle,
   g_object_unref (stalker);
 
   remove_cache_dir (cache_dir);
+}
+
+static void
+test_cache_of_duplicated_module (gsize journal_threshold)
+{
+  gchar * module_dir, * cache_dir;
+  guint cold[CACHE_DUPLICATE_N_COPIES], warm[CACHE_DUPLICATE_N_COPIES];
+
+  module_dir = make_cache_dir ();
+  copy_duplicated_module (module_dir);
+  cache_dir = make_cache_dir ();
+
+  run_cache_duplicate_helper (cache_dir, journal_threshold, module_dir, cold);
+  run_cache_duplicate_helper (cache_dir, journal_threshold, module_dir, warm);
+
+  g_assert_cmpuint (cold[0], >, 0);
+  g_assert_cmpuint (warm[0], ==, 0);
+  g_assert_cmpuint (warm[1], ==, 0);
+
+  remove_cache_dir (cache_dir);
+  remove_cache_dir (module_dir);
+}
+
+static void
+copy_duplicated_module (const gchar * directory)
+{
+  gchar * data_dir, * source_path, * contents;
+  gsize size;
+  guint i;
+
+  data_dir = test_util_get_data_dir ();
+  source_path = g_build_filename (data_dir, CACHE_DUPLICATE_FILENAME, NULL);
+  g_assert_true (g_file_get_contents (source_path, &contents, &size, NULL));
+
+  for (i = 0; i != CACHE_DUPLICATE_N_COPIES; i++)
+  {
+    gchar * path = make_duplicate_path (directory, i);
+
+    g_assert_true (g_file_set_contents (path, contents, size, NULL));
+    g_free (path);
+  }
+
+  g_free (contents);
+  g_free (source_path);
+  g_free (data_dir);
+}
+
+static gchar *
+make_duplicate_path (const gchar * directory,
+                     guint index)
+{
+  gchar * name, * path;
+
+  name = g_strdup_printf ("copy-%u-" CACHE_DUPLICATE_FILENAME, index);
+  path = g_build_filename (directory, name, NULL);
+  g_free (name);
+
+  return path;
+}
+
+static void
+run_cache_duplicate_helper (const gchar * cache_dir,
+                            gsize journal_threshold,
+                            const gchar * module_dir,
+                            guint * n_transforms)
+{
+  gchar ** envp;
+  gchar * threshold, * output;
+  const gchar * line;
+
+  threshold = g_strdup_printf ("%" G_GSIZE_FORMAT, journal_threshold);
+
+  envp = g_get_environ ();
+  envp = g_environ_setenv (envp, CACHE_HELPER_DIR_ENV, cache_dir, TRUE);
+  envp = g_environ_setenv (envp, CACHE_HELPER_DUPLICATE_ENV, module_dir,
+      TRUE);
+  envp = g_environ_setenv (envp, CACHE_HELPER_THRESHOLD_ENV, threshold, TRUE);
+
+  output = run_test_helper ("/Core/Stalker/Cache/cache_duplicate_helper",
+      envp);
+
+  line = strchr (output, '<');
+  g_assert_nonnull (line);
+  g_assert_cmpint (sscanf (line + 1, CACHE_DUPLICATE_HELPER_RESULT_FORMAT,
+      &n_transforms[0], &n_transforms[1]), ==, CACHE_DUPLICATE_N_COPIES);
+
+  g_free (output);
+  g_strfreev (envp);
+  g_free (threshold);
+}
+
+static void
+run_duplicated_module_workload (const gchar * cache_dir,
+                                gsize journal_threshold,
+                                const gchar * module_dir,
+                                guint * n_transforms)
+{
+  GumModule * modules[CACHE_DUPLICATE_N_COPIES];
+  CounterFunc funcs[CACHE_DUPLICATE_N_COPIES];
+  gint * expected[CACHE_DUPLICATE_N_COPIES];
+  gint * counters[CACHE_DUPLICATE_N_COPIES];
+  GArray * starts;
+  GumStalkerTransformer * transformer;
+  GumStalker * stalker;
+  guint i, j;
+
+  for (i = 0; i != CACHE_DUPLICATE_N_COPIES; i++)
+  {
+    gchar * path;
+    GError * error = NULL;
+
+    path = make_duplicate_path (module_dir, i);
+    modules[i] = gum_module_load (path, &error);
+    g_assert_no_error (error);
+    g_free (path);
+
+    funcs[i] = GSIZE_TO_POINTER (gum_module_find_export_by_name (modules[i],
+        CACHE_DUPLICATE_FUNCTION));
+    g_assert_nonnull (funcs[i]);
+    expected[i] = funcs[i] ();
+  }
+  g_assert_true (expected[0] != expected[1]);
+
+  starts = g_array_new (FALSE, FALSE, sizeof (GumAddress));
+  transformer = make_recording_transformer (starts);
+
+  stalker = make_cache_stalker (cache_dir, journal_threshold);
+
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  for (i = 0; i != CACHE_DUPLICATE_N_COPIES; i++)
+    counters[i] = funcs[i] ();
+  gum_stalker_unfollow_me (stalker);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+  g_object_unref (transformer);
+
+  for (i = 0; i != CACHE_DUPLICATE_N_COPIES; i++)
+  {
+    const GumMemoryRange * range = gum_module_get_range (modules[i]);
+
+    g_assert_true (counters[i] == expected[i]);
+
+    n_transforms[i] = 0;
+    for (j = 0; j != starts->len; j++)
+    {
+      if (GUM_MEMORY_RANGE_INCLUDES (range, g_array_index (starts, GumAddress,
+          j)))
+      {
+        n_transforms[i]++;
+      }
+    }
+
+    g_object_unref (modules[i]);
+  }
+
+  g_array_free (starts, TRUE);
 }
 
 static gboolean
