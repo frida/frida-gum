@@ -4727,7 +4727,8 @@ get_workload_compress_func (void)
 
     module = gum_module_load (path, &error);
     g_assert_no_error (error);
-    func = gum_module_find_export_by_name (module, "stalker_workload_compress");
+    func = gum_strip_code_address (
+        gum_module_find_export_by_name (module, "stalker_workload_compress"));
     g_assert_cmpuint (func, !=, 0);
 
     g_free (path);
@@ -8554,8 +8555,8 @@ run_test_helper (const gchar * test_path,
   GError * error = NULL;
 
   g_assert_true (g_spawn_sync (NULL, (gchar **) argv, envp,
-      G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &output, NULL, &wait_status,
-      &error));
+      G_SPAWN_LEAVE_DESCRIPTORS_OPEN | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL,
+      &output, NULL, &wait_status, &error));
   g_assert_no_error (error);
   if (!g_spawn_check_wait_status (wait_status, NULL))
     g_error ("Test helper %s failed:\n%s", test_path, output);
@@ -14120,11 +14121,12 @@ probe_private_executable_mapping (const gchar * cache_dir)
   fd = open (gum_module_get_path (module), O_RDONLY);
   g_assert_cmpint (fd, !=, -1);
 
-  view = mmap (NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
-  mapped = view != MAP_FAILED;
+  view = mmap (NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+  g_assert_true (view != MAP_FAILED);
 
-  if (mapped)
-    munmap (view, size);
+  mapped = mprotect (view, size, PROT_READ | PROT_EXEC) == 0;
+
+  munmap (view, size);
   close (fd);
 
   return mapped;
