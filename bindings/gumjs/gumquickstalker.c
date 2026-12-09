@@ -666,7 +666,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
         transformer, cache_key,
         (const GumStalkerCacheRegion *) cache_regions->data,
         cache_regions->len, cache_user_data_use,
-        GUM_POINTER_TO_FUNCPTR (GumStalkerRestoreBlockFunc, cache_restore),
+        GUM_POINTER_TO_FUNCPTR (GumStalkerRestoreBlocksFunc, cache_restore),
         user_data, NULL);
     g_array_free (cache_regions, TRUE);
     g_clear_object (&transformer);

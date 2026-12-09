@@ -65,8 +65,9 @@ typedef struct _GumStalkerCacheRegion GumStalkerCacheRegion;
 typedef struct _GumStalkerCachedBlock GumStalkerCachedBlock;
 typedef guint GumStalkerUserDataUse;
 typedef guint GumStalkerRestoreResult;
-typedef GumStalkerRestoreResult (* GumStalkerRestoreBlockFunc) (
-    const GumStalkerCachedBlock * block, gpointer user_data);
+typedef void (* GumStalkerRestoreBlocksFunc) (
+    const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+    GumStalkerRestoreResult * results, gpointer user_data);
 
 typedef guint GumProbeId;
 typedef struct _GumCallDetails GumCallDetails;
@@ -91,8 +92,9 @@ struct _GumStalkerTransformerInterface
   const GumStalkerCacheRegion * (* get_cache_regions) (
       GumStalkerTransformer * self, guint * n_regions);
   GumStalkerUserDataUse (* get_user_data_use) (GumStalkerTransformer * self);
-  GumStalkerRestoreResult (* restore_block) (GumStalkerTransformer * self,
-      const GumStalkerCachedBlock * block);
+  void (* restore_blocks) (GumStalkerTransformer * self,
+      const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+      GumStalkerRestoreResult * results);
 };
 
 struct _GumStalkerObserverInterface
@@ -192,6 +194,7 @@ enum _GumStalkerRestoreResult
 {
   GUM_STALKER_RESTORE_ACCEPTED,
   GUM_STALKER_RESTORE_REJECTED,
+  GUM_STALKER_RESTORE_DEFERRED,
 };
 
 struct _GumCallDetails
@@ -272,7 +275,7 @@ GUM_API GumStalkerTransformer * gum_stalker_transformer_make_excluding (
 GUM_API GumStalkerTransformer * gum_stalker_transformer_make_cacheable (
     GumStalkerTransformer * transformer, const gchar * cache_key,
     const GumStalkerCacheRegion * regions, guint n_regions,
-    GumStalkerUserDataUse user_data_use, GumStalkerRestoreBlockFunc restore,
+    GumStalkerUserDataUse user_data_use, GumStalkerRestoreBlocksFunc restore,
     gpointer data, GDestroyNotify data_destroy);
 
 GUM_API void gum_stalker_transformer_transform_block (

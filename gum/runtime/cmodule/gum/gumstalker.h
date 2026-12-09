@@ -24,8 +24,9 @@ typedef void (* GumStalkerCallout) (GumCpuContext * cpu_context,
     gpointer user_data);
 typedef struct _GumStalkerCachedBlock GumStalkerCachedBlock;
 typedef guint GumStalkerRestoreResult;
-typedef GumStalkerRestoreResult (* GumStalkerRestoreBlockFunc) (
-    const GumStalkerCachedBlock * block, gpointer user_data);
+typedef void (* GumStalkerRestoreBlocksFunc) (
+    const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+    GumStalkerRestoreResult * results, gpointer user_data);
 
 typedef struct _GumCallSite GumCallSite;
 
@@ -74,6 +75,7 @@ enum _GumStalkerRestoreResult
 {
   GUM_STALKER_RESTORE_ACCEPTED,
   GUM_STALKER_RESTORE_REJECTED,
+  GUM_STALKER_RESTORE_DEFERRED,
 };
 
 struct _GumCallSite
