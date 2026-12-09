@@ -108,19 +108,6 @@ static void gum_hash_file_identity (const GumFileIdentity * identity,
 static guint64 gum_finalize_hash (guint64 hash);
 static guint64 gum_rotate_left (guint64 value, guint n);
 
-static void gum_flat_wrap_cache_image (const GumStalkerCacheImage * image,
-    const GumStalkerCacheImageHeader * header,
-    const GumStalkerCacheTarget * target, const guint8 * id,
-    GumMetalArray * prefix, GumMetalArray * suffix, guint64 * suffix_offset);
-static gboolean gum_flat_find_cache_header (gconstpointer file, gsize size,
-    GumStalkerCacheImageHeader * header);
-
-const GumStalkerCacheContainer _gum_stalker_cache_flat_container =
-{
-  gum_flat_wrap_cache_image,
-  gum_flat_find_cache_header,
-};
-
 GumStalkerCacheModuleTracker *
 _gum_stalker_cache_module_tracker_new (void)
 {
@@ -617,34 +604,4 @@ _gum_stalker_cache_query_target (GumStalkerCacheTarget * target)
 
   target->os = gum_process_get_native_os ();
   target->os_version = (major << 16) | ((minor & 0xff) << 8) | (patch & 0xff);
-}
-
-static void
-gum_flat_wrap_cache_image (const GumStalkerCacheImage * image,
-                           const GumStalkerCacheImageHeader * header,
-                           const GumStalkerCacheTarget * target,
-                           const guint8 * id,
-                           GumMetalArray * prefix,
-                           GumMetalArray * suffix,
-                           guint64 * suffix_offset)
-{
-  gum_metal_array_ensure_capacity (prefix, header->payload_offset);
-  prefix->length = header->payload_offset;
-  memset (prefix->data, 0, prefix->length);
-  memcpy (prefix->data, header, sizeof (GumStalkerCacheImageHeader));
-
-  *suffix_offset = 0;
-}
-
-static gboolean
-gum_flat_find_cache_header (gconstpointer file,
-                            gsize size,
-                            GumStalkerCacheImageHeader * header)
-{
-  if (size < sizeof (GumStalkerCacheImageHeader))
-    return FALSE;
-
-  memcpy (header, file, sizeof (GumStalkerCacheImageHeader));
-
-  return TRUE;
 }

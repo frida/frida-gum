@@ -150,14 +150,14 @@ gum_macho_wrap_cache_image (const GumStalkerCacheImage * image,
 static gsize
 gum_macho_measure_linkedit_capacity (const GumStalkerCacheImage * image)
 {
-  const GumStalkerCacheImageRange * ranges = image->data_in_code.data;
+  const GumStalkerCacheImageData * data = image->data_in_code.data;
   gsize n_entries;
   guint i;
 
   n_entries = 0;
   for (i = 0; i != image->data_in_code.length; i++)
   {
-    n_entries += (ranges[i].size + GUM_MACHO_DATA_IN_CODE_MAX_LENGTH - 1) /
+    n_entries += (data[i].range.size + GUM_MACHO_DATA_IN_CODE_MAX_LENGTH - 1) /
         GUM_MACHO_DATA_IN_CODE_MAX_LENGTH;
   }
 
@@ -207,13 +207,13 @@ gum_macho_put_data_in_code (const GumStalkerCacheImage * image,
                             guint64 payload_offset,
                             GumMetalArray * linkedit)
 {
-  const GumStalkerCacheImageRange * ranges = image->data_in_code.data;
+  const GumStalkerCacheImageData * data = image->data_in_code.data;
   guint i;
 
   for (i = 0; i != image->data_in_code.length; i++)
   {
-    guint64 offset = payload_offset + ranges[i].offset;
-    guint32 remaining = ranges[i].size;
+    guint64 offset = payload_offset + data[i].range.offset;
+    guint32 remaining = data[i].range.size;
 
     while (remaining != 0)
     {

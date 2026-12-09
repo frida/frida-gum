@@ -63,6 +63,7 @@ gum_sources = [
   'gumdarwingrafter.c',
   'gumelfmodule.c',
   'gumelfmoduleresolver.c',
+  'gumelfwriter.c',
   'gumexceptor.c',
   'gumunwindbroker.c',
   'gumeventsink.c',

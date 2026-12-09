@@ -72,7 +72,7 @@ G_GNUC_INTERNAL void _gum_stalker_cache_query_target (
 G_GNUC_INTERNAL extern const GumStalkerCacheContainer
     _gum_stalker_cache_macho_container;
 G_GNUC_INTERNAL extern const GumStalkerCacheContainer
-    _gum_stalker_cache_flat_container;
+    _gum_stalker_cache_elf_container;
 
 G_END_DECLS
 
