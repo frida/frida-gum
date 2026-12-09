@@ -91,9 +91,12 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
 # define CACHE_INDEX_MAGIC 0x78646e69
 # define CACHE_IMAGE_SUFFIX ".image"
 # define CACHE_IMAGE_N_HELPERS 5
-# define CACHE_IMAGE_SECTION_CODE 14
+# define CACHE_IMAGE_SECTION_CODE 15
 # define CACHE_IMAGE_BLOCK_DEAD (1 << 3)
 # define CACHE_IMAGE_SPAN_SIZE (128 * 1024)
+# define CACHE_BASE_PRESET 1
+# define CACHE_DELTA_PRESET (9 | LZMA_PRESET_EXTREME)
+# define CACHE_RECORDS_SLACK 64
 # define CACHE_HELPER_RESULT_FORMAT "lzma_transforms=%u transforms=%u " \
     "blocks=%" G_GUINT64_FORMAT " callouts=%" G_GUINT64_FORMAT
 # define CACHE_MODULE_HELPER_RESULT_FORMAT "module_transforms=%u"
@@ -288,6 +291,10 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_derive_image_id_from_blocks)
     TESTENTRY (cache_should_keep_unresolved_image_links)
     TESTENTRY (cache_should_split_image_into_spans)
+    TESTENTRY (cache_should_extend_image_in_steps)
+    TESTENTRY (cache_should_replace_changed_image_blocks)
+    TESTENTRY (cache_should_link_blocks_across_image_steps)
+    TESTENTRY (cache_should_not_rewrite_unchanged_image)
 #ifdef HAVE_DARWIN
     TESTENTRY (cache_should_write_image_as_mach_o_bundle)
 #else
@@ -429,6 +436,7 @@ typedef struct _CacheImageLookupEntry CacheImageLookupEntry;
 typedef struct _CacheImageSpan CacheImageSpan;
 typedef struct _CacheImageDataGroup CacheImageDataGroup;
 typedef struct _CacheImagePendingLink CacheImagePendingLink;
+typedef struct _CacheImageLinkStub CacheImageLinkStub;
 typedef struct _CacheManifestEntry CacheManifestEntry;
 typedef struct _CacheImageView CacheImageView;
 typedef struct _CacheImageSnapshot CacheImageSnapshot;
@@ -796,8 +804,6 @@ struct _CacheImageSpan
 {
   guint32 code_offset;
   guint32 code_size;
-  guint32 stubs_offset;
-  guint32 n_stubs;
 };
 
 struct _CacheImageDataGroup
@@ -806,6 +812,12 @@ struct _CacheImageDataGroup
   guint32 n_blocks;
   guint32 first_ic_table;
   guint32 n_ic_tables;
+};
+
+struct _CacheImageLinkStub
+{
+  guint32 offset;
+  guint32 target;
 };
 
 struct _CacheImagePendingLink
@@ -835,8 +847,12 @@ struct _CacheImageView
   guint n_data_groups;
   const CacheImagePendingLink * pending_links;
   guint n_pending_links;
+  const CacheImageLinkStub * link_stubs;
+  guint n_link_stubs;
   const CacheManifestEntry * manifest;
   guint n_manifest_entries;
+  const CacheImageHeader * header;
+  const guint8 * code;
 };
 
 struct _CacheImageSnapshot
@@ -1184,8 +1200,17 @@ static guint32 run_workload_keeping_images (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumEventSink * sink,
     const GumMemoryRange * input);
 static guint32 run_workload_in_spans (const gchar * cache_dir,
+    gsize span_size, guint32 preset, GumStalkerTransformer * transformer,
+    GumStalkerObserver * observer, const GumMemoryRange * input);
+static gchar * build_image_in_two_steps (const gchar * cache_dir,
+    gsize span_size, const GumMemoryRange * input);
+static void build_image_in_one_step (const gchar * cache_dir, gsize span_size,
+    const GumMemoryRange * input);
+static guint run_workload_presets_in_spans (const gchar * cache_dir,
     gsize span_size, GumStalkerTransformer * transformer,
     GumStalkerObserver * observer, const GumMemoryRange * input);
+static void assert_image_extends_base (const CacheImageView * image,
+    const CacheImageView * base);
 static guint run_cached_cache_workload (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumEventSink * sink);
 static guint run_cache_workload_keeping_images (const gchar * cache_dir,
@@ -9242,7 +9267,7 @@ TESTCASE (cache_should_split_image_into_spans)
   gchar * path;
   guint64 real_offset;
   CacheImageView view;
-  guint n_stubs, i, j, n_span_blocks;
+  guint i, j, n_span_blocks;
   GumModule * workload;
   GumTestStalkerObserver * observer;
   GArray * starts;
@@ -9259,9 +9284,10 @@ TESTCASE (cache_should_split_image_into_spans)
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
   g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
-      transformer, NULL, &input), ==, expected_checksum);
+      CACHE_BASE_PRESET, transformer, NULL, &input), ==, expected_checksum);
   g_assert_cmpuint (run_workload_in_spans (single_span_cache_dir,
-      TINY_CODE_RANGE_SIZE, transformer, NULL, &input), ==, expected_checksum);
+      TINY_CODE_RANGE_SIZE, CACHE_BASE_PRESET, transformer, NULL, &input), ==,
+      expected_checksum);
   g_object_unref (transformer);
   g_assert_cmpuint (n_transforms, >, 0);
 
@@ -9270,13 +9296,11 @@ TESTCASE (cache_should_split_image_into_spans)
   cache_image_view_open (&view, path);
   g_assert_cmpuint (view.n_spans, >, 1);
   g_assert_cmpuint (view.n_data_groups, >, 1);
-  n_stubs = 0;
   for (i = 0; i != view.n_spans; i++)
   {
     const CacheImageSpan * span = &view.spans[i];
 
     g_assert_cmpuint (span->code_size, <=, CACHE_IMAGE_SPAN_SIZE);
-    n_stubs += span->n_stubs;
 
     n_span_blocks = 0;
     for (j = 0; j != view.n_blocks; j++)
@@ -9291,7 +9315,7 @@ TESTCASE (cache_should_split_image_into_spans)
     }
     g_assert_cmpuint (n_span_blocks, >, 0);
   }
-  g_assert_cmpuint (n_stubs, >, 0);
+  g_assert_cmpuint (view.n_link_stubs, >, 0);
   cache_image_view_close (&view);
   g_free (path);
 
@@ -9307,14 +9331,14 @@ TESTCASE (cache_should_split_image_into_spans)
   starts = g_array_new (FALSE, FALSE, sizeof (GumAddress));
   transformer = make_recording_transformer (starts);
   g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
-      transformer, GUM_STALKER_OBSERVER (observer), &input), ==,
-      expected_checksum);
+      CACHE_BASE_PRESET, transformer, GUM_STALKER_OBSERVER (observer), &input),
+      ==, expected_checksum);
   n_spanned_backpatches = observer->n_backpatches_within_range;
 
   observer->n_backpatches_within_range = 0;
   g_assert_cmpuint (run_workload_in_spans (single_span_cache_dir,
-      TINY_CODE_RANGE_SIZE, transformer, GUM_STALKER_OBSERVER (observer),
-      &input), ==, expected_checksum);
+      TINY_CODE_RANGE_SIZE, CACHE_BASE_PRESET, transformer,
+      GUM_STALKER_OBSERVER (observer), &input), ==, expected_checksum);
   g_object_unref (transformer);
 
   for (i = 0; i != starts->len; i++)
@@ -9331,6 +9355,283 @@ TESTCASE (cache_should_split_image_into_spans)
   g_object_unref (workload);
   g_array_free (starts, TRUE);
   remove_cache_dir (single_span_cache_dir);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_extend_image_in_steps)
+{
+  gchar * cache_dir, * base_path, * path;
+  GumMemoryRange input;
+  guint64 real_offset;
+  CacheImageView base, image;
+  GumModule * workload;
+  GumTestStalkerObserver * observer;
+  GArray * starts;
+  GumStalkerTransformer * transformer;
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  input = make_workload_input (fixture->runner_range);
+
+  base_path = build_image_in_two_steps (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      &input);
+  path = find_cache_image_with_code (cache_dir,
+      GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()), &real_offset);
+
+  cache_image_view_open (&base, base_path);
+  cache_image_view_open (&image, path);
+  assert_image_extends_base (&image, &base);
+  g_assert_cmpuint (image.n_spans, >, base.n_spans);
+  cache_image_view_close (&image);
+  cache_image_view_close (&base);
+  assert_cache_images_are_wrapped (cache_dir);
+
+  workload = gum_process_find_module_by_address (GUM_ADDRESS (
+      gum_strip_code_pointer (
+        GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()))));
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+  observer->backpatch_range = gum_module_get_range (workload);
+
+  starts = g_array_new (FALSE, FALSE, sizeof (GumAddress));
+  transformer = make_recording_transformer (starts);
+  run_workload_presets_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      transformer, GUM_STALKER_OBSERVER (observer), &input);
+  g_object_unref (transformer);
+
+  for (i = 0; i != starts->len; i++)
+  {
+    GumAddress start = g_array_index (starts, GumAddress, i);
+
+    g_assert_false (GUM_MEMORY_RANGE_INCLUDES (observer->backpatch_range,
+        start));
+  }
+
+  g_array_free (starts, TRUE);
+  g_object_unref (observer);
+  g_object_unref (workload);
+  g_free (path);
+  g_free (base_path);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_replace_changed_image_blocks)
+{
+  gchar * cache_dir, * path, * hidden_path;
+  volatile guint iterations = CACHE_WORKLOAD_ITERATIONS;
+  guint expected_result, i;
+  InvalidationTestState state = { 0, };
+  GumStalkerTransformer * transformer;
+  guint64 real_offset;
+  CacheImageView view;
+  guint old_index, n_old_blocks;
+  guint64 old_checksum;
+  GumStalker * stalker;
+  guint new_index, n_transforms_before;
+  const CacheManifestEntry * entry;
+  gboolean old_version_is_dead;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+  transformer = make_marking_transformer (&state);
+
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
+      ==, expected_result);
+  for (i = 0; i != CACHE_RECORDS_SLACK; i++)
+    append_empty_cache_index (cache_dir);
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
+      ==, expected_result);
+  remove_cache_records (cache_dir);
+
+  path = find_cache_image_with_code (cache_dir, cache_workload_leaf,
+      &real_offset);
+  cache_image_view_open (&view, path);
+  g_assert_true (cache_image_view_find_block (&view, real_offset, &old_index));
+  old_checksum =
+      cache_image_view_find_manifest_entry (&view, real_offset)->checksum;
+  n_old_blocks = view.n_blocks;
+  cache_image_view_close (&view);
+
+  hidden_path = g_strconcat (path, ".hidden", NULL);
+  g_assert_cmpint (g_rename (path, hidden_path), ==, 0);
+
+  state.mark_leaf = TRUE;
+  stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
+  gum_stalker_set_cache_dir (stalker, cache_dir);
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  g_assert_cmpuint (cache_workload (iterations), ==, expected_result);
+  gum_stalker_unfollow_me (stalker);
+  g_assert_cmpint (g_rename (hidden_path, path), ==, 0);
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+
+  cache_image_view_open (&view, path);
+  g_assert_cmpuint (view.n_blocks, >, n_old_blocks);
+  g_assert_true (
+      (view.blocks[old_index].flags & CACHE_IMAGE_BLOCK_DEAD) != 0);
+  g_assert_true (cache_image_view_find_block (&view, real_offset, &new_index));
+  g_assert_cmpuint (new_index, >=, n_old_blocks);
+  g_assert_true ((view.blocks[new_index].flags & CACHE_IMAGE_BLOCK_DEAD) == 0);
+  entry = cache_image_view_find_manifest_entry (&view, real_offset);
+  g_assert_cmphex (entry->checksum, !=, old_checksum);
+  old_version_is_dead = FALSE;
+  for (i = 0; i != view.n_manifest_entries; i++)
+  {
+    if (view.manifest[i].key == real_offset &&
+        view.manifest[i].checksum == old_checksum)
+    {
+      old_version_is_dead = TRUE;
+    }
+  }
+  g_assert_true (old_version_is_dead);
+  cache_image_view_close (&view);
+
+  state.n_marked_runs = 0;
+  n_transforms_before = state.n_transforms;
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (state.n_marked_runs, ==, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (state.n_transforms, ==, n_transforms_before);
+
+  g_free (hidden_path);
+  g_free (path);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_link_blocks_across_image_steps)
+{
+  gchar * stepped_dir, * whole_dir, * base_path, * stepped_path, * whole_path;
+  GumMemoryRange input;
+  guint64 real_offset;
+  gchar * base_id, * stepped_id, * whole_id;
+  CacheImageView base, stepped_view, whole_view;
+  GumModule * workload;
+  GumTestStalkerObserver * observer;
+  guint n_transforms;
+  GumStalkerTransformer * transformer;
+  guint n_stepped_backpatches, n_whole_backpatches;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  stepped_dir = make_cache_dir ();
+  whole_dir = make_cache_dir ();
+  input = make_workload_input (fixture->runner_range);
+
+  base_path = build_image_in_two_steps (stepped_dir, TINY_CODE_RANGE_SIZE,
+      &input);
+  build_image_in_one_step (whole_dir, TINY_CODE_RANGE_SIZE, &input);
+
+  stepped_path = find_cache_image_with_code (stepped_dir,
+      GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()), &real_offset);
+  whole_path = find_cache_image_with_code (whole_dir,
+      GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()), &real_offset);
+
+  base_id = read_cache_image_id (base_path);
+  stepped_id = read_cache_image_id (stepped_path);
+  whole_id = read_cache_image_id (whole_path);
+  g_assert_cmpstr (stepped_id, !=, base_id);
+  g_assert_cmpstr (stepped_id, ==, whole_id);
+
+  cache_image_view_open (&base, base_path);
+  cache_image_view_open (&stepped_view, stepped_path);
+  cache_image_view_open (&whole_view, whole_path);
+  assert_image_extends_base (&stepped_view, &base);
+  g_assert_cmpuint (stepped_view.n_spans, ==, 1);
+  g_assert_cmpuint (whole_view.n_spans, ==, 1);
+  g_assert_cmpuint (stepped_view.n_blocks, ==, whole_view.n_blocks);
+  g_assert_cmpuint (stepped_view.n_pending_links, ==,
+      whole_view.n_pending_links);
+  cache_image_view_close (&whole_view);
+  cache_image_view_close (&stepped_view);
+  cache_image_view_close (&base);
+
+  remove_cache_records (stepped_dir);
+  remove_cache_records (whole_dir);
+
+  workload = gum_process_find_module_by_address (GUM_ADDRESS (
+      gum_strip_code_pointer (
+        GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()))));
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+  observer->backpatch_range = gum_module_get_range (workload);
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+  n_stepped_backpatches = run_workload_presets_in_spans (stepped_dir,
+      TINY_CODE_RANGE_SIZE, transformer, GUM_STALKER_OBSERVER (observer),
+      &input);
+  n_whole_backpatches = run_workload_presets_in_spans (whole_dir,
+      TINY_CODE_RANGE_SIZE, transformer, GUM_STALKER_OBSERVER (observer),
+      &input);
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (n_stepped_backpatches, ==, n_whole_backpatches);
+
+  g_object_unref (observer);
+  g_object_unref (workload);
+  g_free (whole_id);
+  g_free (stepped_id);
+  g_free (base_id);
+  g_free (whole_path);
+  g_free (stepped_path);
+  g_free (base_path);
+  remove_cache_dir (whole_dir);
+  remove_cache_dir (stepped_dir);
+}
+
+TESTCASE (cache_should_not_rewrite_unchanged_image)
+{
+  gchar * cache_dir, * path;
+  guint expected_result, n_transforms;
+  GumStalkerTransformer * transformer;
+  guint64 real_offset;
+  GStatBuf before, after;
+  GHashTable * before_run, * after_run;
+  GHashTableIter iter;
+  gpointer name, inode;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
+      ==, expected_result);
+  remove_cache_records (cache_dir);
+
+  path = find_cache_image_with_code (cache_dir, cache_workload_leaf,
+      &real_offset);
+  g_assert_cmpint (g_stat (path, &before), ==, 0);
+  before_run = snapshot_cache_image_inodes (cache_dir);
+
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_object_unref (transformer);
+
+  g_assert_cmpint (g_stat (path, &after), ==, 0);
+  after_run = snapshot_cache_image_inodes (cache_dir);
+  g_assert_cmpuint (after.st_ino, ==, before.st_ino);
+  g_assert_cmpint (after.st_mtime, ==, before.st_mtime);
+
+  g_hash_table_iter_init (&iter, before_run);
+  while (g_hash_table_iter_next (&iter, &name, &inode))
+    g_assert_true (g_hash_table_lookup (after_run, name) == inode);
+
+  g_hash_table_unref (after_run);
+  g_hash_table_unref (before_run);
+  g_free (path);
   remove_cache_dir (cache_dir);
 }
 
@@ -10518,6 +10819,7 @@ run_workload_keeping_images (const gchar * cache_dir,
 static guint32
 run_workload_in_spans (const gchar * cache_dir,
                        gsize span_size,
+                       guint32 preset,
                        GumStalkerTransformer * transformer,
                        GumStalkerObserver * observer,
                        const GumMemoryRange * input)
@@ -10533,7 +10835,7 @@ run_workload_in_spans (const gchar * cache_dir,
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   gum_stalker_set_observer (stalker, observer);
-  checksum = compress_and_checksum (input);
+  checksum = compress_with_preset (input, preset);
   gum_stalker_set_observer (stalker, NULL);
   gum_stalker_unfollow_me (stalker);
 
@@ -10542,6 +10844,137 @@ run_workload_in_spans (const gchar * cache_dir,
   g_object_unref (stalker);
 
   return checksum;
+}
+
+static gchar *
+build_image_in_two_steps (const gchar * cache_dir,
+                          gsize span_size,
+                          const GumMemoryRange * input)
+{
+  guint n_transforms;
+  GumStalkerTransformer * transformer;
+  gchar * path, * base_path, * content;
+  guint64 real_offset;
+  gsize size;
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, span_size,
+      CACHE_BASE_PRESET, transformer, NULL, input), ==,
+      compress_with_preset (input, CACHE_BASE_PRESET));
+  remove_cache_records (cache_dir);
+
+  path = find_cache_image_with_code (cache_dir,
+      GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()), &real_offset);
+  base_path = g_strconcat (path, ".base", NULL);
+  g_assert_true (g_file_get_contents (path, &content, &size, NULL));
+  g_assert_true (g_file_set_contents (base_path, content, size, NULL));
+  g_free (content);
+  g_free (path);
+
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, span_size,
+      CACHE_DELTA_PRESET, transformer, NULL, input), ==,
+      compress_with_preset (input, CACHE_DELTA_PRESET));
+  g_object_unref (transformer);
+
+  return base_path;
+}
+
+static void
+build_image_in_one_step (const gchar * cache_dir,
+                         gsize span_size,
+                         const GumMemoryRange * input)
+{
+  guint n_transforms;
+  GumStalkerTransformer * transformer;
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, span_size,
+      CACHE_BASE_PRESET, transformer, NULL, input), ==,
+      compress_with_preset (input, CACHE_BASE_PRESET));
+  remove_cache_images (cache_dir);
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, span_size,
+      CACHE_DELTA_PRESET, transformer, NULL, input), ==,
+      compress_with_preset (input, CACHE_DELTA_PRESET));
+  g_object_unref (transformer);
+}
+
+static guint
+run_workload_presets_in_spans (const gchar * cache_dir,
+                               gsize span_size,
+                               GumStalkerTransformer * transformer,
+                               GumStalkerObserver * observer,
+                               const GumMemoryRange * input)
+{
+  GumTestStalkerObserver * test_observer = GUM_TEST_STALKER_OBSERVER (observer);
+
+  test_observer->n_backpatches_within_range = 0;
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, span_size,
+      CACHE_BASE_PRESET, transformer, observer, input), ==,
+      compress_with_preset (input, CACHE_BASE_PRESET));
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, span_size,
+      CACHE_DELTA_PRESET, transformer, observer, input), ==,
+      compress_with_preset (input, CACHE_DELTA_PRESET));
+
+  return test_observer->n_backpatches_within_range;
+}
+
+static void
+assert_image_extends_base (const CacheImageView * image,
+                           const CacheImageView * base)
+{
+  const guint32 stub_size = base->header->far_link_stub_size;
+  guint i;
+
+  g_assert_cmpuint (image->n_blocks, >, base->n_blocks);
+  g_assert_cmpuint (image->n_spans, >=, base->n_spans);
+  g_assert_cmpuint (image->n_link_stubs, >=, base->n_link_stubs);
+  g_assert_cmpmem (image->header->helpers, sizeof (image->header->helpers),
+      base->header->helpers, sizeof (base->header->helpers));
+
+  for (i = 0; i != base->n_spans; i++)
+  {
+    const CacheImageSpan * span = &base->spans[i];
+
+    g_assert_cmpuint (image->spans[i].code_offset, ==, span->code_offset);
+    g_assert_cmpuint (image->spans[i].code_size, >=, span->code_size);
+    g_assert_cmpmem (image->code + span->code_offset,
+        base->header->helpers_size, base->code + span->code_offset,
+        base->header->helpers_size);
+  }
+
+  for (i = 0; i != base->n_blocks; i++)
+  {
+    const CacheImageBlock * old = &base->blocks[i];
+    const CacheImageBlock * cur = &image->blocks[i];
+
+    g_assert_cmphex (cur->real_offset, ==, old->real_offset);
+    g_assert_cmpuint (cur->code_offset, ==, old->code_offset);
+    g_assert_cmpuint (cur->slow_offset, ==, old->slow_offset);
+    g_assert_cmpmem (image->code + cur->code_offset, cur->code_size,
+        base->code + old->code_offset, old->code_size);
+    g_assert_cmpmem (image->code + cur->slow_offset, cur->slow_size,
+        base->code + old->slow_offset, old->slow_size);
+  }
+
+  for (i = 0; i != base->n_link_stubs; i++)
+  {
+    const CacheImageLinkStub * stub = &base->link_stubs[i];
+    guint j;
+
+    for (j = 0; j != image->n_link_stubs; j++)
+    {
+      if (image->link_stubs[j].offset == stub->offset)
+        break;
+    }
+    g_assert_cmpuint (j, !=, image->n_link_stubs);
+    g_assert_cmpuint (image->link_stubs[j].target, ==, stub->target);
+    g_assert_cmpmem (image->code + stub->offset, stub_size,
+        base->code + stub->offset, stub_size);
+  }
 }
 
 static guint
@@ -11141,8 +11574,14 @@ cache_image_view_open (CacheImageView * self,
   self->pending_links = cache_image_view_read_table (self, path,
       "pending_links", sizeof (CacheImagePendingLink),
       &self->n_pending_links);
+  self->link_stubs = cache_image_view_read_table (self, path, "link_stubs",
+      sizeof (CacheImageLinkStub), &self->n_link_stubs);
   self->manifest = cache_image_view_read_table (self, path, "manifest",
       sizeof (CacheManifestEntry), &self->n_manifest_entries);
+  self->header = (const CacheImageHeader *)
+      (self->content + locate_cache_image_header (path));
+  self->code = (const guint8 *) self->header +
+      self->header->sections[CACHE_IMAGE_SECTION_CODE].offset;
 }
 
 static gconstpointer
@@ -11517,6 +11956,7 @@ assert_cache_image_is_mach_o_bundle (const gchar * path)
     "__excluded_calls",
     "__links",
     "__pending_links",
+    "__link_stubs",
     "__cache_data",
     "__slot_groups",
     "__slots",
@@ -11590,11 +12030,13 @@ static void
 assert_cache_image_function_starts (GumMachoModule * module,
                                     const guint8 * file)
 {
-  GumMachoSectionDetails header_section, text, spans_section, blocks_section;
+  GumMachoSectionDetails header_section, text, spans_section, stubs_section,
+      blocks_section;
   const CacheImageHeader * header;
   const CacheImageSpan * spans;
+  const CacheImageLinkStub * stubs;
   const CacheImageBlock * blocks;
-  guint n_spans, n_blocks, i, j;
+  guint n_spans, n_stubs, n_blocks, i, j;
   GArray * expected, * actual;
   GumMachoFunctionStartsDetails starts;
   const guint8 * cursor, * end;
@@ -11611,6 +12053,14 @@ assert_cache_image_function_starts (GumMachoModule * module,
   header = (const CacheImageHeader *) (file + header_section.file_offset);
   spans = (const CacheImageSpan *) (file + spans_section.file_offset);
   n_spans = spans_section.size / sizeof (CacheImageSpan);
+  stubs = NULL;
+  n_stubs = 0;
+  if (find_cache_image_section (module, "__GUM_TABLES", "__link_stubs",
+      &stubs_section))
+  {
+    stubs = (const CacheImageLinkStub *) (file + stubs_section.file_offset);
+    n_stubs = stubs_section.size / sizeof (CacheImageLinkStub);
+  }
   blocks = (const CacheImageBlock *) (file + blocks_section.file_offset);
   n_blocks = blocks_section.size / sizeof (CacheImageBlock);
   g_assert_cmpuint (n_blocks, >, 0);
@@ -11623,13 +12073,11 @@ assert_cache_image_function_starts (GumMachoModule * module,
       start = text.file_offset + spans[i].code_offset + header->helpers[j];
       g_array_append_val (expected, start);
     }
-
-    for (j = 0; j != spans[i].n_stubs; j++)
-    {
-      start = text.file_offset + spans[i].stubs_offset +
-          (j * header->far_link_stub_size);
-      g_array_append_val (expected, start);
-    }
+  }
+  for (i = 0; i != n_stubs; i++)
+  {
+    start = text.file_offset + stubs[i].offset;
+    g_array_append_val (expected, start);
   }
   for (i = 0; i != n_blocks; i++)
   {
@@ -11825,6 +12273,7 @@ assert_cache_image_is_elf_shared_object (const gchar * path)
     ".gum.excluded_calls",
     ".gum.links",
     ".gum.pending_links",
+    ".gum.link_stubs",
     ".gum.cache_data",
     ".gum.slot_groups",
     ".gum.slots",
