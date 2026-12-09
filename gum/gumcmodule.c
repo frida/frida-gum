@@ -1036,6 +1036,9 @@ gum_tcc_cmodule_new (const gchar * source,
 #ifdef HAVE_WINDOWS
       " -mms-bitfields"
 #endif
+#if defined (HAVE_QNX) && defined (HAVE_ARM)
+      " -fsigned-char"
+#endif
   );
 
   gum_cmodule_add_standard_defines (result);
