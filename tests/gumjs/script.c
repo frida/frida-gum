@@ -6404,21 +6404,28 @@ run_stalked_through_nested_functions (gpointer data)
     "    numTransforms++;\n" \
     "}\n" \
     "\n" \
-    "GumStalkerRestoreResult\n" \
-    "restore (const GumStalkerCachedBlock * block,\n" \
+    "void\n" \
+    "restore (const GumStalkerCachedBlock * available_blocks,\n" \
+    "         guint n_blocks,\n" \
+    "         GumStalkerRestoreResult * results,\n" \
     "         gpointer user_data)\n" \
     "{\n" \
-    "  const guint32 * n = block->cache_data;\n" \
+    "  guint i;\n" \
     "\n" \
-    "  numRestores++;\n" \
-    "  if (block->cache_data_size != sizeof (guint32) ||\n" \
-    "      *n * 4 != block->real_size ||\n" \
-    "      user_data != (gpointer) 3)\n" \
+    "  for (i = 0; i != n_blocks; i++)\n" \
     "  {\n" \
-    "    numMismatches++;\n" \
-    "  }\n" \
+    "    const GumStalkerCachedBlock * block = &available_blocks[i];\n" \
+    "    const guint32 * n = block->cache_data;\n" \
     "\n" \
-    "  return GUM_STALKER_RESTORE_ACCEPTED;\n" \
+    "    numRestores++;\n" \
+    "    if (block->cache_data_size != sizeof (guint32) ||\n" \
+    "        *n * 4 != block->real_size ||\n" \
+    "        results[i] != GUM_STALKER_RESTORE_ACCEPTED ||\n" \
+    "        user_data != (gpointer) 3)\n" \
+    "    {\n" \
+    "      numMismatches++;\n" \
+    "    }\n" \
+    "  }\n" \
     "}\n" \
     "\n" \
     "void\n" \

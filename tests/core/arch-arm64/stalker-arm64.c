@@ -348,7 +348,13 @@ TESTLIST_BEGIN (stalker)
 #else
     TESTENTRY (cache_should_write_image_as_elf_shared_object)
 #endif
+    TESTENTRY (cache_should_restore_image_blocks_in_one_call)
     TESTENTRY (cache_should_restore_blocks_from_image)
+    TESTENTRY (cache_should_serve_image_block_once_accepted)
+    TESTENTRY (cache_should_transform_deferred_image_block_once_rejected)
+    TESTENTRY (cache_should_keep_asking_about_deferred_image_block)
+    TESTENTRY (cache_should_keep_deferred_image_block_for_later_run)
+    TESTENTRY (cache_should_keep_deferred_journal_block_for_later_run)
     TESTENTRY (cache_should_recompile_invalidated_image_blocks)
     TESTENTRY (cache_should_not_change_events_when_serving_from_image)
     TESTENTRY (cache_should_link_blocks_in_image)
@@ -391,6 +397,8 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_reach_far_invalidated_replacement_when_copying)
     TESTENTRY (cache_should_reach_far_withheld_replacement_when_copying)
     TESTENTRY (cache_should_reach_far_dead_block_diversion_when_copying)
+    TESTENTRY (cache_should_serve_image_block_once_accepted_when_copying)
+    TESTENTRY (cache_should_keep_asking_about_deferred_image_block_when_copying)
     TESTENTRY (cache_should_summon_thread_spinning_in_linked_code_when_copying)
     TESTENTRY (cache_helper)
     TESTENTRY (cache_preset_helper)
@@ -758,9 +766,15 @@ struct _CacheTestState
   guint n_transforms;
   guint n_rejected_transforms;
   guint n_uncacheable_transforms;
+  guint n_restore_calls;
+  guint n_single_block_restore_calls;
   guint n_restores;
   guint n_rejected_restores;
   guint n_malformed_restores;
+  const GumStalkerRestoreResult * verdicts;
+  guint n_verdicts;
+  gboolean vary_rejected_block;
+  guint cached_block_loads;
   gconstpointer rejected_block;
   gconstpointer uncacheable_block;
   GumAddress bump_block_count;
@@ -1387,6 +1401,9 @@ static void test_cache_events (GumEventType mask,
 static void assert_events_equal (const GumEvent * actual,
     const GumEvent * expected);
 static void test_cache_itrace (GumStalkerUserDataUse user_data_use);
+static void test_cache_image_deferral (
+    const GumStalkerRestoreResult * verdicts, guint n_verdicts,
+    CacheTestState * state);
 static void test_cache_user_data_use_mismatch (
     GumStalkerUserDataUse recorded_use, GumStalkerUserDataUse loading_use);
 static void test_cache_heap_reference (HeapReferenceKind kind);
@@ -1412,6 +1429,9 @@ static void run_itrace_workload (const gchar * cache_dir,
     GumStalkerUserDataUse user_data_use, CacheTestState * state);
 static void run_itrace_workload_keeping_images (const gchar * cache_dir,
     GumStalkerUserDataUse user_data_use, CacheTestState * state);
+static void run_judged_itrace_workload (const gchar * cache_dir,
+    gsize journal_threshold, const GumStalkerRestoreResult * verdicts,
+    guint n_verdicts, CacheTestState * state);
 static void perform_itrace_workload (const gchar * cache_dir,
     GumStalkerUserDataUse user_data_use, gsize journal_threshold,
     CacheTestState * state);
@@ -1423,8 +1443,9 @@ static void transform_itrace_style (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void count_itrace_callout (GumCpuContext * cpu_context,
     gpointer user_data);
-static GumStalkerRestoreResult restore_itrace_block (
-    const GumStalkerCachedBlock * block, gpointer user_data);
+static void restore_itrace_blocks (
+    const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+    GumStalkerRestoreResult * results, gpointer user_data);
 static void assert_itrace_cold_run (const CacheTestState * state);
 static void assert_itrace_warm_run (const CacheTestState * state);
 static guint32 run_cached_workload (const gchar * cache_dir,
@@ -11369,6 +11390,41 @@ TESTCASE (cache_should_write_image_as_elf_shared_object)
   remove_cache_dir (cache_dir);
 }
 
+TESTCASE (cache_should_restore_image_blocks_in_one_call)
+{
+  static const GumStalkerRestoreResult acceptance[] = {
+    GUM_STALKER_RESTORE_ACCEPTED,
+  };
+  gchar * cache_dir;
+  CacheTestState first, second;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+
+  cache_test_state_init (&first);
+  run_itrace_workload_keeping_images (cache_dir,
+      GUM_STALKER_USER_DATA_INDIRECT, &first);
+  run_judged_itrace_workload (cache_dir, CACHE_BUILD_IMAGES, acceptance,
+      G_N_ELEMENTS (acceptance), &second);
+
+  assert_itrace_cold_run (&first);
+  g_assert_cmpuint (second.result, ==, first.result);
+  g_assert_cmpuint (second.n_restore_calls, ==, 1);
+  g_assert_cmpuint (second.n_restores, >, 2);
+  g_assert_cmpuint (second.n_malformed_restores, ==, 0);
+  g_assert_cmpuint (second.n_rejected_restores, ==, 1);
+  g_assert_cmpuint (second.n_rejected_transforms, ==, 0);
+  g_assert_cmpuint (second.n_uncacheable_transforms, ==, 1);
+  g_assert_cmpuint (second.n_transforms, ==, 1);
+  g_assert_cmpuint (second.cached_block_loads, >, 0);
+  g_assert_cmpuint (second.block_count, ==, first.block_count);
+  g_assert_cmpuint (second.callout_count, ==, first.callout_count);
+
+  remove_cache_dir (cache_dir);
+}
+
 TESTCASE (cache_should_restore_blocks_from_image)
 {
   gchar * cache_dir;
@@ -11388,10 +11444,170 @@ TESTCASE (cache_should_restore_blocks_from_image)
 
   assert_itrace_cold_run (&first);
   assert_itrace_warm_run (&second);
+  g_assert_cmpuint (second.n_restore_calls, ==, 1);
   g_assert_cmpuint (second.n_rejected_restores, ==, 1);
   g_assert_cmpuint (second.block_count, ==, first.block_count);
   g_assert_cmpuint (second.callout_count, ==, first.callout_count);
   g_assert_cmphex (second.last_block_start, ==, first.last_block_start);
+
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_serve_image_block_once_accepted)
+{
+  static const GumStalkerRestoreResult verdicts[] = {
+    GUM_STALKER_RESTORE_DEFERRED,
+    GUM_STALKER_RESTORE_ACCEPTED,
+  };
+  CacheTestState state;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_cache_image_deferral (verdicts, G_N_ELEMENTS (verdicts), &state);
+
+  g_assert_cmpuint (state.n_rejected_restores, ==, 2);
+  g_assert_cmpuint (state.n_restore_calls, ==, 2);
+  g_assert_cmpuint (state.n_single_block_restore_calls, ==, 1);
+  g_assert_cmpuint (state.n_rejected_transforms, ==, 0);
+  g_assert_cmpuint (state.n_transforms, ==, 1);
+}
+
+TESTCASE (cache_should_transform_deferred_image_block_once_rejected)
+{
+  static const GumStalkerRestoreResult verdicts[] = {
+    GUM_STALKER_RESTORE_DEFERRED,
+    GUM_STALKER_RESTORE_REJECTED,
+  };
+  CacheTestState state;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_cache_image_deferral (verdicts, G_N_ELEMENTS (verdicts), &state);
+
+  g_assert_cmpuint (state.n_rejected_restores, ==, 2);
+  g_assert_cmpuint (state.n_restore_calls, ==, 2);
+  g_assert_cmpuint (state.n_rejected_transforms, ==, 1);
+  g_assert_cmpuint (state.n_transforms, ==, 2);
+}
+
+TESTCASE (cache_should_keep_asking_about_deferred_image_block)
+{
+  static const GumStalkerRestoreResult verdicts[] = {
+    GUM_STALKER_RESTORE_DEFERRED,
+    GUM_STALKER_RESTORE_DEFERRED,
+    GUM_STALKER_RESTORE_ACCEPTED,
+  };
+  CacheTestState state;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_cache_image_deferral (verdicts, G_N_ELEMENTS (verdicts), &state);
+
+  g_assert_cmpuint (state.n_rejected_restores, ==, 3);
+  g_assert_cmpuint (state.n_restore_calls, ==, 3);
+  g_assert_cmpuint (state.n_single_block_restore_calls, ==, 2);
+  g_assert_cmpuint (state.n_rejected_transforms, ==, 1);
+  g_assert_cmpuint (state.n_transforms, ==, 2);
+}
+
+TESTCASE (cache_should_keep_deferred_image_block_for_later_run)
+{
+  static const GumStalkerRestoreResult deferral[] = {
+    GUM_STALKER_RESTORE_DEFERRED,
+  };
+  static const GumStalkerRestoreResult acceptance[] = {
+    GUM_STALKER_RESTORE_ACCEPTED,
+  };
+  gchar * cache_dir;
+  CacheTestState first, deferring, accepting;
+  GHashTable * before_deferral, * after_deferral;
+  GHashTableIter iter;
+  gpointer name, generation;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+
+  cache_test_state_init (&first);
+  run_itrace_workload_keeping_images (cache_dir,
+      GUM_STALKER_USER_DATA_INDIRECT, &first);
+  before_deferral = snapshot_cache_image_generations (cache_dir);
+  run_judged_itrace_workload (cache_dir, CACHE_BUILD_IMAGES, deferral,
+      G_N_ELEMENTS (deferral), &deferring);
+  after_deferral = snapshot_cache_image_generations (cache_dir);
+  run_judged_itrace_workload (cache_dir, CACHE_BUILD_IMAGES, acceptance,
+      G_N_ELEMENTS (acceptance), &accepting);
+
+  assert_itrace_cold_run (&first);
+  g_assert_cmpuint (deferring.n_rejected_restores, ==,
+      CACHE_WORKLOAD_ITERATIONS + 1);
+  g_assert_cmpuint (deferring.n_rejected_transforms, ==, 1);
+  g_assert_cmpuint (deferring.block_count, ==, first.block_count);
+
+  g_hash_table_iter_init (&iter, before_deferral);
+  while (g_hash_table_iter_next (&iter, &name, &generation))
+    g_assert_true (g_hash_table_lookup (after_deferral, name) == generation);
+
+  g_assert_cmpuint (accepting.result, ==, first.result);
+  g_assert_cmpuint (accepting.n_restore_calls, ==, 1);
+  g_assert_cmpuint (accepting.n_rejected_restores, ==, 1);
+  g_assert_cmpuint (accepting.n_rejected_transforms, ==, 0);
+  g_assert_cmpuint (accepting.n_transforms, ==, 1);
+  g_assert_cmpuint (accepting.block_count, ==, first.block_count);
+  g_assert_cmpuint (accepting.callout_count, ==, first.callout_count);
+
+  g_hash_table_unref (after_deferral);
+  g_hash_table_unref (before_deferral);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_keep_deferred_journal_block_for_later_run)
+{
+  static const GumStalkerRestoreResult deferral[] = {
+    GUM_STALKER_RESTORE_DEFERRED,
+  };
+  static const GumStalkerRestoreResult acceptance[] = {
+    GUM_STALKER_RESTORE_ACCEPTED,
+  };
+  gchar * cache_dir;
+  CacheTestState first, deferring, accepting;
+  goffset journals_size;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+
+  cache_test_state_init (&first);
+  run_itrace_workload (cache_dir, GUM_STALKER_USER_DATA_INDIRECT, &first);
+  journals_size = measure_cache_files (cache_dir, CACHE_RECORDS_SUFFIX);
+  run_judged_itrace_workload (cache_dir, CACHE_KEEP_JOURNAL, deferral,
+      G_N_ELEMENTS (deferral), &deferring);
+  g_assert_cmpint (measure_cache_files (cache_dir, CACHE_RECORDS_SUFFIX), ==,
+      journals_size);
+  run_judged_itrace_workload (cache_dir, CACHE_KEEP_JOURNAL, acceptance,
+      G_N_ELEMENTS (acceptance), &accepting);
+
+  assert_itrace_cold_run (&first);
+  g_assert_cmpuint (deferring.result, ==, first.result);
+  g_assert_cmpuint (deferring.n_restore_calls, ==, deferring.n_restores);
+  g_assert_cmpuint (deferring.n_single_block_restore_calls, ==,
+      deferring.n_restore_calls);
+  g_assert_cmpuint (deferring.n_rejected_restores, ==, 1);
+  g_assert_cmpuint (deferring.n_rejected_transforms, ==, 1);
+  g_assert_cmpuint (deferring.n_transforms, ==, 2);
+  g_assert_cmpuint (deferring.block_count, ==, first.block_count);
+
+  g_assert_cmpuint (accepting.result, ==, first.result);
+  g_assert_cmpuint (accepting.n_rejected_restores, ==, 1);
+  g_assert_cmpuint (accepting.n_rejected_transforms, ==, 0);
+  g_assert_cmpuint (accepting.n_transforms, ==, 1);
+  g_assert_cmpuint (accepting.cached_block_loads, ==,
+      deferring.cached_block_loads + 1);
 
   remove_cache_dir (cache_dir);
 }
@@ -11988,6 +12204,20 @@ TESTCASE (cache_should_reach_far_dead_block_diversion_when_copying)
       fixture, data);
 }
 
+TESTCASE (cache_should_serve_image_block_once_accepted_when_copying)
+{
+  run_when_copying (
+      test_arm64_stalker_cache_should_serve_image_block_once_accepted,
+      fixture, data);
+}
+
+TESTCASE (cache_should_keep_asking_about_deferred_image_block_when_copying)
+{
+  run_when_copying (
+      test_arm64_stalker_cache_should_keep_asking_about_deferred_image_block,
+      fixture, data);
+}
+
 TESTCASE (cache_should_summon_thread_spinning_in_linked_code_when_copying)
 {
   run_when_copying (
@@ -12242,9 +12472,39 @@ test_cache_itrace (GumStalkerUserDataUse user_data_use)
 
   assert_itrace_cold_run (&first);
   assert_itrace_warm_run (&second);
+  g_assert_cmpuint (second.n_single_block_restore_calls, ==,
+      second.n_restore_calls);
+  g_assert_cmpuint (second.n_restore_calls, ==, second.n_restores);
   g_assert_cmpuint (second.block_count, ==, first.block_count);
   g_assert_cmpuint (second.callout_count, ==, first.callout_count);
   g_assert_cmphex (second.last_block_start, ==, first.last_block_start);
+
+  remove_cache_dir (cache_dir);
+}
+
+static void
+test_cache_image_deferral (const GumStalkerRestoreResult * verdicts,
+                           guint n_verdicts,
+                           CacheTestState * state)
+{
+  gchar * cache_dir;
+  CacheTestState first;
+
+  cache_dir = make_cache_dir ();
+
+  cache_test_state_init (&first);
+  run_itrace_workload_keeping_images (cache_dir,
+      GUM_STALKER_USER_DATA_INDIRECT, &first);
+  run_judged_itrace_workload (cache_dir, CACHE_BUILD_IMAGES, verdicts,
+      n_verdicts, state);
+
+  assert_itrace_cold_run (&first);
+  g_assert_cmpuint (state->result, ==, first.result);
+  g_assert_cmpuint (state->n_malformed_restores, ==, 0);
+  g_assert_cmpuint (state->n_uncacheable_transforms, ==, 1);
+  g_assert_cmpuint (state->block_count, ==, first.block_count);
+  g_assert_cmpuint (state->callout_count, ==, first.callout_count);
+  g_assert_cmphex (state->last_block_start, ==, first.last_block_start);
 
   remove_cache_dir (cache_dir);
 }
@@ -12491,8 +12751,14 @@ run_cache_preset_helper (const gchar * cache_dir,
 static void
 cache_test_state_init (CacheTestState * state)
 {
+  static const GumStalkerRestoreResult rejection[] = {
+    GUM_STALKER_RESTORE_REJECTED,
+  };
+
   memset (state, 0, sizeof (CacheTestState));
 
+  state->verdicts = rejection;
+  state->n_verdicts = G_N_ELEMENTS (rejection);
   state->rejected_block = gum_strip_code_pointer (cache_workload_rejected);
   state->uncacheable_block =
       gum_strip_code_pointer (cache_workload_uncacheable);
@@ -12512,6 +12778,22 @@ run_itrace_workload_keeping_images (const gchar * cache_dir,
                                     CacheTestState * state)
 {
   perform_itrace_workload (cache_dir, user_data_use, CACHE_BUILD_IMAGES, state);
+}
+
+static void
+run_judged_itrace_workload (const gchar * cache_dir,
+                            gsize journal_threshold,
+                            const GumStalkerRestoreResult * verdicts,
+                            guint n_verdicts,
+                            CacheTestState * state)
+{
+  cache_test_state_init (state);
+  state->verdicts = verdicts;
+  state->n_verdicts = n_verdicts;
+  state->vary_rejected_block = TRUE;
+
+  perform_itrace_workload (cache_dir, GUM_STALKER_USER_DATA_INDIRECT,
+      journal_threshold, state);
 }
 
 static void
@@ -12541,6 +12823,7 @@ perform_itrace_workload (const gchar * cache_dir,
 
   while (gum_stalker_garbage_collect (stalker))
     g_usleep (10000);
+  state->cached_block_loads = _gum_stalker_get_cached_block_loads (stalker);
   g_object_unref (stalker);
 
   g_object_unref (transformer);
@@ -12594,7 +12877,7 @@ make_itrace_transformer (CacheTestState * state,
   inner = gum_stalker_transformer_make_from_callback (transform_itrace_style,
       state, NULL);
   transformer = gum_stalker_transformer_make_cacheable (inner, "itrace-style",
-      region, 1, user_data_use, restore_itrace_block, state, NULL);
+      region, 1, user_data_use, restore_itrace_blocks, state, NULL);
   g_object_unref (inner);
 
   return transformer;
@@ -12620,7 +12903,12 @@ transform_itrace_style (GumStalkerIterator * iterator,
       arm64_reg reg;
 
       if (start == state->rejected_block)
+      {
         state->n_rejected_transforms++;
+
+        if (state->vary_rejected_block)
+          gum_arm64_writer_put_nop (cw);
+      }
 
       if (start == state->uncacheable_block)
       {
@@ -12672,29 +12960,46 @@ count_itrace_callout (GumCpuContext * cpu_context,
   state->callout_count++;
 }
 
-static GumStalkerRestoreResult
-restore_itrace_block (const GumStalkerCachedBlock * block,
-                      gpointer user_data)
+static void
+restore_itrace_blocks (const GumStalkerCachedBlock * available_blocks,
+                       guint n_blocks,
+                       GumStalkerRestoreResult * results,
+                       gpointer user_data)
 {
   CacheTestState * state = user_data;
+  guint i;
 
-  state->n_restores++;
+  state->n_restore_calls++;
+  if (n_blocks == 1)
+    state->n_single_block_restore_calls++;
 
-  if (block->real_start == state->rejected_block)
-    state->n_rejected_restores++;
-
-  if (block->cache_data_size != sizeof (guint32) ||
-      memcmp (block->cache_data, block->real_start, sizeof (guint32)) != 0 ||
-      block->real_size == 0 ||
-      block->code_start == NULL ||
-      block->code_size == 0)
+  for (i = 0; i != n_blocks; i++)
   {
-    state->n_malformed_restores++;
-  }
+    const GumStalkerCachedBlock * block = &available_blocks[i];
 
-  return (block->real_start != state->rejected_block)
-      ? GUM_STALKER_RESTORE_ACCEPTED
-      : GUM_STALKER_RESTORE_REJECTED;
+    state->n_restores++;
+
+    if (results[i] != GUM_STALKER_RESTORE_ACCEPTED ||
+        block->cache_data_size != sizeof (guint32) ||
+        memcmp (block->cache_data, block->real_start, sizeof (guint32)) != 0 ||
+        block->real_size == 0 ||
+        block->code_start == NULL ||
+        block->code_size == 0)
+    {
+      state->n_malformed_restores++;
+    }
+
+    if (block->real_start == state->rejected_block)
+    {
+      GumStalkerRestoreResult verdict = state->verdicts[
+          MIN (state->n_rejected_restores, state->n_verdicts - 1)];
+
+      if (verdict != GUM_STALKER_RESTORE_ACCEPTED)
+        results[i] = verdict;
+
+      state->n_rejected_restores++;
+    }
+  }
 }
 
 static void
