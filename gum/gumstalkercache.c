@@ -63,6 +63,7 @@ struct _GumStalkerCache
   gsize journal_threshold;
 
   GumMetalHashTable * units;
+  guint claim;
   GumStalkerCacheUnit * own_unit;
   GumMetalArray loaded_units;
   GumMetalArray unidentified_modules;
@@ -186,6 +187,7 @@ struct _GumStalkerCacheImageIdentity
   guint64 manifest[GUM_STALKER_CACHE_IMAGE_ID_LANES];
 };
 
+static void gum_stalker_cache_unit_free_copies (GumStalkerCacheUnit * unit);
 static guint gum_hash_unit_id (gconstpointer id);
 static gboolean gum_unit_ids_equal (gconstpointer a, gconstpointer b);
 static void gum_stalker_cache_discover_units (GumStalkerCache * self);
@@ -217,8 +219,10 @@ static GumStalkerCacheBlob * gum_stalker_cache_map_image_file (
     const gchar * path, const guint8 * id, GumStalkerCacheImageHeader * header);
 static gint gum_compare_units (gconstpointer a, gconstpointer b);
 static gint gum_compare_unidentified_modules (gconstpointer a, gconstpointer b);
-static GumStalkerCacheUnit * gum_stalker_cache_obtain_unit (
-    GumStalkerCache * self, const guint8 * id);
+static GumStalkerCacheUnit * gum_stalker_cache_claim_unit (
+    GumStalkerCache * self, const guint8 * id, GumAddress base, gsize size);
+static void gum_stalker_cache_mark_duplicates (GumStalkerCache * self,
+    const guint8 * id);
 
 static void gum_stalker_cache_recipe_free (GumStalkerCacheRecipe * recipe);
 
@@ -370,10 +374,11 @@ _gum_stalker_cache_new (const gchar * directory,
   _gum_stalker_cache_query_target (&self->target);
 
   self->units = gum_metal_hash_table_new_full (gum_hash_unit_id,
-      gum_unit_ids_equal, NULL, gum_internal_free);
-  self->own_unit = gum_stalker_cache_obtain_unit (self, own_unit->id);
-  self->own_unit->base = own_unit->base;
-  self->own_unit->size = own_unit->size;
+      gum_unit_ids_equal, NULL,
+      (GDestroyNotify) gum_stalker_cache_unit_free_copies);
+  self->claim = 1;
+  self->own_unit = gum_stalker_cache_claim_unit (self, own_unit->id,
+      own_unit->base, own_unit->size);
   gum_metal_array_init (&self->loaded_units, sizeof (GumStalkerCacheUnit *));
   *((GumStalkerCacheUnit **) gum_metal_array_append (&self->loaded_units)) =
       self->own_unit;
@@ -462,12 +467,23 @@ _gum_stalker_cache_find_unit (GumStalkerCache * self,
 }
 
 const GumStalkerCacheUnit *
-_gum_stalker_cache_find_unit_by_id (GumStalkerCache * self,
-                                    const guint8 * id)
+_gum_stalker_cache_resolve_unit (GumStalkerCache * self,
+                                 const GumStalkerCacheUnit * home,
+                                 const guint8 * id)
 {
   GumStalkerCacheUnit * unit;
 
+  if (gum_unit_ids_equal (id, self->own_unit->id))
+    return self->own_unit;
+
   g_mutex_lock (&self->mutex);
+
+  if (gum_unit_ids_equal (id, home->id))
+  {
+    unit = (home->claim == self->claim) ? (GumStalkerCacheUnit *) home : NULL;
+    g_mutex_unlock (&self->mutex);
+    return unit;
+  }
 
   unit = gum_stalker_cache_lookup_unit_by_id (self, id);
   if (unit == NULL &&
@@ -529,7 +545,8 @@ _gum_stalker_cache_obtain_recipe (GumStalkerCache * self,
     memcpy (result->data, recipe, size);
     result->size = size;
     result->build_image = build_image;
-    result->files = gum_metal_hash_table_new_full (NULL, NULL, NULL,
+    result->files = gum_metal_hash_table_new_full (gum_hash_unit_id,
+        gum_unit_ids_equal, NULL,
         (GDestroyNotify) gum_stalker_cache_file_close);
 
     *((GumStalkerCacheRecipe **) gum_metal_array_append (&self->recipes)) =
@@ -661,6 +678,18 @@ _gum_stalker_cache_reject_image (GumStalkerCache * self,
   g_mutex_unlock (&self->mutex);
 }
 
+static void
+gum_stalker_cache_unit_free_copies (GumStalkerCacheUnit * unit)
+{
+  while (unit != NULL)
+  {
+    GumStalkerCacheUnit * next = unit->next_copy;
+
+    gum_internal_free (unit);
+    unit = next;
+  }
+}
+
 static guint
 gum_hash_unit_id (gconstpointer id)
 {
@@ -694,6 +723,8 @@ gum_stalker_cache_discover_units (GumStalkerCache * self)
   }
 
   gum_metal_array_remove_all (&self->loaded_units);
+  self->claim++;
+  self->own_unit->claim = self->claim;
   *((GumStalkerCacheUnit **) gum_metal_array_append (&self->loaded_units)) =
       self->own_unit;
 
@@ -701,14 +732,16 @@ gum_stalker_cache_discover_units (GumStalkerCache * self)
   {
     const GumStalkerCacheUnit * discovered =
         gum_metal_array_element_at (&self->discovered_units, i);
-    GumStalkerCacheUnit * unit;
-
-    unit = gum_stalker_cache_obtain_unit (self, discovered->id);
-    unit->base = discovered->base;
-    unit->size = discovered->size;
 
     *((GumStalkerCacheUnit **) gum_metal_array_append (&self->loaded_units)) =
-        unit;
+        gum_stalker_cache_claim_unit (self, discovered->id, discovered->base,
+            discovered->size);
+  }
+
+  for (i = 0; i != self->loaded_units.length; i++)
+  {
+    gum_stalker_cache_mark_duplicates (self, (*((GumStalkerCacheUnit **)
+        gum_metal_array_element_at (&self->loaded_units, i)))->id);
   }
 
   qsort (self->loaded_units.data, self->loaded_units.length,
@@ -870,11 +903,9 @@ gum_stalker_cache_identify_module (GumStalkerCache * self,
     return NULL;
   }
 
-  unit = gum_stalker_cache_obtain_unit (self, id);
-  unit->base = module->base;
-  unit->size = module->size;
-
+  unit = gum_stalker_cache_claim_unit (self, id, module->base, module->size);
   gum_stalker_cache_insert_loaded_unit (self, unit);
+  gum_stalker_cache_mark_duplicates (self, id);
 
   gum_metal_array_remove_at (&self->unidentified_modules,
       module - (GumStalkerCacheUnidentifiedModule *)
@@ -912,14 +943,15 @@ gum_stalker_cache_lookup_unit_by_id (GumStalkerCache * self,
 {
   GumStalkerCacheUnit * unit;
 
-  unit = gum_metal_hash_table_lookup (self->units, id);
-  if (unit == NULL ||
-      gum_stalker_cache_lookup_loaded_unit (self, unit->base) != unit)
+  for (unit = gum_metal_hash_table_lookup (self->units, id);
+      unit != NULL;
+      unit = unit->next_copy)
   {
-    return NULL;
+    if (unit->claim == self->claim)
+      return unit->duplicated ? NULL : unit;
   }
 
-  return unit;
+  return NULL;
 }
 
 static void
@@ -948,12 +980,12 @@ gum_stalker_cache_obtain_file (GumStalkerCache * self,
 {
   GumStalkerCacheFile * file;
 
-  file = gum_metal_hash_table_lookup (recipe->files, unit);
+  file = gum_metal_hash_table_lookup (recipe->files, unit->id);
   if (file != NULL)
     return file;
 
   file = gum_stalker_cache_file_open (self, recipe, unit);
-  gum_metal_hash_table_insert (recipe->files, (gpointer) unit, file);
+  gum_metal_hash_table_insert (recipe->files, (gpointer) unit->id, file);
 
   return file;
 }
@@ -1063,20 +1095,62 @@ gum_compare_unidentified_modules (gconstpointer a,
 }
 
 static GumStalkerCacheUnit *
-gum_stalker_cache_obtain_unit (GumStalkerCache * self,
-                               const guint8 * id)
+gum_stalker_cache_claim_unit (GumStalkerCache * self,
+                              const guint8 * id,
+                              GumAddress base,
+                              gsize size)
 {
-  GumStalkerCacheUnit * unit;
+  GumStalkerCacheUnit * head, * unit, * unclaimed, * last;
 
-  unit = gum_metal_hash_table_lookup (self->units, id);
-  if (unit == NULL)
+  head = gum_metal_hash_table_lookup (self->units, id);
+
+  unclaimed = NULL;
+  last = NULL;
+  for (unit = head; unit != NULL; unit = unit->next_copy)
   {
-    unit = gum_internal_calloc (1, sizeof (GumStalkerCacheUnit));
-    memcpy (unit->id, id, sizeof (unit->id));
-    gum_metal_hash_table_insert (self->units, unit->id, unit);
+    if (unit->claim != self->claim &&
+        (unclaimed == NULL || unit->base == base))
+    {
+      unclaimed = unit;
+    }
+    last = unit;
   }
 
-  return unit;
+  if (unclaimed == NULL)
+  {
+    unclaimed = gum_internal_calloc (1, sizeof (GumStalkerCacheUnit));
+    memcpy (unclaimed->id, id, sizeof (unclaimed->id));
+    if (last != NULL)
+      last->next_copy = unclaimed;
+    else
+      gum_metal_hash_table_insert (self->units, unclaimed->id, unclaimed);
+  }
+
+  unclaimed->base = base;
+  unclaimed->size = size;
+  unclaimed->claim = self->claim;
+
+  return unclaimed;
+}
+
+static void
+gum_stalker_cache_mark_duplicates (GumStalkerCache * self,
+                                   const guint8 * id)
+{
+  GumStalkerCacheUnit * head, * unit;
+  guint n_copies;
+
+  head = gum_metal_hash_table_lookup (self->units, id);
+
+  n_copies = 0;
+  for (unit = head; unit != NULL; unit = unit->next_copy)
+  {
+    if (unit->claim == self->claim)
+      n_copies++;
+  }
+
+  for (unit = head; unit != NULL; unit = unit->next_copy)
+    unit->duplicated = n_copies > 1;
 }
 
 static void

@@ -37,6 +37,10 @@ struct _GumStalkerCacheUnit
   guint8 id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
   GumAddress base;
   gsize size;
+  gboolean duplicated;
+
+  GumStalkerCacheUnit * next_copy;
+  guint claim;
 };
 
 struct _GumStalkerCacheRecord
@@ -137,8 +141,9 @@ G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_get_own_unit (
     GumStalkerCache * self);
 G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_find_unit (
     GumStalkerCache * self, GumAddress address);
-G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_find_unit_by_id (
-    GumStalkerCache * self, const guint8 * id);
+G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_resolve_unit (
+    GumStalkerCache * self, const GumStalkerCacheUnit * home,
+    const guint8 * id);
 G_GNUC_INTERNAL guint _gum_stalker_cache_get_unit_generation (
     GumStalkerCache * self);
 

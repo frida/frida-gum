@@ -992,6 +992,7 @@ struct _GumCacheLoad
 {
   GumCodeStore * store;
   GumExecBlock * block;
+  const GumStalkerCacheUnit * unit;
   const GumCachedBlock * cached;
 
   const GumStalkerCacheUnit * units[GUM_CACHED_BLOCK_MAX_UNITS];
@@ -1494,6 +1495,8 @@ static GumExecBlock * gum_exec_ctx_build_block (GumExecCtx * ctx,
 #ifdef GUM_HAVE_STALKER_CACHE
 static const GumStalkerCacheUnit * gum_exec_ctx_find_cache_unit (
     GumExecCtx * ctx, gconstpointer real_start, GumExecBlockFlags flags);
+static gboolean gum_code_store_is_foreign_libgum (GumCodeStore * store,
+    const GumStalkerCacheUnit * unit);
 static gboolean gum_stalker_has_call_probes_at (GumStalker * self,
     gconstpointer address);
 static GumImageAdoption gum_exec_ctx_adopt_image_block (GumExecCtx * ctx,
@@ -5144,6 +5147,7 @@ gum_exec_ctx_find_cache_unit (GumExecCtx * ctx,
 {
   GumCodeStore * store = ctx->store;
   GumStalker * stalker = ctx->stalker;
+  const GumStalkerCacheUnit * unit;
 
   if (store->cache == NULL ||
       ctx->activation_target != NULL ||
@@ -5157,7 +5161,22 @@ gum_exec_ctx_find_cache_unit (GumExecCtx * ctx,
   if (gum_stalker_has_call_probes_at (stalker, real_start))
     return NULL;
 
-  return _gum_stalker_cache_find_unit (store->cache, GUM_ADDRESS (real_start));
+  unit = _gum_stalker_cache_find_unit (store->cache, GUM_ADDRESS (real_start));
+  if (unit == NULL || gum_code_store_is_foreign_libgum (store, unit))
+    return NULL;
+
+  return unit;
+}
+
+static gboolean
+gum_code_store_is_foreign_libgum (GumCodeStore * store,
+                                  const GumStalkerCacheUnit * unit)
+{
+  const GumStalkerCacheUnit * libgum =
+      _gum_stalker_cache_get_own_unit (store->cache);
+
+  return unit != libgum &&
+      memcmp (unit->id, libgum->id, sizeof (unit->id)) == 0;
 }
 
 static gboolean
@@ -5540,6 +5559,7 @@ gum_cache_load_init (GumCacheLoad * self,
 
   self->store = store;
   self->block = block;
+  self->unit = unit;
   self->cached = cached;
 
   real_offset = GUM_ADDRESS (block->real_start) - unit->base;
@@ -5623,8 +5643,8 @@ gum_cache_load_resolve_units (GumCacheLoad * self)
 
   for (i = 0; i != n_units; i++)
   {
-    self->units[i] = _gum_stalker_cache_find_unit_by_id (self->store->cache,
-        cached->unit_ids + (i * GUM_STALKER_CACHE_UNIT_ID_SIZE));
+    self->units[i] = _gum_stalker_cache_resolve_unit (self->store->cache,
+        self->unit, cached->unit_ids + (i * GUM_STALKER_CACHE_UNIT_ID_SIZE));
     if (self->units[i] == NULL)
       return FALSE;
   }
@@ -8516,7 +8536,7 @@ gum_store_image_resolve_units (GumStoreImage * self,
   {
     const GumStalkerCacheUnit * unit;
 
-    unit = _gum_stalker_cache_find_unit_by_id (cache,
+    unit = _gum_stalker_cache_resolve_unit (cache, self->unit,
         ids + (i * GUM_STALKER_CACHE_UNIT_ID_SIZE));
     if (unit == NULL)
       continue;
@@ -9098,9 +9118,9 @@ gum_store_image_verify_units (GumStoreImage * self,
     if ((self->unresolved_units & bit) != 0)
       continue;
 
-    unit = _gum_stalker_cache_find_unit_by_id (cache,
+    unit = _gum_stalker_cache_resolve_unit (cache, self->unit,
         self->unit_ids + (i * GUM_STALKER_CACHE_UNIT_ID_SIZE));
-    if (unit == NULL || unit->base != self->unit_bases[i])
+    if (unit != self->units[i] || unit->base != self->unit_bases[i])
       moved_units |= bit;
   }
 
@@ -12538,6 +12558,12 @@ gum_code_store_index_cache_unit (GumCodeStore * store,
 {
   GumMetalArray * units = &store->recorder.units;
   guint i;
+
+  if (unit->duplicated && unit != store->recorder.unit &&
+      unit != _gum_stalker_cache_get_own_unit (store->cache))
+  {
+    return FALSE;
+  }
 
   for (i = 0; i != units->length; i++)
   {

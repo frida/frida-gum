@@ -125,6 +125,9 @@ if host_os_family == 'windows'
 elif host_os_family == 'linux'
   stalker_cache_target_link_args = '-Wl,--build-id=none'
 endif
+shared_module('stalker-cache-target', 'stalker-cache-target.c',
+  name_prefix: '',
+)
 if host_os_family in ['windows', 'linux']
   shared_module('stalker-cache-target-without-build-id',
     'stalker-cache-target.c',
