@@ -399,6 +399,10 @@ if ('Stalker' in globalThis) {
     block: 8,
     compile: 16,
   };
+  const stalkerUserDataUse = {
+    embedded: 0,
+    indirect: 1,
+  };
 
   Object.defineProperties(Stalker, {
     exclude: {
@@ -434,10 +438,38 @@ if ('Stalker' in globalThis) {
           onEvent = NULL,
           data = NULL,
           exclude = [],
+          cache = null,
         } = options;
 
         if (events === null || typeof events !== 'object')
           throw new Error('events must be an object');
+
+        let cacheKey = null;
+        let cacheRegions = [];
+        let cacheUserDataUse = stalkerUserDataUse.embedded;
+        let cacheRestore = NULL;
+        if (cache !== null) {
+          if (typeof transform === 'function')
+            throw new Error('cache requires a native transform');
+
+          const {
+            key,
+            regions = [],
+            userData = 'embedded',
+            restore = NULL,
+          } = cache;
+
+          if (typeof key !== 'string')
+            throw new Error('cache key must be a string');
+
+          cacheUserDataUse = stalkerUserDataUse[userData];
+          if (cacheUserDataUse === undefined)
+            throw new Error(`unknown user data use: ${userData}`);
+
+          cacheKey = key;
+          cacheRegions = regions;
+          cacheRestore = restore;
+        }
 
         if (!data.isNull() && (onReceive !== null || onCallSummary !== null))
           throw new Error('onEvent precludes passing onReceive/onCallSummary');
@@ -454,7 +486,8 @@ if ('Stalker' in globalThis) {
           return enabled ? (result | value) : result;
         }, 0);
 
-        Stalker._follow(threadId, transform, eventMask, onReceive, onCallSummary, onEvent, data, exclude);
+        Stalker._follow(threadId, transform, eventMask, onReceive, onCallSummary, onEvent, data, exclude, cacheKey,
+            cacheRegions, cacheUserDataUse, cacheRestore);
       }
     },
     parse: {

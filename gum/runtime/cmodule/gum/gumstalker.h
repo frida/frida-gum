@@ -22,6 +22,10 @@ typedef void (* GumStalkerTransformerCallback) (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 typedef void (* GumStalkerCallout) (GumCpuContext * cpu_context,
     gpointer user_data);
+typedef struct _GumStalkerCachedBlock GumStalkerCachedBlock;
+typedef guint GumStalkerRestoreResult;
+typedef GumStalkerRestoreResult (* GumStalkerRestoreBlockFunc) (
+    const GumStalkerCachedBlock * block, gpointer user_data);
 
 typedef struct _GumCallSite GumCallSite;
 
@@ -54,6 +58,22 @@ struct _GumStalkerOutput
 {
   GumStalkerWriter writer;
   GumInstructionEncoding encoding;
+};
+
+struct _GumStalkerCachedBlock
+{
+  gconstpointer real_start;
+  gsize real_size;
+  gpointer code_start;
+  gsize code_size;
+  gconstpointer cache_data;
+  gsize cache_data_size;
+};
+
+enum _GumStalkerRestoreResult
+{
+  GUM_STALKER_RESTORE_ACCEPTED,
+  GUM_STALKER_RESTORE_REJECTED,
 };
 
 struct _GumCallSite
@@ -143,5 +163,8 @@ void gum_stalker_iterator_put_chaining_jump (GumStalkerIterator * self,
 csh gum_stalker_iterator_get_capstone (GumStalkerIterator * self);
 GumCpuReg gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self);
 void gum_stalker_iterator_release_user_data_reg (GumStalkerIterator * self);
+void gum_stalker_iterator_set_cache_data (GumStalkerIterator * self,
+    gconstpointer data, gsize size);
+void gum_stalker_iterator_mark_uncacheable (GumStalkerIterator * self);
 
 #endif

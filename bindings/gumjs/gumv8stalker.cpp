@@ -83,6 +83,9 @@ static gboolean gum_v8_stalker_on_flush_timer_tick (GumV8Stalker * self);
 GUMJS_DECLARE_GETTER (gumjs_stalker_get_trust_threshold)
 GUMJS_DECLARE_SETTER (gumjs_stalker_set_trust_threshold)
 
+GUMJS_DECLARE_GETTER (gumjs_stalker_get_cache_dir)
+GUMJS_DECLARE_SETTER (gumjs_stalker_set_cache_dir)
+
 GUMJS_DECLARE_GETTER (gumjs_stalker_get_queue_capacity)
 GUMJS_DECLARE_SETTER (gumjs_stalker_set_queue_capacity)
 
@@ -93,8 +96,12 @@ GUMJS_DECLARE_FUNCTION (gumjs_stalker_flush)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_garbage_collect)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_exclude)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_follow)
+static GArray * gum_v8_cache_regions_get (Local<Object> value,
+    GumV8Core * core);
+static void gum_v8_cache_region_clear (GumStalkerCacheRegion * region);
 static GumV8FollowAnchor * gum_v8_follow_anchor_new (GumV8Stalker * module,
-    const GumV8Args * args, gconstpointer transform, gconstpointer on_event);
+    const GumV8Args * args, gconstpointer transform, gconstpointer on_event,
+    gconstpointer restore);
 static void gum_v8_follow_anchor_free (GumV8FollowAnchor * self);
 static void gum_v8_follow_anchor_hold_cmodule (GumV8FollowAnchor * self,
     GumV8CModule * cmodule, gconstpointer code);
@@ -189,6 +196,11 @@ static const GumV8Property gumjs_stalker_values[] =
     "trustThreshold",
     gumjs_stalker_get_trust_threshold,
     gumjs_stalker_set_trust_threshold
+  },
+  {
+    "cacheDir",
+    gumjs_stalker_get_cache_dir,
+    gumjs_stalker_set_cache_dir
   },
   {
     "queueCapacity",
@@ -512,6 +524,41 @@ GUMJS_DEFINE_SETTER (gumjs_stalker_set_trust_threshold)
   gum_stalker_set_trust_threshold (stalker, threshold);
 }
 
+GUMJS_DEFINE_GETTER (gumjs_stalker_get_cache_dir)
+{
+  auto stalker = _gum_v8_stalker_get (module);
+
+  auto path = gum_stalker_get_cache_dir (stalker);
+  if (path == NULL)
+  {
+    info.GetReturnValue ().SetNull ();
+    return;
+  }
+
+  info.GetReturnValue ().Set (
+      String::NewFromUtf8 (isolate, path).ToLocalChecked ());
+}
+
+GUMJS_DEFINE_SETTER (gumjs_stalker_set_cache_dir)
+{
+  auto stalker = _gum_v8_stalker_get (module);
+
+  if (value->IsNull ())
+  {
+    gum_stalker_set_cache_dir (stalker, NULL);
+    return;
+  }
+
+  if (!value->IsString ())
+  {
+    _gum_v8_throw_ascii_literal (isolate, "expected a string");
+    return;
+  }
+
+  String::Utf8Value path (isolate, value);
+  gum_stalker_set_cache_dir (stalker, *path);
+}
+
 GUMJS_DEFINE_GETTER (gumjs_stalker_get_queue_capacity)
 {
   info.GetReturnValue ().Set (module->queue_capacity);
@@ -587,11 +634,16 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
 
   gpointer user_data;
   GArray * exclusions;
+  gchar * cache_key;
+  Local<Object> cache_regions_value;
+  GumStalkerUserDataUse cache_user_data_use;
+  gpointer cache_restore;
 
-  if (!_gum_v8_args_parse (args, "ZF*?uF?F?ppR", &thread_id,
+  if (!_gum_v8_args_parse (args, "ZF*?uF?F?ppRs?Oup", &thread_id,
       &transformer_callback_js, &transformer_callback_c,
       &so.event_mask, &so.on_receive, &so.on_call_summary,
-      &so.on_event, &user_data, &exclusions))
+      &so.on_event, &user_data, &exclusions, &cache_key,
+      &cache_regions_value, &cache_user_data_use, &cache_restore))
     return;
 
   so.user_data = user_data;
@@ -614,6 +666,27 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
         transformer_callback_c, user_data, NULL);
   }
 
+  if (cache_key != NULL)
+  {
+    auto cache_regions = gum_v8_cache_regions_get (cache_regions_value, core);
+    if (cache_regions == NULL)
+    {
+      g_clear_object (&transformer);
+      g_array_free (exclusions, TRUE);
+      return;
+    }
+
+    auto cacheable_transformer = gum_stalker_transformer_make_cacheable (
+        transformer, cache_key,
+        (const GumStalkerCacheRegion *) cache_regions->data,
+        cache_regions->len, cache_user_data_use,
+        GUM_POINTER_TO_FUNCPTR (GumStalkerRestoreBlockFunc, cache_restore),
+        user_data, NULL);
+    g_array_free (cache_regions, TRUE);
+    g_clear_object (&transformer);
+    transformer = cacheable_transformer;
+  }
+
   if (exclusions->len != 0)
   {
     auto excluding_transformer = gum_stalker_transformer_make_excluding (
@@ -624,7 +697,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   }
   g_array_free (exclusions, TRUE);
 
-  if (transformer_callback_c != NULL || so.on_event != NULL)
+  if (transformer_callback_c != NULL || so.on_event != NULL ||
+      cache_restore != NULL)
   {
     if (transformer == NULL)
       transformer = gum_stalker_transformer_make_default ();
@@ -632,7 +706,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     g_object_set_data_full (G_OBJECT (transformer), "anchor",
         gum_v8_follow_anchor_new (module, args,
             GUM_FUNCPTR_TO_POINTER (transformer_callback_c),
-            GUM_FUNCPTR_TO_POINTER (so.on_event)),
+            GUM_FUNCPTR_TO_POINTER (so.on_event), cache_restore),
         (GDestroyNotify) gum_v8_follow_anchor_free);
   }
 
@@ -656,11 +730,64 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   }
 }
 
+static GArray *
+gum_v8_cache_regions_get (Local<Object> value,
+                          GumV8Core * core)
+{
+  auto isolate = core->isolate;
+  auto context = isolate->GetCurrentContext ();
+
+  if (!value->IsArray ())
+  {
+    _gum_v8_throw_ascii_literal (isolate, "expected an array of regions");
+    return NULL;
+  }
+  auto region_values = value.As<Array> ();
+
+  uint32_t length = region_values->Length ();
+  auto regions = g_array_sized_new (FALSE, FALSE,
+      sizeof (GumStalkerCacheRegion), length);
+  g_array_set_clear_func (regions, (GDestroyNotify) gum_v8_cache_region_clear);
+  for (uint32_t i = 0; i != length; i++)
+  {
+    Local<Value> region_value, name_value;
+    GumStalkerCacheRegion region;
+    if (!region_values->Get (context, i).ToLocal (&region_value) ||
+        !_gum_v8_memory_range_get (region_value, &region.range, core) ||
+        !region_value.As<Object> ()->Get (context,
+          _gum_v8_string_new_ascii (isolate, "name")).ToLocal (&name_value))
+    {
+      g_array_free (regions, TRUE);
+      return NULL;
+    }
+    if (!name_value->IsString ())
+    {
+      _gum_v8_throw_ascii_literal (isolate,
+          "region object has an invalid or missing name property");
+      g_array_free (regions, TRUE);
+      return NULL;
+    }
+
+    String::Utf8Value name (isolate, name_value);
+    region.name = g_strdup (*name);
+    g_array_append_val (regions, region);
+  }
+
+  return regions;
+}
+
+static void
+gum_v8_cache_region_clear (GumStalkerCacheRegion * region)
+{
+  g_free ((gchar *) region->name);
+}
+
 static GumV8FollowAnchor *
 gum_v8_follow_anchor_new (GumV8Stalker * module,
                           const GumV8Args * args,
                           gconstpointer transform,
-                          gconstpointer on_event)
+                          gconstpointer on_event,
+                          gconstpointer restore)
 {
   auto core = module->core;
   auto isolate = core->isolate;
@@ -678,6 +805,7 @@ gum_v8_follow_anchor_new (GumV8Stalker * module,
       (GDestroyNotify) _gum_v8_cmodule_entry_unref);
   gum_v8_follow_anchor_hold_cmodule (anchor, module->cmodule, transform);
   gum_v8_follow_anchor_hold_cmodule (anchor, module->cmodule, on_event);
+  gum_v8_follow_anchor_hold_cmodule (anchor, module->cmodule, restore);
 
   anchor->core = core;
 
