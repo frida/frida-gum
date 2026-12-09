@@ -176,7 +176,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (follow_thread_at_end_of_mapping)
   TESTENTRY (follow_me_on_many_threads)
   TESTENTRY (follow_many_threads)
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
   TESTENTRY (shared_store_should_serve_blocks_compiled_by_other_thread)
   TESTENTRY (shared_store_should_share_return_targets)
   TESTENTRY (shared_store_should_share_jump_targets)
@@ -237,10 +237,8 @@ TESTLIST_BEGIN (stalker)
 #endif
   TESTENTRY (multithreaded_performance)
   TESTENTRY (code_should_not_depend_on_store_address)
-#ifndef HAVE_WINDOWS
   TESTENTRY (code_should_not_depend_on_process)
   TESTENTRY (identity_helper)
-#endif
 
 #ifdef HAVE_DARWIN
   TESTGROUP_BEGIN ("Cache")
@@ -348,12 +346,14 @@ typedef struct _SharedTargetCode SharedTargetCode;
 typedef struct _TargetExecutionCount TargetExecutionCount;
 typedef struct _EdgeSiteCode EdgeSiteCode;
 typedef enum _EdgeSiteKind EdgeSiteKind;
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
 typedef struct _SharingThread SharingThread;
 typedef guint (* SharingWorkloadFunc) (guint n);
 typedef struct _SharingLoop SharingLoop;
 typedef struct _VersioningState VersioningState;
 typedef struct _VersionedCallout VersionedCallout;
+#endif
+#ifdef HAVE_DARWIN
 typedef struct _CacheTestState CacheTestState;
 typedef struct _InvalidationTestState InvalidationTestState;
 typedef struct _SpinLoop SpinLoop;
@@ -504,7 +504,7 @@ enum _EdgeSiteKind
   EDGE_SITE_RETURNS,
 };
 
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
 
 struct _SharingThread
 {
@@ -548,6 +548,10 @@ struct _VersioningState
   volatile guint n_destroyed;
   VersionedCallout versions[4];
 };
+
+#endif
+
+#ifdef HAVE_DARWIN
 
 struct _InvalidationTestState
 {
@@ -773,7 +777,12 @@ static void workload_thread_clear (WorkloadThread * self);
 static gpointer run_workload_following_self (gpointer data);
 static gpointer run_workload_when_released (gpointer data);
 static void assert_compilations_match_sharing (WorkloadThread * threads);
-#ifdef HAVE_DARWIN
+static void assert_compilations_are_unique (WorkloadThread * threads);
+static void assert_each_thread_compiled (WorkloadThread * threads);
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+static void test_store_sharing_of_indirect_site (
+    TestArm64StalkerFixture * fixture, IndirectSiteKind kind);
+static gboolean skip_if_stores_are_private (void);
 static void test_store_sharing (TestArm64StalkerFixture * fixture,
     GumStalkerTransformer * transformer_a, GumEventType mask_a,
     GumStalkerTransformer * transformer_b, GumEventType mask_b,
@@ -800,6 +809,14 @@ static void add_versioned_callout (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void record_version (GumCpuContext * cpu_context, gpointer user_data);
 static void count_versioned_callout_release (gpointer data);
+static guint cache_workload (guint n);
+static guint cache_workload_leaf (guint x);
+static guint cache_workload_rejected (guint x);
+static guint cache_workload_uncacheable (guint x);
+static GumStalkerTransformer * make_counting_transformer (
+    guint * n_transforms, gboolean cacheable);
+static void count_and_keep (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 #endif
 static gpointer run_stalked_into_termination (gpointer data);
 static void test_unfollow_of_looping_thread (TestArm64StalkerFixture * fixture,
@@ -888,14 +905,11 @@ static gint compare_identity_values (gconstpointer a, gconstpointer b);
 static guint identity_add (guint value, guint i);
 static guint identity_mix (guint value, guint i);
 static guint identity_rotate (guint value, guint i);
-#ifndef HAVE_WINDOWS
 static gchar * run_identity_helper (void);
-#endif
+static gchar * capture_identity_helper_output (void);
 #ifdef HAVE_DARWIN
 static guint64 run_cached_return_site_workload (const gchar * cache_dir,
     guint * n_transforms, guint * result);
-static void test_store_sharing_of_indirect_site (
-    TestArm64StalkerFixture * fixture, IndirectSiteKind kind);
 static guint64 run_cached_indirect_branch_workload (const gchar * cache_dir,
     guint * n_transforms, guint * result);
 static void test_cache_events (GumEventType mask,
@@ -955,10 +969,6 @@ static gpointer run_cache_peer (gpointer data);
 static guint run_observed_cache_workload (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumStalkerObserver * observer,
     const volatile guint64 * counter, guint64 * n_counted);
-static guint cache_workload (guint n);
-static guint cache_workload_leaf (guint x);
-static guint cache_workload_rejected (guint x);
-static guint cache_workload_uncacheable (guint x);
 static guint query_branch_target_index_bits (GumStalker * stalker,
     GumStalkerTransformer * transformer);
 static void spin_loop_start (SpinLoop * self, const gchar * cache_dir,
@@ -993,10 +1003,6 @@ static void remove_cache_files (const gchar * cache_dir, const gchar * suffix);
 static void damage_cache_images (const gchar * cache_dir);
 static GHashTable * snapshot_cache_image_inodes (const gchar * cache_dir);
 static goffset measure_cache_records (const gchar * cache_dir);
-static GumStalkerTransformer * make_counting_transformer (
-    guint * n_transforms, gboolean cacheable);
-static void count_and_keep (GumStalkerIterator * iterator,
-    GumStalkerOutput * output, gpointer user_data);
 static GumStalkerTransformer * make_recording_transformer (GArray * starts);
 static void record_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
@@ -4055,7 +4061,15 @@ run_workload_when_released (gpointer data)
 static void
 assert_compilations_match_sharing (WorkloadThread * threads)
 {
-#ifdef HAVE_DARWIN
+  if (_gum_stalker_generated_code_is_thread_agnostic ())
+    assert_compilations_are_unique (threads);
+  else
+    assert_each_thread_compiled (threads);
+}
+
+static void
+assert_compilations_are_unique (WorkloadThread * threads)
+{
   GHashTable * compiled;
   guint i;
 
@@ -4078,18 +4092,24 @@ assert_compilations_match_sharing (WorkloadThread * threads)
   g_assert_cmpuint (g_hash_table_size (compiled), >, 0);
 
   g_hash_table_unref (compiled);
-#else
+}
+
+static void
+assert_each_thread_compiled (WorkloadThread * threads)
+{
   guint i;
 
   for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
     g_assert_cmpuint (threads[i].sink->events->length, >, 0);
-#endif
 }
 
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
 
 TESTCASE (shared_store_should_serve_blocks_compiled_by_other_thread)
 {
+  if (skip_if_stores_are_private ())
+    return;
+
   test_store_sharing (fixture, NULL, GUM_COMPILE, NULL, GUM_COMPILE, TRUE);
 }
 
@@ -4101,6 +4121,9 @@ TESTCASE (shared_store_should_share_return_targets)
   SharingThread creator;
   guint result;
   guint64 n_slow_returns;
+
+  if (skip_if_stores_are_private ())
+    return;
 
   return_site_code_init (&code, RETURN_SITE_CALLEE_PLAIN);
   test_observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
@@ -4134,11 +4157,17 @@ TESTCASE (shared_store_should_share_return_targets)
 
 TESTCASE (shared_store_should_share_jump_targets)
 {
+  if (skip_if_stores_are_private ())
+    return;
+
   test_store_sharing_of_indirect_site (fixture, INDIRECT_SITE_JUMPS);
 }
 
 TESTCASE (shared_store_should_share_call_targets)
 {
+  if (skip_if_stores_are_private ())
+    return;
+
   test_store_sharing_of_indirect_site (fixture, INDIRECT_SITE_CALLS);
 }
 
@@ -4202,6 +4231,9 @@ TESTCASE (keyless_transformer_should_not_share_store)
 TESTCASE (equal_cache_keys_should_share_store)
 {
   GumStalkerTransformer * a, * b;
+
+  if (skip_if_stores_are_private ())
+    return;
 
   a = make_keyed_transformer ("sharing");
   b = make_keyed_transformer ("sharing");
@@ -4280,6 +4312,9 @@ TESTCASE (indirect_user_data_should_share_store)
   guint expected_result;
   SharingThread creator, sharer;
 
+  if (skip_if_stores_are_private ())
+    return;
+
   user_data_session_init (&creator_session);
   user_data_session_init (&sharer_session);
   creator_transformer = make_user_data_transformer (&creator_session,
@@ -4323,6 +4358,9 @@ TESTCASE (indirect_user_data_should_reach_sharer_in_blocks_it_compiles)
   GumStalkerTransformer * creator_transformer, * sharer_transformer;
   SharingThread creator, sharer;
 
+  if (skip_if_stores_are_private ())
+    return;
+
   user_data_session_init (&creator_session);
   user_data_session_init (&sharer_session);
   creator_transformer = make_user_data_transformer (&creator_session,
@@ -4364,6 +4402,9 @@ TESTCASE (sharer_should_keep_compiling_after_creator_unfollows)
   GumStalkerTransformer * creator_transformer, * sharer_transformer;
   SharingThread creator, sharer;
 
+  if (skip_if_stores_are_private ())
+    return;
+
   user_data_session_init (&creator_session);
   user_data_session_init (&sharer_session);
   creator_transformer = make_user_data_transformer (&creator_session,
@@ -4404,6 +4445,18 @@ TESTCASE (sharer_should_keep_compiling_after_creator_unfollows)
     g_usleep (10000);
   g_assert_cmpuint (creator_session.n_releases, ==, 1);
   g_assert_cmpuint (sharer_session.n_releases, ==, 1);
+}
+
+static gboolean
+skip_if_stores_are_private (void)
+{
+  if (_gum_stalker_generated_code_is_thread_agnostic ())
+    return FALSE;
+
+  g_test_skip ("Code stores are private: no ExecCtx slot readable by "
+      "generated code");
+
+  return TRUE;
 }
 
 static void
@@ -4566,6 +4619,9 @@ TESTCASE (invalidation_should_reach_all_sharers)
   SharingLoop x, y;
   gint64 deadline;
 
+  if (skip_if_stores_are_private ())
+    return;
+
   transformer = make_versioning_transformer (&state);
 
   sharing_loop_start (&x, fixture->stalker, transformer);
@@ -4603,6 +4659,9 @@ TESTCASE (shared_store_should_be_freed_with_last_thread)
   VersioningState state;
   GumStalkerTransformer * transformer;
   SharingLoop x, y;
+
+  if (skip_if_stores_are_private ())
+    return;
 
   transformer = make_versioning_transformer (&state);
 
@@ -4831,6 +4890,72 @@ count_versioned_callout_release (gpointer data)
   VersionedCallout * callout = data;
 
   callout->state->n_destroyed++;
+}
+
+GUM_NOINLINE static guint
+cache_workload (guint n)
+{
+  guint acc = 0;
+  guint i;
+
+  for (i = 0; i != n; i++)
+  {
+    acc = cache_workload_leaf (acc + i);
+    acc = cache_workload_rejected (acc);
+    acc = cache_workload_uncacheable (acc);
+  }
+
+  return acc;
+}
+
+GUM_NOINLINE static guint
+cache_workload_leaf (guint x)
+{
+  return (x * 3) + 1;
+}
+
+GUM_NOINLINE static guint
+cache_workload_rejected (guint x)
+{
+  return x ^ 0x5a5a;
+}
+
+GUM_NOINLINE static guint
+cache_workload_uncacheable (guint x)
+{
+  return x + 7;
+}
+
+static GumStalkerTransformer *
+make_counting_transformer (guint * n_transforms,
+                           gboolean cacheable)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  inner = gum_stalker_transformer_make_from_callback (count_and_keep,
+      n_transforms, NULL);
+  if (!cacheable)
+    return inner;
+
+  transformer = gum_stalker_transformer_make_cacheable (inner,
+      "count-and-keep", NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL,
+      NULL);
+  g_object_unref (inner);
+
+  return transformer;
+}
+
+static void
+count_and_keep (GumStalkerIterator * iterator,
+                GumStalkerOutput * output,
+                gpointer user_data)
+{
+  guint * n_transforms = user_data;
+
+  (*n_transforms)++;
+
+  while (gum_stalker_iterator_next (iterator, NULL))
+    gum_stalker_iterator_keep (iterator);
 }
 
 #endif
@@ -7596,8 +7721,6 @@ TESTCASE (code_should_not_depend_on_store_address)
   identity_run_clear (&main_run);
 }
 
-#ifndef HAVE_WINDOWS
-
 TESTCASE (code_should_not_depend_on_process)
 {
   IdentityRun run;
@@ -7638,17 +7761,65 @@ TESTCASE (identity_helper)
 static gchar *
 run_identity_helper (void)
 {
+  gchar * output;
+  const gchar * line;
+  gchar digest[65];
+
+  output = capture_identity_helper_output ();
+
+  line = strchr (output, '<');
+  g_assert_nonnull (line);
+  g_assert_cmpint (sscanf (line + 1, IDENTITY_HELPER_RESULT_FORMAT, digest),
+      ==, 1);
+
+  g_free (output);
+
+  return g_strdup (digest);
+}
+
+#ifdef HAVE_WINDOWS
+
+static gchar *
+capture_identity_helper_output (void)
+{
+  GString * output;
+  gchar * command;
+  FILE * helper;
+  gchar chunk[256];
+
+  output = g_string_new (NULL);
+
+  command = g_strdup_printf ("\"\"%s\" -p /Core/Stalker/identity_helper\"",
+      gum_module_get_path (gum_process_get_main_module ()));
+  g_setenv (IDENTITY_HELPER_ENV, "1", TRUE);
+  helper = _popen (command, "r");
+  g_unsetenv (IDENTITY_HELPER_ENV);
+  g_assert_nonnull (helper);
+
+  while (fgets (chunk, sizeof (chunk), helper) != NULL)
+    g_string_append (output, chunk);
+  if (_pclose (helper) != 0)
+    g_error ("Identity helper failed:\n%s", output->str);
+
+  g_free (command);
+
+  return g_string_free (output, FALSE);
+}
+
+#else
+
+static gchar *
+capture_identity_helper_output (void)
+{
+  gchar * output = NULL;
   const gchar * argv[] = {
     gum_module_get_path (gum_process_get_main_module ()),
     "-p", "/Core/Stalker/identity_helper",
     NULL
   };
   gchar ** envp;
-  gchar * output = NULL;
   gint wait_status;
   GError * error = NULL;
-  const gchar * line;
-  gchar digest[65];
 
   envp = g_environ_setenv (g_get_environ (), IDENTITY_HELPER_ENV, "1", TRUE);
 
@@ -7659,15 +7830,9 @@ run_identity_helper (void)
   if (!g_spawn_check_wait_status (wait_status, NULL))
     g_error ("Identity helper failed:\n%s", output);
 
-  line = strchr (output, '<');
-  g_assert_nonnull (line);
-  g_assert_cmpint (sscanf (line + 1, IDENTITY_HELPER_RESULT_FORMAT, digest),
-      ==, 1);
-
-  g_free (output);
   g_strfreev (envp);
 
-  return g_strdup (digest);
+  return output;
 }
 
 #endif
@@ -9466,40 +9631,6 @@ run_observed_cache_workload (const gchar * cache_dir,
   return result;
 }
 
-GUM_NOINLINE static guint
-cache_workload (guint n)
-{
-  guint acc = 0;
-  guint i;
-
-  for (i = 0; i != n; i++)
-  {
-    acc = cache_workload_leaf (acc + i);
-    acc = cache_workload_rejected (acc);
-    acc = cache_workload_uncacheable (acc);
-  }
-
-  return acc;
-}
-
-GUM_NOINLINE static guint
-cache_workload_leaf (guint x)
-{
-  return (x * 3) + 1;
-}
-
-GUM_NOINLINE static guint
-cache_workload_rejected (guint x)
-{
-  return x ^ 0x5a5a;
-}
-
-GUM_NOINLINE static guint
-cache_workload_uncacheable (guint x)
-{
-  return x + 7;
-}
-
 static void
 spin_loop_start (SpinLoop * self,
                  const gchar * cache_dir,
@@ -9898,38 +10029,6 @@ measure_cache_records (const gchar * cache_dir)
   g_dir_close (dir);
 
   return total;
-}
-
-static GumStalkerTransformer *
-make_counting_transformer (guint * n_transforms,
-                           gboolean cacheable)
-{
-  GumStalkerTransformer * inner, * transformer;
-
-  inner = gum_stalker_transformer_make_from_callback (count_and_keep,
-      n_transforms, NULL);
-  if (!cacheable)
-    return inner;
-
-  transformer = gum_stalker_transformer_make_cacheable (inner,
-      "count-and-keep", NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL,
-      NULL);
-  g_object_unref (inner);
-
-  return transformer;
-}
-
-static void
-count_and_keep (GumStalkerIterator * iterator,
-                GumStalkerOutput * output,
-                gpointer user_data)
-{
-  guint * n_transforms = user_data;
-
-  (*n_transforms)++;
-
-  while (gum_stalker_iterator_next (iterator, NULL))
-    gum_stalker_iterator_keep (iterator);
 }
 
 static GumStalkerTransformer *
