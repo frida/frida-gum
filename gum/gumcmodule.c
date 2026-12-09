@@ -1033,6 +1033,9 @@ gum_tcc_cmodule_new (const gchar * source,
       "-isystem /frida/capstone "
       "-nostdinc "
       "-nostdlib"
+#ifdef HAVE_WINDOWS
+      " -mms-bitfields"
+#endif
   );
 
   gum_cmodule_add_standard_defines (result);
