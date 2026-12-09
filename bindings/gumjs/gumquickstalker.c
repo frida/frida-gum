@@ -502,21 +502,25 @@ GUMJS_DEFINE_SETTER (gumjs_stalker_set_cache_dir)
 {
   GumStalker * stalker;
   const gchar * path;
+  GError * error = NULL;
 
   stalker = _gum_quick_stalker_get (gumjs_get_parent_module (core));
 
   if (JS_IsNull (val))
   {
-    gum_stalker_set_cache_dir (stalker, NULL);
+    gum_stalker_set_cache_dir (stalker, NULL, NULL);
     return JS_UNDEFINED;
   }
 
   if (!_gum_quick_string_get (ctx, val, &path))
     return JS_EXCEPTION;
 
-  gum_stalker_set_cache_dir (stalker, path);
+  gum_stalker_set_cache_dir (stalker, path, &error);
 
   JS_FreeCString (ctx, path);
+
+  if (error != NULL)
+    return _gum_quick_throw_error (ctx, &error);
 
   return JS_UNDEFINED;
 }
@@ -609,6 +613,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   JSValue cache_regions_val;
   GumStalkerUserDataUse cache_user_data_use;
   gpointer cache_restore;
+  GError * error = NULL;
   GumStalkerTransformer * transformer;
   GumEventSink * sink;
 
@@ -626,6 +631,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
       &exclusions, &cache_key, &cache_regions_val, &cache_user_data_use,
       &cache_restore))
     return JS_EXCEPTION;
+
+  if (cache_key != NULL && !gum_stalker_check_cache_support (stalker, &error))
+    return _gum_quick_throw_error (ctx, &error);
 
   so.user_data = user_data;
 

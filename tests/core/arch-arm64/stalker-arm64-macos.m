@@ -230,7 +230,7 @@ time_cocoa_startup (GumEventSink * sink,
     stalker = gum_stalker_new ();
     test_util_exclude_runner_code (stalker);
     gum_stalker_set_trust_threshold (stalker, 0);
-    gum_stalker_set_cache_dir (stalker, cache_dir);
+    g_assert_true (gum_stalker_set_cache_dir (stalker, cache_dir, NULL));
   }
 
   @autoreleasepool

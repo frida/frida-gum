@@ -333,6 +333,7 @@ struct _GumStalker
   gsize cache_image_span_size;
   gsize cache_journal_threshold;
   GumStalkerCacheLoadMode cache_load_mode;
+  GumStalkerCacheObstacle cache_obstacle;
   volatile gint cached_block_loads;
 #endif
   volatile gboolean any_probes_attached;
@@ -1359,6 +1360,10 @@ G_STATIC_ASSERT (GUM_POOL_SLAB_SIZE_DYNAMIC + GUM_SLOW_SLAB_SIZE_DYNAMIC <=
 G_STATIC_ASSERT (GUM_SHARED_CODE_RANGE_SIZE <= GUM_DIRECT_BRANCH_REACH);
 G_STATIC_ASSERT (GUM_PRIVATE_CODE_RANGE_SIZE <= GUM_DIRECT_BRANCH_REACH);
 
+#ifdef GUM_HAVE_STALKER_CACHE
+static gboolean gum_stalker_identify_own_cache_unit (GumStalker * self,
+    GumStalkerCacheUnit * unit, GError ** error);
+#endif
 G_GNUC_INTERNAL GumFollowResult _gum_stalker_do_follow_me (GumStalker * self,
     GumStalkerTransformer * transformer, GumEventSink * sink,
     gpointer ret_addr);
@@ -2520,31 +2525,101 @@ gum_stalker_get_cache_dir (GumStalker * self)
   return self->cache_dir;
 }
 
-void
+gboolean
 gum_stalker_set_cache_dir (GumStalker * self,
-                           const gchar * path)
+                           const gchar * path,
+                           GError ** error)
 {
+#ifdef GUM_HAVE_STALKER_CACHE
+  GumStalkerCache * cache = NULL;
+
+  if (path != NULL)
+  {
+    GumStalkerCacheUnit own_unit;
+
+    if (!gum_stalker_identify_own_cache_unit (self, &own_unit, error))
+      return FALSE;
+
+    cache = _gum_stalker_cache_new (path, &own_unit, error);
+    if (cache == NULL)
+      return FALSE;
+  }
+
   GUM_STALKER_LOCK (self);
 
   g_free (self->cache_dir);
   self->cache_dir = g_strdup (path);
 
-#ifdef GUM_HAVE_STALKER_CACHE
   if (self->cache != NULL)
   {
     _gum_stalker_cache_flush (self->cache);
     _gum_stalker_cache_unref (self->cache);
   }
-  self->cache = (path != NULL) ? _gum_stalker_cache_new (path) : NULL;
-  if (self->cache != NULL)
+  self->cache = cache;
+  if (cache != NULL)
   {
-    _gum_stalker_cache_set_journal_threshold (self->cache,
+    _gum_stalker_cache_set_journal_threshold (cache,
         self->cache_journal_threshold);
   }
-#endif
 
   GUM_STALKER_UNLOCK (self);
+
+  return TRUE;
+#else
+  if (path != NULL)
+    return gum_stalker_check_cache_support (self, error);
+
+  g_clear_pointer (&self->cache_dir, g_free);
+
+  return TRUE;
+#endif
 }
+
+gboolean
+gum_stalker_check_cache_support (GumStalker * self,
+                                 GError ** error)
+{
+#ifdef GUM_HAVE_STALKER_CACHE
+  GumStalkerCacheUnit own_unit;
+
+  return gum_stalker_identify_own_cache_unit (self, &own_unit, error);
+#else
+  g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+      "Stalker's code cache is not supported on this platform");
+  return FALSE;
+#endif
+}
+
+#ifdef GUM_HAVE_STALKER_CACHE
+
+static gboolean
+gum_stalker_identify_own_cache_unit (GumStalker * self,
+                                     GumStalkerCacheUnit * unit,
+                                     GError ** error)
+{
+  if (!gum_stalker_exec_ctx_slot.has_layout ||
+      self->cache_obstacle == GUM_STALKER_CACHE_OBSTACLE_EXEC_CTX_SLOT_LAYOUT)
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+        "Stalker's code cache is unavailable in this process: unable to "
+        "discover the thread-local storage layout");
+    return FALSE;
+  }
+
+  if (!_gum_stalker_cache_identify_own_unit (unit) ||
+      self->cache_obstacle == GUM_STALKER_CACHE_OBSTACLE_OWN_UNIT)
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+        "Stalker's code cache is unavailable in this process: unable to "
+        "identify the image containing Gum, as it has no unique ID and is "
+        "not mapped from a file");
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+#endif
 
 void
 gum_stalker_flush (GumStalker * self)
@@ -3894,6 +3969,13 @@ _gum_stalker_set_cache_load_mode (GumStalker * self,
                                   GumStalkerCacheLoadMode mode)
 {
   self->cache_load_mode = mode;
+}
+
+void
+_gum_stalker_set_cache_obstacle (GumStalker * self,
+                                 GumStalkerCacheObstacle obstacle)
+{
+  self->cache_obstacle = obstacle;
 }
 
 guint
@@ -7718,16 +7800,10 @@ gum_code_store_setup_cache (GumCodeStore * store)
   store->cache = NULL;
   recorder->active = FALSE;
 
-  if (key->cache == NULL || key->cache_key == NULL ||
-      !store->ctx_slot->has_layout)
-  {
+  if (key->cache == NULL || key->cache_key == NULL)
     return;
-  }
 
-  libgum = _gum_stalker_cache_find_unit (key->cache,
-      gum_strip_code_address (GUM_ADDRESS (gum_code_store_setup_cache)));
-  if (libgum == NULL)
-    return;
+  libgum = _gum_stalker_cache_get_own_unit (key->cache);
 
   memset (&recipe, 0, sizeof (recipe));
   recipe.format_version = GUM_CACHED_BLOCK_FORMAT_VERSION;

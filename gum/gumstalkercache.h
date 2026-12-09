@@ -121,14 +121,20 @@ G_GNUC_INTERNAL void _gum_stalker_cache_image_add_manifest_entry (
     GumStalkerCacheImage * self, guint64 key, guint64 checksum,
     gboolean dead);
 
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_identify_own_unit (
+    GumStalkerCacheUnit * unit);
+
 G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_new (
-    const gchar * directory);
+    const gchar * directory, const GumStalkerCacheUnit * own_unit,
+    GError ** error);
 G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_ref (
     GumStalkerCache * self);
 G_GNUC_INTERNAL void _gum_stalker_cache_unref (GumStalkerCache * self);
 G_GNUC_INTERNAL void _gum_stalker_cache_set_journal_threshold (
     GumStalkerCache * self, gsize size);
 
+G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_get_own_unit (
+    GumStalkerCache * self);
 G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_find_unit (
     GumStalkerCache * self, GumAddress address);
 G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_find_unit_by_id (

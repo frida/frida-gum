@@ -533,6 +533,8 @@ TESTLIST_BEGIN (script)
     TESTENTRY (follow_with_cmodule_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
     TESTENTRY (follow_with_js_transform_is_not_cached)
+    TESTENTRY (cache_dir_should_be_refused_without_exec_ctx_slot_layout)
+    TESTENTRY (cache_dir_should_be_refused_without_own_unit)
 #endif
     TESTENTRY (cache_dir_can_be_set)
     TESTENTRY (stalker_events_can_be_parsed)
@@ -775,6 +777,8 @@ static guint run_cache_workload (TestScriptFixture * fixture,
     const TestCacheWorkload * workload, const gchar * setup_code,
     const gchar * follow_options);
 static gboolean skip_if_cache_is_unavailable (void);
+static void assert_cache_dir_refused (TestScriptFixture * fixture,
+    GumStalkerCacheObstacle obstacle, const gchar * reason);
 #endif
 
 static gpointer sleeping_dummy (gpointer data);
@@ -6700,16 +6704,85 @@ skip_if_cache_is_unavailable (void)
   return TRUE;
 }
 
+TESTCASE (cache_dir_should_be_refused_without_exec_ctx_slot_layout)
+{
+  assert_cache_dir_refused (fixture,
+      GUM_STALKER_CACHE_OBSTACLE_EXEC_CTX_SLOT_LAYOUT,
+      "unable to discover the thread-local storage layout");
+}
+
+TESTCASE (cache_dir_should_be_refused_without_own_unit)
+{
+  assert_cache_dir_refused (fixture, GUM_STALKER_CACHE_OBSTACLE_OWN_UNIT,
+      "unable to identify the image containing Gum");
+}
+
+static void
+assert_cache_dir_refused (TestScriptFixture * fixture,
+                          GumStalkerCacheObstacle obstacle,
+                          const gchar * reason)
+{
+  gchar * cache_dir, * escaped_cache_dir;
+  GumStalker * stalker;
+  TestScriptMessageItem * item;
+
+  cache_dir = g_dir_make_tmp ("gum-stalker-cache-XXXXXX", NULL);
+  g_assert_nonnull (cache_dir);
+  escaped_cache_dir = g_strescape (cache_dir, NULL);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "recv('go', () => {"
+      "  try {"
+      "    Stalker.cacheDir = '%s';"
+      "    send('set');"
+      "  } catch (e) {"
+      "    send(e.message);"
+      "  }"
+      "  send(Stalker.cacheDir);"
+      "  try {"
+      "    Stalker.follow({ cache: { key: 'refused' } });"
+      "    send('followed');"
+      "  } catch (e) {"
+      "    send(e.message);"
+      "  }"
+      "});",
+      escaped_cache_dir);
+
+  stalker = gum_script_get_stalker (fixture->script);
+  _gum_stalker_set_cache_obstacle (stalker, obstacle);
+  POST_MESSAGE ("{\"type\":\"go\"}");
+
+  item = test_script_fixture_pop_message (fixture);
+  g_assert_nonnull (strstr (item->message, reason));
+  test_script_message_item_free (item);
+  EXPECT_SEND_MESSAGE_WITH ("null");
+  item = test_script_fixture_pop_message (fixture);
+  g_assert_nonnull (strstr (item->message, reason));
+  test_script_message_item_free (item);
+  EXPECT_NO_MESSAGES ();
+
+  UNLOAD_SCRIPT ();
+  g_assert_cmpint (g_rmdir (cache_dir), ==, 0);
+  g_free (escaped_cache_dir);
+  g_free (cache_dir);
+}
+
 #endif
 
 TESTCASE (cache_dir_can_be_set)
 {
   gchar * cache_dir, * escaped_cache_dir;
 
+#if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
+  if (skip_if_cache_is_unavailable ())
+    return;
+#endif
+
   cache_dir = g_dir_make_tmp ("gum-stalker-cache-XXXXXX", NULL);
   g_assert_nonnull (cache_dir);
   escaped_cache_dir = g_strescape (cache_dir, NULL);
 
+#if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
   COMPILE_AND_LOAD_SCRIPT (
       "send(Stalker.cacheDir);"
       "Stalker.cacheDir = '%s';"
@@ -6721,6 +6794,19 @@ TESTCASE (cache_dir_can_be_set)
   EXPECT_SEND_MESSAGE_WITH ("null");
   EXPECT_SEND_MESSAGE_WITH ("true");
   EXPECT_SEND_MESSAGE_WITH ("null");
+#else
+  COMPILE_AND_LOAD_SCRIPT (
+      "try {"
+      "  Stalker.cacheDir = '%s';"
+      "} catch (e) {"
+      "  send(e.message);"
+      "}"
+      "send(Stalker.cacheDir);",
+      escaped_cache_dir);
+  EXPECT_SEND_MESSAGE_WITH (
+      "\"stalker's code cache is not supported on this platform\"");
+  EXPECT_SEND_MESSAGE_WITH ("null");
+#endif
   EXPECT_NO_MESSAGES ();
 
   UNLOAD_SCRIPT ();

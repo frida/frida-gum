@@ -545,7 +545,7 @@ GUMJS_DEFINE_SETTER (gumjs_stalker_set_cache_dir)
 
   if (value->IsNull ())
   {
-    gum_stalker_set_cache_dir (stalker, NULL);
+    gum_stalker_set_cache_dir (stalker, NULL, NULL);
     return;
   }
 
@@ -556,7 +556,9 @@ GUMJS_DEFINE_SETTER (gumjs_stalker_set_cache_dir)
   }
 
   String::Utf8Value path (isolate, value);
-  gum_stalker_set_cache_dir (stalker, *path);
+  GError * error = NULL;
+  gum_stalker_set_cache_dir (stalker, *path, &error);
+  _gum_v8_maybe_throw (isolate, &error);
 }
 
 GUMJS_DEFINE_GETTER (gumjs_stalker_get_queue_capacity)
@@ -645,6 +647,14 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
       &so.on_event, &user_data, &exclusions, &cache_key,
       &cache_regions_value, &cache_user_data_use, &cache_restore))
     return;
+
+  GError * error = NULL;
+  if (cache_key != NULL && !gum_stalker_check_cache_support (stalker, &error))
+  {
+    g_array_free (exclusions, TRUE);
+    _gum_v8_maybe_throw (isolate, &error);
+    return;
+  }
 
   so.user_data = user_data;
 

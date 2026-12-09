@@ -27,6 +27,10 @@ struct _GumStalkerCacheModuleTracker
 static void gum_stalker_cache_module_tracker_add_image (
     GumStalkerCacheModuleTracker * self, const struct mach_header_64 * header,
     GumFoundStalkerCacheModuleFunc func, gpointer user_data);
+static gboolean gum_describe_image (const struct mach_header_64 * header,
+    GumStalkerCacheModule * module);
+
+extern const struct mach_header_64 __dso_handle;
 
 GumStalkerCacheModuleTracker *
 _gum_stalker_cache_module_tracker_new (void)
@@ -109,13 +113,35 @@ gum_stalker_cache_module_tracker_add_image (
     GumFoundStalkerCacheModuleFunc func,
     gpointer user_data)
 {
+  GumStalkerCacheModule module;
+
+  if (!gum_describe_image (header, &module))
+    return;
+
+  if ((header->flags & MH_DYLIB_IN_CACHE) != 0)
+  {
+    if (self->shared_cache_base != 0 &&
+        module.base >= self->shared_cache_base)
+    {
+      self->shared_cache_size = MAX (self->shared_cache_size,
+          module.base + module.size - self->shared_cache_base);
+    }
+    return;
+  }
+
+  func (&module, user_data);
+}
+
+static gboolean
+gum_describe_image (const struct mach_header_64 * header,
+                    GumStalkerCacheModule * module)
+{
   const guint8 * command;
   guint32 i;
   const guint8 * id = NULL;
   GumAddress text_vmaddr = 0;
   gboolean have_text = FALSE;
   GumAddress end_vmaddr = 0;
-  GumStalkerCacheModule module;
 
   command = (const guint8 *) (header + 1);
   for (i = 0; i != header->ncmds; i++)
@@ -147,25 +173,13 @@ gum_stalker_cache_module_tracker_add_image (
   }
 
   if (!have_text)
-    return;
+    return FALSE;
 
-  if ((header->flags & MH_DYLIB_IN_CACHE) != 0)
-  {
-    if (self->shared_cache_base != 0 &&
-        GUM_ADDRESS (header) >= self->shared_cache_base)
-    {
-      self->shared_cache_size = MAX (self->shared_cache_size,
-          GUM_ADDRESS (header) + (end_vmaddr - text_vmaddr) -
-          self->shared_cache_base);
-    }
-    return;
-  }
+  module->id = id;
+  module->base = GUM_ADDRESS (header);
+  module->size = end_vmaddr - text_vmaddr;
 
-  module.id = id;
-  module.base = GUM_ADDRESS (header);
-  module.size = end_vmaddr - text_vmaddr;
-
-  func (&module, user_data);
+  return TRUE;
 }
 
 gboolean
@@ -175,6 +189,22 @@ _gum_stalker_cache_module_tracker_identify_module (
     guint8 * id)
 {
   return FALSE;
+}
+
+gboolean
+_gum_stalker_cache_identify_own_unit (GumStalkerCacheUnit * unit)
+{
+  GumStalkerCacheModule module;
+
+  gum_describe_image (&__dso_handle, &module);
+  if (module.id == NULL)
+    return FALSE;
+
+  memcpy (unit->id, module.id, sizeof (unit->id));
+  unit->base = module.base;
+  unit->size = module.size;
+
+  return TRUE;
 }
 
 void
