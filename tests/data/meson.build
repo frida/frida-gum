@@ -115,10 +115,21 @@ if host_os_family == 'linux'
     link_with: module_registry_dependency,
     link_args: '-Wl,--hash-style=sysv',
   )
+endif
+
+if host_os_family == 'windows'
+  stalker_cache_target_link_args = []
+  if cc.get_argument_syntax() == 'msvc'
+    stalker_cache_target_link_args += '/DEBUG:NONE'
+  endif
+elif host_os_family == 'linux'
+  stalker_cache_target_link_args = '-Wl,--build-id=none'
+endif
+if host_os_family in ['windows', 'linux']
   shared_module('stalker-cache-target-without-build-id',
     'stalker-cache-target.c',
     name_prefix: '',
-    link_args: '-Wl,--build-id=none',
+    link_args: stalker_cache_target_link_args,
   )
 endif
 

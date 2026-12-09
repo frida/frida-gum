@@ -135,6 +135,8 @@ if host_os_family == 'windows'
     'backend-windows' / 'gumwindowsmoduleresolver.c',
     'backend-windows' / 'gumpemapper.c',
     'backend-windows' / 'gumtls-windows.c',
+    'gumstalkercache.c',
+    'backend-windows' / 'gumstalkercache-windows.c',
     'backend-dbghelp' / 'gumdbghelp.c',
     'backend-dbghelp' / 'gumdbghelpbacktracer.c',
     'backend-dbghelp' / 'gumsymbolutil-dbghelp.c',
@@ -174,6 +176,7 @@ if host_os_family == 'darwin'
     'backend-darwin' / 'gumdarwinmoduleresolver.c',
     'gumstalkercache.c',
     'backend-darwin' / 'gumstalkercache-darwin.c',
+    'backend-posix' / 'gumstalkercache-posix.c',
   ]
   if have_ptrauth
     gum_sources += 'backend-posix' / 'gumexceptor-arm64e.S'
@@ -204,6 +207,7 @@ if host_os_family == 'linux'
     'backend-linux' / 'gumunwindbroker-linux.c',
     'gumstalkercache.c',
     'backend-elf' / 'gumstalkercache-elf.c',
+    'backend-posix' / 'gumstalkercache-posix.c',
   ]
   if host_os == 'android'
     gum_backend_headers += [
