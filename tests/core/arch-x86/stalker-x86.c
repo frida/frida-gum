@@ -113,6 +113,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (unfollow_should_take_effect_after_sleep)
   TESTENTRY (unfollow_should_take_effect_after_condition_wait)
   TESTENTRY (unfollow_should_take_effect_after_call_from_transform)
+  TESTENTRY (garbage_collection_should_wait_for_departing_thread)
   TESTENTRY (self_modifying_code_should_be_detected_with_threshold_minus_one)
   TESTENTRY (self_modifying_code_should_not_be_detected_with_threshold_zero)
   TESTENTRY (self_modifying_code_should_be_detected_with_threshold_one)
@@ -828,6 +829,149 @@ TESTCASE (unfollow_should_take_effect_after_call_from_transform)
   blocking_call_loop_await_unfollow (&loop);
 
   blocking_call_loop_stop (&loop);
+}
+
+#define TEST_TYPE_DEPARTURE_OBSERVER (test_departure_observer_get_type ())
+G_DECLARE_FINAL_TYPE (TestDepartureObserver, test_departure_observer, TEST,
+                      DEPARTURE_OBSERVER, GObject)
+
+struct _TestDepartureObserver
+{
+  GObject parent;
+
+  GumStalker * stalker;
+  GMutex mutex;
+  GCond cond;
+  gboolean armed;
+  gboolean departing;
+  gboolean collected;
+  gboolean garbage_was_pending;
+};
+
+static void unfollow_from_excluded_code (TestDepartureObserver * observer);
+static gpointer collect_garbage_during_departure (gpointer data);
+static void test_departure_observer_iface_init (gpointer g_iface,
+    gpointer iface_data);
+static void test_departure_observer_finalize (GObject * object);
+static void test_departure_observer_switch_callback (
+    GumStalkerObserver * observer, gpointer from_address,
+    gpointer start_address, gpointer from_insn, gpointer * target);
+
+G_DEFINE_TYPE_EXTENDED (TestDepartureObserver,
+                        test_departure_observer,
+                        G_TYPE_OBJECT,
+                        0,
+                        G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_OBSERVER,
+                            test_departure_observer_iface_init))
+
+TESTCASE (garbage_collection_should_wait_for_departing_thread)
+{
+  GumStalker * stalker;
+  TestDepartureObserver * observer;
+  GThread * collector;
+
+  stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
+
+  observer = g_object_new (TEST_TYPE_DEPARTURE_OBSERVER, NULL);
+  observer->stalker = stalker;
+  collector = g_thread_new ("stalker-test-collector",
+      collect_garbage_during_departure, observer);
+
+  gum_stalker_follow_me (stalker, NULL, GUM_EVENT_SINK (fixture->sink));
+  gum_stalker_set_observer (stalker, GUM_STALKER_OBSERVER (observer));
+  unfollow_from_excluded_code (observer);
+
+  g_thread_join (collector);
+  g_assert_true (observer->garbage_was_pending);
+  g_assert_false (gum_stalker_garbage_collect (stalker));
+  g_object_unref (stalker);
+
+  g_object_unref (observer);
+}
+
+static GUM_NOINLINE void
+unfollow_from_excluded_code (TestDepartureObserver * observer)
+{
+  gum_stalker_unfollow_me (observer->stalker);
+  observer->armed = TRUE;
+}
+
+static gpointer
+collect_garbage_during_departure (gpointer data)
+{
+  TestDepartureObserver * self = data;
+
+  g_mutex_lock (&self->mutex);
+  while (!self->departing)
+    g_cond_wait (&self->cond, &self->mutex);
+  g_mutex_unlock (&self->mutex);
+
+  g_usleep (50000);
+  self->garbage_was_pending = gum_stalker_garbage_collect (self->stalker);
+
+  g_mutex_lock (&self->mutex);
+  self->collected = TRUE;
+  g_cond_signal (&self->cond);
+  g_mutex_unlock (&self->mutex);
+
+  return NULL;
+}
+
+static void
+test_departure_observer_class_init (TestDepartureObserverClass * klass)
+{
+  GObjectClass * object_class = G_OBJECT_CLASS (klass);
+
+  object_class->finalize = test_departure_observer_finalize;
+}
+
+static void
+test_departure_observer_iface_init (gpointer g_iface,
+                                    gpointer iface_data)
+{
+  GumStalkerObserverInterface * iface = g_iface;
+
+  iface->switch_callback = test_departure_observer_switch_callback;
+}
+
+static void
+test_departure_observer_init (TestDepartureObserver * self)
+{
+  g_mutex_init (&self->mutex);
+  g_cond_init (&self->cond);
+}
+
+static void
+test_departure_observer_finalize (GObject * object)
+{
+  TestDepartureObserver * self = TEST_DEPARTURE_OBSERVER (object);
+
+  g_cond_clear (&self->cond);
+  g_mutex_clear (&self->mutex);
+
+  G_OBJECT_CLASS (test_departure_observer_parent_class)->finalize (object);
+}
+
+static void
+test_departure_observer_switch_callback (GumStalkerObserver * observer,
+                                         gpointer from_address,
+                                         gpointer start_address,
+                                         gpointer from_insn,
+                                         gpointer * target)
+{
+  TestDepartureObserver * self = TEST_DEPARTURE_OBSERVER (observer);
+
+  if (!self->armed)
+    return;
+  self->armed = FALSE;
+
+  g_mutex_lock (&self->mutex);
+  self->departing = TRUE;
+  g_cond_signal (&self->cond);
+  while (!self->collected)
+    g_cond_wait (&self->cond, &self->mutex);
+  g_mutex_unlock (&self->mutex);
 }
 
 TESTCASE (self_modifying_code_should_be_detected_with_threshold_minus_one)
