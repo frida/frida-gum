@@ -10,7 +10,15 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 #include <glib/gstdio.h>
+#ifdef HAVE_PTRAUTH
+# include <ptrauth.h>
+#endif
+#ifdef HAVE_WINDOWS
+# include <setjmp.h>
+# include <windows.h>
+#endif
 
 #define TESTCASE(NAME) \
     void test_cmodule_ ## NAME (TestCModuleFixture * fixture, \
@@ -62,6 +70,7 @@
     "#endif\n"
 
 typedef struct _TestCModuleFixture TestCModuleFixture;
+typedef struct _TestCModuleSymbol TestCModuleSymbol;
 
 struct _TestCModuleFixture
 {
@@ -69,6 +78,15 @@ struct _TestCModuleFixture
   GumCModule * cmodule;
 };
 
+struct _TestCModuleSymbol
+{
+  const gchar * name;
+  gconstpointer value;
+};
+
+static gboolean test_cmodule_fixture_build_with_symbols (
+    TestCModuleFixture * fixture, const gchar * source,
+    const TestCModuleSymbol * symbols, guint n_symbols);
 static gboolean test_cmodule_fixture_has_toolchain (
     TestCModuleFixture * fixture);
 static int test_cmodule_host_add (int a, int b);
@@ -100,7 +118,17 @@ static gboolean
 test_cmodule_fixture_build (TestCModuleFixture * fixture,
                             const gchar * source)
 {
+  return test_cmodule_fixture_build_with_symbols (fixture, source, NULL, 0);
+}
+
+static gboolean
+test_cmodule_fixture_build_with_symbols (TestCModuleFixture * fixture,
+                                         const gchar * source,
+                                         const TestCModuleSymbol * symbols,
+                                         guint n_symbols)
+{
   GError * error = NULL;
+  guint i;
 
   if (!test_cmodule_fixture_has_toolchain (fixture))
     return FALSE;
@@ -110,6 +138,11 @@ test_cmodule_fixture_build (TestCModuleFixture * fixture,
   g_assert_no_error (error);
 
   gum_cmodule_add_symbol (fixture->cmodule, "host_add", test_cmodule_host_add);
+  for (i = 0; i != n_symbols; i++)
+  {
+    gum_cmodule_add_symbol (fixture->cmodule, symbols[i].name,
+        symbols[i].value);
+  }
 
   gum_cmodule_link (fixture->cmodule, &error);
   g_assert_no_error (error);
