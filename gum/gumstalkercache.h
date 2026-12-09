@@ -8,6 +8,7 @@
 #define __GUM_STALKER_CACHE_H__
 
 #include "gummemory.h"
+#include "gummetalarray.h"
 
 G_BEGIN_DECLS
 
@@ -18,6 +19,10 @@ typedef struct _GumStalkerCacheRecipe GumStalkerCacheRecipe;
 typedef struct _GumStalkerCacheUnit GumStalkerCacheUnit;
 typedef struct _GumStalkerCacheRecord GumStalkerCacheRecord;
 typedef struct _GumStalkerCacheBlob GumStalkerCacheBlob;
+typedef struct _GumStalkerCacheEntry GumStalkerCacheEntry;
+typedef void (* GumStalkerCacheBuildImageFunc) (gconstpointer recipe,
+    gsize recipe_size, GumStalkerCacheEntry * entries, guint n_entries,
+    GumMetalArray * image);
 
 struct _GumStalkerCacheUnit
 {
@@ -33,6 +38,13 @@ struct _GumStalkerCacheRecord
   GumStalkerCacheBlob * blob;
 };
 
+struct _GumStalkerCacheEntry
+{
+  guint64 key;
+  gconstpointer data;
+  gsize size;
+};
+
 G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_new (
     const gchar * directory);
 G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_ref (
@@ -43,9 +55,12 @@ G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_find_unit (
     GumStalkerCache * self, GumAddress address);
 G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_find_unit_by_id (
     GumStalkerCache * self, const guint8 * id);
+G_GNUC_INTERNAL guint _gum_stalker_cache_get_unit_generation (
+    GumStalkerCache * self);
 
 G_GNUC_INTERNAL GumStalkerCacheRecipe * _gum_stalker_cache_obtain_recipe (
-    GumStalkerCache * self, gconstpointer recipe, gsize size);
+    GumStalkerCache * self, gconstpointer recipe, gsize size,
+    GumStalkerCacheBuildImageFunc build_image);
 
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_lookup (GumStalkerCache * self,
     GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
@@ -56,6 +71,10 @@ G_GNUC_INTERNAL void _gum_stalker_cache_store (GumStalkerCache * self,
     GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
     guint64 key, gconstpointer data, gsize size);
 G_GNUC_INTERNAL void _gum_stalker_cache_flush (GumStalkerCache * self);
+
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_map_image (GumStalkerCache * self,
+    GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
+    GumStalkerCacheRecord * image);
 
 G_END_DECLS
 
