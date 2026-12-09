@@ -32,6 +32,8 @@ G_GNUC_INTERNAL gboolean _gum_stalker_cache_module_tracker_has_changed (
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_module_tracker_enumerate_modules (
     GumStalkerCacheModuleTracker * self, GumFoundStalkerCacheModuleFunc func,
     gpointer user_data);
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_module_tracker_identify_module (
+    GumStalkerCacheModuleTracker * self, GumAddress base, guint8 * id);
 
 G_END_DECLS
 

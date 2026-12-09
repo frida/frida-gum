@@ -165,3 +165,12 @@ gum_stalker_cache_module_tracker_add_image (
 
   func (&module, user_data);
 }
+
+gboolean
+_gum_stalker_cache_module_tracker_identify_module (
+    GumStalkerCacheModuleTracker * self,
+    GumAddress base,
+    guint8 * id)
+{
+  return FALSE;
+}

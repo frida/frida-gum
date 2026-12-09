@@ -23,7 +23,10 @@
 #ifdef HAVE_LINUX
 # include <errno.h>
 # include <fcntl.h>
+# include <sys/mman.h>
 # include <sys/prctl.h>
+# include <sys/stat.h>
+# include <sys/sysmacros.h>
 # include <sys/wait.h>
 #endif
 
@@ -71,11 +74,15 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
 # define CACHE_HELPER_DIR_ENV "GUM_STALKER_CACHE_TEST_DIR"
 # define CACHE_HELPER_LZMA_DIR_ENV "GUM_STALKER_CACHE_TEST_LZMA_DIR"
 # define CACHE_HELPER_WARM_ENV "GUM_STALKER_CACHE_TEST_WARM"
+# define CACHE_HELPER_MODULE_ENV "GUM_STALKER_CACHE_TEST_MODULE"
 # define CACHE_RECORDS_SUFFIX ".cache"
 # define CACHE_IMAGE_SUFFIX ".image"
 # define CACHE_IMAGE_CODE_SIZE_OFFSET ((16 * 1024) + 108)
 # define CACHE_HELPER_RESULT_FORMAT "lzma_transforms=%u transforms=%u " \
     "blocks=%" G_GUINT64_FORMAT " callouts=%" G_GUINT64_FORMAT
+# define CACHE_MODULE_HELPER_RESULT_FORMAT "module_transforms=%u"
+# define CACHE_TARGET_FILENAME "stalker-cache-target-without-build-id.so"
+# define CACHE_TARGET_FUNCTION "stalker_cache_target_function"
 
 #endif
 
@@ -270,12 +277,20 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_records)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_stale_image)
 #ifdef HAVE_LINUX
-    TESTENTRY (cache_should_leave_out_module_without_build_id)
+    TESTENTRY (cache_should_serve_module_without_build_id_to_other_process)
+    TESTENTRY (cache_should_not_serve_module_replaced_by_other_file)
+    TESTENTRY (cache_should_not_serve_module_rewritten_with_other_size)
+    TESTENTRY (cache_should_not_serve_module_rewritten_with_other_mtime)
+    TESTENTRY (cache_should_leave_out_module_deleted_after_loading)
 #endif
 #if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
+    TESTENTRY (cache_should_leave_out_module_in_memfd)
     TESTENTRY (cache_should_serve_module_with_nonzero_vaddr)
 #endif
     TESTENTRY (cache_helper)
+#ifdef HAVE_LINUX
+    TESTENTRY (cache_module_helper)
+#endif
   TESTGROUP_END ()
 #endif
 
@@ -370,6 +385,7 @@ typedef enum _HeapReferenceKind HeapReferenceKind;
 typedef struct _CacheHelperResult CacheHelperResult;
 typedef struct _HeapReferenceState HeapReferenceState;
 # ifdef HAVE_LINUX
+typedef void (* ModuleChangeFunc) (const gchar * path);
 typedef gint (* DataModuleFunc) (void);
 # endif
 #endif
@@ -1023,13 +1039,30 @@ static void mark_leaf_and_keep (GumStalkerIterator * iterator,
 static void count_marked_run (GumCpuContext * cpu_context, gpointer user_data);
 static gboolean skip_if_cache_is_unavailable (void);
 # ifdef HAVE_LINUX
-static gboolean own_module_has_build_id (void);
+static gboolean own_module_has_identity (void);
+static gboolean module_has_build_id (GumModule * module);
 static gboolean find_build_id_section (const GumSectionDetails * details,
     gpointer user_data);
-static void test_cache_of_data_module (const gchar * filename,
+static gboolean mapping_has_file_identity (GumAddress address);
+static void test_cache_of_module_copy (ModuleChangeFunc change);
+static gchar * copy_module_without_build_id (const gchar * directory);
+static gboolean skip_if_file_identity_is_unavailable (const gchar * path);
+static guint run_cache_module_helper (const gchar * cache_dir,
+    const gchar * module_path);
+static void replace_module_with_copy (const gchar * path);
+static void set_modification_time (const gchar * path,
+    const struct timespec * mtime);
+static void append_to_module (const gchar * path);
+static void touch_module (const gchar * path);
+static GumModule * load_module (const gchar * path);
+static void test_cache_of_module (GumModule * module,
     const gchar * function_name, gboolean expect_cached);
 static GArray * run_data_module_workload (const gchar * cache_dir,
     DataModuleFunc func, gint expected_result);
+static void test_cache_of_data_module (const gchar * filename,
+    const gchar * function_name, gboolean expect_cached);
+static guint run_module_helper_workload (const gchar * cache_dir,
+    GumModule * module);
 # endif
 #endif
 
@@ -8946,18 +8979,97 @@ TESTCASE (cache_should_not_instrument_exclusive_access_from_stale_image)
 
 #ifdef HAVE_LINUX
 
-TESTCASE (cache_should_leave_out_module_without_build_id)
+TESTCASE (cache_should_serve_module_without_build_id_to_other_process)
 {
   if (skip_if_cache_is_unavailable ())
     return;
 
-  test_cache_of_data_module ("stalker-cache-target-without-build-id.so",
-      "stalker_cache_target_function", FALSE);
+  test_cache_of_module_copy (NULL);
+}
+
+TESTCASE (cache_should_not_serve_module_replaced_by_other_file)
+{
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_cache_of_module_copy (replace_module_with_copy);
+}
+
+TESTCASE (cache_should_not_serve_module_rewritten_with_other_size)
+{
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_cache_of_module_copy (append_to_module);
+}
+
+TESTCASE (cache_should_not_serve_module_rewritten_with_other_mtime)
+{
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_cache_of_module_copy (touch_module);
+}
+
+TESTCASE (cache_should_leave_out_module_deleted_after_loading)
+{
+  gchar * module_dir, * module_path;
+  GumModule * module;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  module_dir = make_cache_dir ();
+  module_path = copy_module_without_build_id (module_dir);
+
+  if (!skip_if_file_identity_is_unavailable (module_path))
+  {
+    module = load_module (module_path);
+    g_assert_cmpint (g_unlink (module_path), ==, 0);
+
+    test_cache_of_module (module, CACHE_TARGET_FUNCTION, FALSE);
+
+    g_object_unref (module);
+  }
+
+  remove_cache_dir (module_dir);
+  g_free (module_path);
 }
 
 #endif
 
 #if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
+
+TESTCASE (cache_should_leave_out_module_in_memfd)
+{
+  gchar * data_dir, * source_path, * contents, * module_path;
+  gsize size;
+  gint fd;
+  GumModule * module;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  data_dir = test_util_get_data_dir ();
+  source_path = g_build_filename (data_dir, CACHE_TARGET_FILENAME, NULL);
+  g_assert_true (g_file_get_contents (source_path, &contents, &size, NULL));
+
+  fd = memfd_create ("stalker-cache-target", 0);
+  g_assert_cmpint (fd, !=, -1);
+  g_assert_cmpint (write (fd, contents, size), ==, size);
+
+  module_path = g_strdup_printf ("/proc/self/fd/%d", fd);
+  module = load_module (module_path);
+
+  test_cache_of_module (module, CACHE_TARGET_FUNCTION, FALSE);
+
+  g_object_unref (module);
+  g_free (module_path);
+  close (fd);
+  g_free (contents);
+  g_free (source_path);
+  g_free (data_dir);
+}
 
 TESTCASE (cache_should_serve_module_with_nonzero_vaddr)
 {
@@ -9027,6 +9139,28 @@ TESTCASE (cache_helper)
   g_print ("<" CACHE_HELPER_RESULT_FORMAT "> ", n_lzma_transforms,
       n_transforms, state.block_count, state.callout_count);
 }
+
+#ifdef HAVE_LINUX
+
+TESTCASE (cache_module_helper)
+{
+  const gchar * cache_dir, * module_path;
+  GumModule * module;
+
+  cache_dir = g_getenv (CACHE_HELPER_DIR_ENV);
+  module_path = g_getenv (CACHE_HELPER_MODULE_ENV);
+  if (cache_dir == NULL || module_path == NULL)
+    return;
+
+  module = load_module (module_path);
+
+  g_print ("<" CACHE_MODULE_HELPER_RESULT_FORMAT "> ",
+      run_module_helper_workload (cache_dir, module));
+
+  g_object_unref (module);
+}
+
+#endif
 
 static void
 test_exclusive_access_events (const gchar * removed_suffix)
@@ -10287,9 +10421,10 @@ skip_if_cache_is_unavailable (void)
     return TRUE;
 
 #ifdef HAVE_LINUX
-  if (!own_module_has_build_id ())
+  if (!own_module_has_identity ())
   {
-    g_test_skip ("Stalker cache is off: Gum's own module has no build ID");
+    g_test_skip ("Stalker cache is off: Gum's own module has neither a build "
+        "ID nor a file identity");
     return TRUE;
   }
 #endif
@@ -10300,14 +10435,25 @@ skip_if_cache_is_unavailable (void)
 #ifdef HAVE_LINUX
 
 static gboolean
-own_module_has_build_id (void)
+own_module_has_identity (void)
 {
-  gboolean found = FALSE;
+  gboolean has_identity;
   GumModule * module;
 
   module = gum_process_find_module_by_address (GUM_ADDRESS (gum_stalker_new));
-  gum_module_enumerate_sections (module, find_build_id_section, &found);
+  has_identity = module_has_build_id (module) ||
+      mapping_has_file_identity (gum_module_get_range (module)->base_address);
   g_object_unref (module);
+
+  return has_identity;
+}
+
+static gboolean
+module_has_build_id (GumModule * module)
+{
+  gboolean found = FALSE;
+
+  gum_module_enumerate_sections (module, find_build_id_section, &found);
 
   return found;
 }
@@ -10325,23 +10471,238 @@ find_build_id_section (const GumSectionDetails * details,
   return FALSE;
 }
 
-static void
-test_cache_of_data_module (const gchar * filename,
-                           const gchar * function_name,
-                           gboolean expect_cached)
+static gboolean
+mapping_has_file_identity (GumAddress address)
 {
-  gchar * data_dir, * path;
+  gboolean has_identity = FALSE;
+  gchar * maps;
+  gchar ** lines, ** line;
+
+  g_assert_true (g_file_get_contents ("/proc/self/maps", &maps, NULL, NULL));
+  lines = g_strsplit (maps, "\n", -1);
+
+  for (line = lines; *line != NULL; line++)
+  {
+    guint64 start, end, inode;
+    guint dev_major, dev_minor;
+    gint path_offset = 0;
+    struct stat st;
+
+    if (sscanf (*line, "%" G_GINT64_MODIFIER "x-%" G_GINT64_MODIFIER "x %*s "
+        "%*x %x:%x %" G_GINT64_MODIFIER "u %n", &start, &end, &dev_major,
+        &dev_minor, &inode, &path_offset) != 5)
+    {
+      continue;
+    }
+
+    if (address < start || address >= end)
+      continue;
+
+    has_identity = stat (*line + path_offset, &st) == 0 &&
+        major (st.st_dev) == dev_major &&
+        minor (st.st_dev) == dev_minor &&
+        st.st_ino == inode;
+    break;
+  }
+
+  g_strfreev (lines);
+  g_free (maps);
+
+  return has_identity;
+}
+
+static void
+test_cache_of_module_copy (ModuleChangeFunc change)
+{
+  gchar * module_dir, * module_path, * cache_dir;
+
+  module_dir = make_cache_dir ();
+  module_path = copy_module_without_build_id (module_dir);
+
+  if (!skip_if_file_identity_is_unavailable (module_path))
+  {
+    cache_dir = make_cache_dir ();
+
+    g_assert_cmpuint (run_cache_module_helper (cache_dir, module_path), >, 0);
+    g_assert_cmpuint (run_cache_module_helper (cache_dir, module_path), ==, 0);
+
+    if (change != NULL)
+    {
+      change (module_path);
+      g_assert_cmpuint (run_cache_module_helper (cache_dir, module_path), >,
+          0);
+    }
+
+    remove_cache_dir (cache_dir);
+  }
+
+  remove_cache_dir (module_dir);
+  g_free (module_path);
+}
+
+static gchar *
+copy_module_without_build_id (const gchar * directory)
+{
+  gchar * data_dir, * source_path, * contents, * path;
+  gsize size;
+
+  data_dir = test_util_get_data_dir ();
+  source_path = g_build_filename (data_dir, CACHE_TARGET_FILENAME, NULL);
+  g_assert_true (g_file_get_contents (source_path, &contents, &size, NULL));
+
+  path = g_build_filename (directory, CACHE_TARGET_FILENAME, NULL);
+  g_assert_true (g_file_set_contents (path, contents, size, NULL));
+
+  g_free (contents);
+  g_free (source_path);
+  g_free (data_dir);
+
+  return path;
+}
+
+static gboolean
+skip_if_file_identity_is_unavailable (const gchar * path)
+{
+  GMappedFile * file;
+  gboolean available;
+
+  file = g_mapped_file_new (path, FALSE, NULL);
+  g_assert_nonnull (file);
+  available = mapping_has_file_identity (
+      GUM_ADDRESS (g_mapped_file_get_contents (file)));
+  g_mapped_file_unref (file);
+
+  if (available)
+    return FALSE;
+
+  g_test_skip ("File system reports other device numbers in maps than in "
+      "stat");
+
+  return TRUE;
+}
+
+static guint
+run_cache_module_helper (const gchar * cache_dir,
+                         const gchar * module_path)
+{
+  guint n_module_transforms;
+  const gchar * argv[] = {
+    gum_module_get_path (gum_process_get_main_module ()),
+    "-p", "/Core/Stalker/Cache/cache_module_helper",
+    NULL
+  };
+  gchar ** envp;
+  gchar * output = NULL;
+  gint wait_status;
+  GError * error = NULL;
+  const gchar * line;
+
+  envp = g_get_environ ();
+  envp = g_environ_setenv (envp, CACHE_HELPER_DIR_ENV, cache_dir, TRUE);
+  envp = g_environ_setenv (envp, CACHE_HELPER_MODULE_ENV, module_path, TRUE);
+
+  g_assert_true (g_spawn_sync (NULL, (gchar **) argv, envp,
+      G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &output, NULL, &wait_status,
+      &error));
+  g_assert_no_error (error);
+  if (!g_spawn_check_wait_status (wait_status, NULL))
+    g_error ("Cache module helper failed:\n%s", output);
+
+  line = strchr (output, '<');
+  g_assert_nonnull (line);
+  g_assert_cmpint (sscanf (line + 1, CACHE_MODULE_HELPER_RESULT_FORMAT,
+      &n_module_transforms), ==, 1);
+
+  g_free (output);
+  g_strfreev (envp);
+
+  return n_module_transforms;
+}
+
+static void
+replace_module_with_copy (const gchar * path)
+{
+  struct stat st;
+  gchar * contents, * copy_path;
+  gsize size;
+
+  g_assert_cmpint (stat (path, &st), ==, 0);
+  g_assert_true (g_file_get_contents (path, &contents, &size, NULL));
+
+  copy_path = g_strconcat (path, ".copy", NULL);
+  g_assert_true (g_file_set_contents (copy_path, contents, size, NULL));
+  set_modification_time (copy_path, &st.st_mtim);
+  g_assert_cmpint (g_rename (copy_path, path), ==, 0);
+
+  g_free (copy_path);
+  g_free (contents);
+}
+
+static void
+set_modification_time (const gchar * path,
+                       const struct timespec * mtime)
+{
+  struct timespec times[2];
+
+  times[0].tv_sec = 0;
+  times[0].tv_nsec = UTIME_OMIT;
+  times[1] = *mtime;
+
+  g_assert_cmpint (utimensat (AT_FDCWD, path, times, 0), ==, 0);
+}
+
+static void
+append_to_module (const gchar * path)
+{
+  struct stat st;
+  gint fd;
+  const guint8 padding[16] = { 0, };
+
+  g_assert_cmpint (stat (path, &st), ==, 0);
+
+  fd = open (path, O_WRONLY | O_APPEND);
+  g_assert_cmpint (fd, !=, -1);
+  g_assert_cmpint (write (fd, padding, sizeof (padding)), ==,
+      sizeof (padding));
+  close (fd);
+
+  set_modification_time (path, &st.st_mtim);
+}
+
+static void
+touch_module (const gchar * path)
+{
+  struct stat st;
+  struct timespec mtime;
+
+  g_assert_cmpint (stat (path, &st), ==, 0);
+
+  mtime = st.st_mtim;
+  mtime.tv_sec++;
+  set_modification_time (path, &mtime);
+}
+
+static GumModule *
+load_module (const gchar * path)
+{
   GumModule * module;
   GError * error = NULL;
+
+  module = gum_module_load (path, &error);
+  g_assert_no_error (error);
+
+  return module;
+}
+
+static void
+test_cache_of_module (GumModule * module,
+                      const gchar * function_name,
+                      gboolean expect_cached)
+{
   DataModuleFunc func;
   gint expected_result;
   gchar * cache_dir;
   GArray * cold_starts, * warm_starts;
-
-  data_dir = test_util_get_data_dir ();
-  path = g_build_filename (data_dir, filename, NULL);
-  module = gum_module_load (path, &error);
-  g_assert_no_error (error);
 
   func = GSIZE_TO_POINTER (gum_module_find_export_by_name (module,
       function_name));
@@ -10363,9 +10724,6 @@ test_cache_of_data_module (const gchar * filename,
   g_array_free (warm_starts, TRUE);
   g_array_free (cold_starts, TRUE);
   remove_cache_dir (cache_dir);
-  g_object_unref (module);
-  g_free (path);
-  g_free (data_dir);
 }
 
 static GArray *
@@ -10403,6 +10761,74 @@ run_data_module_workload (const gchar * cache_dir,
   g_assert_cmpint (func_result, ==, expected_result);
 
   return starts;
+}
+
+static void
+test_cache_of_data_module (const gchar * filename,
+                           const gchar * function_name,
+                           gboolean expect_cached)
+{
+  gchar * data_dir, * path;
+  GumModule * module;
+
+  data_dir = test_util_get_data_dir ();
+  path = g_build_filename (data_dir, filename, NULL);
+  module = load_module (path);
+
+  test_cache_of_module (module, function_name, expect_cached);
+
+  g_object_unref (module);
+  g_free (path);
+  g_free (data_dir);
+}
+
+static guint
+run_module_helper_workload (const gchar * cache_dir,
+                            GumModule * module)
+{
+  guint n_module_transforms = 0;
+  DataModuleFunc func;
+  gint expected_result, result;
+  GArray * starts;
+  GumStalkerTransformer * transformer;
+  GumStalker * stalker;
+  const GumMemoryRange * range;
+  guint i;
+
+  func = GSIZE_TO_POINTER (gum_module_find_export_by_name (module,
+      CACHE_TARGET_FUNCTION));
+  g_assert_nonnull (func);
+  expected_result = func ();
+
+  starts = g_array_new (FALSE, FALSE, sizeof (GumAddress));
+  transformer = make_recording_transformer (starts);
+
+  stalker = gum_stalker_new ();
+  gum_stalker_set_cache_dir (stalker, cache_dir);
+
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  result = func ();
+  gum_stalker_unfollow_me (stalker);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+  g_object_unref (transformer);
+
+  g_assert_cmpint (result, ==, expected_result);
+
+  range = gum_module_get_range (module);
+  for (i = 0; i != starts->len; i++)
+  {
+    GumAddress start = g_array_index (starts, GumAddress, i);
+
+    if (GUM_MEMORY_RANGE_INCLUDES (range, start))
+      n_module_transforms++;
+  }
+
+  g_array_free (starts, TRUE);
+
+  return n_module_transforms;
 }
 
 #endif
