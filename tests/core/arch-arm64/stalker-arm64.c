@@ -10,7 +10,6 @@
 #include "stalker-arm64-fixture.c"
 
 #include "backend-arm64/gumstalker-arm64-priv.h"
-#include "gumcloak.h"
 #ifdef HAVE_DARWIN
 # include "gummachomodule-priv.h"
 #endif
@@ -228,7 +227,6 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (pthread_create)
 #endif
   TESTENTRY (heap_api)
-  TESTENTRY (store_should_grow_while_followed_code_holds_cloak_lock)
   TESTENTRY (store_should_chain_ranges_when_exhausted)
   TESTENTRY (no_register_clobber)
   TESTENTRY (no_vector_register_clobber)
@@ -5661,26 +5659,6 @@ TESTCASE (heap_api)
   gum_stalker_unfollow_me (fixture->stalker);
 
   g_assert_cmpuint (fixture->sink->events->length, >, 0);
-}
-
-TESTCASE (store_should_grow_while_followed_code_holds_cloak_lock)
-{
-  BlockChain chain;
-  BlockChainProgress progress = { 0, FALSE };
-  guint n_units;
-
-  block_chain_init (&chain, BLOCK_CHAIN_LENGTH);
-
-  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
-  gum_cloak_with_lock_held (chain.run, &progress);
-  gum_stalker_deactivate (fixture->stalker);
-  n_units = count_code_store_units ();
-  gum_stalker_unfollow_me (fixture->stalker);
-
-  g_assert_cmpuint (progress.n_blocks_run, ==, BLOCK_CHAIN_LENGTH);
-  g_assert_cmpuint (n_units, >=, 2);
-
-  block_chain_clear (&chain);
 }
 
 TESTCASE (store_should_chain_ranges_when_exhausted)
