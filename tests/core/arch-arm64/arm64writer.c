@@ -36,6 +36,7 @@ TESTLIST_BEGIN (arm64writer)
   TESTENTRY (ldr_integer_reg_reg_imm)
   TESTENTRY (ldr_integer_reg_reg_imm_mode)
   TESTENTRY (ldr_fp_reg_reg_imm)
+  TESTENTRY (ldur_reg_reg_offset)
   TESTENTRY (ldrsw_reg_reg_imm)
   TESTENTRY (str_integer_reg_reg_imm)
   TESTENTRY (str_integer_reg_reg_imm_mode)
@@ -362,6 +363,48 @@ TESTCASE (ldr_fp_reg_reg_imm)
   gum_arm64_writer_put_ldr_reg_reg_offset (&fixture->aw, ARM64_REG_Q3,
       ARM64_REG_X7, 16);
   assert_output_n_equals (2, 0x3dc004e3);
+}
+
+TESTCASE (ldur_reg_reg_offset)
+{
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_X3, ARM64_REG_X5, -8));
+  assert_output_n_equals (0, 0xf85f80a3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_W3, ARM64_REG_X5, -4));
+  assert_output_n_equals (1, 0xb85fc0a3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_X3, ARM64_REG_X5, 3));
+  assert_output_n_equals (2, 0xf84030a3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_X3, ARM64_REG_SP, -256));
+  assert_output_n_equals (3, 0xf85003e3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_W3, ARM64_REG_SP, 255));
+  assert_output_n_equals (4, 0xb84ff3e3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_D3, ARM64_REG_X7, -8));
+  assert_output_n_equals (5, 0xfc5f80e3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_S3, ARM64_REG_X7, 1));
+  assert_output_n_equals (6, 0xbc4010e3);
+
+  g_assert_true (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_Q3, ARM64_REG_X7, -16));
+  assert_output_n_equals (7, 0x3cdf00e3);
+
+  g_assert_false (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_X3, ARM64_REG_X5, 256));
+  g_assert_false (gum_arm64_writer_put_ldur_reg_reg_offset (&fixture->aw,
+      ARM64_REG_X3, ARM64_REG_X5, -257));
+  g_assert_cmpuint (gum_arm64_writer_offset (&fixture->aw), ==,
+      8 * sizeof (guint32));
 }
 
 TESTCASE (ldrsw_reg_reg_imm)
