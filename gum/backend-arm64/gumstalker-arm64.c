@@ -28,7 +28,6 @@
 # include <ptrauth.h>
 #endif
 #ifdef GUM_HAVE_STALKER_CACHE
-# include "gumcloak.h"
 # include "gummetalhash.h"
 # include "gumstalkercache.h"
 #endif
@@ -4156,8 +4155,7 @@ gum_exec_ctx_find_cache_unit (GumExecCtx * ctx,
       ctx->activation_target != NULL ||
       flags != 0 ||
       gum_classify_trust_threshold (stalker->trust_threshold) !=
-          store->key.trust_class ||
-      gum_cloak_is_locked ())
+          store->key.trust_class)
   {
     return NULL;
   }
