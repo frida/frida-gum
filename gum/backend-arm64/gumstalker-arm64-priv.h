@@ -30,6 +30,8 @@ G_GNUC_INTERNAL void _gum_stalker_set_code_range_size (GumStalker * self,
 #ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL void _gum_stalker_set_cache_image_span_size (
     GumStalker * self, gsize size);
+G_GNUC_INTERNAL void _gum_stalker_set_cache_journal_threshold (
+    GumStalker * self, gsize size);
 #endif
 G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
     void);

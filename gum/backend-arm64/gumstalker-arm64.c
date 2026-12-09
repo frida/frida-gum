@@ -318,6 +318,7 @@ struct _GumStalker
 #ifdef GUM_HAVE_STALKER_CACHE
   GumStalkerCache * cache;
   gsize cache_image_span_size;
+  gsize cache_journal_threshold;
 #endif
   volatile gboolean any_probes_attached;
   volatile gint last_probe_id;
@@ -2338,6 +2339,11 @@ gum_stalker_set_cache_dir (GumStalker * self,
     _gum_stalker_cache_unref (self->cache);
   }
   self->cache = (path != NULL) ? _gum_stalker_cache_new (path) : NULL;
+  if (self->cache != NULL)
+  {
+    _gum_stalker_cache_set_journal_threshold (self->cache,
+        self->cache_journal_threshold);
+  }
 #endif
 
   GUM_STALKER_UNLOCK (self);
@@ -3539,6 +3545,19 @@ _gum_stalker_set_cache_image_span_size (GumStalker * self,
                                         gsize size)
 {
   self->cache_image_span_size = size;
+}
+
+void
+_gum_stalker_set_cache_journal_threshold (GumStalker * self,
+                                          gsize size)
+{
+  GUM_STALKER_LOCK (self);
+
+  self->cache_journal_threshold = size;
+  if (self->cache != NULL)
+    _gum_stalker_cache_set_journal_threshold (self->cache, size);
+
+  GUM_STALKER_UNLOCK (self);
 }
 
 #endif
@@ -6966,6 +6985,7 @@ gum_code_store_load_image (GumCodeStore * store,
 {
   GumStalker * stalker = store->stalker;
   const GumCacheImageHeader * header;
+  gboolean intact;
   const GumCacheImageDataGroup * group_entries;
   const GumCacheImageSpan * span_entries;
   guint i;
@@ -6977,8 +6997,14 @@ gum_code_store_load_image (GumCodeStore * store,
   }
 
   header = image->file.data;
-  if (!gum_cache_image_header_is_valid (header, image->file.size) ||
-      !gum_code_store_can_place_image (store, header))
+  intact = gum_cache_image_header_is_valid (header, image->file.size);
+  if (!intact)
+  {
+    _gum_stalker_cache_reject_image (store->cache, store->cache_recipe,
+        image->unit);
+  }
+
+  if (!intact || !gum_code_store_can_place_image (store, header))
   {
     _gum_stalker_cache_record_release (&image->file);
     image->file.blob = NULL;

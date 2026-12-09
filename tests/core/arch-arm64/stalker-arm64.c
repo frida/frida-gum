@@ -86,7 +86,13 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
 # define CACHE_HELPER_LZMA_DIR_ENV "GUM_STALKER_CACHE_TEST_LZMA_DIR"
 # define CACHE_HELPER_WARM_ENV "GUM_STALKER_CACHE_TEST_WARM"
 # define CACHE_HELPER_MODULE_ENV "GUM_STALKER_CACHE_TEST_MODULE"
-# define CACHE_RECORDS_SUFFIX ".cache"
+# define CACHE_HELPER_PRESET_ENV "GUM_STALKER_CACHE_TEST_PRESET"
+# define CACHE_RECORDS_SUFFIX ".journal"
+# define CACHE_HEAD_SUFFIX ".head"
+# define CACHE_HEAD_MAGIC 0x64616568
+# define CACHE_HEAD_VERSION 1
+# define CACHE_HEAD_SLOT_STRIDE 512
+# define CACHE_HEAD_N_SLOTS 2
 # define CACHE_RECORD_MAGIC 0x64726372
 # define CACHE_INDEX_MAGIC 0x78646e69
 # define CACHE_IMAGE_SUFFIX ".image"
@@ -96,7 +102,9 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
 # define CACHE_IMAGE_SPAN_SIZE (128 * 1024)
 # define CACHE_BASE_PRESET 1
 # define CACHE_DELTA_PRESET (9 | LZMA_PRESET_EXTREME)
-# define CACHE_RECORDS_SLACK 64
+# define CACHE_EXTRA_PRESET 0
+# define CACHE_KEEP_JOURNAL G_MAXSIZE
+# define CACHE_BUILD_IMAGES 0
 # define CACHE_HELPER_RESULT_FORMAT "lzma_transforms=%u transforms=%u " \
     "blocks=%" G_GUINT64_FORMAT " callouts=%" G_GUINT64_FORMAT
 # define CACHE_MODULE_HELPER_RESULT_FORMAT "module_transforms=%u"
@@ -295,6 +303,15 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_replace_changed_image_blocks)
     TESTENTRY (cache_should_link_blocks_across_image_steps)
     TESTENTRY (cache_should_not_rewrite_unchanged_image)
+    TESTENTRY (cache_should_empty_journal_after_build)
+    TESTENTRY (cache_should_advance_generations)
+    TESTENTRY (cache_should_retry_failed_generation_removal)
+    TESTENTRY (cache_should_carry_blocks_across_generations)
+    TESTENTRY (cache_should_overwrite_orphaned_generation)
+    TESTENTRY (cache_should_fall_back_to_older_head_slot)
+    TESTENTRY (cache_should_ignore_torn_journal_tail)
+    TESTENTRY (cache_should_rebuild_when_head_image_is_unusable)
+    TESTENTRY (cache_should_keep_residue_across_builds)
 #ifdef HAVE_DARWIN
     TESTENTRY (cache_should_write_image_as_mach_o_bundle)
 #else
@@ -322,6 +339,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_serve_module_with_nonzero_vaddr)
 #endif
     TESTENTRY (cache_helper)
+    TESTENTRY (cache_preset_helper)
 #ifdef HAVE_LINUX
     TESTENTRY (cache_module_helper)
 #endif
@@ -424,6 +442,7 @@ typedef enum _HeapReferenceKind HeapReferenceKind;
 typedef struct _CacheHelperResult CacheHelperResult;
 typedef struct _CacheHelperRun CacheHelperRun;
 typedef struct _HeapReferenceState HeapReferenceState;
+typedef struct _CacheHeadSlot CacheHeadSlot;
 typedef struct _CacheRecordsHeader CacheRecordsHeader;
 typedef struct _CacheRecordHeader CacheRecordHeader;
 typedef struct _CacheIndexHeader CacheIndexHeader;
@@ -440,6 +459,7 @@ typedef struct _CacheImageLinkStub CacheImageLinkStub;
 typedef struct _CacheManifestEntry CacheManifestEntry;
 typedef struct _CacheImageView CacheImageView;
 typedef struct _CacheImageSnapshot CacheImageSnapshot;
+typedef void (* CacheHeadDamageFunc) (const gchar * prefix);
 # ifdef HAVE_LINUX
 typedef void (* ModuleChangeFunc) (const gchar * path);
 typedef gint (* DataModuleFunc) (void);
@@ -708,10 +728,23 @@ struct _HeapReferenceState
   guint * heap_counter;
 };
 
+struct _CacheHeadSlot
+{
+  guint32 magic;
+  guint32 version;
+  guint64 seq;
+  guint64 generation;
+  guint64 oldest_generation;
+  guint8 image_id[16];
+  guint64 checksum;
+};
+
 struct _CacheRecordsHeader
 {
   guint32 magic;
   guint32 version;
+  guint64 generation;
+  guint64 residue_size;
   guint64 committed_size;
   guint64 last_index;
 };
@@ -744,12 +777,12 @@ struct _CacheImageFileHeader
 {
   guint32 magic;
   guint32 version;
-  guint64 records_size;
   guint64 payload_offset;
   guint64 payload_size;
   guint64 manifest_offset;
   guint32 n_live_entries;
   guint32 n_dead_entries;
+  guint8 id[16];
 };
 
 struct _CacheImageSection
@@ -1153,11 +1186,11 @@ static gchar * run_identity_helper (void);
 static gchar * capture_identity_helper_output (void);
 #ifdef GUM_HAVE_STALKER_CACHE
 static guint64 run_cached_return_site_workload (const gchar * cache_dir,
-    guint * n_transforms, guint * result);
+    gsize journal_threshold, guint * n_transforms, guint * result);
 static guint64 run_cached_indirect_branch_workload (const gchar * cache_dir,
-    guint * n_transforms, guint * result);
+    gsize journal_threshold, guint * n_transforms, guint * result);
 static void test_cache_events (GumEventType mask,
-    CacheWorkloadRunFunc run_second);
+    CacheWorkloadRunFunc run_first, CacheWorkloadRunFunc run_second);
 static void assert_events_equal (const GumEvent * actual,
     const GumEvent * expected);
 static void test_cache_itrace (GumStalkerUserDataUse user_data_use);
@@ -1180,11 +1213,15 @@ static void embed_user_data_and_keep (GumStalkerIterator * iterator,
 static void run_cache_helper (const gchar * cache_dir,
     const gchar * lzma_cache_dir, gboolean warm, CacheHelperResult * result);
 static gpointer run_cold_cache_helper (gpointer data);
+static void run_cache_preset_helper (const gchar * cache_dir, guint32 preset);
 static void cache_test_state_init (CacheTestState * state);
 static void run_itrace_workload (const gchar * cache_dir,
     GumStalkerUserDataUse user_data_use, CacheTestState * state);
 static void run_itrace_workload_keeping_images (const gchar * cache_dir,
     GumStalkerUserDataUse user_data_use, CacheTestState * state);
+static void perform_itrace_workload (const gchar * cache_dir,
+    GumStalkerUserDataUse user_data_use, gsize journal_threshold,
+    CacheTestState * state);
 static void transform_itrace_style (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void count_itrace_callout (GumCpuContext * cpu_context,
@@ -1199,9 +1236,14 @@ static guint32 run_cached_workload (const gchar * cache_dir,
 static guint32 run_workload_keeping_images (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumEventSink * sink,
     const GumMemoryRange * input);
+static guint32 run_workload (const gchar * cache_dir,
+    GumStalkerTransformer * transformer, GumEventSink * sink,
+    const GumMemoryRange * input, gsize journal_threshold);
 static guint32 run_workload_in_spans (const gchar * cache_dir,
     gsize span_size, guint32 preset, GumStalkerTransformer * transformer,
     GumStalkerObserver * observer, const GumMemoryRange * input);
+static GumStalker * make_span_stalker (const gchar * cache_dir,
+    gsize span_size);
 static gchar * build_image_in_two_steps (const gchar * cache_dir,
     gsize span_size, const GumMemoryRange * input);
 static void build_image_in_one_step (const gchar * cache_dir, gsize span_size,
@@ -1215,6 +1257,9 @@ static guint run_cached_cache_workload (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumEventSink * sink);
 static guint run_cache_workload_keeping_images (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumEventSink * sink);
+static guint run_cache_workload (const gchar * cache_dir,
+    GumStalkerTransformer * transformer, GumEventSink * sink,
+    gsize journal_threshold);
 static guint follow_cache_workload (GumStalker * stalker,
     GumStalkerTransformer * transformer, GumEventSink * sink);
 static guint run_cache_workload_from_image (const gchar * cache_dir,
@@ -1224,8 +1269,9 @@ static guint run_cache_workload_from_image_beside_peer (
     GumEventSink * sink);
 static gpointer run_cache_peer (gpointer data);
 static guint run_observed_cache_workload (const gchar * cache_dir,
-    GumStalkerTransformer * transformer, GumStalkerObserver * observer,
-    const volatile guint64 * counter, guint64 * n_counted);
+    gsize journal_threshold, GumStalkerTransformer * transformer,
+    GumStalkerObserver * observer, const volatile guint64 * counter,
+    guint64 * n_counted);
 static guint query_branch_target_index_bits (GumStalker * stalker,
     GumStalkerTransformer * transformer);
 static void spin_loop_start (SpinLoop * self, const gchar * cache_dir,
@@ -1234,11 +1280,12 @@ static void spin_loop_await_progress (SpinLoop * self);
 static void spin_loop_stop (SpinLoop * self);
 static gpointer run_spin_loop (gpointer data);
 static void cache_spin (volatile gint * stop, volatile guint * rounds);
-static void test_exclusive_access_events (const gchar * removed_suffix);
+static void test_exclusive_access_events (gsize journal_threshold);
 static void assert_sinks_equal (GumFakeEventSink * actual,
     GumFakeEventSink * expected);
 static guint64 run_exclusive_workload (const gchar * cache_dir,
-    GumStalkerTransformer * transformer, GumEventSink * sink, guint32 abort);
+    gsize journal_threshold, GumStalkerTransformer * transformer,
+    GumEventSink * sink, guint32 abort);
 static guint64 exclusive_workload (guint n, guint32 abort);
 static void exclusive_increment (guint64 * value, guint32 abort);
 static guint return_site_workload (guint n);
@@ -1253,10 +1300,46 @@ static void count_leaf_call (GumInvocationContext * ic, gpointer user_data);
 static void assert_cache_growth (goffset size_before, goffset size_after,
     guint n_transforms);
 static gchar * make_cache_dir (void);
+static GumStalker * make_cache_stalker (const gchar * cache_dir,
+    gsize journal_threshold);
 static void remove_cache_dir (gchar * cache_dir);
 static void remove_cache_records (const gchar * cache_dir);
-static void remove_cache_images (const gchar * cache_dir);
+static void clear_cache_dir (const gchar * cache_dir);
 static void remove_cache_files (const gchar * cache_dir, const gchar * suffix);
+static gboolean is_current_cache_file (const gchar * cache_dir,
+    const gchar * name, const gchar * suffix);
+static gboolean parse_cache_file_name (const gchar * name,
+    const gchar * suffix, gchar ** prefix, guint64 * generation);
+static gchar * make_cache_file_key (const gchar * name);
+static gchar * get_cache_file_prefix (const gchar * path);
+static gchar * make_cache_file_path (const gchar * prefix, guint64 generation,
+    const gchar * suffix);
+static guint read_cache_head (const gchar * path, CacheHeadSlot * current);
+static void set_cache_head (const gchar * path, guint64 generation,
+    const guint8 * image_id);
+static void write_cache_head_slot (const gchar * path, guint index,
+    CacheHeadSlot * slot);
+static gboolean cache_head_slot_is_valid (const CacheHeadSlot * slot);
+static guint64 compute_cache_checksum (gconstpointer data, gsize size);
+static gchar * find_cache_prefix (const gchar * cache_dir, gconstpointer code);
+static guint64 read_cache_generation (const gchar * prefix);
+static void assert_cache_generation_exists (const gchar * prefix,
+    guint64 generation, gboolean exists);
+static void pad_current_cache_journal (const gchar * prefix);
+static void damage_cache_head_slot (const gchar * path, guint index);
+static goffset tear_cache_journal (const gchar * path);
+static guint count_journal_records_after (const gchar * path, goffset offset);
+static void read_cache_journal_header (const gchar * path,
+    CacheRecordsHeader * header);
+static GHashTable * collect_cache_journal_keys (const gchar * path,
+    guint64 start, guint64 end);
+static GHashTable * collect_cache_residue_keys (const gchar * path);
+static GHashTable * collect_cache_appended_keys (const gchar * path);
+static void append_cache_record (const gchar * path, guint64 key,
+    gconstpointer data, gsize size);
+static void test_unusable_head_image (CacheHeadDamageFunc damage);
+static void remove_current_cache_image (const gchar * prefix);
+static void mismatch_current_cache_image_id (const gchar * prefix);
 static void damage_cache_images (const gchar * cache_dir);
 static goffset locate_cache_image_header (const gchar * path);
 static goffset locate_cache_image_table (const gchar * path,
@@ -1276,6 +1359,7 @@ static gboolean cache_image_view_blocks_are_sorted (
     const CacheImageView * self);
 static void mark_cache_image_block_dead (const gchar * path, guint index);
 static void append_empty_cache_index (const gchar * cache_dir);
+static void pad_cache_journal (const gchar * path, gsize gap);
 static GHashTable * snapshot_cache_image_inodes (const gchar * cache_dir);
 static GHashTable * snapshot_cache_images (const gchar * cache_dir);
 static void cache_image_snapshot_free (CacheImageSnapshot * snapshot);
@@ -1324,6 +1408,8 @@ static gboolean mapping_symbols_mark_code (GArray * symbols,
     GumAddress address);
 # endif
 static goffset measure_cache_records (const gchar * cache_dir);
+static goffset measure_cache_files (const gchar * cache_dir,
+    const gchar * suffix);
 static guint count_duplicate_cache_records (const gchar * cache_dir);
 static GumStalkerTransformer * make_recording_transformer (GArray * starts);
 static void record_and_keep (GumStalkerIterator * iterator,
@@ -8439,15 +8525,13 @@ TESTCASE (cache_should_keep_returns_off_slow_path)
   expected_result = return_site_workload (RETURN_SITE_ITERATIONS);
 
   n_transforms_first = 0;
-  remove_cache_images (cache_dir);
   n_slow_returns_first = run_cached_return_site_workload (cache_dir,
-      &n_transforms_first, &result);
+      CACHE_KEEP_JOURNAL, &n_transforms_first, &result);
   g_assert_cmpuint (result, ==, expected_result);
 
   n_transforms_second = 0;
-  remove_cache_images (cache_dir);
   n_slow_returns_second = run_cached_return_site_workload (cache_dir,
-      &n_transforms_second, &result);
+      CACHE_KEEP_JOURNAL, &n_transforms_second, &result);
   g_assert_cmpuint (result, ==, expected_result);
 
   g_assert_cmpuint (n_transforms_first, >, 0);
@@ -8460,6 +8544,7 @@ TESTCASE (cache_should_keep_returns_off_slow_path)
 
 static guint64
 run_cached_return_site_workload (const gchar * cache_dir,
+                                 gsize journal_threshold,
                                  guint * n_transforms,
                                  guint * result)
 {
@@ -8473,10 +8558,8 @@ run_cached_return_site_workload (const gchar * cache_dir,
   test_observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
   observer = GUM_STALKER_OBSERVER (test_observer);
 
-  stalker = gum_stalker_new ();
-  test_util_exclude_runner_code (stalker);
+  stalker = make_cache_stalker (cache_dir, journal_threshold);
   gum_stalker_set_trust_threshold (stalker, 0);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   gum_stalker_set_observer (stalker, observer);
@@ -8508,12 +8591,12 @@ TESTCASE (cache_should_keep_indirect_branches_off_slow_path)
 
   n_transforms_first = 0;
   n_slow_paths_first = run_cached_indirect_branch_workload (cache_dir,
-      &n_transforms_first, &result);
+      CACHE_KEEP_JOURNAL, &n_transforms_first, &result);
   g_assert_cmpuint (result, ==, expected_result);
 
   n_transforms_second = 0;
   n_slow_paths_second = run_cached_indirect_branch_workload (cache_dir,
-      &n_transforms_second, &result);
+      CACHE_KEEP_JOURNAL, &n_transforms_second, &result);
   g_assert_cmpuint (result, ==, expected_result);
 
   g_assert_cmpuint (n_transforms_first, >, 0);
@@ -8526,6 +8609,7 @@ TESTCASE (cache_should_keep_indirect_branches_off_slow_path)
 
 static guint64
 run_cached_indirect_branch_workload (const gchar * cache_dir,
+                                     gsize journal_threshold,
                                      guint * n_transforms,
                                      guint * result)
 {
@@ -8540,12 +8624,8 @@ run_cached_indirect_branch_workload (const gchar * cache_dir,
   test_observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
   observer = GUM_STALKER_OBSERVER (test_observer);
 
-  remove_cache_images (cache_dir);
-
-  stalker = gum_stalker_new ();
-  test_util_exclude_runner_code (stalker);
+  stalker = make_cache_stalker (cache_dir, journal_threshold);
   gum_stalker_set_trust_threshold (stalker, 0);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   gum_stalker_set_observer (stalker, observer);
@@ -8619,8 +8699,10 @@ TESTCASE (cache_should_not_change_events)
   if (skip_if_cache_is_unavailable ())
     return;
 
-  test_cache_events (GUM_CALL | GUM_RET, run_cached_cache_workload);
-  test_cache_events (GUM_BLOCK, run_cached_cache_workload);
+  test_cache_events (GUM_CALL | GUM_RET, run_cached_cache_workload,
+      run_cached_cache_workload);
+  test_cache_events (GUM_BLOCK, run_cached_cache_workload,
+      run_cached_cache_workload);
 }
 
 TESTCASE (cache_should_not_serve_blocks_across_event_masks)
@@ -8824,9 +8906,7 @@ TESTCASE (cache_should_not_duplicate_blocks_committed_by_other_process)
 
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
-  stalker = gum_stalker_new ();
-  test_util_exclude_runner_code (stalker);
-  gum_stalker_set_cache_dir (stalker, helper.cache_dir);
+  stalker = make_cache_stalker (helper.cache_dir, CACHE_KEEP_JOURNAL);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   result = cache_workload (iterations);
@@ -8863,8 +8943,8 @@ TESTCASE (cache_should_serve_blocks_from_image)
 
   n_transforms_first = 0;
   transformer = make_counting_transformer (&n_transforms_first, TRUE);
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
   g_object_unref (transformer);
 
   remove_cache_records (cache_dir);
@@ -8901,8 +8981,8 @@ TESTCASE (cache_should_not_serve_changed_blocks_from_image)
 
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
   g_object_unref (transformer);
 
   remove_cache_records (cache_dir);
@@ -8919,9 +8999,9 @@ TESTCASE (cache_should_not_serve_changed_blocks_from_image)
 
   starts = g_array_new (FALSE, FALSE, sizeof (GumAddress));
   transformer = make_recording_transformer (starts);
-  g_assert_cmpuint (run_observed_cache_workload (cache_dir, transformer,
-      GUM_STALKER_OBSERVER (observer), &observer->n_static_branches,
-      &n_static_branches), ==, expected_result);
+  g_assert_cmpuint (run_observed_cache_workload (cache_dir,
+      CACHE_BUILD_IMAGES, transformer, GUM_STALKER_OBSERVER (observer),
+      &observer->n_static_branches, &n_static_branches), ==, expected_result);
   g_object_unref (transformer);
 
   gum_interceptor_detach (interceptor, listener);
@@ -8942,7 +9022,8 @@ TESTCASE (cache_should_not_serve_changed_blocks_from_image)
 TESTCASE (cache_should_ignore_image_with_damaged_header)
 {
   gchar * cache_dir;
-  guint expected_result, n_transforms_first, n_transforms_second;
+  guint expected_result, n_transforms_first, n_transforms_second,
+      n_transforms_third;
   GumStalkerTransformer * transformer;
 
   if (skip_if_cache_is_unavailable ())
@@ -8953,8 +9034,8 @@ TESTCASE (cache_should_ignore_image_with_damaged_header)
 
   n_transforms_first = 0;
   transformer = make_counting_transformer (&n_transforms_first, TRUE);
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
   g_object_unref (transformer);
 
   damage_cache_images (cache_dir);
@@ -8965,8 +9046,15 @@ TESTCASE (cache_should_ignore_image_with_damaged_header)
       NULL), ==, expected_result);
   g_object_unref (transformer);
 
+  n_transforms_third = 0;
+  transformer = make_counting_transformer (&n_transforms_third, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_object_unref (transformer);
+
   g_assert_cmpuint (n_transforms_first, >, 0);
-  g_assert_cmpuint (n_transforms_second, <=, n_transforms_first / 10);
+  g_assert_cmpuint (n_transforms_second, ==, n_transforms_first);
+  g_assert_cmpuint (n_transforms_third, <=, n_transforms_first / 10);
 
   remove_cache_dir (cache_dir);
 }
@@ -8974,52 +9062,49 @@ TESTCASE (cache_should_ignore_image_with_damaged_header)
 TESTCASE (cache_should_rebuild_image_after_growth)
 {
   gchar * cache_dir;
-  guint expected_result, n_transforms;
+  guint n_transforms;
   GumMemoryRange input;
-  guint32 expected_checksum;
   GumStalkerTransformer * transformer;
   GHashTable * before_growth, * after_growth, * after_rerun;
-  GHashTableIter iter;
-  gpointer name, inode;
-  guint n_rebuilt;
+  gchar * path, * key;
+  guint64 real_offset;
+  gpointer inode;
 
   if (skip_if_cache_is_unavailable ())
     return;
 
   cache_dir = make_cache_dir ();
-  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
   input = make_workload_input (fixture->runner_range);
-  expected_checksum = compress_and_checksum (&input);
 
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
 
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_BASE_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_BASE_PRESET));
   before_growth = snapshot_cache_image_inodes (cache_dir);
 
-  g_assert_cmpuint (run_workload_keeping_images (cache_dir, transformer, NULL,
-      &input), ==, expected_checksum);
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_DELTA_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_DELTA_PRESET));
   after_growth = snapshot_cache_image_inodes (cache_dir);
 
-  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
-      NULL), ==, expected_result);
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_DELTA_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_DELTA_PRESET));
   after_rerun = snapshot_cache_image_inodes (cache_dir);
 
   g_object_unref (transformer);
 
-  n_rebuilt = 0;
-  g_hash_table_iter_init (&iter, before_growth);
-  while (g_hash_table_iter_next (&iter, &name, &inode))
-  {
-    if (g_hash_table_lookup (after_growth, name) != inode)
-      n_rebuilt++;
-  }
-  g_assert_cmpuint (n_rebuilt, >, 0);
-
-  g_hash_table_iter_init (&iter, after_growth);
-  while (g_hash_table_iter_next (&iter, &name, &inode))
-    g_assert_true (g_hash_table_lookup (after_rerun, name) == inode);
+  path = find_cache_image_with_code (cache_dir,
+      GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()), &real_offset);
+  key = make_cache_file_key (strrchr (path, '/') + 1);
+  inode = g_hash_table_lookup (after_growth, key);
+  g_assert_nonnull (inode);
+  g_assert_true (g_hash_table_lookup (before_growth, key) != inode);
+  g_assert_true (g_hash_table_lookup (after_rerun, key) == inode);
+  g_free (key);
+  g_free (path);
 
   g_hash_table_unref (after_rerun);
   g_hash_table_unref (after_growth);
@@ -9044,8 +9129,8 @@ TESTCASE (cache_should_look_up_image_blocks_in_creation_order)
 
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
 
   path = find_cache_image_with_code (cache_dir, cache_workload, &real_offset);
   cache_image_view_open (&view, path);
@@ -9093,8 +9178,8 @@ TESTCASE (cache_should_not_serve_dead_image_blocks)
 
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
   g_object_unref (transformer);
 
   remove_cache_records (cache_dir);
@@ -9148,8 +9233,8 @@ TESTCASE (cache_should_derive_image_id_from_blocks)
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
   transformer = make_marking_transformer (&state);
 
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
   first = snapshot_cache_images (cache_dir);
   path = find_cache_image_with_code (cache_dir, cache_workload_leaf,
       &real_offset);
@@ -9161,11 +9246,10 @@ TESTCASE (cache_should_derive_image_id_from_blocks)
   g_free (path);
 
   append_empty_cache_index (cache_dir);
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
   regrown = snapshot_cache_images (cache_dir);
 
-  n_changed = 0;
   g_hash_table_iter_init (&iter, first);
   while (g_hash_table_iter_next (&iter, &name, (gpointer *) &snapshot))
   {
@@ -9173,15 +9257,13 @@ TESTCASE (cache_should_derive_image_id_from_blocks)
 
     g_assert_nonnull (other);
     g_assert_cmpstr (other->id, ==, snapshot->id);
-    if (!g_bytes_equal (other->content, snapshot->content))
-      n_changed++;
+    g_assert_true (g_bytes_equal (other->content, snapshot->content));
   }
-  g_assert_cmpuint (n_changed, >, 0);
 
-  remove_cache_records (cache_dir);
+  clear_cache_dir (cache_dir);
   state.mark_leaf = TRUE;
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
   changed = snapshot_cache_images (cache_dir);
   path = find_cache_image_with_code (cache_dir, cache_workload_leaf,
       &real_offset);
@@ -9219,7 +9301,8 @@ TESTCASE (cache_should_keep_unresolved_image_links)
   cache_dir = make_cache_dir ();
 
   cache_test_state_init (&first);
-  run_itrace_workload (cache_dir, GUM_STALKER_USER_DATA_INDIRECT, &first);
+  run_itrace_workload_keeping_images (cache_dir,
+      GUM_STALKER_USER_DATA_INDIRECT, &first);
   assert_itrace_cold_run (&first);
 
   path = find_cache_image_with_code (cache_dir, cache_workload,
@@ -9419,7 +9502,7 @@ TESTCASE (cache_should_extend_image_in_steps)
 
 TESTCASE (cache_should_replace_changed_image_blocks)
 {
-  gchar * cache_dir, * path, * hidden_path;
+  gchar * cache_dir, * path, * prefix, * head_path, * journal_path;
   volatile guint iterations = CACHE_WORKLOAD_ITERATIONS;
   guint expected_result, i;
   InvalidationTestState state = { 0, };
@@ -9428,7 +9511,10 @@ TESTCASE (cache_should_replace_changed_image_blocks)
   CacheImageView view;
   guint old_index, n_old_blocks;
   guint64 old_checksum;
+  CacheHeadSlot published;
+  GStatBuf st;
   GumStalker * stalker;
+  gchar * new_path;
   guint new_index, n_transforms_before;
   const CacheManifestEntry * entry;
   gboolean old_version_is_dead;
@@ -9440,13 +9526,8 @@ TESTCASE (cache_should_replace_changed_image_blocks)
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
   transformer = make_marking_transformer (&state);
 
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
-  for (i = 0; i != CACHE_RECORDS_SLACK; i++)
-    append_empty_cache_index (cache_dir);
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
-  remove_cache_records (cache_dir);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
 
   path = find_cache_image_with_code (cache_dir, cache_workload_leaf,
       &real_offset);
@@ -9457,8 +9538,19 @@ TESTCASE (cache_should_replace_changed_image_blocks)
   n_old_blocks = view.n_blocks;
   cache_image_view_close (&view);
 
-  hidden_path = g_strconcat (path, ".hidden", NULL);
-  g_assert_cmpint (g_rename (path, hidden_path), ==, 0);
+  prefix = get_cache_file_prefix (path);
+  head_path = g_strconcat (prefix, CACHE_HEAD_SUFFIX, NULL);
+  read_cache_head (head_path, &published);
+  journal_path = make_cache_file_path (prefix, 0, CACHE_RECORDS_SUFFIX);
+  g_assert_false (g_file_test (journal_path, G_FILE_TEST_EXISTS));
+  g_free (journal_path);
+  set_cache_head (head_path, 0, NULL);
+
+  journal_path = make_cache_file_path (prefix, published.generation,
+      CACHE_RECORDS_SUFFIX);
+  g_assert_cmpint (g_stat (path, &st), ==, 0);
+  pad_cache_journal (journal_path, st.st_size);
+  g_free (journal_path);
 
   state.mark_leaf = TRUE;
   stalker = gum_stalker_new ();
@@ -9467,12 +9559,15 @@ TESTCASE (cache_should_replace_changed_image_blocks)
   gum_stalker_follow_me (stalker, transformer, NULL);
   g_assert_cmpuint (cache_workload (iterations), ==, expected_result);
   gum_stalker_unfollow_me (stalker);
-  g_assert_cmpint (g_rename (hidden_path, path), ==, 0);
+  set_cache_head (head_path, published.generation, published.image_id);
   while (gum_stalker_garbage_collect (stalker))
     g_usleep (10000);
   g_object_unref (stalker);
 
-  cache_image_view_open (&view, path);
+  new_path = find_cache_image_with_code (cache_dir, cache_workload_leaf,
+      &real_offset);
+  g_assert_cmpstr (new_path, !=, path);
+  cache_image_view_open (&view, new_path);
   g_assert_cmpuint (view.n_blocks, >, n_old_blocks);
   g_assert_true (
       (view.blocks[old_index].flags & CACHE_IMAGE_BLOCK_DEAD) != 0);
@@ -9502,7 +9597,9 @@ TESTCASE (cache_should_replace_changed_image_blocks)
   g_assert_cmpuint (state.n_marked_runs, ==, CACHE_WORKLOAD_ITERATIONS);
   g_assert_cmpuint (state.n_transforms, ==, n_transforms_before);
 
-  g_free (hidden_path);
+  g_free (new_path);
+  g_free (head_path);
+  g_free (prefix);
   g_free (path);
   remove_cache_dir (cache_dir);
 }
@@ -9607,8 +9704,8 @@ TESTCASE (cache_should_not_rewrite_unchanged_image)
 
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
   remove_cache_records (cache_dir);
 
   path = find_cache_image_with_code (cache_dir, cache_workload_leaf,
@@ -9635,19 +9732,266 @@ TESTCASE (cache_should_not_rewrite_unchanged_image)
   remove_cache_dir (cache_dir);
 }
 
-#ifdef HAVE_DARWIN
-TESTCASE (cache_should_write_image_as_mach_o_bundle)
-#else
-TESTCASE (cache_should_write_image_as_elf_shared_object)
-#endif
+TESTCASE (cache_should_empty_journal_after_build)
 {
   gchar * cache_dir;
-  guint expected_result, n_transforms;
+  guint expected_result, n_transforms_first, n_transforms_second;
+  GumStalkerTransformer * transformer;
+  goffset journals_size;
+  GHashTable * before_run, * after_run;
+  GHashTableIter iter;
+  gpointer name, inode;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+
+  n_transforms_first = 0;
+  transformer = make_counting_transformer (&n_transforms_first, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_object_unref (transformer);
+  g_assert_cmpint (measure_cache_records (cache_dir), ==, 0);
+  journals_size = measure_cache_files (cache_dir, CACHE_RECORDS_SUFFIX);
+  before_run = snapshot_cache_image_inodes (cache_dir);
+
+  n_transforms_second = 0;
+  transformer = make_counting_transformer (&n_transforms_second, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_object_unref (transformer);
+  after_run = snapshot_cache_image_inodes (cache_dir);
+
+  g_assert_cmpuint (n_transforms_first, >, 0);
+  g_assert_cmpuint (n_transforms_second, ==, 0);
+  g_assert_cmpint (measure_cache_records (cache_dir), ==, 0);
+  g_assert_cmpint (measure_cache_files (cache_dir, CACHE_RECORDS_SUFFIX), ==,
+      journals_size);
+  g_assert_cmpuint (g_hash_table_size (after_run), ==,
+      g_hash_table_size (before_run));
+  g_hash_table_iter_init (&iter, before_run);
+  while (g_hash_table_iter_next (&iter, &name, &inode))
+    g_assert_true (g_hash_table_lookup (after_run, name) == inode);
+
+  g_hash_table_unref (after_run);
+  g_hash_table_unref (before_run);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_advance_generations)
+{
+  gchar * cache_dir;
+  guint n_transforms;
+  GumMemoryRange input;
+  GumStalkerTransformer * transformer;
+  gchar * prefix;
+  guint64 first;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  input = make_workload_input (fixture->runner_range);
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_BASE_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_BASE_PRESET));
+  prefix = find_cache_prefix (cache_dir,
+      GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()));
+  first = read_cache_generation (prefix);
+  g_assert_cmpuint (first, >, 0);
+  assert_cache_generation_exists (prefix, first - 1, FALSE);
+  assert_cache_generation_exists (prefix, first, TRUE);
+
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_DELTA_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_DELTA_PRESET));
+  g_assert_cmpuint (read_cache_generation (prefix), ==, first + 1);
+  assert_cache_generation_exists (prefix, first, FALSE);
+  assert_cache_generation_exists (prefix, first + 1, TRUE);
+
+  pad_current_cache_journal (prefix);
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_EXTRA_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_EXTRA_PRESET));
+  g_assert_cmpuint (read_cache_generation (prefix), ==, first + 2);
+  assert_cache_generation_exists (prefix, first + 1, FALSE);
+  assert_cache_generation_exists (prefix, first + 2, TRUE);
+
+  g_object_unref (transformer);
+
+  g_free (prefix);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_retry_failed_generation_removal)
+{
+  gchar * cache_dir;
+  guint n_transforms;
+  GumMemoryRange input;
+  GumStalkerTransformer * transformer;
+  gchar * prefix, * head_path, * blocker_path;
+  guint64 first;
+  CacheHeadSlot slot;
+  guint current_index;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  input = make_workload_input (fixture->runner_range);
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_BASE_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_BASE_PRESET));
+  prefix = find_cache_prefix (cache_dir,
+      GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()));
+  head_path = g_strconcat (prefix, CACHE_HEAD_SUFFIX, NULL);
+  first = read_cache_generation (prefix);
+  g_assert_cmpuint (first, >, 0);
+
+  blocker_path = make_cache_file_path (prefix, first - 1, CACHE_IMAGE_SUFFIX);
+  g_assert_cmpint (g_mkdir (blocker_path, 0700), ==, 0);
+  current_index = read_cache_head (head_path, &slot);
+  slot.seq++;
+  slot.oldest_generation = first - 1;
+  write_cache_head_slot (head_path, current_index ^ 1, &slot);
+
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_DELTA_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_DELTA_PRESET));
+  read_cache_head (head_path, &slot);
+  g_assert_cmpuint (slot.generation, ==, first + 1);
+  g_assert_cmpuint (slot.oldest_generation, ==, first - 1);
+  g_assert_true (g_file_test (blocker_path, G_FILE_TEST_IS_DIR));
+  assert_cache_generation_exists (prefix, first, FALSE);
+  assert_cache_generation_exists (prefix, first + 1, TRUE);
+
+  g_assert_cmpint (g_rmdir (blocker_path), ==, 0);
+  pad_current_cache_journal (prefix);
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_EXTRA_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_EXTRA_PRESET));
+  read_cache_head (head_path, &slot);
+  g_assert_cmpuint (slot.generation, ==, first + 2);
+  g_assert_cmpuint (slot.oldest_generation, ==, first + 1);
+  assert_cache_generation_exists (prefix, first - 1, FALSE);
+  assert_cache_generation_exists (prefix, first + 1, FALSE);
+  assert_cache_generation_exists (prefix, first + 2, TRUE);
+
+  g_object_unref (transformer);
+
+  g_free (blocker_path);
+  g_free (head_path);
+  g_free (prefix);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_carry_blocks_across_generations)
+{
+  gchar * cache_dir;
+  guint n_transforms, n_warm_transforms;
+  GumMemoryRange input;
+  GumStalkerTransformer * transformer;
+  gchar * prefix;
+  guint64 opened;
+  GumStalker * stalker;
+  gchar * journal_path, * image_path;
+  GHashTable * carried;
+  CacheImageView view;
+  GHashTableIter iter;
+  gpointer key;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  input = make_workload_input (fixture->runner_range);
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_BASE_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_BASE_PRESET));
+  prefix = find_cache_prefix (cache_dir,
+      GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()));
+  opened = read_cache_generation (prefix);
+
+  stalker = make_span_stalker (cache_dir, CACHE_IMAGE_SPAN_SIZE);
+  _gum_stalker_set_cache_journal_threshold (stalker, CACHE_KEEP_JOURNAL);
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  g_assert_cmpuint (compress_with_preset (&input, CACHE_BASE_PRESET), !=, 0);
+  gum_stalker_unfollow_me (stalker);
+
+  run_cache_preset_helper (cache_dir, CACHE_DELTA_PRESET);
+  g_assert_cmpuint (read_cache_generation (prefix), ==, opened + 1);
+  assert_cache_generation_exists (prefix, opened, FALSE);
+
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  g_assert_cmpuint (compress_with_preset (&input, CACHE_EXTRA_PRESET), !=, 0);
+  gum_stalker_unfollow_me (stalker);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+
+  g_assert_cmpuint (read_cache_generation (prefix), ==, opened + 1);
+  journal_path = make_cache_file_path (prefix, opened + 1,
+      CACHE_RECORDS_SUFFIX);
+  carried = collect_cache_appended_keys (journal_path);
+  g_assert_cmpuint (g_hash_table_size (carried), >, 0);
+  image_path = make_cache_file_path (prefix, opened + 1, CACHE_IMAGE_SUFFIX);
+  cache_image_view_open (&view, image_path);
+  g_hash_table_iter_init (&iter, carried);
+  while (g_hash_table_iter_next (&iter, &key, NULL))
+  {
+    guint index;
+
+    g_assert_false (cache_image_view_find_block (&view,
+        GPOINTER_TO_SIZE (key), &index));
+  }
+  cache_image_view_close (&view);
+  g_assert_cmpuint (count_duplicate_cache_records (cache_dir), ==, 0);
+
+  n_warm_transforms = 0;
+  g_object_unref (transformer);
+  transformer = make_counting_transformer (&n_warm_transforms, TRUE);
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_DELTA_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_DELTA_PRESET));
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_EXTRA_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_EXTRA_PRESET));
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (n_warm_transforms, <=, n_transforms / 10);
+
+  g_hash_table_unref (carried);
+  g_free (image_path);
+  g_free (journal_path);
+  g_free (prefix);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_overwrite_orphaned_generation)
+{
+  gchar * cache_dir;
+  guint expected_result, n_transforms_first, n_transforms_second;
   GumMemoryRange input;
   guint32 expected_checksum;
   GumStalkerTransformer * transformer;
-  GHashTable * first, * rebuilt, * grown;
-  guint n_identical, n_changed;
+  gchar * prefix;
+  guint64 published;
+  gchar * orphan_image_path, * orphan_journal_path;
 
   if (skip_if_cache_is_unavailable ())
     return;
@@ -9657,20 +10001,288 @@ TESTCASE (cache_should_write_image_as_elf_shared_object)
   input = make_workload_input (fixture->runner_range);
   expected_checksum = compress_and_checksum (&input);
 
-  n_transforms = 0;
-  transformer = make_counting_transformer (&n_transforms, TRUE);
+  n_transforms_first = 0;
+  transformer = make_counting_transformer (&n_transforms_first, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  prefix = find_cache_prefix (cache_dir, cache_workload_leaf);
+  published = read_cache_generation (prefix);
 
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
-  assert_cache_images_are_wrapped (cache_dir);
-  first = snapshot_cache_images (cache_dir);
+  orphan_image_path = make_cache_file_path (prefix, published + 1,
+      CACHE_IMAGE_SUFFIX);
+  orphan_journal_path = make_cache_file_path (prefix, published + 1,
+      CACHE_RECORDS_SUFFIX);
+  g_assert_true (g_file_set_contents (orphan_image_path, "orphan", -1, NULL));
+  g_assert_true (g_file_set_contents (orphan_journal_path, "orphan", -1,
+      NULL));
 
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
-  rebuilt = snapshot_cache_images (cache_dir);
+  pad_current_cache_journal (prefix);
+  g_assert_cmpuint (run_workload_keeping_images (cache_dir, transformer, NULL,
+      &input), ==, expected_checksum);
+  g_object_unref (transformer);
+  g_assert_cmpuint (read_cache_generation (prefix), ==, published + 1);
+
+  n_transforms_second = 0;
+  transformer = make_counting_transformer (&n_transforms_second, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_assert_cmpuint (run_workload_keeping_images (cache_dir, transformer, NULL,
+      &input), ==, expected_checksum);
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (n_transforms_first, >, 0);
+  g_assert_cmpuint (n_transforms_second, <=, n_transforms_first / 10);
+  g_assert_cmpuint (read_cache_generation (prefix), ==, published + 1);
+
+  g_free (orphan_journal_path);
+  g_free (orphan_image_path);
+  g_free (prefix);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_fall_back_to_older_head_slot)
+{
+  gchar * cache_dir;
+  guint expected_result, n_transforms_first, n_transforms_second;
+  guint n_transforms_growing, n_transforms_third;
+  GumMemoryRange input;
+  guint32 expected_checksum;
+  GumStalkerTransformer * transformer;
+  gchar * prefix, * head_path, * orphan_image_path, * orphan_journal_path;
+  CacheHeadSlot slot, torn;
+  guint current_index;
+  guint64 published;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+  input = make_workload_input (fixture->runner_range);
+  expected_checksum = compress_and_checksum (&input);
+
+  n_transforms_first = 0;
+  transformer = make_counting_transformer (&n_transforms_first, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_object_unref (transformer);
+
+  prefix = find_cache_prefix (cache_dir, cache_workload_leaf);
+  head_path = g_strconcat (prefix, CACHE_HEAD_SUFFIX, NULL);
+  current_index = read_cache_head (head_path, &slot);
+  published = slot.generation;
+  g_assert_cmpuint (published, >, 0);
+
+  orphan_image_path = make_cache_file_path (prefix, published + 1,
+      CACHE_IMAGE_SUFFIX);
+  orphan_journal_path = make_cache_file_path (prefix, published + 1,
+      CACHE_RECORDS_SUFFIX);
+  g_assert_true (g_file_set_contents (orphan_image_path, "orphan", -1, NULL));
+  g_assert_true (g_file_set_contents (orphan_journal_path, "orphan", -1,
+      NULL));
+  torn = slot;
+  torn.seq++;
+  torn.generation = published + 1;
+  torn.oldest_generation = published + 1;
+  write_cache_head_slot (head_path, current_index ^ 1, &torn);
+  damage_cache_head_slot (head_path, current_index ^ 1);
+  g_assert_cmpuint (read_cache_head (head_path, &slot), ==, current_index);
+  g_assert_cmpuint (slot.generation, ==, published);
+
+  n_transforms_second = 0;
+  transformer = make_counting_transformer (&n_transforms_second, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_object_unref (transformer);
+  g_assert_cmpuint (read_cache_generation (prefix), ==, published);
+
+  n_transforms_growing = 0;
+  transformer = make_counting_transformer (&n_transforms_growing, TRUE);
+  pad_current_cache_journal (prefix);
+  g_assert_cmpuint (run_workload_keeping_images (cache_dir, transformer, NULL,
+      &input), ==, expected_checksum);
+  g_object_unref (transformer);
+  g_assert_cmpuint (read_cache_generation (prefix), ==, published + 1);
+  assert_cache_generation_exists (prefix, published, FALSE);
+  assert_cache_generation_exists (prefix, published + 1, TRUE);
+
+  n_transforms_third = 0;
+  transformer = make_counting_transformer (&n_transforms_third, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_assert_cmpuint (run_workload_keeping_images (cache_dir, transformer, NULL,
+      &input), ==, expected_checksum);
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (n_transforms_first, >, 0);
+  g_assert_cmpuint (n_transforms_second, <=, n_transforms_first / 10);
+  g_assert_cmpuint (n_transforms_growing, >, 0);
+  g_assert_cmpuint (n_transforms_third, <=, n_transforms_growing / 10);
+  g_assert_cmpuint (read_cache_generation (prefix), ==, published + 1);
+
+  g_free (orphan_journal_path);
+  g_free (orphan_image_path);
+  g_free (head_path);
+  g_free (prefix);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_ignore_torn_journal_tail)
+{
+  gchar * cache_dir;
+  guint expected_result, n_transforms_first, n_transforms_second;
+  GumMemoryRange input;
+  guint32 expected_checksum;
+  GumStalkerTransformer * transformer;
+  gchar * prefix, * journal_path;
+  goffset torn_size;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+  input = make_workload_input (fixture->runner_range);
+  expected_checksum = compress_and_checksum (&input);
+
+  n_transforms_first = 0;
+  transformer = make_counting_transformer (&n_transforms_first, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  prefix = find_cache_prefix (cache_dir, cache_workload_leaf);
+  journal_path = make_cache_file_path (prefix, read_cache_generation (prefix),
+      CACHE_RECORDS_SUFFIX);
+  torn_size = tear_cache_journal (journal_path);
 
   g_assert_cmpuint (run_workload_keeping_images (cache_dir, transformer, NULL,
       &input), ==, expected_checksum);
+  g_object_unref (transformer);
+  g_assert_cmpuint (count_journal_records_after (journal_path, torn_size), >,
+      0);
+
+  n_transforms_second = 0;
+  transformer = make_counting_transformer (&n_transforms_second, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_assert_cmpuint (run_workload_keeping_images (cache_dir, transformer, NULL,
+      &input), ==, expected_checksum);
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (n_transforms_first, >, 0);
+  g_assert_cmpuint (n_transforms_second, <=, n_transforms_first / 10);
+
+  g_free (journal_path);
+  g_free (prefix);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_rebuild_when_head_image_is_unusable)
+{
+  test_unusable_head_image (remove_current_cache_image);
+  test_unusable_head_image (mismatch_current_cache_image_id);
+}
+
+TESTCASE (cache_should_keep_residue_across_builds)
+{
+  gchar * cache_dir;
+  guint n_transforms;
+  GumStalkerTransformer * transformer;
+  gchar * prefix, * journal_path;
+  const guint64 rejected_key = 1;
+  guint64 generation;
+  GHashTable * first_residue, * second_residue;
+  GHashTableIter iter;
+  gpointer key;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, CACHE_BUILD_IMAGES,
+      transformer, NULL, TRUE), ==, 0);
+  prefix = find_cache_prefix (cache_dir,
+      GUM_FUNCPTR_TO_POINTER (exclusive_workload));
+  generation = read_cache_generation (prefix);
+  journal_path = make_cache_file_path (prefix, generation,
+      CACHE_RECORDS_SUFFIX);
+  append_cache_record (journal_path, rejected_key, "rejected",
+      sizeof ("rejected"));
+  g_free (journal_path);
+
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, CACHE_BUILD_IMAGES,
+      transformer, NULL, FALSE), ==, EXCLUSIVE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (read_cache_generation (prefix), ==, generation + 1);
+  journal_path = make_cache_file_path (prefix, generation + 1,
+      CACHE_RECORDS_SUFFIX);
+  first_residue = collect_cache_residue_keys (journal_path);
+  g_free (journal_path);
+  g_assert_true (g_hash_table_contains (first_residue,
+      GSIZE_TO_POINTER (rejected_key)));
+  g_assert_cmpuint (g_hash_table_size (first_residue), >, 1);
+
+  pad_current_cache_journal (prefix);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, cache_workload (CACHE_WORKLOAD_ITERATIONS));
+  g_assert_cmpuint (read_cache_generation (prefix), ==, generation + 2);
+  journal_path = make_cache_file_path (prefix, generation + 2,
+      CACHE_RECORDS_SUFFIX);
+  second_residue = collect_cache_residue_keys (journal_path);
+  g_free (journal_path);
+  g_hash_table_iter_init (&iter, first_residue);
+  while (g_hash_table_iter_next (&iter, &key, NULL))
+    g_assert_true (g_hash_table_contains (second_residue, key));
+
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, CACHE_BUILD_IMAGES,
+      transformer, NULL, FALSE), ==, EXCLUSIVE_WORKLOAD_ITERATIONS);
+  g_object_unref (transformer);
+
+  g_hash_table_unref (second_residue);
+  g_hash_table_unref (first_residue);
+  g_free (prefix);
+  remove_cache_dir (cache_dir);
+}
+
+#ifdef HAVE_DARWIN
+TESTCASE (cache_should_write_image_as_mach_o_bundle)
+#else
+TESTCASE (cache_should_write_image_as_elf_shared_object)
+#endif
+{
+  gchar * cache_dir;
+  guint n_transforms;
+  GumMemoryRange input;
+  GumStalkerTransformer * transformer;
+  GHashTable * first, * rebuilt, * grown;
+  guint n_identical, n_changed;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  input = make_workload_input (fixture->runner_range);
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_BASE_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_BASE_PRESET));
+  assert_cache_images_are_wrapped (cache_dir);
+  first = snapshot_cache_images (cache_dir);
+
+  clear_cache_dir (cache_dir);
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_BASE_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_BASE_PRESET));
+  rebuilt = snapshot_cache_images (cache_dir);
+
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_DELTA_PRESET, transformer, NULL, &input), ==,
+      compress_with_preset (&input, CACHE_DELTA_PRESET));
   assert_cache_images_are_wrapped (cache_dir);
   grown = snapshot_cache_images (cache_dir);
 
@@ -9699,7 +10311,8 @@ TESTCASE (cache_should_restore_blocks_from_image)
   cache_dir = make_cache_dir ();
 
   cache_test_state_init (&first);
-  run_itrace_workload (cache_dir, GUM_STALKER_USER_DATA_INDIRECT, &first);
+  run_itrace_workload_keeping_images (cache_dir,
+      GUM_STALKER_USER_DATA_INDIRECT, &first);
   cache_test_state_init (&second);
   run_itrace_workload_keeping_images (cache_dir,
       GUM_STALKER_USER_DATA_INDIRECT, &second);
@@ -9732,8 +10345,8 @@ TESTCASE (cache_should_recompile_invalidated_image_blocks)
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
 
   transformer = make_marking_transformer (&state);
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
-      ==, expected_result);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
   remove_cache_records (cache_dir);
 
   observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
@@ -9775,10 +10388,14 @@ TESTCASE (cache_should_not_change_events_when_serving_from_image)
   if (skip_if_cache_is_unavailable ())
     return;
 
-  test_cache_events (GUM_CALL | GUM_RET, run_cache_workload_from_image);
-  test_cache_events (GUM_BLOCK, run_cache_workload_from_image);
-  test_cache_events (GUM_COMPILE, run_cache_workload_from_image);
-  test_cache_events (GUM_COMPILE, run_cache_workload_from_image_beside_peer);
+  test_cache_events (GUM_CALL | GUM_RET, run_cache_workload_keeping_images,
+      run_cache_workload_from_image);
+  test_cache_events (GUM_BLOCK, run_cache_workload_keeping_images,
+      run_cache_workload_from_image);
+  test_cache_events (GUM_COMPILE, run_cache_workload_keeping_images,
+      run_cache_workload_from_image);
+  test_cache_events (GUM_COMPILE, run_cache_workload_keeping_images,
+      run_cache_workload_from_image_beside_peer);
 }
 
 TESTCASE (cache_should_link_blocks_in_image)
@@ -9799,16 +10416,15 @@ TESTCASE (cache_should_link_blocks_in_image)
   transformer = make_counting_transformer (&n_transforms, TRUE);
   observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
 
-  remove_cache_images (cache_dir);
-  g_assert_cmpuint (run_observed_cache_workload (cache_dir, transformer,
-      GUM_STALKER_OBSERVER (observer), &observer->n_static_branches,
-      &n_compiled), ==, expected_result);
+  g_assert_cmpuint (run_observed_cache_workload (cache_dir,
+      CACHE_BUILD_IMAGES, transformer, GUM_STALKER_OBSERVER (observer),
+      &observer->n_static_branches, &n_compiled), ==, expected_result);
   remove_cache_records (cache_dir);
 
   n_transforms = 0;
-  g_assert_cmpuint (run_observed_cache_workload (cache_dir, transformer,
-      GUM_STALKER_OBSERVER (observer), &observer->n_static_branches,
-      &n_linked), ==, expected_result);
+  g_assert_cmpuint (run_observed_cache_workload (cache_dir,
+      CACHE_BUILD_IMAGES, transformer, GUM_STALKER_OBSERVER (observer),
+      &observer->n_static_branches, &n_linked), ==, expected_result);
 
   g_assert_cmpuint (n_compiled, >, 0);
   g_assert_cmpuint (n_linked, ==, 0);
@@ -9832,14 +10448,14 @@ TESTCASE (cache_should_keep_returns_off_slow_path_in_image)
   expected_result = return_site_workload (RETURN_SITE_ITERATIONS);
 
   n_transforms = 0;
-  remove_cache_images (cache_dir);
-  run_cached_return_site_workload (cache_dir, &n_transforms, &result);
+  run_cached_return_site_workload (cache_dir, CACHE_BUILD_IMAGES,
+      &n_transforms, &result);
   g_assert_cmpuint (result, ==, expected_result);
   remove_cache_records (cache_dir);
 
   n_transforms = 0;
-  n_slow_returns = run_cached_return_site_workload (cache_dir, &n_transforms,
-      &result);
+  n_slow_returns = run_cached_return_site_workload (cache_dir,
+      CACHE_BUILD_IMAGES, &n_transforms, &result);
   g_assert_cmpuint (result, ==, expected_result);
 
   g_assert_cmpuint (n_transforms, ==, 0);
@@ -9928,7 +10544,7 @@ TESTCASE (cache_should_not_instrument_exclusive_access_from_image)
   if (skip_if_cache_is_unavailable ())
     return;
 
-  test_exclusive_access_events (CACHE_RECORDS_SUFFIX);
+  test_exclusive_access_events (CACHE_BUILD_IMAGES);
 }
 
 TESTCASE (cache_should_not_instrument_exclusive_access_from_records)
@@ -9936,13 +10552,12 @@ TESTCASE (cache_should_not_instrument_exclusive_access_from_records)
   if (skip_if_cache_is_unavailable ())
     return;
 
-  test_exclusive_access_events (CACHE_IMAGE_SUFFIX);
+  test_exclusive_access_events (CACHE_KEEP_JOURNAL);
 }
 
 TESTCASE (cache_should_not_instrument_exclusive_access_from_stale_image)
 {
   gchar * cache_dir;
-  guint expected_result;
   GumFakeEventSink * aborted_sink, * compiled_sink, * cached_sink;
   guint n_transforms;
   GumStalkerTransformer * transformer;
@@ -9955,7 +10570,6 @@ TESTCASE (cache_should_not_instrument_exclusive_access_from_stale_image)
     return;
 
   cache_dir = make_cache_dir ();
-  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
 
   aborted_sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
   aborted_sink->mask = GUM_EXEC;
@@ -9967,21 +10581,17 @@ TESTCASE (cache_should_not_instrument_exclusive_access_from_stale_image)
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
 
-  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
-      GUM_EVENT_SINK (aborted_sink)), ==, expected_result);
-  remove_cache_images (cache_dir);
-  g_assert_cmpuint (run_exclusive_workload (cache_dir, transformer,
-      GUM_EVENT_SINK (aborted_sink), TRUE), ==, 0);
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, CACHE_BUILD_IMAGES,
+      transformer, GUM_EVENT_SINK (aborted_sink), TRUE), ==, 0);
   before_run = snapshot_cache_image_inodes (cache_dir);
-  g_assert_cmpuint (run_exclusive_workload (cache_dir, transformer,
-      GUM_EVENT_SINK (cached_sink), FALSE), ==,
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, CACHE_BUILD_IMAGES,
+      transformer, GUM_EVENT_SINK (cached_sink), FALSE), ==,
       EXCLUSIVE_WORKLOAD_ITERATIONS);
   after_run = snapshot_cache_image_inodes (cache_dir);
 
-  remove_cache_images (cache_dir);
-  remove_cache_records (cache_dir);
-  g_assert_cmpuint (run_exclusive_workload (cache_dir, transformer,
-      GUM_EVENT_SINK (compiled_sink), FALSE), ==,
+  clear_cache_dir (cache_dir);
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, CACHE_BUILD_IMAGES,
+      transformer, GUM_EVENT_SINK (compiled_sink), FALSE), ==,
       EXCLUSIVE_WORKLOAD_ITERATIONS);
 
   assert_sinks_equal (cached_sink, compiled_sink);
@@ -10167,6 +10777,28 @@ TESTCASE (cache_helper)
       n_transforms, state.block_count, state.callout_count);
 }
 
+TESTCASE (cache_preset_helper)
+{
+  const gchar * cache_dir, * preset;
+  GumMemoryRange input;
+  guint n_transforms;
+  GumStalkerTransformer * transformer;
+
+  cache_dir = g_getenv (CACHE_HELPER_DIR_ENV);
+  preset = g_getenv (CACHE_HELPER_PRESET_ENV);
+  if (cache_dir == NULL || preset == NULL)
+    return;
+
+  input = make_workload_input (fixture->runner_range);
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      atoi (preset), transformer, NULL, &input), ==,
+      compress_with_preset (&input, atoi (preset)));
+  g_object_unref (transformer);
+}
+
 #ifdef HAVE_LINUX
 
 TESTCASE (cache_module_helper)
@@ -10190,7 +10822,7 @@ TESTCASE (cache_module_helper)
 #endif
 
 static void
-test_exclusive_access_events (const gchar * removed_suffix)
+test_exclusive_access_events (gsize journal_threshold)
 {
   gchar * cache_dir;
   GumFakeEventSink * compiled_sink, * cached_sink;
@@ -10207,13 +10839,11 @@ test_exclusive_access_events (const gchar * removed_suffix)
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
 
-  remove_cache_images (cache_dir);
-  g_assert_cmpuint (run_exclusive_workload (cache_dir, transformer,
-      GUM_EVENT_SINK (compiled_sink), FALSE), ==,
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, journal_threshold,
+      transformer, GUM_EVENT_SINK (compiled_sink), FALSE), ==,
       EXCLUSIVE_WORKLOAD_ITERATIONS);
-  remove_cache_files (cache_dir, removed_suffix);
-  g_assert_cmpuint (run_exclusive_workload (cache_dir, transformer,
-      GUM_EVENT_SINK (cached_sink), FALSE), ==,
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, journal_threshold,
+      transformer, GUM_EVENT_SINK (cached_sink), FALSE), ==,
       EXCLUSIVE_WORKLOAD_ITERATIONS);
 
   assert_sinks_equal (cached_sink, compiled_sink);
@@ -10241,6 +10871,7 @@ assert_sinks_equal (GumFakeEventSink * actual,
 
 static void
 test_cache_events (GumEventType mask,
+                   CacheWorkloadRunFunc run_first,
                    CacheWorkloadRunFunc run_second)
 {
   gchar * cache_dir;
@@ -10260,7 +10891,7 @@ test_cache_events (GumEventType mask,
 
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
-  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer,
+  g_assert_cmpuint (run_first (cache_dir, transformer,
       GUM_EVENT_SINK (compiled_sink)), ==, expected_result);
   g_assert_cmpuint (n_transforms, >, 0);
 
@@ -10575,6 +11206,37 @@ run_cold_cache_helper (gpointer data)
 }
 
 static void
+run_cache_preset_helper (const gchar * cache_dir,
+                         guint32 preset)
+{
+  const gchar * argv[] = {
+    gum_module_get_path (gum_process_get_main_module ()),
+    "-p", "/Core/Stalker/Cache/cache_preset_helper",
+    NULL
+  };
+  gchar ** envp, * preset_str;
+  gchar * output = NULL;
+  gint wait_status;
+  GError * error = NULL;
+
+  preset_str = g_strdup_printf ("%u", preset);
+  envp = g_get_environ ();
+  envp = g_environ_setenv (envp, CACHE_HELPER_DIR_ENV, cache_dir, TRUE);
+  envp = g_environ_setenv (envp, CACHE_HELPER_PRESET_ENV, preset_str, TRUE);
+
+  g_assert_true (g_spawn_sync (NULL, (gchar **) argv, envp,
+      G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &output, NULL, &wait_status,
+      &error));
+  g_assert_no_error (error);
+  if (!g_spawn_check_wait_status (wait_status, NULL))
+    g_error ("Cache preset helper failed:\n%s", output);
+
+  g_free (output);
+  g_strfreev (envp);
+  g_free (preset_str);
+}
+
+static void
 cache_test_state_init (CacheTestState * state)
 {
   memset (state, 0, sizeof (CacheTestState));
@@ -10589,15 +11251,22 @@ run_itrace_workload (const gchar * cache_dir,
                      GumStalkerUserDataUse user_data_use,
                      CacheTestState * state)
 {
-  remove_cache_images (cache_dir);
-
-  run_itrace_workload_keeping_images (cache_dir, user_data_use, state);
+  perform_itrace_workload (cache_dir, user_data_use, CACHE_KEEP_JOURNAL, state);
 }
 
 static void
 run_itrace_workload_keeping_images (const gchar * cache_dir,
                                     GumStalkerUserDataUse user_data_use,
                                     CacheTestState * state)
+{
+  perform_itrace_workload (cache_dir, user_data_use, CACHE_BUILD_IMAGES, state);
+}
+
+static void
+perform_itrace_workload (const gchar * cache_dir,
+                         GumStalkerUserDataUse user_data_use,
+                         gsize journal_threshold,
+                         CacheTestState * state)
 {
   gsize page_size, spacer_size;
   gpointer spacer, region_page;
@@ -10638,9 +11307,7 @@ run_itrace_workload_keeping_images (const gchar * cache_dir,
       &region, 1, user_data_use, restore_itrace_block, state, NULL);
   g_object_unref (inner);
 
-  stalker = gum_stalker_new ();
-  test_util_exclude_runner_code (stalker);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  stalker = make_cache_stalker (cache_dir, journal_threshold);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   state->result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
@@ -10787,9 +11454,8 @@ run_cached_workload (const gchar * cache_dir,
                      GumEventSink * sink,
                      const GumMemoryRange * input)
 {
-  remove_cache_images (cache_dir);
-
-  return run_workload_keeping_images (cache_dir, transformer, sink, input);
+  return run_workload (cache_dir, transformer, sink, input,
+      CACHE_KEEP_JOURNAL);
 }
 
 static guint32
@@ -10798,12 +11464,21 @@ run_workload_keeping_images (const gchar * cache_dir,
                              GumEventSink * sink,
                              const GumMemoryRange * input)
 {
+  return run_workload (cache_dir, transformer, sink, input,
+      CACHE_BUILD_IMAGES);
+}
+
+static guint32
+run_workload (const gchar * cache_dir,
+              GumStalkerTransformer * transformer,
+              GumEventSink * sink,
+              const GumMemoryRange * input,
+              gsize journal_threshold)
+{
   guint32 checksum;
   GumStalker * stalker;
 
-  stalker = gum_stalker_new ();
-  test_util_exclude_runner_code (stalker);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  stalker = make_cache_stalker (cache_dir, journal_threshold);
 
   gum_stalker_follow_me (stalker, transformer, sink);
   checksum = compress_and_checksum (input);
@@ -10827,11 +11502,7 @@ run_workload_in_spans (const gchar * cache_dir,
   guint32 checksum;
   GumStalker * stalker;
 
-  stalker = gum_stalker_new ();
-  test_util_exclude_runner_code (stalker);
-  _gum_stalker_set_code_range_size (stalker, TINY_CODE_RANGE_SIZE);
-  _gum_stalker_set_cache_image_span_size (stalker, span_size);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  stalker = make_span_stalker (cache_dir, span_size);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   gum_stalker_set_observer (stalker, observer);
@@ -10844,6 +11515,21 @@ run_workload_in_spans (const gchar * cache_dir,
   g_object_unref (stalker);
 
   return checksum;
+}
+
+static GumStalker *
+make_span_stalker (const gchar * cache_dir,
+                   gsize span_size)
+{
+  GumStalker * stalker;
+
+  stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
+  _gum_stalker_set_code_range_size (stalker, TINY_CODE_RANGE_SIZE);
+  _gum_stalker_set_cache_image_span_size (stalker, span_size);
+  gum_stalker_set_cache_dir (stalker, cache_dir);
+
+  return stalker;
 }
 
 static gchar *
@@ -10888,18 +11574,27 @@ build_image_in_one_step (const gchar * cache_dir,
 {
   guint n_transforms;
   GumStalkerTransformer * transformer;
+  GumStalker * stalker;
+  guint32 base_checksum, delta_checksum;
 
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
 
-  g_assert_cmpuint (run_workload_in_spans (cache_dir, span_size,
-      CACHE_BASE_PRESET, transformer, NULL, input), ==,
-      compress_with_preset (input, CACHE_BASE_PRESET));
-  remove_cache_images (cache_dir);
-  g_assert_cmpuint (run_workload_in_spans (cache_dir, span_size,
-      CACHE_DELTA_PRESET, transformer, NULL, input), ==,
-      compress_with_preset (input, CACHE_DELTA_PRESET));
+  stalker = make_span_stalker (cache_dir, span_size);
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  base_checksum = compress_with_preset (input, CACHE_BASE_PRESET);
+  delta_checksum = compress_with_preset (input, CACHE_DELTA_PRESET);
+  gum_stalker_unfollow_me (stalker);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
   g_object_unref (transformer);
+
+  g_assert_cmpuint (base_checksum, ==,
+      compress_with_preset (input, CACHE_BASE_PRESET));
+  g_assert_cmpuint (delta_checksum, ==,
+      compress_with_preset (input, CACHE_DELTA_PRESET));
 }
 
 static guint
@@ -10982,9 +11677,7 @@ run_cached_cache_workload (const gchar * cache_dir,
                            GumStalkerTransformer * transformer,
                            GumEventSink * sink)
 {
-  remove_cache_images (cache_dir);
-
-  return run_cache_workload_keeping_images (cache_dir, transformer, sink);
+  return run_cache_workload (cache_dir, transformer, sink, CACHE_KEEP_JOURNAL);
 }
 
 static guint
@@ -11053,12 +11746,19 @@ run_cache_workload_keeping_images (const gchar * cache_dir,
                                    GumStalkerTransformer * transformer,
                                    GumEventSink * sink)
 {
+  return run_cache_workload (cache_dir, transformer, sink, CACHE_BUILD_IMAGES);
+}
+
+static guint
+run_cache_workload (const gchar * cache_dir,
+                    GumStalkerTransformer * transformer,
+                    GumEventSink * sink,
+                    gsize journal_threshold)
+{
   guint result;
   GumStalker * stalker;
 
-  stalker = gum_stalker_new ();
-  test_util_exclude_runner_code (stalker);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  stalker = make_cache_stalker (cache_dir, journal_threshold);
 
   result = follow_cache_workload (stalker, transformer, sink);
 
@@ -11085,6 +11785,7 @@ follow_cache_workload (GumStalker * stalker,
 
 static guint
 run_observed_cache_workload (const gchar * cache_dir,
+                             gsize journal_threshold,
                              GumStalkerTransformer * transformer,
                              GumStalkerObserver * observer,
                              const volatile guint64 * counter,
@@ -11095,9 +11796,7 @@ run_observed_cache_workload (const gchar * cache_dir,
   GumStalker * stalker;
   guint64 n_before;
 
-  stalker = gum_stalker_new ();
-  test_util_exclude_runner_code (stalker);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  stalker = make_cache_stalker (cache_dir, journal_threshold);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   gum_stalker_set_observer (stalker, observer);
@@ -11188,6 +11887,7 @@ cache_spin (volatile gint * stop,
 
 static guint64
 run_exclusive_workload (const gchar * cache_dir,
+                        gsize journal_threshold,
                         GumStalkerTransformer * transformer,
                         GumEventSink * sink,
                         guint32 abort)
@@ -11196,9 +11896,7 @@ run_exclusive_workload (const gchar * cache_dir,
   guint64 result;
   GumStalker * stalker;
 
-  stalker = gum_stalker_new ();
-  test_util_exclude_runner_code (stalker);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  stalker = make_cache_stalker (cache_dir, journal_threshold);
 
   alarm (EXCLUSIVE_WORKLOAD_TIMEOUT);
   gum_stalker_follow_me (stalker, transformer, sink);
@@ -11360,7 +12058,7 @@ assert_cache_growth (goffset size_before,
   if (n_transforms == 0)
     g_assert_cmpint (size_after, ==, size_before);
   else
-    g_assert_cmpint (size_after - size_before, <, size_before / 4);
+    g_assert_cmpint (size_after - size_before, <=, size_before / 4);
 }
 
 static gchar *
@@ -11372,6 +12070,20 @@ make_cache_dir (void)
   g_assert_nonnull (cache_dir);
 
   return cache_dir;
+}
+
+static GumStalker *
+make_cache_stalker (const gchar * cache_dir,
+                    gsize journal_threshold)
+{
+  GumStalker * stalker;
+
+  stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
+  _gum_stalker_set_cache_journal_threshold (stalker, journal_threshold);
+  gum_stalker_set_cache_dir (stalker, cache_dir);
+
+  return stalker;
 }
 
 static void
@@ -11401,9 +12113,9 @@ remove_cache_records (const gchar * cache_dir)
 }
 
 static void
-remove_cache_images (const gchar * cache_dir)
+clear_cache_dir (const gchar * cache_dir)
 {
-  remove_cache_files (cache_dir, CACHE_IMAGE_SUFFIX);
+  remove_cache_files (cache_dir, "");
 }
 
 static void
@@ -11428,6 +12140,521 @@ remove_cache_files (const gchar * cache_dir,
   g_dir_close (dir);
 }
 
+static gboolean
+is_current_cache_file (const gchar * cache_dir,
+                       const gchar * name,
+                       const gchar * suffix)
+{
+  gboolean current;
+  gchar * prefix;
+  guint64 generation;
+  GDir * dir;
+  const gchar * other;
+
+  if (!parse_cache_file_name (name, suffix, &prefix, &generation))
+    return FALSE;
+
+  current = TRUE;
+
+  dir = g_dir_open (cache_dir, 0, NULL);
+  while (current && (other = g_dir_read_name (dir)) != NULL)
+  {
+    gchar * other_prefix;
+    guint64 other_generation;
+
+    if (!parse_cache_file_name (other, suffix, &other_prefix,
+        &other_generation))
+    {
+      continue;
+    }
+
+    current = strcmp (other_prefix, prefix) != 0 ||
+        other_generation <= generation;
+
+    g_free (other_prefix);
+  }
+  g_dir_close (dir);
+
+  g_free (prefix);
+
+  return current;
+}
+
+static gboolean
+parse_cache_file_name (const gchar * name,
+                       const gchar * suffix,
+                       gchar ** prefix,
+                       guint64 * generation)
+{
+  const gchar * dot, * end;
+  gchar * digits_end;
+
+  if (!g_str_has_suffix (name, suffix))
+    return FALSE;
+
+  dot = strchr (name, '.');
+  end = name + strlen (name) - strlen (suffix);
+  if (dot == end)
+    return FALSE;
+
+  *generation = g_ascii_strtoull (dot + 1, &digits_end, 10);
+  if (digits_end != end)
+    return FALSE;
+
+  *prefix = g_strndup (name, dot - name);
+
+  return TRUE;
+}
+
+static gchar *
+make_cache_file_key (const gchar * name)
+{
+  return g_strndup (name, strchr (name, '.') - name);
+}
+
+static gchar *
+get_cache_file_prefix (const gchar * path)
+{
+  return g_strndup (path, strchr (strrchr (path, '/'), '.') - path);
+}
+
+static gchar *
+make_cache_file_path (const gchar * prefix,
+                      guint64 generation,
+                      const gchar * suffix)
+{
+  return g_strdup_printf ("%s.%" G_GUINT64_FORMAT "%s", prefix, generation,
+      suffix);
+}
+
+static guint
+read_cache_head (const gchar * path,
+                 CacheHeadSlot * current)
+{
+  guint current_index, i;
+  gchar * contents;
+  gsize size;
+
+  g_assert_true (g_file_get_contents (path, &contents, &size, NULL));
+  g_assert_cmpuint (size, >=, CACHE_HEAD_N_SLOTS * CACHE_HEAD_SLOT_STRIDE);
+
+  current_index = CACHE_HEAD_N_SLOTS;
+  for (i = 0; i != CACHE_HEAD_N_SLOTS; i++)
+  {
+    CacheHeadSlot slot;
+
+    memcpy (&slot, contents + (i * CACHE_HEAD_SLOT_STRIDE), sizeof (slot));
+    if (!cache_head_slot_is_valid (&slot))
+      continue;
+
+    if (current_index == CACHE_HEAD_N_SLOTS || slot.seq > current->seq)
+    {
+      *current = slot;
+      current_index = i;
+    }
+  }
+  g_assert_cmpuint (current_index, !=, CACHE_HEAD_N_SLOTS);
+
+  g_free (contents);
+
+  return current_index;
+}
+
+static void
+set_cache_head (const gchar * path,
+                guint64 generation,
+                const guint8 * image_id)
+{
+  CacheHeadSlot slot;
+  guint current_index;
+
+  current_index = read_cache_head (path, &slot);
+
+  slot.seq++;
+  slot.generation = generation;
+  slot.oldest_generation = MIN (slot.oldest_generation, generation);
+  if (image_id != NULL)
+    memcpy (slot.image_id, image_id, sizeof (slot.image_id));
+  else
+    memset (slot.image_id, 0, sizeof (slot.image_id));
+
+  write_cache_head_slot (path, current_index ^ 1, &slot);
+}
+
+static void
+write_cache_head_slot (const gchar * path,
+                       guint index,
+                       CacheHeadSlot * slot)
+{
+  int fd;
+
+  slot->checksum = compute_cache_checksum (slot,
+      G_STRUCT_OFFSET (CacheHeadSlot, checksum));
+
+  fd = open (path, O_WRONLY);
+  g_assert_cmpint (fd, !=, -1);
+  g_assert_cmpint (pwrite (fd, slot, sizeof (CacheHeadSlot),
+      index * CACHE_HEAD_SLOT_STRIDE), ==, sizeof (CacheHeadSlot));
+  close (fd);
+}
+
+static gboolean
+cache_head_slot_is_valid (const CacheHeadSlot * slot)
+{
+  return slot->magic == CACHE_HEAD_MAGIC &&
+      slot->version == CACHE_HEAD_VERSION &&
+      slot->checksum == compute_cache_checksum (slot,
+        G_STRUCT_OFFSET (CacheHeadSlot, checksum));
+}
+
+static guint64
+compute_cache_checksum (gconstpointer data,
+                        gsize size)
+{
+  const guint8 * cursor = data;
+  const guint8 * end = cursor + size;
+  guint64 hash = G_GUINT64_CONSTANT (0xcbf29ce484222325);
+  const guint64 prime = G_GUINT64_CONSTANT (0x100000001b3);
+
+  for (; end - cursor >= 8; cursor += 8)
+  {
+    guint64 word;
+
+    memcpy (&word, cursor, sizeof (word));
+    hash = (hash ^ word) * prime;
+    hash ^= hash >> 29;
+  }
+
+  for (; cursor != end; cursor++)
+    hash = (hash ^ *cursor) * prime;
+
+  return hash ^ size;
+}
+
+static gchar *
+find_cache_prefix (const gchar * cache_dir,
+                   gconstpointer code)
+{
+  gchar * path, * prefix;
+  guint64 real_offset;
+
+  path = find_cache_image_with_code (cache_dir, code, &real_offset);
+  prefix = get_cache_file_prefix (path);
+  g_free (path);
+
+  return prefix;
+}
+
+static guint64
+read_cache_generation (const gchar * prefix)
+{
+  gchar * head_path;
+  CacheHeadSlot slot;
+
+  head_path = g_strconcat (prefix, CACHE_HEAD_SUFFIX, NULL);
+  read_cache_head (head_path, &slot);
+  g_free (head_path);
+
+  return slot.generation;
+}
+
+static void
+assert_cache_generation_exists (const gchar * prefix,
+                                guint64 generation,
+                                gboolean exists)
+{
+  gchar * image_path, * journal_path;
+
+  image_path = make_cache_file_path (prefix, generation, CACHE_IMAGE_SUFFIX);
+  journal_path = make_cache_file_path (prefix, generation,
+      CACHE_RECORDS_SUFFIX);
+
+  g_assert_true (g_file_test (image_path, G_FILE_TEST_EXISTS) == exists);
+  g_assert_true (g_file_test (journal_path, G_FILE_TEST_EXISTS) == exists);
+
+  g_free (journal_path);
+  g_free (image_path);
+}
+
+static void
+pad_current_cache_journal (const gchar * prefix)
+{
+  guint64 generation;
+  gchar * image_path, * journal_path;
+  GStatBuf st;
+
+  generation = read_cache_generation (prefix);
+  image_path = make_cache_file_path (prefix, generation, CACHE_IMAGE_SUFFIX);
+  journal_path = make_cache_file_path (prefix, generation,
+      CACHE_RECORDS_SUFFIX);
+
+  g_assert_cmpint (g_stat (image_path, &st), ==, 0);
+  pad_cache_journal (journal_path, st.st_size);
+
+  g_free (journal_path);
+  g_free (image_path);
+}
+
+static void
+damage_cache_head_slot (const gchar * path,
+                        guint index)
+{
+  int fd;
+  const goffset offset = (index * CACHE_HEAD_SLOT_STRIDE) +
+      G_STRUCT_OFFSET (CacheHeadSlot, generation);
+  guint8 value;
+
+  fd = open (path, O_RDWR);
+  g_assert_cmpint (fd, !=, -1);
+  g_assert_cmpint (pread (fd, &value, sizeof (value), offset), ==,
+      sizeof (value));
+  value ^= 0xff;
+  g_assert_cmpint (pwrite (fd, &value, sizeof (value), offset), ==,
+      sizeof (value));
+  close (fd);
+}
+
+static goffset
+tear_cache_journal (const gchar * path)
+{
+  CacheRecordsHeader header;
+  guint8 garbage[4096];
+  int fd;
+
+  read_cache_journal_header (path, &header);
+  memset (garbage, 0xa5, sizeof (garbage));
+
+  fd = open (path, O_WRONLY);
+  g_assert_cmpint (fd, !=, -1);
+  g_assert_cmpint (pwrite (fd, garbage, sizeof (garbage),
+      header.committed_size), ==, sizeof (garbage));
+  close (fd);
+
+  return header.committed_size;
+}
+
+static guint
+count_journal_records_after (const gchar * path,
+                             goffset offset)
+{
+  CacheRecordsHeader header;
+  GHashTable * keys;
+  guint n;
+
+  read_cache_journal_header (path, &header);
+  keys = collect_cache_journal_keys (path, offset, header.committed_size);
+  n = g_hash_table_size (keys);
+  g_hash_table_unref (keys);
+
+  return n;
+}
+
+static void
+read_cache_journal_header (const gchar * path,
+                           CacheRecordsHeader * header)
+{
+  int fd;
+
+  fd = open (path, O_RDONLY);
+  g_assert_cmpint (fd, !=, -1);
+  g_assert_cmpint (pread (fd, header, sizeof (CacheRecordsHeader), 0), ==,
+      sizeof (CacheRecordsHeader));
+  close (fd);
+}
+
+static GHashTable *
+collect_cache_journal_keys (const gchar * path,
+                            guint64 start,
+                            guint64 end)
+{
+  GHashTable * keys;
+  gchar * contents;
+  guint64 offset;
+
+  keys = g_hash_table_new (NULL, NULL);
+
+  g_assert_true (g_file_get_contents (path, &contents, NULL, NULL));
+
+  for (offset = start; offset != end; )
+  {
+    const CacheRecordHeader * record =
+        (const CacheRecordHeader *) (contents + offset);
+
+    if (record->magic == CACHE_RECORD_MAGIC)
+    {
+      g_hash_table_add (keys, GSIZE_TO_POINTER (record->key));
+      offset += sizeof (CacheRecordHeader) + GUM_ALIGN_SIZE (record->size, 8);
+    }
+    else if (record->magic == CACHE_INDEX_MAGIC)
+    {
+      const CacheIndexHeader * index = (const CacheIndexHeader *) record;
+
+      offset += sizeof (CacheIndexHeader) +
+          (index->n_entries * sizeof (CacheIndexEntry));
+    }
+    else
+    {
+      g_assert_cmphex (record->magic, ==, 0);
+      offset += sizeof (guint64);
+    }
+  }
+
+  g_free (contents);
+
+  return keys;
+}
+
+static GHashTable *
+collect_cache_residue_keys (const gchar * path)
+{
+  CacheRecordsHeader header;
+
+  read_cache_journal_header (path, &header);
+
+  return collect_cache_journal_keys (path, sizeof (header),
+      header.residue_size);
+}
+
+static GHashTable *
+collect_cache_appended_keys (const gchar * path)
+{
+  CacheRecordsHeader header;
+
+  read_cache_journal_header (path, &header);
+
+  return collect_cache_journal_keys (path, header.residue_size,
+      header.committed_size);
+}
+
+static void
+append_cache_record (const gchar * path,
+                     guint64 key,
+                     gconstpointer data,
+                     gsize size)
+{
+  CacheRecordsHeader header;
+  gchar * contents;
+  CacheRecordHeader record;
+  guint8 body[64];
+  CacheIndexHeader index;
+  CacheIndexEntry entry;
+  guint64 index_position;
+  int fd;
+
+  g_assert_cmpuint (size, <=, sizeof (body));
+
+  g_assert_true (g_file_get_contents (path, &contents, NULL, NULL));
+  memcpy (&header, contents, sizeof (header));
+
+  record.magic = CACHE_RECORD_MAGIC;
+  record.size = size;
+  record.key = key;
+  record.checksum = compute_cache_checksum (data, size);
+  memset (body, 0, sizeof (body));
+  memcpy (body, data, size);
+
+  entry.key = key;
+  entry.position = header.committed_size;
+  index_position = entry.position + sizeof (record) + GUM_ALIGN_SIZE (size, 8);
+
+  memset (&index, 0, sizeof (index));
+  index.magic = CACHE_INDEX_MAGIC;
+  index.n_entries = 1;
+  index.previous = header.last_index;
+  if (header.last_index != 0)
+  {
+    index.depth = ((const CacheIndexHeader *)
+        (contents + header.last_index))->depth + 1;
+  }
+  index.checksum = compute_cache_checksum (&entry, sizeof (entry));
+
+  header.last_index = index_position;
+  header.committed_size = index_position + sizeof (index) + sizeof (entry);
+
+  fd = open (path, O_WRONLY);
+  g_assert_cmpint (fd, !=, -1);
+  g_assert_cmpint (pwrite (fd, &record, sizeof (record), entry.position), ==,
+      sizeof (record));
+  g_assert_cmpint (pwrite (fd, body, GUM_ALIGN_SIZE (size, 8),
+      entry.position + sizeof (record)), ==, GUM_ALIGN_SIZE (size, 8));
+  g_assert_cmpint (pwrite (fd, &index, sizeof (index), index_position), ==,
+      sizeof (index));
+  g_assert_cmpint (pwrite (fd, &entry, sizeof (entry),
+      index_position + sizeof (index)), ==, sizeof (entry));
+  g_assert_cmpint (pwrite (fd, &header, sizeof (header), 0), ==,
+      sizeof (header));
+  close (fd);
+
+  g_free (contents);
+}
+
+static void
+test_unusable_head_image (CacheHeadDamageFunc damage)
+{
+  gchar * cache_dir;
+  guint expected_result, n_transforms_first, n_transforms_second,
+      n_transforms_third;
+  GumStalkerTransformer * transformer;
+  gchar * prefix;
+  guint64 published;
+
+  cache_dir = make_cache_dir ();
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+
+  n_transforms_first = 0;
+  transformer = make_counting_transformer (&n_transforms_first, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_object_unref (transformer);
+
+  prefix = find_cache_prefix (cache_dir, cache_workload_leaf);
+  published = read_cache_generation (prefix);
+  damage (prefix);
+
+  n_transforms_second = 0;
+  transformer = make_counting_transformer (&n_transforms_second, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_object_unref (transformer);
+  g_assert_cmpuint (read_cache_generation (prefix), ==, published + 1);
+
+  n_transforms_third = 0;
+  transformer = make_counting_transformer (&n_transforms_third, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (n_transforms_first, >, 0);
+  g_assert_cmpuint (n_transforms_second, >, n_transforms_first / 10);
+  g_assert_cmpuint (n_transforms_third, <=, n_transforms_first / 10);
+
+  g_free (prefix);
+  remove_cache_dir (cache_dir);
+}
+
+static void
+remove_current_cache_image (const gchar * prefix)
+{
+  gchar * path;
+
+  path = make_cache_file_path (prefix, read_cache_generation (prefix),
+      CACHE_IMAGE_SUFFIX);
+  g_assert_cmpint (g_unlink (path), ==, 0);
+  g_free (path);
+}
+
+static void
+mismatch_current_cache_image_id (const gchar * prefix)
+{
+  gchar * head_path;
+  guint8 bogus_id[16];
+
+  head_path = g_strconcat (prefix, CACHE_HEAD_SUFFIX, NULL);
+  memset (bogus_id, 0x5a, sizeof (bogus_id));
+  set_cache_head (head_path, read_cache_generation (prefix), bogus_id);
+  g_free (head_path);
+}
+
 static void
 damage_cache_images (const gchar * cache_dir)
 {
@@ -11442,7 +12669,7 @@ damage_cache_images (const gchar * cache_dir)
     int fd;
     const guint32 bogus_size = G_MAXUINT32 & ~0xfff;
 
-    if (!g_str_has_suffix (name, CACHE_IMAGE_SUFFIX))
+    if (!is_current_cache_file (cache_dir, name, CACHE_IMAGE_SUFFIX))
       continue;
 
     path = g_build_filename (cache_dir, name, NULL);
@@ -11537,7 +12764,7 @@ find_cache_image_with_code (const gchar * cache_dir,
     CacheImageView view;
     guint index;
 
-    if (!g_str_has_suffix (name, CACHE_IMAGE_SUFFIX))
+    if (!is_current_cache_file (cache_dir, name, CACHE_IMAGE_SUFFIX))
       continue;
 
     path = g_build_filename (cache_dir, name, NULL);
@@ -11692,38 +12919,13 @@ append_empty_cache_index (const gchar * cache_dir)
   dir = g_dir_open (cache_dir, 0, NULL);
   while ((name = g_dir_read_name (dir)) != NULL)
   {
-    gchar * path, * contents;
-    CacheRecordsHeader header;
-    CacheIndexHeader index;
-    int fd;
+    gchar * path;
 
-    if (!g_str_has_suffix (name, CACHE_RECORDS_SUFFIX))
+    if (!is_current_cache_file (cache_dir, name, CACHE_RECORDS_SUFFIX))
       continue;
 
     path = g_build_filename (cache_dir, name, NULL);
-    g_assert_true (g_file_get_contents (path, &contents, NULL, NULL));
-    memcpy (&header, contents, sizeof (header));
-    g_assert_cmpuint (header.last_index, !=, 0);
-
-    memset (&index, 0, sizeof (index));
-    index.magic = CACHE_INDEX_MAGIC;
-    index.previous = header.last_index;
-    index.depth = ((const CacheIndexHeader *)
-        (contents + header.last_index))->depth + 1;
-    index.checksum = G_GUINT64_CONSTANT (0xcbf29ce484222325);
-
-    header.last_index = header.committed_size;
-    header.committed_size += sizeof (index);
-
-    fd = open (path, O_WRONLY);
-    g_assert_cmpint (fd, !=, -1);
-    g_assert_cmpint (pwrite (fd, &index, sizeof (index), header.last_index),
-        ==, sizeof (index));
-    g_assert_cmpint (pwrite (fd, &header, sizeof (header), 0), ==,
-        sizeof (header));
-    close (fd);
-
-    g_free (contents);
+    pad_cache_journal (path, 0);
     g_free (path);
 
     n_appended++;
@@ -11731,6 +12933,42 @@ append_empty_cache_index (const gchar * cache_dir)
   g_dir_close (dir);
 
   g_assert_cmpuint (n_appended, >, 0);
+}
+
+static void
+pad_cache_journal (const gchar * path,
+                   gsize gap)
+{
+  gchar * contents;
+  CacheRecordsHeader header;
+  CacheIndexHeader index;
+  int fd;
+
+  g_assert_true (g_file_get_contents (path, &contents, NULL, NULL));
+  memcpy (&header, contents, sizeof (header));
+
+  memset (&index, 0, sizeof (index));
+  index.magic = CACHE_INDEX_MAGIC;
+  index.previous = header.last_index;
+  if (header.last_index != 0)
+  {
+    index.depth = ((const CacheIndexHeader *)
+        (contents + header.last_index))->depth + 1;
+  }
+  index.checksum = compute_cache_checksum (NULL, 0);
+
+  header.last_index = header.committed_size + GUM_ALIGN_SIZE (gap, 8);
+  header.committed_size = header.last_index + sizeof (index);
+
+  fd = open (path, O_WRONLY);
+  g_assert_cmpint (fd, !=, -1);
+  g_assert_cmpint (pwrite (fd, &index, sizeof (index), header.last_index),
+      ==, sizeof (index));
+  g_assert_cmpint (pwrite (fd, &header, sizeof (header), 0), ==,
+      sizeof (header));
+  close (fd);
+
+  g_free (contents);
 }
 
 static GHashTable *
@@ -11748,12 +12986,13 @@ snapshot_cache_image_inodes (const gchar * cache_dir)
     gchar * path;
     GStatBuf st;
 
-    if (!g_str_has_suffix (name, CACHE_IMAGE_SUFFIX))
+    if (!is_current_cache_file (cache_dir, name, CACHE_IMAGE_SUFFIX))
       continue;
 
     path = g_build_filename (cache_dir, name, NULL);
     g_assert_cmpint (g_stat (path, &st), ==, 0);
-    g_hash_table_insert (inodes, g_strdup (name), GSIZE_TO_POINTER (st.st_ino));
+    g_hash_table_insert (inodes, make_cache_file_key (name),
+        GSIZE_TO_POINTER (st.st_ino));
     g_free (path);
   }
   g_dir_close (dir);
@@ -11780,7 +13019,7 @@ snapshot_cache_images (const gchar * cache_dir)
     gsize size;
     CacheImageSnapshot * snapshot;
 
-    if (!g_str_has_suffix (name, CACHE_IMAGE_SUFFIX))
+    if (!is_current_cache_file (cache_dir, name, CACHE_IMAGE_SUFFIX))
       continue;
 
     path = g_build_filename (cache_dir, name, NULL);
@@ -11792,7 +13031,7 @@ snapshot_cache_images (const gchar * cache_dir)
 
     snapshot->id = read_cache_image_id (path);
 
-    g_hash_table_insert (snapshots, g_strdup (name), snapshot);
+    g_hash_table_insert (snapshots, make_cache_file_key (name), snapshot);
 
     g_free (path);
   }
@@ -11858,7 +13097,7 @@ assert_cache_images_are_wrapped (const gchar * cache_dir)
   {
     gchar * path;
 
-    if (!g_str_has_suffix (name, CACHE_IMAGE_SUFFIX))
+    if (!is_current_cache_file (cache_dir, name, CACHE_IMAGE_SUFFIX))
       continue;
 
     path = g_build_filename (cache_dir, name, NULL);
@@ -12509,10 +13748,39 @@ measure_cache_records (const gchar * cache_dir)
   dir = g_dir_open (cache_dir, 0, NULL);
   while ((name = g_dir_read_name (dir)) != NULL)
   {
+    gchar * path, * contents;
+    const CacheRecordsHeader * header;
+
+    if (!is_current_cache_file (cache_dir, name, CACHE_RECORDS_SUFFIX))
+      continue;
+
+    path = g_build_filename (cache_dir, name, NULL);
+    g_assert_true (g_file_get_contents (path, &contents, NULL, NULL));
+    header = (const CacheRecordsHeader *) contents;
+    total += header->committed_size - header->residue_size;
+    g_free (contents);
+    g_free (path);
+  }
+  g_dir_close (dir);
+
+  return total;
+}
+
+static goffset
+measure_cache_files (const gchar * cache_dir,
+                     const gchar * suffix)
+{
+  goffset total = 0;
+  GDir * dir;
+  const gchar * name;
+
+  dir = g_dir_open (cache_dir, 0, NULL);
+  while ((name = g_dir_read_name (dir)) != NULL)
+  {
     gchar * path;
     GStatBuf st;
 
-    if (!g_str_has_suffix (name, CACHE_RECORDS_SUFFIX))
+    if (!g_str_has_suffix (name, suffix))
       continue;
 
     path = g_build_filename (cache_dir, name, NULL);
@@ -12570,13 +13838,17 @@ count_duplicate_cache_records (const gchar * cache_dir)
         offset += sizeof (CacheRecordHeader) +
             GUM_ALIGN_SIZE (record->size, 8);
       }
-      else
+      else if (record->magic == CACHE_INDEX_MAGIC)
       {
         const CacheIndexHeader * index = (const CacheIndexHeader *) record;
 
-        g_assert_cmphex (index->magic, ==, CACHE_INDEX_MAGIC);
         offset += sizeof (CacheIndexHeader) +
             (index->n_entries * sizeof (CacheIndexEntry));
+      }
+      else
+      {
+        g_assert_cmphex (record->magic, ==, 0);
+        offset += sizeof (guint64);
       }
     }
 
@@ -13020,11 +14292,7 @@ run_data_module_workload (const gchar * cache_dir,
   starts = g_array_new (FALSE, FALSE, sizeof (GumAddress));
   transformer = make_recording_transformer (starts);
 
-  remove_cache_images (cache_dir);
-
-  stalker = gum_stalker_new ();
-  test_util_exclude_runner_code (stalker);
-  gum_stalker_set_cache_dir (stalker, cache_dir);
+  stalker = make_cache_stalker (cache_dir, CACHE_KEEP_JOURNAL);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   workload_result = cache_workload (iterations);
