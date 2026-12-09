@@ -21,12 +21,14 @@ typedef struct _GumStalkerCacheRecord GumStalkerCacheRecord;
 typedef struct _GumStalkerCacheBlob GumStalkerCacheBlob;
 typedef struct _GumStalkerCacheEntry GumStalkerCacheEntry;
 typedef struct _GumStalkerCacheImage GumStalkerCacheImage;
+typedef struct _GumStalkerCacheImageBase GumStalkerCacheImageBase;
 typedef struct _GumStalkerCacheImageRange GumStalkerCacheImageRange;
 typedef struct _GumStalkerCacheImageTable GumStalkerCacheImageTable;
 typedef struct _GumStalkerCacheImageData GumStalkerCacheImageData;
 typedef struct _GumStalkerCacheManifestEntry GumStalkerCacheManifestEntry;
-typedef void (* GumStalkerCacheBuildImageFunc) (gconstpointer recipe,
-    gsize recipe_size, const guint8 * unit_id, GumStalkerCacheEntry * entries,
+typedef gboolean (* GumStalkerCacheBuildImageFunc) (gconstpointer recipe,
+    gsize recipe_size, const guint8 * unit_id,
+    const GumStalkerCacheImageBase * base, GumStalkerCacheEntry * entries,
     guint n_entries, GumStalkerCacheImage * image);
 
 struct _GumStalkerCacheUnit
@@ -49,6 +51,14 @@ struct _GumStalkerCacheEntry
   gconstpointer data;
   gsize size;
   guint64 checksum;
+};
+
+struct _GumStalkerCacheImageBase
+{
+  gconstpointer payload;
+  gsize payload_size;
+  const guint64 * killed_keys;
+  guint n_killed_keys;
 };
 
 struct _GumStalkerCacheImageRange
