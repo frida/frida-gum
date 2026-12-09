@@ -880,6 +880,9 @@ struct _GumTccCModule
 
   TCCState * state;
   gsize size;
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 8
+  PRUNTIME_FUNCTION function_table;
+#endif
 };
 
 struct _GumTccApplyContext
@@ -906,6 +909,10 @@ static gboolean gum_tcc_cmodule_map (GumTccCModule * self,
 static gboolean gum_tcc_cmodule_relocate (GumTccCModule * self, gpointer base);
 static void gum_tcc_cmodule_relocate_views (gpointer writable_base,
     gpointer user_data);
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 8
+static void gum_tcc_cmodule_add_function_table (GumTccCModule * self,
+    gpointer base);
+#endif
 static void gum_tcc_cmodule_unload (GumCModule * cm,
     const GumMemoryRange * range);
 static void gum_tcc_cmodule_enumerate_symbols (GumCModule * cm,
@@ -1079,6 +1086,10 @@ gum_tcc_cmodule_map (GumTccCModule * self,
   if (!gum_tcc_cmodule_relocate (self, base))
     goto relocation_failed;
 
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 8
+  gum_tcc_cmodule_add_function_table (self, base);
+#endif
+
   range->base_address = GUM_ADDRESS (base);
   range->size = size;
 
@@ -1144,10 +1155,39 @@ gum_tcc_cmodule_relocate_views (gpointer writable_base,
       tcc_relocate_ex (ctx->module->state, writable_base, diff_to_exec) != -1;
 }
 
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 8
+
+static void
+gum_tcc_cmodule_add_function_table (GumTccCModule * self,
+                                    gpointer base)
+{
+  PRUNTIME_FUNCTION table;
+  size_t count;
+
+  table = tcc_get_function_table (self->state, &count);
+  if (count == 0)
+    return;
+
+  self->function_table = table;
+  RtlAddFunctionTable (table, count, GPOINTER_TO_SIZE (base));
+}
+
+#endif
+
 static void
 gum_tcc_cmodule_unload (GumCModule * cm,
                         const GumMemoryRange * range)
 {
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 8
+  GumTccCModule * self = GUM_TCC_CMODULE (cm);
+
+  if (self->function_table != NULL)
+  {
+    RtlDeleteFunctionTable (self->function_table);
+    self->function_table = NULL;
+  }
+#endif
+
   gum_memory_free (GSIZE_TO_POINTER (range->base_address), range->size);
 }
 
