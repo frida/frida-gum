@@ -80,7 +80,7 @@ typedef size_t gsize;
 # define GUINT_TO_POINTER(u) ((gpointer) (guint) (u))
 typedef signed int gintptr;
 typedef unsigned int guintptr;
-#elif defined (__LLP64__)
+#elif defined (__LLP64__) || defined (_WIN64)
 # define GPOINTER_TO_INT(p) ((gint) (gint64) (p))
 # define GPOINTER_TO_UINT(p) ((guint) (guint64) (p))
 # define GINT_TO_POINTER(i) ((gpointer) (gint64) (i))
