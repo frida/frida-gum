@@ -114,12 +114,16 @@ gpointer
 _gum_stalker_cache_fs_map_private (GumStalkerCacheFsHandle handle,
                                    guint64 offset,
                                    gsize size,
-                                   gpointer address)
+                                   gpointer address,
+                                   GumStalkerCacheView * view)
 {
 #ifdef HAVE_DARWIN
   return NULL;
 #else
   gpointer data;
+
+  view->base = NULL;
+  view->size = 0;
 
   data = mmap (address, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, handle,
       offset);

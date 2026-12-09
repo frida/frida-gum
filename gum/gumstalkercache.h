@@ -19,6 +19,7 @@ typedef struct _GumStalkerCacheRecipe GumStalkerCacheRecipe;
 typedef struct _GumStalkerCacheUnit GumStalkerCacheUnit;
 typedef struct _GumStalkerCacheRecord GumStalkerCacheRecord;
 typedef struct _GumStalkerCacheBlob GumStalkerCacheBlob;
+typedef struct _GumStalkerCacheView GumStalkerCacheView;
 typedef struct _GumStalkerCacheEntry GumStalkerCacheEntry;
 typedef struct _GumStalkerCacheImage GumStalkerCacheImage;
 typedef struct _GumStalkerCacheImageBase GumStalkerCacheImageBase;
@@ -43,6 +44,12 @@ struct _GumStalkerCacheRecord
   gconstpointer data;
   gsize size;
   GumStalkerCacheBlob * blob;
+};
+
+struct _GumStalkerCacheView
+{
+  gpointer base;
+  gsize size;
 };
 
 struct _GumStalkerCacheEntry
@@ -140,7 +147,7 @@ G_GNUC_INTERNAL void _gum_stalker_cache_record_release (
     GumStalkerCacheRecord * record);
 G_GNUC_INTERNAL gpointer _gum_stalker_cache_record_map_private (
     const GumStalkerCacheRecord * record, gconstpointer data, gsize size,
-    gpointer address);
+    gpointer address, GumStalkerCacheView * view);
 G_GNUC_INTERNAL void _gum_stalker_cache_store (GumStalkerCache * self,
     GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
     guint64 key, gconstpointer data, gsize size);

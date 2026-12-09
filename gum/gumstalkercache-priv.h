@@ -128,7 +128,7 @@ G_GNUC_INTERNAL gpointer _gum_stalker_cache_fs_map (
 G_GNUC_INTERNAL void _gum_stalker_cache_fs_unmap (gpointer data, gsize size);
 G_GNUC_INTERNAL gpointer _gum_stalker_cache_fs_map_private (
     GumStalkerCacheFsHandle handle, guint64 offset, gsize size,
-    gpointer address);
+    gpointer address, GumStalkerCacheView * view);
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_fs_protect (gpointer address,
     gsize size, GumStalkerCacheFsAccess access);
 G_GNUC_INTERNAL void _gum_stalker_cache_fs_patch_code (gpointer page,

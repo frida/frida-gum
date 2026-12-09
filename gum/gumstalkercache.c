@@ -550,7 +550,8 @@ gpointer
 _gum_stalker_cache_record_map_private (const GumStalkerCacheRecord * record,
                                        gconstpointer data,
                                        gsize size,
-                                       gpointer address)
+                                       gpointer address,
+                                       GumStalkerCacheView * view)
 {
   const GumStalkerCacheBlob * blob = record->blob;
 
@@ -558,7 +559,8 @@ _gum_stalker_cache_record_map_private (const GumStalkerCacheRecord * record,
     return NULL;
 
   return _gum_stalker_cache_fs_map_private (blob->handle,
-      (const guint8 *) data - (const guint8 *) blob->data, size, address);
+      (const guint8 *) data - (const guint8 *) blob->data, size, address,
+      view);
 }
 
 void
