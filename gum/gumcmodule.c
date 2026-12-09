@@ -2053,6 +2053,9 @@ gum_external_cmodule_build_with_msvc (GumExternalCModule * self,
   g_ptr_array_add (cl_argv, g_strdup ("-link"));
   g_ptr_array_add (cl_argv,
       g_strdup ("-out:" GUM_EXTERNAL_CMODULE_BINARY_NAME));
+  g_ptr_array_add (cl_argv, g_strdup ("libcmt.lib"));
+  g_ptr_array_add (cl_argv, g_strdup ("libvcruntime.lib"));
+  g_ptr_array_add (cl_argv, g_strdup ("libucrt.lib"));
   g_ptr_array_add (cl_argv, g_strdup ("runtime.lib"));
   g_ptr_array_add (cl_argv, NULL);
   if (!gum_external_cmodule_run_tool (self, cl_argv, error))
