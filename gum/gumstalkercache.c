@@ -221,6 +221,8 @@ static void gum_stalker_cache_file_map (GumStalkerCacheFile * self,
 static void gum_stalker_cache_file_read_index (GumStalkerCacheFile * self,
     guint64 newest, guint64 known, GumMetalHashTable * entries,
     guint32 * depth);
+static void gum_stalker_cache_file_drop_committed_pending (
+    GumStalkerCacheFile * self, GumMetalHashTable * committed);
 static gsize gum_stalker_cache_file_measure_pending (GumStalkerCacheFile * self,
     gboolean write_full_index, guint * n_entries);
 static guint8 * gum_stalker_cache_file_put_pending (GumStalkerCacheFile * self,
@@ -1127,9 +1129,14 @@ gum_stalker_cache_file_flush (GumStalkerCacheFile * self)
     while (gum_metal_hash_table_iter_next (&iter, &key, &position))
       gum_metal_hash_table_insert (self->index, key, position);
 
+    gum_stalker_cache_file_drop_committed_pending (self, fresh_entries);
+
     gum_metal_hash_table_unref (fresh_entries);
 
     self->last_index = header.last_index;
+
+    if (gum_metal_hash_table_size (self->pending) == 0)
+      goto beach;
   }
 
   depth = (self->last_index != 0) ? self->index_depth + 1 : 0;
@@ -1503,6 +1510,31 @@ gum_stalker_cache_file_read_index (GumStalkerCacheFile * self,
       break;
 
     position = header->previous;
+  }
+}
+
+static void
+gum_stalker_cache_file_drop_committed_pending (GumStalkerCacheFile * self,
+                                               GumMetalHashTable * committed)
+{
+  GumMetalHashTableIter iter;
+  gpointer key;
+  GumStalkerCacheBlob * blob;
+  GumStalkerCacheEntry entry;
+
+  gum_metal_hash_table_iter_init (&iter, self->pending);
+  while (gum_metal_hash_table_iter_next (&iter, &key, (gpointer *) &blob))
+  {
+    guint64 position = GPOINTER_TO_SIZE (
+        gum_metal_hash_table_lookup (committed, key));
+
+    if (gum_stalker_cache_file_read_record (self, GPOINTER_TO_SIZE (key),
+          position, &entry) &&
+        entry.size == blob->size &&
+        memcmp (entry.data, blob->data, blob->size) == 0)
+    {
+      gum_metal_hash_table_iter_remove (&iter);
+    }
   }
 }
 

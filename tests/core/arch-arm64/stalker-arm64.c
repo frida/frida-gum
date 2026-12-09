@@ -80,6 +80,8 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
 # define CACHE_HELPER_WARM_ENV "GUM_STALKER_CACHE_TEST_WARM"
 # define CACHE_HELPER_MODULE_ENV "GUM_STALKER_CACHE_TEST_MODULE"
 # define CACHE_RECORDS_SUFFIX ".cache"
+# define CACHE_RECORD_MAGIC 0x64726372
+# define CACHE_INDEX_MAGIC 0x78646e69
 # define CACHE_IMAGE_SUFFIX ".image"
 # define CACHE_IMAGE_N_HELPERS 5
 # define CACHE_IMAGE_SECTION_CODE 9
@@ -266,6 +268,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_leave_out_blocks_referencing_heap)
     TESTENTRY (cache_should_leave_out_blocks_embedding_indirect_user_data)
     TESTENTRY (cache_should_serve_other_processes)
+    TESTENTRY (cache_should_not_duplicate_blocks_committed_by_other_process)
     TESTENTRY (cache_should_serve_blocks_from_image)
     TESTENTRY (cache_should_not_serve_changed_blocks_from_image)
     TESTENTRY (cache_should_ignore_image_with_damaged_header)
@@ -392,7 +395,12 @@ typedef guint (* CacheWorkloadRunFunc) (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumEventSink * sink);
 typedef enum _HeapReferenceKind HeapReferenceKind;
 typedef struct _CacheHelperResult CacheHelperResult;
+typedef struct _CacheHelperRun CacheHelperRun;
 typedef struct _HeapReferenceState HeapReferenceState;
+typedef struct _CacheRecordsHeader CacheRecordsHeader;
+typedef struct _CacheRecordHeader CacheRecordHeader;
+typedef struct _CacheIndexHeader CacheIndexHeader;
+typedef struct _CacheIndexEntry CacheIndexEntry;
 typedef struct _CacheImageFileHeader CacheImageFileHeader;
 typedef struct _CacheImageSection CacheImageSection;
 typedef struct _CacheImageHeader CacheImageHeader;
@@ -651,12 +659,51 @@ struct _CacheHelperResult
   guint64 callout_count;
 };
 
+struct _CacheHelperRun
+{
+  gchar * cache_dir;
+  gchar * lzma_cache_dir;
+  CacheHelperResult result;
+};
+
 struct _HeapReferenceState
 {
   HeapReferenceKind kind;
   guint n_transforms;
   guint n_callouts;
   guint * heap_counter;
+};
+
+struct _CacheRecordsHeader
+{
+  guint32 magic;
+  guint32 version;
+  guint64 committed_size;
+  guint64 last_index;
+};
+
+struct _CacheRecordHeader
+{
+  guint32 magic;
+  guint32 size;
+  guint64 key;
+  guint64 checksum;
+};
+
+struct _CacheIndexHeader
+{
+  guint32 magic;
+  guint32 n_entries;
+  guint64 previous;
+  guint32 depth;
+  guint32 padding;
+  guint64 checksum;
+};
+
+struct _CacheIndexEntry
+{
+  guint64 key;
+  guint64 position;
 };
 
 struct _CacheImageFileHeader
@@ -1026,6 +1073,7 @@ static void embed_user_data_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void run_cache_helper (const gchar * cache_dir,
     const gchar * lzma_cache_dir, gboolean warm, CacheHelperResult * result);
+static gpointer run_cold_cache_helper (gpointer data);
 static void cache_test_state_init (CacheTestState * state);
 static void run_itrace_workload (const gchar * cache_dir,
     GumStalkerUserDataUse user_data_use, CacheTestState * state);
@@ -1141,6 +1189,7 @@ static gboolean mapping_symbols_mark_code (GArray * symbols,
     GumAddress address);
 # endif
 static goffset measure_cache_records (const gchar * cache_dir);
+static guint count_duplicate_cache_records (const gchar * cache_dir);
 static GumStalkerTransformer * make_recording_transformer (GArray * starts);
 static void record_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
@@ -8577,6 +8626,47 @@ TESTCASE (cache_should_serve_other_processes)
   remove_cache_dir (cache_dir);
 }
 
+TESTCASE (cache_should_not_duplicate_blocks_committed_by_other_process)
+{
+  volatile guint iterations = CACHE_WORKLOAD_ITERATIONS;
+  CacheHelperRun helper;
+  guint n_transforms, result;
+  GumStalkerTransformer * transformer;
+  GumStalker * stalker;
+  GThread * thread;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  helper.cache_dir = make_cache_dir ();
+  helper.lzma_cache_dir = make_cache_dir ();
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+  stalker = gum_stalker_new ();
+  gum_stalker_set_cache_dir (stalker, helper.cache_dir);
+
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  result = cache_workload (iterations);
+  thread = g_thread_new ("stalker-test-helper", run_cold_cache_helper,
+      &helper);
+  g_thread_join (thread);
+  gum_stalker_unfollow_me (stalker);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (result, ==, cache_workload (CACHE_WORKLOAD_ITERATIONS));
+  g_assert_cmpuint (n_transforms, >, 0);
+  g_assert_cmpuint (helper.result.n_transforms, >, 0);
+  g_assert_cmpuint (count_duplicate_cache_records (helper.cache_dir), ==, 0);
+
+  remove_cache_dir (helper.lzma_cache_dir);
+  remove_cache_dir (helper.cache_dir);
+}
+
 TESTCASE (cache_should_serve_blocks_from_image)
 {
   gchar * cache_dir;
@@ -9680,6 +9770,17 @@ run_cache_helper (const gchar * cache_dir,
 
   g_free (output);
   g_strfreev (envp);
+}
+
+static gpointer
+run_cold_cache_helper (gpointer data)
+{
+  CacheHelperRun * helper = data;
+
+  run_cache_helper (helper->cache_dir, helper->lzma_cache_dir, FALSE,
+      &helper->result);
+
+  return NULL;
 }
 
 static void
@@ -11167,6 +11268,70 @@ measure_cache_records (const gchar * cache_dir)
   g_dir_close (dir);
 
   return total;
+}
+
+static guint
+count_duplicate_cache_records (const gchar * cache_dir)
+{
+  guint n_duplicates = 0;
+  GDir * dir;
+  const gchar * name;
+
+  dir = g_dir_open (cache_dir, 0, NULL);
+  while ((name = g_dir_read_name (dir)) != NULL)
+  {
+    gchar * path, * contents;
+    const CacheRecordsHeader * header;
+    GHashTable * latest;
+    guint64 offset;
+
+    if (!g_str_has_suffix (name, CACHE_RECORDS_SUFFIX))
+      continue;
+
+    path = g_build_filename (cache_dir, name, NULL);
+    g_assert_true (g_file_get_contents (path, &contents, NULL, NULL));
+    header = (const CacheRecordsHeader *) contents;
+    latest = g_hash_table_new (g_int64_hash, g_int64_equal);
+
+    for (offset = sizeof (CacheRecordsHeader);
+        offset != header->committed_size; )
+    {
+      const CacheRecordHeader * record =
+          (const CacheRecordHeader *) (contents + offset);
+
+      if (record->magic == CACHE_RECORD_MAGIC)
+      {
+        const CacheRecordHeader * previous =
+            g_hash_table_lookup (latest, &record->key);
+
+        if (previous != NULL && previous->size == record->size &&
+            memcmp (previous + 1, record + 1, record->size) == 0)
+        {
+          n_duplicates++;
+        }
+        g_hash_table_insert (latest, (gpointer) &record->key,
+            (gpointer) record);
+
+        offset += sizeof (CacheRecordHeader) +
+            GUM_ALIGN_SIZE (record->size, 8);
+      }
+      else
+      {
+        const CacheIndexHeader * index = (const CacheIndexHeader *) record;
+
+        g_assert_cmphex (index->magic, ==, CACHE_INDEX_MAGIC);
+        offset += sizeof (CacheIndexHeader) +
+            (index->n_entries * sizeof (CacheIndexEntry));
+      }
+    }
+
+    g_hash_table_unref (latest);
+    g_free (contents);
+    g_free (path);
+  }
+  g_dir_close (dir);
+
+  return n_duplicates;
 }
 
 static GumStalkerTransformer *
