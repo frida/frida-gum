@@ -1540,6 +1540,7 @@ static void gum_exec_block_describe_cached (GumExecBlock * block,
     GumStalkerCachedBlock * details);
 static void gum_exec_ctx_restore_blocks (GumExecCtx * ctx,
     const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
     GumStalkerRestoreResult * results);
 static void gum_exec_block_restore_excluded_calls (GumExecBlock * block,
     const GumCachedExcludedCall * calls, guint n_calls);
@@ -1665,9 +1666,10 @@ static void gum_code_store_patch_summons (GumCodeStore * store);
 static void gum_code_store_setup_cache (GumCodeStore * store);
 static void gum_code_store_teardown_cache (GumCodeStore * store);
 static GumStoreImage * gum_code_store_obtain_image (GumCodeStore * store,
-    GumExecCtx * ctx, const GumStalkerCacheUnit * unit);
+    GumExecCtx * ctx, const GumStalkerCacheUnit * unit,
+    gconstpointer requested_address);
 static void gum_code_store_load_image (GumCodeStore * store, GumExecCtx * ctx,
-    GumStoreImage * image);
+    GumStoreImage * image, gconstpointer requested_address);
 static gboolean gum_code_store_can_place_image (GumCodeStore * store,
     const GumCacheImageHeader * header);
 static gsize gum_code_store_measure_image_data_group (GumCodeStore * store,
@@ -1718,7 +1720,7 @@ static gboolean gum_store_image_resolve_slot_base (GumStoreImage * self,
 static gboolean gum_store_image_find_block (GumStoreImage * self,
     guint64 real_offset, guint * index);
 static void gum_store_image_prepare_blocks (GumStoreImage * self,
-    GumExecCtx * ctx);
+    GumExecCtx * ctx, gconstpointer requested_address);
 static GumExecBlock * gum_store_image_get_block (GumStoreImage * self,
     guint index);
 static GumStoreImageDataGroup * gum_store_image_find_data_group (
@@ -5216,7 +5218,7 @@ gum_exec_ctx_adopt_image_block (GumExecCtx * ctx,
   GumExecBlock * candidate;
   guint8 flags;
 
-  image = gum_code_store_obtain_image (store, ctx, unit);
+  image = gum_code_store_obtain_image (store, ctx, unit, real_address);
   if (image == NULL || unit->base != image->unit_base)
     return GUM_IMAGE_ADOPTION_UNAVAILABLE;
 
@@ -5925,7 +5927,7 @@ gum_exec_ctx_restore_block (GumExecCtx * ctx,
       &details);
   result = GUM_STALKER_RESTORE_ACCEPTED;
 
-  gum_exec_ctx_restore_blocks (ctx, &details, 1, &result);
+  gum_exec_ctx_restore_blocks (ctx, &details, 1, &details, &result);
 
   return result;
 }
@@ -5948,6 +5950,7 @@ static void
 gum_exec_ctx_restore_blocks (GumExecCtx * ctx,
                              const GumStalkerCachedBlock * available_blocks,
                              guint n_blocks,
+                             const GumStalkerCachedBlock * requested_block,
                              GumStalkerRestoreResult * results)
 {
   GumStalkerTransformer * transformer = ctx->store->key.transformer;
@@ -5958,7 +5961,8 @@ gum_exec_ctx_restore_blocks (GumExecCtx * ctx,
     return;
 
   ctx->pending_calls++;
-  iface->restore_blocks (transformer, available_blocks, n_blocks, results);
+  iface->restore_blocks (transformer, available_blocks, n_blocks,
+      requested_block, results);
   ctx->pending_calls--;
 }
 
@@ -7921,7 +7925,8 @@ gum_code_store_teardown_cache (GumCodeStore * store)
 static GumStoreImage *
 gum_code_store_obtain_image (GumCodeStore * store,
                              GumExecCtx * ctx,
-                             const GumStalkerCacheUnit * unit)
+                             const GumStalkerCacheUnit * unit,
+                             gconstpointer requested_address)
 {
   GumStoreImage * image;
 
@@ -7932,7 +7937,7 @@ gum_code_store_obtain_image (GumCodeStore * store,
     image->unit = unit;
     gum_metal_hash_table_insert (store->images, (gpointer) unit, image);
 
-    gum_code_store_load_image (store, ctx, image);
+    gum_code_store_load_image (store, ctx, image, requested_address);
   }
 
   return (image->spans != NULL) ? image : NULL;
@@ -7941,7 +7946,8 @@ gum_code_store_obtain_image (GumCodeStore * store,
 static void
 gum_code_store_load_image (GumCodeStore * store,
                            GumExecCtx * ctx,
-                           GumStoreImage * image)
+                           GumStoreImage * image,
+                           gconstpointer requested_address)
 {
   GumStalker * stalker = store->stalker;
   const GumCacheImageHeader * header;
@@ -8021,7 +8027,7 @@ gum_code_store_load_image (GumCodeStore * store,
   gum_code_store_apply_image_slots (store, image, header);
 
   image->block_flags = gum_internal_calloc (image->n_blocks, sizeof (guint8));
-  gum_store_image_prepare_blocks (image, ctx);
+  gum_store_image_prepare_blocks (image, ctx, requested_address);
   gum_store_image_divert_failed_blocks (image, store);
   gum_store_image_route_activation_targets (image, store);
 
@@ -8681,18 +8687,21 @@ gum_store_image_find_block (GumStoreImage * self,
 
 static void
 gum_store_image_prepare_blocks (GumStoreImage * self,
-                                GumExecCtx * ctx)
+                                GumExecCtx * ctx,
+                                gconstpointer requested_address)
 {
   GumCodeStore * store = ctx->store;
   GumStalkerCachedBlock * available_blocks;
   GumStalkerRestoreResult * results;
   guint n_available, i;
+  const GumStalkerCachedBlock * requested_block;
 
   available_blocks =
       gum_internal_malloc (self->n_blocks * sizeof (GumStalkerCachedBlock));
   results =
       gum_internal_malloc (self->n_blocks * sizeof (GumStalkerRestoreResult));
   n_available = 0;
+  requested_block = NULL;
 
   for (i = 0; i != self->n_blocks; i++)
   {
@@ -8721,11 +8730,14 @@ gum_store_image_prepare_blocks (GumStoreImage * self,
     gum_exec_block_describe_cached (block,
         self->cache_data + entry->cache_data_offset, entry->cache_data_size,
         &available_blocks[n_available]);
+    if (real_address == requested_address)
+      requested_block = &available_blocks[n_available];
     results[n_available] = GUM_STALKER_RESTORE_ACCEPTED;
     n_available++;
   }
 
-  gum_exec_ctx_restore_blocks (ctx, available_blocks, n_available, results);
+  gum_exec_ctx_restore_blocks (ctx, available_blocks, n_available,
+      requested_block, results);
 
   n_available = 0;
   for (i = 0; i != self->n_blocks; i++)

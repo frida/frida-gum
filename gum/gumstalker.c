@@ -124,6 +124,7 @@ static GumStalkerUserDataUse
 static void gum_excluding_stalker_transformer_restore_blocks (
     GumStalkerTransformer * transformer,
     const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
     GumStalkerRestoreResult * results);
 
 static void gum_cacheable_stalker_transformer_iface_init (gpointer g_iface,
@@ -149,6 +150,7 @@ static GumStalkerUserDataUse
 static void gum_cacheable_stalker_transformer_restore_blocks (
     GumStalkerTransformer * transformer,
     const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
     GumStalkerRestoreResult * results);
 
 static void gum_stalker_observer_default_init (
@@ -929,9 +931,8 @@ gum_stalker_transformer_make_excluding (GumStalkerTransformer * transformer,
  * loaded on its own makes a call with only that block. A restored block is
  * available to run, not run: it may run many times, or never, and later blocks
  * may run without Stalker being entered, so @restore must make each block
- * ready to run before returning. It is called on a thread that Stalker is
- * following, from inside Stalker, and the blocks and results it is handed are
- * only valid for the duration of the call. Each result starts out as
+ * ready to run before returning. The blocks and results it is handed are only
+ * valid for the duration of the call. Each result starts out as
  * %GUM_STALKER_RESTORE_ACCEPTED. Set it to %GUM_STALKER_RESTORE_REJECTED to
  * have the block transformed as usual instead, or to
  * %GUM_STALKER_RESTORE_DEFERRED to keep the block out of service for now:
@@ -940,15 +941,37 @@ gum_stalker_transformer_make_excluding (GumStalkerTransformer * transformer,
  * by @transformer, which is asked to transform it once, without the cached
  * block being given up.
  *
- * @restore runs at whatever point the followed thread entered Stalker, which
- * may be in the middle of code that holds a lock. It must therefore not take
- * locks that the thread may already hold, nor call code that does: if the
- * thread entered Stalker inside the C library's environment functions, for
- * instance, a call to g_getenv() from @restore waits for a lock that the
- * thread itself holds, and it deadlocks or aborts. A deferred block costs an
- * entry into Stalker and a call to @restore every time it runs, until the
- * answer is accepted or rejected, so deferral is meant for a short-lived
- * "not yet", not for filtering blocks out for good.
+ * The requested block given to @restore is the one of the offered blocks that
+ * Stalker would be asking @transformer to transform right now if there were
+ * no cache: the block whose lookup led to the call, whether execution is
+ * about to enter it or it is being prefetched through
+ * [method@Gum.Stalker.prefetch]. When the cached code of a module is loaded,
+ * that is the block whose lookup caused the load; a block loaded on its own,
+ * and a deferred block being asked about again, are the requested block of
+ * their call. It is %NULL only when the block being looked up is not among
+ * those offered, such as when its cached code is no longer valid; that block
+ * is then either offered in a call of its own or transformed by
+ * @transformer. To have just the block being looked up transformed afresh,
+ * reject the requested block and accept the others, and when it is %NULL,
+ * accept them all. Either way, none of the other blocks needs to enter
+ * Stalker before it runs.
+ *
+ * @restore is called from inside Stalker, at whatever point the followed
+ * thread entered it, which may be in the middle of code that holds a lock. It
+ * must therefore not take locks that the thread may already hold, nor call
+ * code that does: if the thread entered Stalker inside the C library's
+ * environment functions, for instance, a call to g_getenv() from @restore
+ * waits for a lock that the thread itself holds, and it deadlocks or aborts.
+ * Like @transformer, @restore usually runs on the followed thread, but when
+ * [method@Gum.Stalker.follow] starts following another thread, the first
+ * block is obtained on the thread that called it, while the followed thread
+ * is suspended wherever it happened to be. That thread may hold any lock,
+ * including those of the memory allocator, and a lock it holds is not
+ * released until @restore returns, so @restore must not take any lock that
+ * other code may hold. A deferred block costs an entry into Stalker and a call
+ * to @restore every time it runs, until the answer is accepted or rejected,
+ * so deferral is meant for a short-lived "not yet", not for filtering blocks
+ * out for good.
  *
  * The user data of a follow is what @transformer returns for the followed
  * thread, such as the data given to
@@ -1300,6 +1323,7 @@ gum_excluding_stalker_transformer_restore_blocks (
     GumStalkerTransformer * transformer,
     const GumStalkerCachedBlock * available_blocks,
     guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
     GumStalkerRestoreResult * results)
 {
   GumExcludingStalkerTransformer * self =
@@ -1311,7 +1335,7 @@ gum_excluding_stalker_transformer_restore_blocks (
     return;
 
   iface->restore_blocks (self->transformer, available_blocks, n_blocks,
-      results);
+      requested_block, results);
 }
 
 static void
@@ -1468,6 +1492,7 @@ gum_cacheable_stalker_transformer_restore_blocks (
     GumStalkerTransformer * transformer,
     const GumStalkerCachedBlock * available_blocks,
     guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
     GumStalkerRestoreResult * results)
 {
   GumCacheableStalkerTransformer * self =
@@ -1476,7 +1501,8 @@ gum_cacheable_stalker_transformer_restore_blocks (
   if (self->restore == NULL)
     return;
 
-  self->restore (available_blocks, n_blocks, results, self->restore_data);
+  self->restore (available_blocks, n_blocks, requested_block, results,
+      self->restore_data);
 }
 
 /**
