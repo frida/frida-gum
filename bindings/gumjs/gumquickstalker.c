@@ -90,6 +90,9 @@ static gboolean gum_quick_stalker_on_flush_timer_tick (GumQuickStalker * self);
 GUMJS_DECLARE_GETTER (gumjs_stalker_get_trust_threshold)
 GUMJS_DECLARE_SETTER (gumjs_stalker_set_trust_threshold)
 
+GUMJS_DECLARE_GETTER (gumjs_stalker_get_cache_dir)
+GUMJS_DECLARE_SETTER (gumjs_stalker_set_cache_dir)
+
 GUMJS_DECLARE_GETTER (gumjs_stalker_get_queue_capacity)
 GUMJS_DECLARE_SETTER (gumjs_stalker_set_queue_capacity)
 
@@ -100,9 +103,12 @@ GUMJS_DECLARE_FUNCTION (gumjs_stalker_flush)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_garbage_collect)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_exclude)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_follow)
+static gboolean gum_quick_cache_regions_get (JSContext * ctx, JSValue val,
+    GumQuickCore * core, GArray ** regions);
+static void gum_quick_cache_region_clear (GumStalkerCacheRegion * region);
 static GumQuickFollowAnchor * gum_quick_follow_anchor_new (
     GumQuickStalker * parent, GumQuickArgs * args, gconstpointer transform,
-    gconstpointer on_event);
+    gconstpointer on_event, gconstpointer restore);
 static void gum_quick_follow_anchor_free (GumQuickFollowAnchor * self);
 static void gum_quick_follow_anchor_hold_cmodule (GumQuickFollowAnchor * self,
     GumQuickCModule * cmodule, gconstpointer code);
@@ -196,6 +202,8 @@ static const JSCFunctionListEntry gumjs_stalker_entries[] =
 {
   JS_CGETSET_DEF ("trustThreshold", gumjs_stalker_get_trust_threshold,
       gumjs_stalker_set_trust_threshold),
+  JS_CGETSET_DEF ("cacheDir", gumjs_stalker_get_cache_dir,
+      gumjs_stalker_set_cache_dir),
   JS_CGETSET_DEF ("queueCapacity", gumjs_stalker_get_queue_capacity,
       gumjs_stalker_set_queue_capacity),
   JS_CGETSET_DEF ("queueDrainInterval", gumjs_stalker_get_queue_drain_interval,
@@ -476,6 +484,43 @@ GUMJS_DEFINE_SETTER (gumjs_stalker_set_trust_threshold)
   return JS_UNDEFINED;
 }
 
+GUMJS_DEFINE_GETTER (gumjs_stalker_get_cache_dir)
+{
+  GumStalker * stalker;
+  const gchar * path;
+
+  stalker = _gum_quick_stalker_get (gumjs_get_parent_module (core));
+
+  path = gum_stalker_get_cache_dir (stalker);
+  if (path == NULL)
+    return JS_NULL;
+
+  return JS_NewString (ctx, path);
+}
+
+GUMJS_DEFINE_SETTER (gumjs_stalker_set_cache_dir)
+{
+  GumStalker * stalker;
+  const gchar * path;
+
+  stalker = _gum_quick_stalker_get (gumjs_get_parent_module (core));
+
+  if (JS_IsNull (val))
+  {
+    gum_stalker_set_cache_dir (stalker, NULL);
+    return JS_UNDEFINED;
+  }
+
+  if (!_gum_quick_string_get (ctx, val, &path))
+    return JS_EXCEPTION;
+
+  gum_stalker_set_cache_dir (stalker, path);
+
+  JS_FreeCString (ctx, path);
+
+  return JS_UNDEFINED;
+}
+
 GUMJS_DEFINE_GETTER (gumjs_stalker_get_queue_capacity)
 {
   GumQuickStalker * self = gumjs_get_parent_module (core);
@@ -560,6 +605,10 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   GumQuickEventSinkOptions so;
   gpointer user_data;
   GArray * exclusions;
+  const gchar * cache_key;
+  JSValue cache_regions_val;
+  GumStalkerUserDataUse cache_user_data_use;
+  gpointer cache_restore;
   GumStalkerTransformer * transformer;
   GumEventSink * sink;
 
@@ -571,10 +620,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   so.queue_capacity = parent->queue_capacity;
   so.queue_drain_interval = parent->queue_drain_interval;
 
-  if (!_gum_quick_args_parse (args, "ZF*?uF?F?ppR", &thread_id,
+  if (!_gum_quick_args_parse (args, "ZF*?uF?F?ppRs?Oup", &thread_id,
       &transformer_callback_js, &transformer_callback_c, &so.event_mask,
       &so.on_receive, &so.on_call_summary, &so.on_event, &user_data,
-      &exclusions))
+      &exclusions, &cache_key, &cache_regions_val, &cache_user_data_use,
+      &cache_restore))
     return JS_EXCEPTION;
 
   so.user_data = user_data;
@@ -600,6 +650,29 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     transformer = NULL;
   }
 
+  if (cache_key != NULL)
+  {
+    GArray * cache_regions;
+    GumStalkerTransformer * cacheable_transformer;
+
+    if (!gum_quick_cache_regions_get (ctx, cache_regions_val, core,
+        &cache_regions))
+    {
+      g_clear_object (&transformer);
+      return JS_EXCEPTION;
+    }
+
+    cacheable_transformer = gum_stalker_transformer_make_cacheable (
+        transformer, cache_key,
+        (const GumStalkerCacheRegion *) cache_regions->data,
+        cache_regions->len, cache_user_data_use,
+        GUM_POINTER_TO_FUNCPTR (GumStalkerRestoreBlockFunc, cache_restore),
+        user_data, NULL);
+    g_array_free (cache_regions, TRUE);
+    g_clear_object (&transformer);
+    transformer = cacheable_transformer;
+  }
+
   if (exclusions->len != 0)
   {
     GumStalkerTransformer * excluding_transformer;
@@ -611,7 +684,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     transformer = excluding_transformer;
   }
 
-  if (transformer_callback_c != NULL || so.on_event != NULL)
+  if (transformer_callback_c != NULL || so.on_event != NULL ||
+      cache_restore != NULL)
   {
     if (transformer == NULL)
       transformer = gum_stalker_transformer_make_default ();
@@ -619,7 +693,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     g_object_set_data_full (G_OBJECT (transformer), "anchor",
         gum_quick_follow_anchor_new (parent, args,
             GUM_FUNCPTR_TO_POINTER (transformer_callback_c),
-            GUM_FUNCPTR_TO_POINTER (so.on_event)),
+            GUM_FUNCPTR_TO_POINTER (so.on_event), cache_restore),
         (GDestroyNotify) gum_quick_follow_anchor_free);
   }
 
@@ -646,11 +720,76 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   return JS_UNDEFINED;
 }
 
+static gboolean
+gum_quick_cache_regions_get (JSContext * ctx,
+                             JSValue val,
+                             GumQuickCore * core,
+                             GArray ** regions)
+{
+  GArray * result;
+  JSValue element = JS_NULL;
+  JSValue name_val = JS_NULL;
+  guint n, i;
+
+  if (!_gum_quick_array_get_length (ctx, val, core, &n))
+    return FALSE;
+
+  result = g_array_sized_new (FALSE, FALSE, sizeof (GumStalkerCacheRegion), n);
+  g_array_set_clear_func (result,
+      (GDestroyNotify) gum_quick_cache_region_clear);
+
+  for (i = 0; i != n; i++)
+  {
+    GumStalkerCacheRegion region;
+    const gchar * name;
+
+    element = JS_GetPropertyUint32 (ctx, val, i);
+    if (JS_IsException (element))
+      goto propagate_exception;
+
+    if (!_gum_quick_memory_range_get (ctx, element, core, &region.range))
+      goto propagate_exception;
+
+    name_val = JS_GetProperty (ctx, element, GUM_QUICK_CORE_ATOM (core, name));
+    if (JS_IsException (name_val))
+      goto propagate_exception;
+    if (!_gum_quick_string_get (ctx, name_val, &name))
+      goto propagate_exception;
+    region.name = g_strdup (name);
+    JS_FreeCString (ctx, name);
+    g_array_append_val (result, region);
+
+    JS_FreeValue (ctx, name_val);
+    name_val = JS_NULL;
+    JS_FreeValue (ctx, element);
+    element = JS_NULL;
+  }
+
+  *regions = result;
+  return TRUE;
+
+propagate_exception:
+  {
+    JS_FreeValue (ctx, name_val);
+    JS_FreeValue (ctx, element);
+    g_array_free (result, TRUE);
+
+    return FALSE;
+  }
+}
+
+static void
+gum_quick_cache_region_clear (GumStalkerCacheRegion * region)
+{
+  g_free ((gchar *) region->name);
+}
+
 static GumQuickFollowAnchor *
 gum_quick_follow_anchor_new (GumQuickStalker * parent,
                              GumQuickArgs * args,
                              gconstpointer transform,
-                             gconstpointer on_event)
+                             gconstpointer on_event,
+                             gconstpointer restore)
 {
   GumQuickFollowAnchor * anchor;
   JSContext * ctx = args->ctx;
@@ -669,6 +808,7 @@ gum_quick_follow_anchor_new (GumQuickStalker * parent,
       (GDestroyNotify) _gum_quick_cmodule_entry_unref);
   gum_quick_follow_anchor_hold_cmodule (anchor, parent->cmodule, transform);
   gum_quick_follow_anchor_hold_cmodule (anchor, parent->cmodule, on_event);
+  gum_quick_follow_anchor_hold_cmodule (anchor, parent->cmodule, restore);
 
   anchor->core = parent->core;
 

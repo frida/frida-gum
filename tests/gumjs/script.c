@@ -16,6 +16,10 @@
 
 #include "script-fixture.c"
 
+#ifdef HAVE_ARM64
+# include "backend-arm64/gumstalker-arm64-priv.h"
+#endif
+
 TESTLIST_BEGIN (script)
   TESTENTRY (invalid_script_should_return_null)
   TESTENTRY (strict_mode_should_be_enforced)
@@ -524,6 +528,13 @@ TESTLIST_BEGIN (script)
     TESTENTRY (call_can_be_probed)
     TESTENTRY (follow_can_exclude_ranges_of_its_own)
 #endif
+#if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
+    TESTENTRY (follow_with_default_transform_can_be_cached)
+    TESTENTRY (follow_with_cmodule_transform_can_be_cached)
+    TESTENTRY (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
+    TESTENTRY (follow_with_js_transform_is_not_cached)
+#endif
+    TESTENTRY (cache_dir_can_be_set)
     TESTENTRY (stalker_events_can_be_parsed)
   TESTGROUP_END ()
 
@@ -600,6 +611,9 @@ typedef struct _TestNativeSmallStruct TestNativeSmallStruct;
 typedef struct _GumHotNamedSleeperContext GumHotNamedSleeperContext;
 typedef struct _TestModuleObserverRace TestModuleObserverRace;
 typedef struct _TestModuleLoadRace TestModuleLoadRace;
+typedef struct _TestCacheWorkload TestCacheWorkload;
+typedef gint (* TestCacheWorkloadFunc) (const guint8 * input, gsize size,
+    guint32 preset, guint32 * checksum);
 
 struct _GumInvokeTargetContext
 {
@@ -704,6 +718,16 @@ struct _TestModuleLoadRace
   gboolean first_call_hooked;
 };
 
+struct _TestCacheWorkload
+{
+  gchar * cache_dir;
+  gchar * escaped_cache_dir;
+  gpointer compress;
+  guint8 * input;
+  gsize input_size;
+  guint32 expected_checksum;
+};
+
 static size_t gum_get_size_max (void);
 static gboolean gum_test_size_max (size_t sz);
 static size_t gum_add_size (size_t sz);
@@ -743,6 +767,14 @@ static gpointer run_stalked_through_block_invalidated_by_request (
 static gpointer run_stalked_until_finish_confirmation (gpointer data);
 static gpointer run_stalked_through_target_function (gpointer data);
 static gpointer run_stalked_through_nested_functions (gpointer data);
+#endif
+#if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
+static void cache_workload_init (TestCacheWorkload * self);
+static void cache_workload_finalize (TestCacheWorkload * self);
+static guint run_cache_workload (TestScriptFixture * fixture,
+    const TestCacheWorkload * workload, const gchar * setup_code,
+    const gchar * follow_options);
+static gboolean skip_if_cache_is_unavailable (void);
 #endif
 
 static gpointer sleeping_dummy (gpointer data);
@@ -6313,6 +6345,382 @@ run_stalked_through_nested_functions (gpointer data)
 }
 
 #endif
+
+#if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
+
+#define CACHE_WORKLOAD_INPUT_SIZE (64 * 1024)
+#define CACHE_WORKLOAD_STREAM_END 1
+#if defined (HAVE_WINDOWS)
+# define CACHE_WORKLOAD_MODULE_FILENAME "stalker-workload.dll"
+#elif defined (HAVE_DARWIN)
+# define CACHE_WORKLOAD_MODULE_FILENAME "stalker-workload.dylib"
+#else
+# define CACHE_WORKLOAD_MODULE_FILENAME "stalker-workload.so"
+#endif
+
+#define CACHE_COUNTING_CMODULE_TEMPLATE \
+    "const workload = Process.getModuleByAddress(compress);" \
+    "const cm = new CModule(`" \
+    "#include <gum/gumstalker.h>\n" \
+    "\n" \
+    "extern volatile guint numTransforms;\n" \
+    "extern volatile guint numRestores;\n" \
+    "extern volatile guint numMismatches;\n" \
+    "extern volatile guint numBlockHits;\n" \
+    "extern const guint8 workloadStart[];\n" \
+    "extern const guint8 workloadEnd[];\n" \
+    "\n" \
+    "void on_block (GumCpuContext * cpu_context, gpointer user_data);\n" \
+    "\n" \
+    "void\n" \
+    "transform (GumStalkerIterator * iterator,\n" \
+    "           GumStalkerOutput * output,\n" \
+    "           gpointer user_data)\n" \
+    "{\n" \
+    "  const cs_insn * insn;\n" \
+    "  guint32 n = 0;\n" \
+    "  gboolean in_workload = FALSE;\n" \
+    "\n" \
+    "  while (gum_stalker_iterator_next (iterator, &insn))\n" \
+    "  {\n" \
+    "    if (n == 0)\n" \
+    "    {\n" \
+    "      in_workload = insn->address >= (guint64) workloadStart &&\n" \
+    "          insn->address < (guint64) workloadEnd;\n" \
+    "    }\n" \
+    "    if (n == 0 && in_workload &&\n" \
+    "        gum_stalker_iterator_get_memory_access (iterator) ==\n" \
+    "        GUM_MEMORY_ACCESS_OPEN)\n" \
+    "    {\n" \
+    "      gum_stalker_iterator_put_callout (iterator, on_block, NULL,\n" \
+    "          NULL);\n" \
+    "    }\n" \
+    "    gum_stalker_iterator_keep (iterator);\n" \
+    "    n++;\n" \
+    "  }\n" \
+    "\n" \
+    "  %s\n" \
+    "  if (in_workload)\n" \
+    "    numTransforms++;\n" \
+    "}\n" \
+    "\n" \
+    "GumStalkerRestoreResult\n" \
+    "restore (const GumStalkerCachedBlock * block,\n" \
+    "         gpointer user_data)\n" \
+    "{\n" \
+    "  const guint32 * n = block->cache_data;\n" \
+    "\n" \
+    "  numRestores++;\n" \
+    "  if (block->cache_data_size != sizeof (guint32) ||\n" \
+    "      *n * 4 != block->real_size ||\n" \
+    "      user_data != (gpointer) 3)\n" \
+    "  {\n" \
+    "    numMismatches++;\n" \
+    "  }\n" \
+    "\n" \
+    "  return GUM_STALKER_RESTORE_ACCEPTED;\n" \
+    "}\n" \
+    "\n" \
+    "void\n" \
+    "on_block (GumCpuContext * cpu_context,\n" \
+    "          gpointer user_data)\n" \
+    "{\n" \
+    "  numBlockHits++;\n" \
+    "}\n" \
+    "`, {" \
+    "  numTransforms: " GUM_PTR_CONST "," \
+    "  numRestores: " GUM_PTR_CONST "," \
+    "  numMismatches: " GUM_PTR_CONST "," \
+    "  numBlockHits: " GUM_PTR_CONST "," \
+    "  workloadStart: workload.base," \
+    "  workloadEnd: workload.base.add(workload.size)" \
+    "});"
+#define CACHE_COUNTING_CMODULE_FOLLOW_OPTIONS \
+    "transform: cm.transform," \
+    "data: ptr(3)," \
+    "cache: {" \
+    "  key: 'counting'," \
+    "  regions: [{ name: 'callouts', base: cm.on_block.strip(), size: 4 }]," \
+    "  restore: cm.restore" \
+    "}"
+
+TESTCASE (follow_with_default_transform_can_be_cached)
+{
+  TestCacheWorkload workload;
+  guint loads_first, loads_second;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  loads_first = run_cache_workload (fixture, &workload, "", "");
+  loads_second = run_cache_workload (fixture, &workload, "", "");
+
+  g_assert_cmpuint (loads_first, ==, 0);
+  g_assert_cmpuint (loads_second, >, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_cmodule_transform_can_be_cached)
+{
+  TestCacheWorkload workload;
+  guint n_transforms[2], n_restores[2], n_mismatches[2], n_block_hits[2];
+  guint loads[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  for (i = 0; i != 2; i++)
+  {
+    gchar * setup_code;
+
+    n_transforms[i] = 0;
+    n_restores[i] = 0;
+    n_mismatches[i] = 0;
+    n_block_hits[i] = 0;
+
+    setup_code = g_strdup_printf (CACHE_COUNTING_CMODULE_TEMPLATE,
+        "gum_stalker_iterator_set_cache_data (iterator, &n, sizeof (n));",
+        GPOINTER_TO_SIZE (&n_transforms[i]),
+        GPOINTER_TO_SIZE (&n_restores[i]),
+        GPOINTER_TO_SIZE (&n_mismatches[i]),
+        GPOINTER_TO_SIZE (&n_block_hits[i]));
+    loads[i] = run_cache_workload (fixture, &workload, setup_code,
+        CACHE_COUNTING_CMODULE_FOLLOW_OPTIONS);
+    g_free (setup_code);
+  }
+
+  g_assert_cmpuint (loads[0], ==, 0);
+  g_assert_cmpuint (n_transforms[0], >, 0);
+  g_assert_cmpuint (n_block_hits[0], >, 0);
+
+  g_assert_cmpuint (loads[1], >, 0);
+  g_assert_cmpuint (n_restores[1], >=, loads[1]);
+  g_assert_cmpuint (n_mismatches[1], ==, 0);
+  g_assert_cmpuint (n_transforms[1], <=, n_transforms[0] / 10);
+  g_assert_cmpuint (n_block_hits[1], ==, n_block_hits[0]);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
+{
+  TestCacheWorkload workload;
+  guint n_transforms[2], n_restores[2], n_mismatches[2], n_block_hits[2];
+  guint loads[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  for (i = 0; i != 2; i++)
+  {
+    gchar * setup_code;
+
+    n_transforms[i] = 0;
+    n_restores[i] = 0;
+    n_mismatches[i] = 0;
+    n_block_hits[i] = 0;
+
+    setup_code = g_strdup_printf (CACHE_COUNTING_CMODULE_TEMPLATE,
+        "gum_stalker_iterator_mark_uncacheable (iterator);",
+        GPOINTER_TO_SIZE (&n_transforms[i]),
+        GPOINTER_TO_SIZE (&n_restores[i]),
+        GPOINTER_TO_SIZE (&n_mismatches[i]),
+        GPOINTER_TO_SIZE (&n_block_hits[i]));
+    loads[i] = run_cache_workload (fixture, &workload, setup_code,
+        CACHE_COUNTING_CMODULE_FOLLOW_OPTIONS);
+    g_free (setup_code);
+  }
+
+  g_assert_cmpuint (n_transforms[0], >, 0);
+  g_assert_cmpuint (loads[1], ==, 0);
+  g_assert_cmpuint (n_restores[1], ==, 0);
+  g_assert_cmpuint (n_transforms[1], ==, n_transforms[0]);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_is_not_cached)
+{
+  TestCacheWorkload workload;
+  guint loads_first, loads_second;
+  const gchar * follow_options =
+      "transform(iterator) {"
+      "  while (iterator.next() !== null)"
+      "    iterator.keep();"
+      "}";
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  loads_first = run_cache_workload (fixture, &workload, "", follow_options);
+  loads_second = run_cache_workload (fixture, &workload, "", follow_options);
+
+  g_assert_cmpuint (loads_first, ==, 0);
+  g_assert_cmpuint (loads_second, ==, 0);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "try {"
+      "  Stalker.follow({"
+      "    transform(iterator) {},"
+      "    cache: { key: 'js' }"
+      "  });"
+      "} catch (e) {"
+      "  send(e.message);"
+      "}");
+  EXPECT_SEND_MESSAGE_WITH ("\"cache requires a native transform\"");
+  EXPECT_NO_MESSAGES ();
+
+  cache_workload_finalize (&workload);
+}
+
+static void
+cache_workload_init (TestCacheWorkload * self)
+{
+  gchar * data_dir, * path;
+  GumModule * module;
+  GError * error = NULL;
+  TestCacheWorkloadFunc compress;
+  gsize i;
+  gint ret;
+
+  self->cache_dir = g_dir_make_tmp ("gum-stalker-cache-XXXXXX", NULL);
+  g_assert_nonnull (self->cache_dir);
+  self->escaped_cache_dir = g_strescape (self->cache_dir, NULL);
+
+  data_dir = test_util_get_data_dir ();
+  path = g_build_filename (data_dir, CACHE_WORKLOAD_MODULE_FILENAME, NULL);
+  module = gum_module_load (path, &error);
+  g_assert_no_error (error);
+  self->compress = GSIZE_TO_POINTER (
+      gum_module_find_export_by_name (module, "stalker_workload_compress"));
+  g_assert_nonnull (self->compress);
+  g_object_unref (module);
+  g_free (path);
+  g_free (data_dir);
+
+  self->input_size = CACHE_WORKLOAD_INPUT_SIZE;
+  self->input = g_malloc (self->input_size);
+  for (i = 0; i != self->input_size; i++)
+    self->input[i] = (i * 7) ^ (i >> 5);
+
+  compress = GUM_POINTER_TO_FUNCPTR (TestCacheWorkloadFunc,
+      gum_sign_code_pointer (self->compress));
+  ret = compress (self->input, self->input_size, 1, &self->expected_checksum);
+  g_assert_cmpint (ret, ==, CACHE_WORKLOAD_STREAM_END);
+}
+
+static void
+cache_workload_finalize (TestCacheWorkload * self)
+{
+  GDir * dir;
+  const gchar * name;
+
+  dir = g_dir_open (self->cache_dir, 0, NULL);
+  while ((name = g_dir_read_name (dir)) != NULL)
+  {
+    gchar * path = g_build_filename (self->cache_dir, name, NULL);
+
+    g_assert_cmpint (g_unlink (path), ==, 0);
+    g_free (path);
+  }
+  g_dir_close (dir);
+  g_assert_cmpint (g_rmdir (self->cache_dir), ==, 0);
+
+  g_free (self->input);
+  g_free (self->escaped_cache_dir);
+  g_free (self->cache_dir);
+}
+
+static guint
+run_cache_workload (TestScriptFixture * fixture,
+                    const TestCacheWorkload * workload,
+                    const gchar * setup_code,
+                    const gchar * follow_options)
+{
+  guint loads;
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "Stalker.cacheDir = '%s';"
+      EXCLUDE_TEST_RUNNER_CODE
+      "const compress = new NativeFunction(" GUM_PTR_CONST ", 'int',"
+          "['pointer', 'size_t', 'uint', 'pointer'], { traps: 'all' });"
+      "const checksum = Memory.alloc(4);"
+      "%s"
+      "Stalker.follow({ %s });"
+      "compress(" GUM_PTR_CONST ", %" G_GSIZE_FORMAT ", 1, checksum);"
+      "Stalker.unfollow();"
+      "Stalker.flush();"
+      "send(checksum.readU32());",
+      workload->escaped_cache_dir,
+      workload->compress,
+      setup_code,
+      follow_options,
+      workload->input,
+      workload->input_size);
+  EXPECT_SEND_MESSAGE_WITH ("%u", workload->expected_checksum);
+  EXPECT_NO_MESSAGES ();
+
+  loads = _gum_stalker_get_cached_block_loads (
+      gum_script_get_stalker (fixture->script));
+
+  UNLOAD_SCRIPT ();
+
+  return loads;
+}
+
+static gboolean
+skip_if_cache_is_unavailable (void)
+{
+  g_type_class_unref (g_type_class_ref (GUM_TYPE_STALKER));
+
+  if (_gum_stalker_generated_code_is_thread_agnostic ())
+    return FALSE;
+
+  g_test_skip ("Code stores are private: no ExecCtx slot readable by "
+      "generated code");
+
+  return TRUE;
+}
+
+#endif
+
+TESTCASE (cache_dir_can_be_set)
+{
+  gchar * cache_dir, * escaped_cache_dir;
+
+  cache_dir = g_dir_make_tmp ("gum-stalker-cache-XXXXXX", NULL);
+  g_assert_nonnull (cache_dir);
+  escaped_cache_dir = g_strescape (cache_dir, NULL);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "send(Stalker.cacheDir);"
+      "Stalker.cacheDir = '%s';"
+      "send(Stalker.cacheDir === '%s');"
+      "Stalker.cacheDir = null;"
+      "send(Stalker.cacheDir);",
+      escaped_cache_dir,
+      escaped_cache_dir);
+  EXPECT_SEND_MESSAGE_WITH ("null");
+  EXPECT_SEND_MESSAGE_WITH ("true");
+  EXPECT_SEND_MESSAGE_WITH ("null");
+  EXPECT_NO_MESSAGES ();
+
+  UNLOAD_SCRIPT ();
+  g_assert_cmpint (g_rmdir (cache_dir), ==, 0);
+  g_free (escaped_cache_dir);
+  g_free (cache_dir);
+}
 
 TESTCASE (stalker_events_can_be_parsed)
 {

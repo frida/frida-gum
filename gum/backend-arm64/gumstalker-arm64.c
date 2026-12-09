@@ -330,6 +330,7 @@ struct _GumStalker
   gsize cache_image_span_size;
   gsize cache_journal_threshold;
   GumStalkerCacheLoadMode cache_load_mode;
+  volatile gint cached_block_loads;
 #endif
   volatile gboolean any_probes_attached;
   volatile gint last_probe_id;
@@ -3697,6 +3698,12 @@ _gum_stalker_set_cache_load_mode (GumStalker * self,
   self->cache_load_mode = mode;
 }
 
+guint
+_gum_stalker_get_cached_block_loads (GumStalker * self)
+{
+  return g_atomic_int_get (&self->cached_block_loads);
+}
+
 void
 _gum_stalker_enumerate_current_cache_spans (GumFoundStalkerCacheSpanFunc func,
                                             gpointer user_data)
@@ -4540,6 +4547,7 @@ gum_exec_ctx_build_block (GumExecCtx * ctx,
   if (adoption == GUM_IMAGE_ADOPTION_DONE)
   {
     block = image_block;
+    g_atomic_int_inc (&ctx->stalker->cached_block_loads);
   }
   else
   {
@@ -4559,6 +4567,10 @@ gum_exec_ctx_build_block (GumExecCtx * ctx,
       gum_code_store_start_recording (ctx->store, unit);
       gum_exec_ctx_compile_new_block (ctx, block);
       gum_exec_ctx_finish_recording (ctx, block);
+    }
+    else
+    {
+      g_atomic_int_inc (&ctx->stalker->cached_block_loads);
     }
 
     gum_exec_block_commit (block);
