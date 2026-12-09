@@ -32,6 +32,12 @@ core_sources = [
 ]
 
 core_c_args = []
+core_objc_args = []
+
+if cc.has_argument('-mno-outline')
+  core_c_args += '-mno-outline'
+  core_objc_args += '-mno-outline'
+endif
 
 if host_os_family in ['windows', 'darwin', 'linux']
   core_sources += 'mapper.c'
@@ -128,6 +134,7 @@ endif
 
 gum_tests_core = static_library('gum-tests-core', core_sources,
   c_args: core_c_args,
+  objc_args: core_objc_args,
   include_directories: test_incdirs,
   dependencies: [gum_dep, lzma_dep],
   link_with: core_link_with,

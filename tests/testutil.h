@@ -92,11 +92,27 @@
 # define TRICKY_MODULE_EXPORT SYSTEM_MODULE_EXPORT
 #endif
 
+#if defined (HAVE_WINDOWS)
+# define GUM_TESTS_CODE_SECTION_NAME ".text"
+# ifdef _MSC_VER
+#  define STALKED_CODE GUM_NOINLINE __declspec (code_seg (".stalked"))
+# else
+#  define STALKED_CODE GUM_NOINLINE __attribute__ ((section (".stalked")))
+# endif
+#elif defined (HAVE_DARWIN)
+# define GUM_TESTS_CODE_SECTION_NAME "__text"
+# define STALKED_CODE GUM_NOINLINE \
+    __attribute__ ((section ("__TEXT,__stalked,regular,pure_instructions")))
+#else
+# define GUM_TESTS_CODE_SECTION_NAME ".text"
+# define STALKED_CODE GUM_NOINLINE __attribute__ ((section (".stalked")))
+#endif
+
 #ifdef HAVE_DARWIN
 # define GUM_HOOK_TARGET GUM_NOINLINE \
     __attribute__ ((section ("__TEXT,__hook_targets"), aligned (16384)))
 #else
-# define GUM_HOOK_TARGET GUM_NOINLINE
+# define GUM_HOOK_TARGET STALKED_CODE
 #endif
 
 G_BEGIN_DECLS
@@ -124,6 +140,8 @@ const gchar * test_util_get_android_java_vm_module_name (void);
 #endif
 
 const GumHeapApiList * test_util_heap_apis (void);
+
+void test_util_exclude_runner_code (GumStalker * stalker);
 
 gboolean gum_is_debugger_present (void);
 guint8 gum_try_read_and_write_at (guint8 * a, guint i,

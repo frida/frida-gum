@@ -185,7 +185,7 @@ callout_at_end (GumCpuContext * cpu_context,
   *val += 1U << 31;
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 test_check_followed (void)
 {
   /* Avoid calls being optimized out */

@@ -7,16 +7,12 @@
 #include "stalker-arm64-fixture.c"
 
 #include <glib/gstdio.h>
-#include <mach-o/getsect.h>
 #import <Cocoa/Cocoa.h>
 
 #define COCOA_STARTUP_SAMPLES 3
 #define COCOA_STARTUP_VARIANT_ENV "GUM_STALKER_COCOA_STARTUP_VARIANT"
 #define COCOA_STARTUP_CACHE_DIR_ENV "GUM_STALKER_COCOA_STARTUP_CACHE_DIR"
 #define COCOA_STARTUP_RESULT_FORMAT "duration=%lf"
-#define COCOA_WORKLOAD_CODE \
-    __attribute__ ((section ("__TEXT,__cocoa_workload,regular," \
-        "pure_instructions")))
 
 TESTLIST_BEGIN (stalker_macos)
   TESTENTRY (cocoa_performance)
@@ -41,7 +37,6 @@ static gdouble time_cocoa_startup (GumEventSink * sink,
 static void remove_cache_dir (gchar * cache_dir);
 static gchar * make_cache_dir (void);
 static goffset measure_cache_dir (const gchar * cache_dir);
-static void exclude_test_runner_code (GumStalker * stalker);
 static void configure_app (void);
 static void create_and_destroy_window (void);
 static void close_window (gpointer window);
@@ -76,7 +71,6 @@ TESTCASE (cocoa_performance)
 
     fixture->sink->mask = GUM_NOTHING;
 
-    exclude_test_runner_code (fixture->stalker);
     gum_stalker_set_trust_threshold (fixture->stalker, 0);
     gum_stalker_follow_me (fixture->stalker, fixture->transformer,
         GUM_EVENT_SINK (fixture->sink));
@@ -234,7 +228,7 @@ time_cocoa_startup (GumEventSink * sink,
   if (sink != NULL)
   {
     stalker = gum_stalker_new ();
-    exclude_test_runner_code (stalker);
+    test_util_exclude_runner_code (stalker);
     gum_stalker_set_trust_threshold (stalker, 0);
     gum_stalker_set_cache_dir (stalker, cache_dir);
   }
@@ -316,24 +310,7 @@ measure_cache_dir (const gchar * cache_dir)
   return total;
 }
 
-static void
-exclude_test_runner_code (GumStalker * stalker)
-{
-  const struct mach_header_64 * runner;
-  GumMemoryRange runner_code;
-  unsigned long size;
-
-  runner = GSIZE_TO_POINTER (
-      gum_module_get_range (gum_process_get_main_module ())->base_address);
-
-  runner_code.base_address =
-      GUM_ADDRESS (getsectiondata (runner, "__TEXT", "__text", &size));
-  runner_code.size = size;
-
-  gum_stalker_exclude (stalker, &runner_code);
-}
-
-COCOA_WORKLOAD_CODE
+STALKED_CODE
 static void
 configure_app (void)
 {
@@ -354,7 +331,7 @@ configure_app (void)
   [menu_item setSubmenu:app_menu];
 }
 
-COCOA_WORKLOAD_CODE
+STALKED_CODE
 static void
 create_and_destroy_window (void)
 {
@@ -376,7 +353,7 @@ create_and_destroy_window (void)
   [window release];
 }
 
-COCOA_WORKLOAD_CODE
+STALKED_CODE
 static void
 close_window (gpointer window)
 {
@@ -386,7 +363,7 @@ close_window (gpointer window)
   dispatch_async_f (dispatch_get_main_queue (), NULL, stop_app);
 }
 
-COCOA_WORKLOAD_CODE
+STALKED_CODE
 static void
 stop_app (gpointer user_data)
 {

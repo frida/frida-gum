@@ -65,6 +65,13 @@
 #define EDGE_SITE_ALTERNATIVE_INCREMENT 100
 #define SWITCH_EDGES_CAPACITY 64
 #define RECORDED_BACKPATCHES_CAPACITY (256 * 1024)
+#if defined (HAVE_WINDOWS)
+# define WORKLOAD_MODULE_FILENAME "stalker-workload.dll"
+#elif defined (HAVE_DARWIN)
+# define WORKLOAD_MODULE_FILENAME "stalker-workload.dylib"
+#else
+# define WORKLOAD_MODULE_FILENAME "stalker-workload.so"
+#endif
 
 typedef void (* StackProbeFunc) (guint64 * slots);
 typedef void (* ScratchProbeFunc) (guint64 * table);
@@ -363,6 +370,8 @@ struct _GumSwitchingStalkerObserver
 typedef struct _UserDataSession UserDataSession;
 typedef enum _TestStubKind TestStubKind;
 typedef enum _TestCallKind TestCallKind;
+typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
+    guint32 preset, guint32 * checksum);
 typedef struct _BlockChain BlockChain;
 typedef struct _BlockChainProgress BlockChainProgress;
 typedef struct _IdentityRun IdentityRun;
@@ -909,6 +918,9 @@ static gpointer run_stalked_loop (gpointer data);
 static GumMemoryRange make_workload_input (
     const GumMemoryRange * runner_range);
 static guint32 compress_and_checksum (const GumMemoryRange * input);
+static guint32 compress_with_preset (const GumMemoryRange * input,
+    guint32 preset);
+static WorkloadCompressFunc get_workload_compress_func (void);
 static void workload_thread_init (WorkloadThread * self, GumStalker * stalker,
     const GumMemoryRange * input);
 static void workload_thread_clear (WorkloadThread * self);
@@ -1835,6 +1847,8 @@ TESTCASE (indirect_user_data_should_reach_generated_code)
   gum_stalker_follow_me (fixture->stalker, transformer, NULL);
   result = workload (USER_DATA_WORKLOAD_ITERATIONS);
   gum_stalker_unfollow_me (fixture->stalker);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
 
   g_assert_cmpuint (result, ==, expected_result);
   g_assert_cmpuint (session.n_target_transforms, ==, 1);
@@ -1938,7 +1952,7 @@ count_user_data_session_release (gpointer data)
   session->n_releases++;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 user_data_workload (guint n)
 {
   guint acc = 0;
@@ -1950,7 +1964,7 @@ user_data_workload (guint n)
   return acc;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 user_data_target (guint x)
 {
   return (x * 5) + 3;
@@ -2301,7 +2315,7 @@ TESTCASE (invalidation_for_current_thread_should_be_supported)
   gum_stalker_unfollow_me (fixture->stalker);
 }
 
-static gboolean GUM_NOINLINE
+STALKED_CODE static gboolean
 test_is_finished (void)
 {
   return stalker_invalidation_test_is_finished;
@@ -2510,7 +2524,7 @@ TESTCASE (invalidation_should_allow_block_to_grow)
   gum_stalker_unfollow_me (fixture->stalker);
 }
 
-static int GUM_NOINLINE
+STALKED_CODE static int
 get_magic_number (void)
 {
   return stalker_invalidation_magic_number;
@@ -2575,6 +2589,8 @@ TESTCASE (invalidation_should_release_callouts_of_grown_block)
   g_assert_cmpint (get_magic_number (), ==, 42);
 
   gum_stalker_unfollow_me (fixture->stalker);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
 
   g_assert_cmpuint (ctx.num_callouts_invoked, ==, 4);
   g_assert_cmpuint (ctx.num_callouts_released, ==, ctx.num_callouts_put);
@@ -2653,7 +2669,7 @@ TESTCASE (invalidation_should_apply_to_linked_block_repeatedly)
   gum_stalker_unfollow_me (fixture->stalker);
 }
 
-static gint GUM_NOINLINE
+STALKED_CODE static gint
 sum_magic_numbers (guint n)
 {
   gint sum = 0;
@@ -2948,7 +2964,7 @@ run_blocking_call_loop (gpointer data)
   return NULL;
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 blocking_call_target (BlockingCallLoop * self)
 {
   self->target_runs++;
@@ -4194,30 +4210,56 @@ make_workload_input (const GumMemoryRange * runner_range)
   return input;
 }
 
-GUM_NOINLINE static guint32
+STALKED_CODE static guint32
 compress_and_checksum (const GumMemoryRange * input)
 {
+  return compress_with_preset (input, 1);
+}
+
+STALKED_CODE static guint32
+compress_with_preset (const GumMemoryRange * input,
+                      guint32 preset)
+{
+  WorkloadCompressFunc compress;
   guint32 checksum;
-  lzma_stream stream = LZMA_STREAM_INIT;
-  lzma_ret ret;
-  guint8 output[WORKLOAD_OUTPUT_CAPACITY];
+  gint ret;
 
-  ret = lzma_easy_encoder (&stream, 1, LZMA_CHECK_CRC64);
-  g_assert_cmpint (ret, ==, LZMA_OK);
-
-  stream.next_in = GSIZE_TO_POINTER (input->base_address);
-  stream.avail_in = input->size;
-  stream.next_out = output;
-  stream.avail_out = sizeof (output);
-
-  ret = lzma_code (&stream, LZMA_FINISH);
+  compress = get_workload_compress_func ();
+  ret = compress (GSIZE_TO_POINTER (input->base_address), input->size, preset,
+      &checksum);
   g_assert_cmpint (ret, ==, LZMA_STREAM_END);
 
-  checksum = lzma_crc32 (output, stream.total_out, 0);
-
-  lzma_end (&stream);
-
   return checksum;
+}
+
+static WorkloadCompressFunc
+get_workload_compress_func (void)
+{
+  static gsize cached_func = 0;
+
+  if (g_once_init_enter (&cached_func))
+  {
+    gchar * data_dir, * path;
+    GumModule * module;
+    GError * error = NULL;
+    GumAddress func;
+
+    data_dir = test_util_get_data_dir ();
+    path = g_build_filename (data_dir, WORKLOAD_MODULE_FILENAME, NULL);
+
+    module = gum_module_load (path, &error);
+    g_assert_no_error (error);
+    func = gum_module_find_export_by_name (module, "stalker_workload_compress");
+    g_assert_cmpuint (func, !=, 0);
+
+    g_free (path);
+    g_free (data_dir);
+
+    g_once_init_leave (&cached_func, func);
+  }
+
+  return GUM_POINTER_TO_FUNCPTR (WorkloadCompressFunc,
+      gum_sign_code_pointer (GSIZE_TO_POINTER (cached_func)));
 }
 
 static void
@@ -4562,6 +4604,8 @@ TESTCASE (indirect_user_data_should_share_store)
 
   sharing_thread_finish (&sharer);
   sharing_thread_finish (&creator);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
   g_object_unref (sharer_transformer);
   g_object_unref (creator_transformer);
 }
@@ -4606,6 +4650,8 @@ TESTCASE (indirect_user_data_should_reach_sharer_in_blocks_it_compiles)
 
   sharing_thread_finish (&sharer);
   sharing_thread_finish (&creator);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
   g_object_unref (sharer_transformer);
   g_object_unref (creator_transformer);
 }
@@ -4704,6 +4750,8 @@ test_store_sharing (TestArm64StalkerFixture * fixture,
 
   sharing_thread_finish (&b);
   sharing_thread_finish (&a);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
 }
 
 static void
@@ -5027,7 +5075,7 @@ run_sharing_loop (gpointer data)
   return NULL;
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 sharing_target (SharingLoop * loop)
 {
   loop->iterations++;
@@ -5106,7 +5154,7 @@ count_versioned_callout_release (gpointer data)
   callout->state->n_destroyed++;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 cache_workload (guint n)
 {
   guint acc = 0;
@@ -5122,19 +5170,19 @@ cache_workload (guint n)
   return acc;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 cache_workload_leaf (guint x)
 {
   return (x * 3) + 1;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 cache_workload_rejected (guint x)
 {
   return x ^ 0x5a5a;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 cache_workload_uncacheable (guint x)
 {
   return x + 7;
@@ -5365,7 +5413,7 @@ run_wait_loop (gpointer data)
   return NULL;
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 wait_loop_wait (WaitLoop * self)
 {
   switch (self->kind)
@@ -6228,37 +6276,37 @@ put_blr_loop (GumArm64Writer * cw, arm64_reg target_reg, guint64 callee)
 
 typedef gint (* IndirectTargetFunc) (void);
 
-static gint GUM_NOINLINE
+STALKED_CODE static gint
 return_one (void)
 {
   return 1;
 }
 
-static gint GUM_NOINLINE
+STALKED_CODE static gint
 return_ten (void)
 {
   return 10;
 }
 
-static gint GUM_NOINLINE
+STALKED_CODE static gint
 return_hundred (void)
 {
   return 100;
 }
 
-static gint GUM_NOINLINE
+STALKED_CODE static gint
 return_thousand (void)
 {
   return 1000;
 }
 
-static gint GUM_NOINLINE
+STALKED_CODE static gint
 return_ten_thousand (void)
 {
   return 10000;
 }
 
-static gint GUM_NOINLINE
+STALKED_CODE static gint
 call_round_robin (const IndirectTargetFunc * targets,
                   guint n_targets,
                   guint n_calls)
@@ -6574,6 +6622,7 @@ TESTCASE (prefetched_return_targets_should_bypass_slow_path)
   gum_stalker_unfollow_me (fixture->stalker);
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_trust_threshold (stalker, 0);
   gum_stalker_follow_me (stalker, NULL, NULL);
   gum_stalker_deactivate (stalker);
@@ -6600,7 +6649,7 @@ TESTCASE (prefetched_return_targets_should_bypass_slow_path)
   return_site_code_clear (&code);
 }
 
-static guint64
+STALKED_CODE static guint64
 count_slow_paths (ReturnSiteFunc func,
                   guint n,
                   const volatile guint64 * counter,
@@ -6942,6 +6991,7 @@ test_prefetched_indirect_site (TestArm64StalkerFixture * fixture,
   gum_stalker_unfollow_me (fixture->stalker);
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_exclude (stalker, &code.excluded_range);
   gum_stalker_set_trust_threshold (stalker, 0);
   gum_stalker_follow_me (stalker, NULL, NULL);
@@ -7025,7 +7075,7 @@ test_switch_callback_edges (TestArm64StalkerFixture * fixture,
   edge_site_code_clear (&code);
 }
 
-static void
+STALKED_CODE static void
 count_slow_paths_per_round (ReturnSiteFunc func,
                             const volatile guint64 * counter,
                             guint64 * n_slow_paths,
@@ -7662,54 +7712,15 @@ TESTCASE (performance)
       duration_direct, duration_stalked, duration_stalked / duration_direct);
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 pretend_workload (const GumMemoryRange * runner_range)
 {
-  lzma_stream stream = LZMA_STREAM_INIT;
-  const uint32_t preset = 9 | LZMA_PRESET_EXTREME;
-  lzma_ret ret;
-  guint8 * outbuf;
-  gsize outbuf_size;
-  const gsize outbuf_size_increment = 1024 * 1024;
+  GumMemoryRange input;
 
-  ret = lzma_easy_encoder (&stream, preset, LZMA_CHECK_CRC64);
-  g_assert_cmpint (ret, ==, LZMA_OK);
+  input.base_address = runner_range->base_address;
+  input.size = MIN (runner_range->size, 65536);
 
-  outbuf_size = outbuf_size_increment;
-  outbuf = malloc (outbuf_size);
-
-  stream.next_in = GSIZE_TO_POINTER (runner_range->base_address);
-  stream.avail_in = MIN (runner_range->size, 65536);
-  stream.next_out = outbuf;
-  stream.avail_out = outbuf_size;
-
-  while (TRUE)
-  {
-    ret = lzma_code (&stream, LZMA_FINISH);
-
-    if (stream.avail_out == 0)
-    {
-      gsize compressed_size;
-
-      compressed_size = outbuf_size;
-
-      outbuf_size += outbuf_size_increment;
-      outbuf = realloc (outbuf, outbuf_size);
-
-      stream.next_out = outbuf + compressed_size;
-      stream.avail_out = outbuf_size - compressed_size;
-    }
-
-    if (ret != LZMA_OK)
-    {
-      g_assert_cmpint (ret, ==, LZMA_STREAM_END);
-      break;
-    }
-  }
-
-  lzma_end (&stream);
-
-  free (outbuf);
+  compress_with_preset (&input, 9 | LZMA_PRESET_EXTREME);
 }
 
 TESTCASE (compile_performance)
@@ -7759,6 +7770,7 @@ measure_cold_workload_with_cache (const GumMemoryRange * runner_range,
   GTimer * timer;
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_trust_threshold (stalker, 0);
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
@@ -8153,7 +8165,7 @@ hash_code_range (const GumRangeDetails * details,
   return TRUE;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 identity_workload (guint n)
 {
   guint values[16];
@@ -8183,21 +8195,21 @@ compare_identity_values (gconstpointer a,
   return (x > y) - (x < y);
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 identity_add (guint value,
               guint i)
 {
   return value + i;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 identity_mix (guint value,
               guint i)
 {
   return (value * 2654435761U) ^ i;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 identity_rotate (guint value,
                  guint i)
 {
@@ -8295,6 +8307,7 @@ run_cached_return_site_workload (const gchar * cache_dir,
   observer = GUM_STALKER_OBSERVER (test_observer);
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_trust_threshold (stalker, 0);
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
@@ -8363,6 +8376,7 @@ run_cached_indirect_branch_workload (const gchar * cache_dir,
   remove_cache_images (cache_dir);
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_trust_threshold (stalker, 0);
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
@@ -8644,6 +8658,7 @@ TESTCASE (cache_should_not_duplicate_blocks_committed_by_other_process)
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_cache_dir (stalker, helper.cache_dir);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
@@ -8951,6 +8966,7 @@ TESTCASE (cache_should_recompile_invalidated_image_blocks)
       gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (cache_workload_leaf));
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
@@ -9848,6 +9864,7 @@ run_itrace_workload_keeping_images (const gchar * cache_dir,
   g_object_unref (inner);
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
@@ -10010,6 +10027,7 @@ run_workload_keeping_images (const gchar * cache_dir,
   GumStalker * stalker;
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
   gum_stalker_follow_me (stalker, transformer, sink);
@@ -10058,6 +10076,7 @@ run_cache_workload_from_image_beside_peer (const gchar * cache_dir,
   remove_cache_records (cache_dir);
 
   run.stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (run.stalker);
   gum_stalker_set_cache_dir (run.stalker, cache_dir);
   run.transformer = transformer;
   run.sink = sink;
@@ -10102,6 +10121,7 @@ run_cache_workload_keeping_images (const gchar * cache_dir,
   GumStalker * stalker;
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
   result = follow_cache_workload (stalker, transformer, sink);
@@ -10140,6 +10160,7 @@ run_observed_cache_workload (const gchar * cache_dir,
   guint64 n_before;
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
@@ -10163,6 +10184,7 @@ spin_loop_start (SpinLoop * self,
                  GumStalkerTransformer * transformer)
 {
   self->stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (self->stalker);
   gum_stalker_set_cache_dir (self->stalker, cache_dir);
   self->transformer = transformer;
 
@@ -10217,7 +10239,7 @@ run_spin_loop (gpointer data)
   return NULL;
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 cache_spin (volatile gint * stop,
             volatile guint * rounds)
 {
@@ -10239,6 +10261,7 @@ run_exclusive_workload (const gchar * cache_dir,
   GumStalker * stalker;
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
   alarm (EXCLUSIVE_WORKLOAD_TIMEOUT);
@@ -10254,7 +10277,7 @@ run_exclusive_workload (const gchar * cache_dir,
   return result;
 }
 
-GUM_NOINLINE static guint64
+STALKED_CODE static guint64
 exclusive_workload (guint n,
                     guint32 abort)
 {
@@ -10267,7 +10290,7 @@ exclusive_workload (guint n,
   return value;
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 exclusive_increment (guint64 * value,
                      guint32 abort)
 {
@@ -10294,7 +10317,7 @@ exclusive_increment (guint64 * value,
       : "memory");
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 return_site_workload (guint n)
 {
   static guint (* volatile leaf) (guint x) = return_site_leaf;
@@ -10324,13 +10347,13 @@ return_site_workload (guint n)
   return acc;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 return_site_leaf (guint x)
 {
   return x + 1;
 }
 
-static guint
+STALKED_CODE static guint
 indirect_branch_workload (guint n)
 {
   static guint (* volatile leaves[]) (guint x) =
@@ -10353,32 +10376,32 @@ indirect_branch_workload (guint n)
   return acc;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 indirect_branch_tail_call (guint (* leaf) (guint x),
                            guint x)
 {
   return leaf (x);
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 indirect_branch_add (guint x)
 {
   return x + 1;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 indirect_branch_mul (guint x)
 {
   return x * 3;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 indirect_branch_xor (guint x)
 {
   return x ^ 0x5a5a;
 }
 
-GUM_NOINLINE static guint
+STALKED_CODE static guint
 indirect_branch_rotate (guint x)
 {
   return (x << 7) | (x >> 25);
@@ -11768,6 +11791,7 @@ run_data_module_workload (const gchar * cache_dir,
   remove_cache_images (cache_dir);
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
@@ -11828,6 +11852,7 @@ run_module_helper_workload (const gchar * cache_dir,
   transformer = make_recording_transformer (starts);
 
   stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
@@ -11883,6 +11908,8 @@ TESTCASE (prefetch)
     g_print ("<skipping, run in slow mode> ");
     return;
   }
+
+  get_workload_compress_func ();
 
   /* Initialize Stalker */
   gum_stalker_set_trust_threshold (fixture->stalker, 3);
@@ -12049,7 +12076,7 @@ prefetch_run_child (GumStalker * stalker,
   g_assert_cmpint (WEXITSTATUS (status), ==, 0);
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 prefetch_activation_target (void)
 {
   /* Avoid calls being optimized out */
