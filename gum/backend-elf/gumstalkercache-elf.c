@@ -1,0 +1,417 @@
+/*
+ * Copyright (C) 2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ *
+ * Licence: wxWindows Library Licence, Version 3.1
+ */
+
+#include "gumstalkercache-priv.h"
+
+#include "gummemory-priv.h"
+#include "gummoduleregistry-elf.h"
+
+#include <elf.h>
+#include <link.h>
+#include <string.h>
+#include <sys/auxv.h>
+
+#define GUM_ELF_MAX_PHDRS 32
+#define GUM_ELF_MAX_NOTES_SIZE 1024
+#define GUM_ELF_HEADER_SCAN_LIMIT (64 * 1024 * 1024)
+#define GUM_MODULE_DIGEST_INITIAL G_GUINT64_CONSTANT (0xcbf29ce484222325)
+#define GUM_MODULE_DIGEST_PRIME   G_GUINT64_CONSTANT (0x100000001b3)
+
+typedef struct _GumElfProgramHeaders GumElfProgramHeaders;
+
+struct _GumElfProgramHeaders
+{
+  ElfW(Phdr) items[GUM_ELF_MAX_PHDRS];
+  guint count;
+};
+
+struct _GumStalkerCacheModuleTracker
+{
+  const struct r_debug * debug;
+  gsize page_size;
+
+  GumAddress program_dynamic;
+  GumElfProgramHeaders program_phdrs;
+
+  guint module_count;
+  guint64 module_digest;
+};
+
+static void gum_stalker_cache_module_tracker_init_program (
+    GumStalkerCacheModuleTracker * self);
+static void gum_stalker_cache_module_tracker_measure (
+    GumStalkerCacheModuleTracker * self, guint * count, guint64 * digest);
+static guint64 gum_mix_module_digest (guint64 digest,
+    const struct link_map * lm);
+static gboolean gum_stalker_cache_module_tracker_describe (
+    GumStalkerCacheModuleTracker * self, const struct link_map * lm,
+    guint8 * id, GumStalkerCacheModule * module);
+static gboolean gum_stalker_cache_module_tracker_read_phdrs (
+    GumStalkerCacheModuleTracker * self, const struct link_map * lm,
+    GumElfProgramHeaders * phdrs);
+static gboolean gum_read_phdrs_below (const struct link_map * lm,
+    GumAddress start, GumAddress end, gsize page_size,
+    GumElfProgramHeaders * phdrs);
+static gboolean gum_read_phdrs_at (const struct link_map * lm,
+    GumAddress header, GumElfProgramHeaders * phdrs);
+static gboolean gum_phdrs_describe_dynamic_of (
+    const GumElfProgramHeaders * phdrs, const struct link_map * lm);
+static gboolean gum_identify_module (const struct link_map * lm,
+    const GumElfProgramHeaders * phdrs, guint8 * id);
+static gboolean gum_read_build_id (const struct link_map * lm,
+    const GumElfProgramHeaders * phdrs, guint8 * id);
+static gboolean gum_find_build_id_note (const guint8 * notes, gsize size,
+    gsize alignment, guint8 * id);
+static gboolean gum_r_debug_is_consistent (const struct r_debug * debug);
+
+GumStalkerCacheModuleTracker *
+_gum_stalker_cache_module_tracker_new (void)
+{
+  GumStalkerCacheModuleTracker * self;
+
+  self = g_new0 (GumStalkerCacheModuleTracker, 1);
+  self->debug = _gum_module_registry_find_r_debug ();
+  self->page_size = gum_query_page_size ();
+
+  gum_stalker_cache_module_tracker_init_program (self);
+
+  return self;
+}
+
+void
+_gum_stalker_cache_module_tracker_free (GumStalkerCacheModuleTracker * self)
+{
+  g_free (self);
+}
+
+static void
+gum_stalker_cache_module_tracker_init_program (
+    GumStalkerCacheModuleTracker * self)
+{
+  const ElfW(Phdr) * phdrs;
+  guint count, i;
+  const ElfW(Phdr) * self_phdr = NULL;
+  const ElfW(Phdr) * dynamic_phdr = NULL;
+
+  phdrs = GSIZE_TO_POINTER (getauxval (AT_PHDR));
+  count = getauxval (AT_PHNUM);
+  if (phdrs == NULL || count > GUM_ELF_MAX_PHDRS)
+    return;
+
+  for (i = 0; i != count; i++)
+  {
+    const ElfW(Phdr) * phdr = &phdrs[i];
+
+    if (phdr->p_type == PT_PHDR)
+      self_phdr = phdr;
+    else if (phdr->p_type == PT_DYNAMIC)
+      dynamic_phdr = phdr;
+  }
+  if (self_phdr == NULL || dynamic_phdr == NULL)
+    return;
+
+  self->program_dynamic = GUM_ADDRESS (phdrs) - self_phdr->p_vaddr +
+      dynamic_phdr->p_vaddr;
+  memcpy (self->program_phdrs.items, phdrs, count * sizeof (ElfW(Phdr)));
+  self->program_phdrs.count = count;
+}
+
+gboolean
+_gum_stalker_cache_module_tracker_has_changed (
+    GumStalkerCacheModuleTracker * self)
+{
+  guint count;
+  guint64 digest;
+
+  if (self->debug == NULL || !gum_r_debug_is_consistent (self->debug))
+    return FALSE;
+
+  gum_stalker_cache_module_tracker_measure (self, &count, &digest);
+
+  return count != self->module_count || digest != self->module_digest;
+}
+
+gboolean
+_gum_stalker_cache_module_tracker_enumerate_modules (
+    GumStalkerCacheModuleTracker * self,
+    GumFoundStalkerCacheModuleFunc func,
+    gpointer user_data)
+{
+  guint count, count_after;
+  guint64 digest, digest_after;
+  const struct link_map * lm;
+
+  if (self->debug == NULL || !gum_r_debug_is_consistent (self->debug))
+    return FALSE;
+
+  count = 0;
+  digest = GUM_MODULE_DIGEST_INITIAL;
+
+  for (lm = self->debug->r_map; lm != NULL; lm = lm->l_next)
+  {
+    guint8 id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
+    GumStalkerCacheModule module;
+
+    if (gum_stalker_cache_module_tracker_describe (self, lm, id, &module))
+      func (&module, user_data);
+
+    count++;
+    digest = gum_mix_module_digest (digest, lm);
+  }
+
+  if (!gum_r_debug_is_consistent (self->debug))
+    return FALSE;
+
+  gum_stalker_cache_module_tracker_measure (self, &count_after, &digest_after);
+  if (count_after != count || digest_after != digest)
+    return FALSE;
+
+  self->module_count = count;
+  self->module_digest = digest;
+
+  return TRUE;
+}
+
+static void
+gum_stalker_cache_module_tracker_measure (GumStalkerCacheModuleTracker * self,
+                                          guint * count,
+                                          guint64 * digest)
+{
+  const struct link_map * lm;
+
+  *count = 0;
+  *digest = GUM_MODULE_DIGEST_INITIAL;
+
+  for (lm = self->debug->r_map; lm != NULL; lm = lm->l_next)
+  {
+    (*count)++;
+    *digest = gum_mix_module_digest (*digest, lm);
+  }
+}
+
+static guint64
+gum_mix_module_digest (guint64 digest,
+                       const struct link_map * lm)
+{
+  digest = (digest ^ GUM_ADDRESS (lm)) * GUM_MODULE_DIGEST_PRIME;
+  digest = (digest ^ lm->l_addr) * GUM_MODULE_DIGEST_PRIME;
+  digest = (digest ^ GUM_ADDRESS (lm->l_ld)) * GUM_MODULE_DIGEST_PRIME;
+
+  return digest;
+}
+
+static gboolean
+gum_stalker_cache_module_tracker_describe (GumStalkerCacheModuleTracker * self,
+                                           const struct link_map * lm,
+                                           guint8 * id,
+                                           GumStalkerCacheModule * module)
+{
+  GumElfProgramHeaders phdrs;
+  GumAddress lowest, highest;
+  guint i;
+
+  if (!gum_stalker_cache_module_tracker_read_phdrs (self, lm, &phdrs))
+    return FALSE;
+
+  lowest = G_MAXUINT64;
+  highest = 0;
+  for (i = 0; i != phdrs.count; i++)
+  {
+    const ElfW(Phdr) * phdr = &phdrs.items[i];
+
+    if (phdr->p_type != PT_LOAD)
+      continue;
+
+    lowest = MIN (lowest, phdr->p_vaddr);
+    highest = MAX (highest, phdr->p_vaddr + phdr->p_memsz);
+  }
+  if (highest == 0)
+    return FALSE;
+
+  module->id = gum_identify_module (lm, &phdrs, id) ? id : NULL;
+  module->base = lm->l_addr + lowest;
+  module->size = highest - lowest;
+
+  return TRUE;
+}
+
+static gboolean
+gum_stalker_cache_module_tracker_read_phdrs (
+    GumStalkerCacheModuleTracker * self,
+    const struct link_map * lm,
+    GumElfProgramHeaders * phdrs)
+{
+  GumAddress dynamic = GUM_ADDRESS (lm->l_ld);
+
+  if (dynamic == 0)
+    return FALSE;
+
+  if (dynamic == self->program_dynamic)
+  {
+    *phdrs = self->program_phdrs;
+    return TRUE;
+  }
+
+  if (gum_read_phdrs_at (lm, lm->l_addr, phdrs))
+    return TRUE;
+
+  return gum_read_phdrs_below (lm, dynamic & ~GUM_ADDRESS (self->page_size - 1),
+      MAX (lm->l_addr, (dynamic > GUM_ELF_HEADER_SCAN_LIMIT)
+          ? dynamic - GUM_ELF_HEADER_SCAN_LIMIT
+          : 0),
+      self->page_size, phdrs);
+}
+
+static gboolean
+gum_read_phdrs_below (const struct link_map * lm,
+                      GumAddress start,
+                      GumAddress end,
+                      gsize page_size,
+                      GumElfProgramHeaders * phdrs)
+{
+  GumAddress header;
+
+  for (header = start; header > end; header -= page_size)
+  {
+    if (gum_read_phdrs_at (lm, header, phdrs))
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+static gboolean
+gum_read_phdrs_at (const struct link_map * lm,
+                   GumAddress header,
+                   GumElfProgramHeaders * phdrs)
+{
+  ElfW(Ehdr) ehdr;
+
+  if (!_gum_memory_read_page_into (GSIZE_TO_POINTER (header), sizeof (ehdr),
+      (guint8 *) &ehdr))
+  {
+    return FALSE;
+  }
+
+  if (memcmp (ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+      ehdr.e_phentsize != sizeof (ElfW(Phdr)) ||
+      ehdr.e_phnum == 0 ||
+      ehdr.e_phnum > GUM_ELF_MAX_PHDRS)
+  {
+    return FALSE;
+  }
+
+  if (!_gum_memory_read_page_into (GSIZE_TO_POINTER (header + ehdr.e_phoff),
+      ehdr.e_phnum * sizeof (ElfW(Phdr)), (guint8 *) phdrs->items))
+  {
+    return FALSE;
+  }
+  phdrs->count = ehdr.e_phnum;
+
+  return gum_phdrs_describe_dynamic_of (phdrs, lm);
+}
+
+static gboolean
+gum_phdrs_describe_dynamic_of (const GumElfProgramHeaders * phdrs,
+                               const struct link_map * lm)
+{
+  guint i;
+
+  for (i = 0; i != phdrs->count; i++)
+  {
+    const ElfW(Phdr) * phdr = &phdrs->items[i];
+
+    if (phdr->p_type == PT_DYNAMIC)
+      return lm->l_addr + phdr->p_vaddr == GUM_ADDRESS (lm->l_ld);
+  }
+
+  return FALSE;
+}
+
+static gboolean
+gum_identify_module (const struct link_map * lm,
+                     const GumElfProgramHeaders * phdrs,
+                     guint8 * id)
+{
+  return gum_read_build_id (lm, phdrs, id);
+}
+
+static gboolean
+gum_read_build_id (const struct link_map * lm,
+                   const GumElfProgramHeaders * phdrs,
+                   guint8 * id)
+{
+  guint i;
+
+  for (i = 0; i != phdrs->count; i++)
+  {
+    const ElfW(Phdr) * phdr = &phdrs->items[i];
+    guint64 notes[GUM_ELF_MAX_NOTES_SIZE / sizeof (guint64)];
+    gsize size;
+
+    if (phdr->p_type != PT_NOTE)
+      continue;
+
+    size = MIN (phdr->p_filesz, sizeof (notes));
+    if (!_gum_memory_read_page_into (
+        GSIZE_TO_POINTER (lm->l_addr + phdr->p_vaddr), size,
+        (guint8 *) notes))
+    {
+      continue;
+    }
+
+    if (gum_find_build_id_note ((const guint8 *) notes, size,
+        (phdr->p_align == 8) ? 8 : 4, id))
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+static gboolean
+gum_find_build_id_note (const guint8 * notes,
+                        gsize size,
+                        gsize alignment,
+                        guint8 * id)
+{
+  gsize offset = 0;
+
+  while (offset + sizeof (ElfW(Nhdr)) <= size)
+  {
+    const ElfW(Nhdr) * note = (const ElfW(Nhdr) *) (notes + offset);
+    guint64 name_offset, desc_offset, desc_end;
+
+    name_offset = offset + sizeof (ElfW(Nhdr));
+    desc_offset = name_offset + GUM_ALIGN_SIZE (note->n_namesz, alignment);
+    desc_end = desc_offset + note->n_descsz;
+    if (desc_end > size)
+      return FALSE;
+
+    if (note->n_type == NT_GNU_BUILD_ID &&
+        note->n_namesz == sizeof (ELF_NOTE_GNU) &&
+        memcmp (notes + name_offset, ELF_NOTE_GNU, sizeof (ELF_NOTE_GNU)) ==
+          0 &&
+        note->n_descsz != 0)
+    {
+      memset (id, 0, GUM_STALKER_CACHE_UNIT_ID_SIZE);
+      memcpy (id, notes + desc_offset,
+          MIN (note->n_descsz, GUM_STALKER_CACHE_UNIT_ID_SIZE));
+      return TRUE;
+    }
+
+    offset = GUM_ALIGN_SIZE (desc_end, alignment);
+  }
+
+  return FALSE;
+}
+
+static gboolean
+gum_r_debug_is_consistent (const struct r_debug * debug)
+{
+  return g_atomic_int_get ((const gint *) &debug->r_state) == RT_CONSISTENT;
+}

@@ -16,6 +16,9 @@
     defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
 # define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 #endif
+#if defined (HAVE_DARWIN) || defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
+# define GUM_HAVE_STALKER_CACHE 1
+#endif
 
 G_BEGIN_DECLS
 

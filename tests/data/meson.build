@@ -115,6 +115,11 @@ if host_os_family == 'linux'
     link_with: module_registry_dependency,
     link_args: '-Wl,--hash-style=sysv',
   )
+  shared_module('stalker-cache-target-without-build-id',
+    'stalker-cache-target.c',
+    name_prefix: '',
+    link_args: '-Wl,--build-id=none',
+  )
 endif
 
 shared_module('module-observer-target', 'module-observer-target.c',

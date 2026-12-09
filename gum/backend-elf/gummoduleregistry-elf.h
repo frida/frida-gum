@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2025-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -30,6 +30,7 @@ G_GNUC_INTERNAL void _gum_module_registry_enumerate_rtld_notifiers (
     GumFoundRtldNotifierFunc func, gpointer user_data);
 G_GNUC_INTERNAL void _gum_module_registry_handle_rtld_notification (
     GumSynchronizeModulesFunc sync, GumInvocationContext * ic);
+G_GNUC_INTERNAL struct r_debug * _gum_module_registry_find_r_debug (void);
 
 G_END_DECLS
 

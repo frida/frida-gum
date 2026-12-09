@@ -27,7 +27,7 @@
 #ifdef HAVE_PTRAUTH
 # include <ptrauth.h>
 #endif
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_STALKER_CACHE
 # include "gumcloak.h"
 # include "gummetalhash.h"
 # include "gumstalkercache.h"
@@ -55,9 +55,6 @@
 
 #if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
 # define GUM_HAVE_UNWIND_PC_TRANSLATION 1
-#endif
-#ifdef HAVE_DARWIN
-# define GUM_HAVE_STALKER_CACHE 1
 #endif
 
 #define GUM_STALKER_STACK_SIZE (256 * 1024)
@@ -6616,8 +6613,11 @@ gum_code_store_setup_cache (GumCodeStore * store)
   store->cache = NULL;
   recorder->active = FALSE;
 
-  if (key->cache == NULL || key->cache_key == NULL)
+  if (key->cache == NULL || key->cache_key == NULL ||
+      !store->ctx_slot->has_layout)
+  {
     return;
+  }
 
   libgum = _gum_stalker_cache_find_unit (key->cache,
       gum_strip_code_address (GUM_ADDRESS (gum_code_store_setup_cache)));

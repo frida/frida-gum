@@ -62,7 +62,7 @@
 typedef void (* StackProbeFunc) (guint64 * slots);
 typedef void (* ScratchProbeFunc) (guint64 * table);
 
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_STALKER_CACHE
 
 # define CACHE_WORKLOAD_ITERATIONS 100
 # define EXCLUSIVE_WORKLOAD_ITERATIONS 1000
@@ -232,7 +232,7 @@ TESTLIST_BEGIN (stalker)
 #endif
   TESTENTRY (performance)
   TESTENTRY (compile_performance)
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_STALKER_CACHE
   TESTENTRY (cached_compile_performance)
 #endif
   TESTENTRY (multithreaded_performance)
@@ -240,7 +240,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (code_should_not_depend_on_process)
   TESTENTRY (identity_helper)
 
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_STALKER_CACHE
   TESTGROUP_BEGIN ("Cache")
     TESTENTRY (cache_should_serve_blocks_to_later_follow)
     TESTENTRY (cache_should_keep_returns_off_slow_path)
@@ -269,6 +269,12 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_image)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_records)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_stale_image)
+#ifdef HAVE_LINUX
+    TESTENTRY (cache_should_leave_out_module_without_build_id)
+#endif
+#if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
+    TESTENTRY (cache_should_serve_module_with_nonzero_vaddr)
+#endif
     TESTENTRY (cache_helper)
   TESTGROUP_END ()
 #endif
@@ -353,7 +359,7 @@ typedef struct _SharingLoop SharingLoop;
 typedef struct _VersioningState VersioningState;
 typedef struct _VersionedCallout VersionedCallout;
 #endif
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _CacheTestState CacheTestState;
 typedef struct _InvalidationTestState InvalidationTestState;
 typedef struct _SpinLoop SpinLoop;
@@ -363,6 +369,9 @@ typedef guint (* CacheWorkloadRunFunc) (const gchar * cache_dir,
 typedef enum _HeapReferenceKind HeapReferenceKind;
 typedef struct _CacheHelperResult CacheHelperResult;
 typedef struct _HeapReferenceState HeapReferenceState;
+# ifdef HAVE_LINUX
+typedef gint (* DataModuleFunc) (void);
+# endif
 #endif
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _TestThreadSyncData TestThreadSyncData;
@@ -551,7 +560,7 @@ struct _VersioningState
 
 #endif
 
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_STALKER_CACHE
 
 struct _InvalidationTestState
 {
@@ -907,7 +916,7 @@ static guint identity_mix (guint value, guint i);
 static guint identity_rotate (guint value, guint i);
 static gchar * run_identity_helper (void);
 static gchar * capture_identity_helper_output (void);
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_STALKER_CACHE
 static guint64 run_cached_return_site_workload (const gchar * cache_dir,
     guint * n_transforms, guint * result);
 static guint64 run_cached_indirect_branch_workload (const gchar * cache_dir,
@@ -1012,6 +1021,16 @@ static GumStalkerTransformer * make_marking_transformer (
 static void mark_leaf_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void count_marked_run (GumCpuContext * cpu_context, gpointer user_data);
+static gboolean skip_if_cache_is_unavailable (void);
+# ifdef HAVE_LINUX
+static gboolean own_module_has_build_id (void);
+static gboolean find_build_id_section (const GumSectionDetails * details,
+    gpointer user_data);
+static void test_cache_of_data_module (const gchar * filename,
+    const gchar * function_name, gboolean expect_cached);
+static GArray * run_data_module_workload (const gchar * cache_dir,
+    DataModuleFunc func, gint expected_result);
+# endif
 #endif
 
 volatile gboolean stalker_invalidation_test_is_finished = FALSE;
@@ -7582,7 +7601,7 @@ measure_cold_workload_with_cache (const GumMemoryRange * runner_range,
   return duration;
 }
 
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_STALKER_CACHE
 
 TESTCASE (cached_compile_performance)
 {
@@ -7591,6 +7610,9 @@ TESTCASE (cached_compile_performance)
   gdouble duration_cold, duration_cached;
   guint i;
   gdouble duration;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   fixture->sink->mask = GUM_NOTHING;
@@ -8009,7 +8031,7 @@ identity_rotate (guint value,
   return (value << shift) | (value >> (32 - shift));
 }
 
-#ifdef HAVE_DARWIN
+#ifdef GUM_HAVE_STALKER_CACHE
 
 TESTCASE (cache_should_serve_blocks_to_later_follow)
 {
@@ -8019,6 +8041,9 @@ TESTCASE (cache_should_serve_blocks_to_later_follow)
   guint n_transforms_first, n_transforms_second;
   GumStalkerTransformer * transformer;
   goffset size_after_first, size_after_second;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   input = make_workload_input (fixture->runner_range);
@@ -8052,6 +8077,9 @@ TESTCASE (cache_should_keep_returns_off_slow_path)
   gchar * cache_dir;
   guint expected_result, n_transforms_first, result, n_transforms_second;
   guint64 n_slow_returns_first, n_slow_returns_second;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   expected_result = return_site_workload (RETURN_SITE_ITERATIONS);
@@ -8116,6 +8144,9 @@ TESTCASE (cache_should_keep_indirect_branches_off_slow_path)
   gchar * cache_dir;
   guint expected_result, n_transforms_first, result, n_transforms_second;
   guint64 n_slow_paths_first, n_slow_paths_second;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   expected_result = indirect_branch_workload (INDIRECT_SITE_ITERATIONS);
@@ -8194,6 +8225,9 @@ TESTCASE (cache_should_ignore_stale_blocks)
   GumInvocationListener * listener;
   guint n_leaf_calls = 0;
 
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   cache_dir = make_cache_dir ();
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
 
@@ -8226,6 +8260,9 @@ TESTCASE (cache_should_ignore_stale_blocks)
 
 TESTCASE (cache_should_not_change_events)
 {
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   test_cache_events (GUM_CALL | GUM_RET, run_cached_cache_workload);
   test_cache_events (GUM_BLOCK, run_cached_cache_workload);
 }
@@ -8238,6 +8275,9 @@ TESTCASE (cache_should_not_serve_blocks_across_event_masks)
   guint n_transforms, n_silent_transforms;
   GumStalkerTransformer * transformer;
   guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
@@ -8285,16 +8325,25 @@ TESTCASE (cache_should_not_serve_blocks_across_event_masks)
 
 TESTCASE (cache_should_serve_custom_transformer)
 {
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   test_cache_itrace (GUM_STALKER_USER_DATA_EMBEDDED);
 }
 
 TESTCASE (cache_should_serve_indirect_user_data_to_later_run)
 {
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   test_cache_itrace (GUM_STALKER_USER_DATA_INDIRECT);
 }
 
 TESTCASE (cache_should_not_serve_blocks_across_user_data_uses)
 {
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   test_cache_user_data_use_mismatch (GUM_STALKER_USER_DATA_EMBEDDED,
       GUM_STALKER_USER_DATA_INDIRECT);
   test_cache_user_data_use_mismatch (GUM_STALKER_USER_DATA_INDIRECT,
@@ -8306,6 +8355,9 @@ TESTCASE (cache_should_leave_out_transformer_without_key)
   gchar * cache_dir;
   guint expected_result, n_transforms_first, n_transforms_second;
   GumStalkerTransformer * transformer;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
@@ -8331,6 +8383,9 @@ TESTCASE (cache_should_leave_out_transformer_without_key)
 
 TESTCASE (cache_should_leave_out_blocks_referencing_heap)
 {
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   test_cache_heap_reference (HEAP_REFERENCE_DATA);
   test_cache_heap_reference (HEAP_REFERENCE_DESTROY_NOTIFY);
 }
@@ -8340,6 +8395,9 @@ TESTCASE (cache_should_leave_out_blocks_embedding_indirect_user_data)
   gchar * embedded_cache_dir, * indirect_cache_dir;
   guint n_embedded_first, n_embedded_second;
   guint n_indirect_first, n_indirect_second;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   embedded_cache_dir = make_cache_dir ();
   indirect_cache_dir = make_cache_dir ();
@@ -8368,6 +8426,9 @@ TESTCASE (cache_should_serve_other_processes)
   CacheHelperResult cold, warm;
   goffset size_after_cold, size_after_warm;
 
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   cache_dir = make_cache_dir ();
   lzma_cache_dir = make_cache_dir ();
 
@@ -8395,6 +8456,9 @@ TESTCASE (cache_should_serve_blocks_from_image)
   gchar * cache_dir;
   guint expected_result, n_transforms_first, n_transforms_second;
   GumStalkerTransformer * transformer;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
@@ -8430,6 +8494,9 @@ TESTCASE (cache_should_not_serve_changed_blocks_from_image)
   GArray * starts;
   GumTestStalkerObserver * observer;
   guint64 n_static_branches;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
@@ -8480,6 +8547,9 @@ TESTCASE (cache_should_ignore_image_with_damaged_header)
   guint expected_result, n_transforms_first, n_transforms_second;
   GumStalkerTransformer * transformer;
 
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   cache_dir = make_cache_dir ();
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
 
@@ -8514,6 +8584,9 @@ TESTCASE (cache_should_rebuild_image_after_growth)
   GHashTableIter iter;
   gpointer name, inode;
   guint n_rebuilt;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
@@ -8561,6 +8634,9 @@ TESTCASE (cache_should_restore_blocks_from_image)
   gchar * cache_dir;
   CacheTestState first, second;
 
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   cache_dir = make_cache_dir ();
 
   cache_test_state_init (&first);
@@ -8589,6 +8665,9 @@ TESTCASE (cache_should_recompile_invalidated_image_blocks)
   GumTestStalkerObserver * observer;
   GumStalker * stalker;
   guint n_transforms_before;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
@@ -8633,6 +8712,9 @@ TESTCASE (cache_should_recompile_invalidated_image_blocks)
 
 TESTCASE (cache_should_not_change_events_when_serving_from_image)
 {
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   test_cache_events (GUM_CALL | GUM_RET, run_cache_workload_from_image);
   test_cache_events (GUM_BLOCK, run_cache_workload_from_image);
   test_cache_events (GUM_COMPILE, run_cache_workload_from_image);
@@ -8646,6 +8728,9 @@ TESTCASE (cache_should_link_blocks_in_image)
   GumStalkerTransformer * transformer;
   GumTestStalkerObserver * observer;
   guint64 n_compiled, n_linked;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
@@ -8680,6 +8765,9 @@ TESTCASE (cache_should_keep_returns_off_slow_path_in_image)
   guint expected_result, n_transforms, result;
   guint64 n_slow_returns;
 
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   cache_dir = make_cache_dir ();
   expected_result = return_site_workload (RETURN_SITE_ITERATIONS);
 
@@ -8704,6 +8792,9 @@ TESTCASE (cache_should_widen_branch_target_table_of_shared_store)
 {
   guint n_transforms;
   GumStalkerTransformer * private_transformer, * shared_transformer;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   n_transforms = 0;
   private_transformer = make_counting_transformer (&n_transforms, FALSE);
@@ -8739,6 +8830,9 @@ TESTCASE (cache_should_unfollow_thread_spinning_in_linked_blocks)
   SpinLoop loop;
   gint64 deadline;
 
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   cache_dir = make_cache_dir ();
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
@@ -8771,11 +8865,17 @@ TESTCASE (cache_should_unfollow_thread_spinning_in_linked_blocks)
 
 TESTCASE (cache_should_not_instrument_exclusive_access_from_image)
 {
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   test_exclusive_access_events (CACHE_RECORDS_SUFFIX);
 }
 
 TESTCASE (cache_should_not_instrument_exclusive_access_from_records)
 {
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   test_exclusive_access_events (CACHE_IMAGE_SUFFIX);
 }
 
@@ -8790,6 +8890,9 @@ TESTCASE (cache_should_not_instrument_exclusive_access_from_stale_image)
   GHashTableIter iter;
   gpointer name, inode;
   guint n_rebuilt;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = make_cache_dir ();
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
@@ -8840,6 +8943,48 @@ TESTCASE (cache_should_not_instrument_exclusive_access_from_stale_image)
   g_object_unref (transformer);
   remove_cache_dir (cache_dir);
 }
+
+#ifdef HAVE_LINUX
+
+TESTCASE (cache_should_leave_out_module_without_build_id)
+{
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_cache_of_data_module ("stalker-cache-target-without-build-id.so",
+      "stalker_cache_target_function", FALSE);
+}
+
+#endif
+
+#if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
+
+TESTCASE (cache_should_serve_module_with_nonzero_vaddr)
+{
+  gchar * data_dir, * path;
+  gboolean exists;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  data_dir = test_util_get_data_dir ();
+  path = g_build_filename (data_dir, "module-registry-target-nonzero-vaddr.so",
+      NULL);
+  exists = g_file_test (path, G_FILE_TEST_EXISTS);
+  g_free (path);
+  g_free (data_dir);
+
+  if (!exists)
+  {
+    g_test_skip ("linker does not support -Ttext-segment");
+    return;
+  }
+
+  test_cache_of_data_module ("module-registry-target-nonzero-vaddr.so",
+      "gum_module_registry_target_function", TRUE);
+}
+
+#endif
 
 TESTCASE (cache_helper)
 {
@@ -10134,6 +10279,133 @@ block_starts_contain (GArray * starts,
 
   return FALSE;
 }
+
+static gboolean
+skip_if_cache_is_unavailable (void)
+{
+  if (skip_if_stores_are_private ())
+    return TRUE;
+
+#ifdef HAVE_LINUX
+  if (!own_module_has_build_id ())
+  {
+    g_test_skip ("Stalker cache is off: Gum's own module has no build ID");
+    return TRUE;
+  }
+#endif
+
+  return FALSE;
+}
+
+#ifdef HAVE_LINUX
+
+static gboolean
+own_module_has_build_id (void)
+{
+  gboolean found = FALSE;
+  GumModule * module;
+
+  module = gum_process_find_module_by_address (GUM_ADDRESS (gum_stalker_new));
+  gum_module_enumerate_sections (module, find_build_id_section, &found);
+  g_object_unref (module);
+
+  return found;
+}
+
+static gboolean
+find_build_id_section (const GumSectionDetails * details,
+                       gpointer user_data)
+{
+  gboolean * found = user_data;
+
+  if (strcmp (details->name, ".note.gnu.build-id") != 0)
+    return TRUE;
+
+  *found = TRUE;
+  return FALSE;
+}
+
+static void
+test_cache_of_data_module (const gchar * filename,
+                           const gchar * function_name,
+                           gboolean expect_cached)
+{
+  gchar * data_dir, * path;
+  GumModule * module;
+  GError * error = NULL;
+  DataModuleFunc func;
+  gint expected_result;
+  gchar * cache_dir;
+  GArray * cold_starts, * warm_starts;
+
+  data_dir = test_util_get_data_dir ();
+  path = g_build_filename (data_dir, filename, NULL);
+  module = gum_module_load (path, &error);
+  g_assert_no_error (error);
+
+  func = GSIZE_TO_POINTER (gum_module_find_export_by_name (module,
+      function_name));
+  g_assert_nonnull (func);
+  expected_result = func ();
+
+  cache_dir = make_cache_dir ();
+  cold_starts = run_data_module_workload (cache_dir, func, expected_result);
+  warm_starts = run_data_module_workload (cache_dir, func, expected_result);
+
+  g_assert_true (block_starts_contain (cold_starts, func));
+  g_assert_true (block_starts_contain (cold_starts, cache_workload_leaf));
+  g_assert_false (block_starts_contain (warm_starts, cache_workload_leaf));
+  if (expect_cached)
+    g_assert_false (block_starts_contain (warm_starts, func));
+  else
+    g_assert_true (block_starts_contain (warm_starts, func));
+
+  g_array_free (warm_starts, TRUE);
+  g_array_free (cold_starts, TRUE);
+  remove_cache_dir (cache_dir);
+  g_object_unref (module);
+  g_free (path);
+  g_free (data_dir);
+}
+
+static GArray *
+run_data_module_workload (const gchar * cache_dir,
+                          DataModuleFunc func,
+                          gint expected_result)
+{
+  volatile guint iterations = CACHE_WORKLOAD_ITERATIONS;
+  GArray * starts;
+  GumStalkerTransformer * transformer;
+  GumStalker * stalker;
+  guint workload_result;
+  gint func_result;
+
+  starts = g_array_new (FALSE, FALSE, sizeof (GumAddress));
+  transformer = make_recording_transformer (starts);
+
+  remove_cache_images (cache_dir);
+
+  stalker = gum_stalker_new ();
+  gum_stalker_set_cache_dir (stalker, cache_dir);
+
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  workload_result = cache_workload (iterations);
+  func_result = func ();
+  gum_stalker_unfollow_me (stalker);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (workload_result, ==,
+      cache_workload (CACHE_WORKLOAD_ITERATIONS));
+  g_assert_cmpint (func_result, ==, expected_result);
+
+  return starts;
+}
+
+#endif
 
 #endif
 
