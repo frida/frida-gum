@@ -11377,7 +11377,7 @@ TESTCASE (cmodule_can_be_used_with_stalker_callout)
   sdc_init (&channel);
 
   thread = g_thread_new ("stalker-test-target",
-      run_stalked_through_target_function, &channel);
+      run_stalked_until_finish_confirmation, &channel);
   thread_id = sdc_await_thread_id (&channel);
 
   COMPILE_AND_LOAD_SCRIPT (
@@ -11426,10 +11426,12 @@ TESTCASE (cmodule_can_be_used_with_stalker_callout)
       thread_id);
   EXPECT_NO_MESSAGES ();
   sdc_put_follow_confirmation (&channel);
-  g_thread_join (thread);
+  sdc_await_run_confirmation (&channel);
   POST_MESSAGE ("{\"type\":\"stop\"}");
   EXPECT_SEND_MESSAGE_WITH ("true");
   EXPECT_NO_MESSAGES ();
+  sdc_put_finish_confirmation (&channel);
+  g_thread_join (thread);
   g_assert_true (num_callouts > 0);
   g_assert_cmphex (seen_user_data, ==, 7);
 
@@ -11445,7 +11447,7 @@ TESTCASE (cmodule_stalker_callout_can_call_native_callback)
   sdc_init (&channel);
 
   thread = g_thread_new ("stalker-test-target",
-      run_stalked_through_target_function, &channel);
+      run_stalked_until_finish_confirmation, &channel);
   thread_id = sdc_await_thread_id (&channel);
 
   COMPILE_AND_LOAD_SCRIPT (
@@ -11489,10 +11491,12 @@ TESTCASE (cmodule_stalker_callout_can_call_native_callback)
       thread_id);
   EXPECT_NO_MESSAGES ();
   sdc_put_follow_confirmation (&channel);
-  g_thread_join (thread);
+  sdc_await_run_confirmation (&channel);
   POST_MESSAGE ("{\"type\":\"stop\"}");
   EXPECT_SEND_MESSAGE_WITH ("true");
   EXPECT_NO_MESSAGES ();
+  sdc_put_finish_confirmation (&channel);
+  g_thread_join (thread);
 
   sdc_finalize (&channel);
 }
