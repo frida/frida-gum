@@ -9,6 +9,7 @@
 
 #include "gumstalker.h"
 
+#include "gum-init.h"
 #include "gummetalhash.h"
 #include "gumx86reader.h"
 #include "gumx86writer.h"
@@ -22,7 +23,6 @@
 # include "gumexceptor.h"
 #endif
 #ifdef HAVE_LINUX
-# include "gum-init.h"
 # include "gumelfmodule.h"
 #endif
 #ifdef HAVE_LINUX
@@ -264,7 +264,6 @@ struct _GumExecCtx
 {
   volatile gint state;
   GumExecCtxMode mode;
-  gint64 destroy_pending_since;
 
   GumStalker * stalker;
   GumThreadId thread_id;
@@ -299,6 +298,7 @@ struct _GumExecCtx
   guint pending_calls;
 
   gpointer resume_at;
+  gpointer departure_target;
   gpointer return_at;
   gpointer app_stack;
   gpointer stub_app_stack;
@@ -309,6 +309,7 @@ struct _GumExecCtx
   gconstpointer activation_target;
 
   gpointer thunks;
+  gpointer departure_thunk;
   gpointer infect_thunk;
   GumAddress infect_body;
 
@@ -352,7 +353,8 @@ enum _GumExecCtxState
 {
   GUM_EXEC_CTX_ACTIVE,
   GUM_EXEC_CTX_UNFOLLOW_PENDING,
-  GUM_EXEC_CTX_DESTROY_PENDING
+  GUM_EXEC_CTX_DESTROY_PENDING,
+  GUM_EXEC_CTX_DEPARTED
 };
 
 enum _GumExecCtxMode
@@ -618,11 +620,15 @@ static gsize gum_stalker_snapshot_space_needed_for (GumStalker * self,
     gsize real_size);
 static gsize gum_stalker_get_ic_entry_size (GumStalker * stalker);
 
+static gpointer gum_stalker_obtain_departure_gate (GumStalker * self);
+static gpointer gum_stalker_create_departure_gate (GumStalker * self);
+static void gum_stalker_deinit_departure_gate (void);
 static void gum_stalker_thaw (GumStalker * self, gpointer code, gsize size);
 static void gum_stalker_freeze (GumStalker * self, gpointer code, gsize size);
 
 static GumExecCtx * gum_exec_ctx_new (GumStalker * self, GumThreadId thread_id,
     GumStalkerTransformer * transformer, GumEventSink * sink);
+static void gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx);
 static void gum_exec_ctx_free (GumExecCtx * ctx);
 static void gum_exec_ctx_dispose (GumExecCtx * ctx);
 static GumCodeSlab * gum_exec_ctx_add_code_slab (GumExecCtx * ctx,
@@ -885,6 +891,7 @@ G_DEFINE_TYPE_WITH_CODE (GumStalker, gum_stalker, G_TYPE_OBJECT,
 
 static GPrivate gum_stalker_exec_ctx_private;
 static gsize gum_stalker_exec_ctx_cookie;
+static gpointer gum_departure_gate;
 
 static gpointer _gum_thread_exit_impl;
 
@@ -1282,12 +1289,7 @@ gboolean
 gum_stalker_garbage_collect (GumStalker * self)
 {
   gboolean have_pending_garbage;
-  GumThreadId current_thread_id;
-  gint64 now;
   GSList * cur;
-
-  current_thread_id = gum_process_get_current_thread_id ();
-  now = g_get_monotonic_time ();
 
 rescan:
   GUM_STALKER_LOCK (self);
@@ -1295,14 +1297,8 @@ rescan:
   for (cur = self->contexts; cur != NULL; cur = cur->next)
   {
     GumExecCtx * ctx = cur->data;
-    gboolean destroy_pending_and_thread_likely_back_in_original_code;
 
-    destroy_pending_and_thread_likely_back_in_original_code =
-        g_atomic_int_get (&ctx->state) == GUM_EXEC_CTX_DESTROY_PENDING &&
-        (ctx->thread_id == current_thread_id ||
-        now - ctx->destroy_pending_since > 20000);
-
-    if (destroy_pending_and_thread_likely_back_in_original_code ||
+    if (g_atomic_int_get (&ctx->state) == GUM_EXEC_CTX_DEPARTED ||
         !gum_process_has_thread (ctx->thread_id))
     {
       GUM_STALKER_UNLOCK (self);
@@ -1733,7 +1729,10 @@ _gum_stalker_do_activate (GumStalker * self,
         gum_exec_ctx_obtain_block_for (ctx, ret_addr, &code_address);
 
     if (gum_exec_ctx_maybe_unfollow (ctx, ret_addr))
+    {
+      g_atomic_int_set (&ctx->state, GUM_EXEC_CTX_DEPARTED);
       return;
+    }
 
     *ret_addr_ptr = code_address;
   }
@@ -1965,7 +1964,7 @@ gum_stalker_do_invalidate (GumExecCtx * ctx,
     {
       gum_exec_block_invalidate (block);
     }
-    else if (g_atomic_int_get (&ctx->state) != GUM_EXEC_CTX_DESTROY_PENDING)
+    else if (g_atomic_int_get (&ctx->state) < GUM_EXEC_CTX_DESTROY_PENDING)
     {
       gum_process_modify_thread (ctx->thread_id,
           gum_stalker_invalidate_block_owned_by_thread, block,
@@ -2131,12 +2130,32 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
 {
   GumExecCtx * ctx;
   guint8 * pc;
+  gpointer resume_at;
   GumX86Writer * cw;
   GumAddress cpu_context_copy;
 
   ctx = gum_stalker_create_exec_ctx (self, thread_id, NULL, NULL);
 
   pc = GSIZE_TO_POINTER (GUM_CPU_CONTEXT_XIP (cpu_context));
+
+#ifdef HAVE_LINUX
+  if (memcmp (&pc[-sizeof (gum_int80_code)], gum_int80_code,
+        sizeof (gum_int80_code)) == 0)
+  {
+    resume_at = &pc[-sizeof (gum_int80_code)];
+  }
+  else if (memcmp (&pc[-sizeof (gum_syscall_code)], gum_syscall_code,
+        sizeof (gum_syscall_code)) == 0)
+  {
+    resume_at = &pc[-sizeof (gum_syscall_code)];
+  }
+  else
+  {
+    resume_at = pc;
+  }
+#else
+  resume_at = pc;
+#endif
 
   gum_spinlock_acquire (&ctx->code_lock);
 
@@ -2166,29 +2185,10 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
   gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
       GUM_ADDRESS (gum_exec_ctx_unfollow), 2,
       GUM_ARG_ADDRESS, GUM_ADDRESS (ctx),
-      GUM_ARG_ADDRESS, GUM_ADDRESS (pc));
+      GUM_ARG_ADDRESS, GUM_ADDRESS (resume_at));
   gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_MINIMAL, FALSE, cw);
 
-#ifdef HAVE_LINUX
-  if (memcmp (&pc[-sizeof (gum_int80_code)], gum_int80_code,
-        sizeof (gum_int80_code)) == 0)
-  {
-    gum_x86_writer_put_jmp_address (cw,
-        GUM_ADDRESS (&pc[-sizeof (gum_int80_code)]));
-  }
-  else if (memcmp (&pc[-sizeof (gum_syscall_code)], gum_syscall_code,
-        sizeof (gum_syscall_code)) == 0)
-  {
-    gum_x86_writer_put_jmp_address (cw,
-        GUM_ADDRESS (&pc[-sizeof (gum_syscall_code)]));
-  }
-  else
-  {
-    gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (pc));
-  }
-#else
-  gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (pc));
-#endif
+  gum_x86_writer_put_jmp_near_ptr (cw, GUM_ADDRESS (&ctx->resume_at));
 
   gum_x86_writer_flush (cw);
   gum_stalker_freeze (self, cw->base, gum_x86_writer_offset (cw));
@@ -2377,6 +2377,52 @@ gum_stalker_get_ic_entry_size (GumStalker * self)
   return self->ic_entries * (2 * sizeof (gpointer));
 }
 
+static gpointer
+gum_stalker_obtain_departure_gate (GumStalker * self)
+{
+  static gsize gonce_value;
+
+  if (g_once_init_enter (&gonce_value))
+  {
+    gum_departure_gate = gum_stalker_create_departure_gate (self);
+
+    _gum_register_destructor (gum_stalker_deinit_departure_gate);
+
+    g_once_init_leave (&gonce_value, TRUE);
+  }
+
+  return gum_departure_gate;
+}
+
+static gpointer
+gum_stalker_create_departure_gate (GumStalker * self)
+{
+  gpointer gate;
+  GumX86Writer cw;
+
+  gate = gum_memory_allocate (NULL, self->page_size, self->page_size,
+      self->is_rwx_supported ? GUM_PAGE_RWX : GUM_PAGE_RW);
+
+  gum_x86_writer_init (&cw, gate);
+
+  gum_x86_writer_put_xchg_reg_reg_ptr (&cw, GUM_X86_XAX, GUM_X86_XSP);
+  gum_x86_writer_put_mov_reg_ptr_u32 (&cw, GUM_X86_XAX, GUM_EXEC_CTX_DEPARTED);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XAX);
+  gum_x86_writer_put_ret_imm (&cw, GUM_RED_ZONE_SIZE);
+
+  gum_x86_writer_flush (&cw);
+  gum_stalker_freeze (self, cw.base, gum_x86_writer_offset (&cw));
+  gum_x86_writer_clear (&cw);
+
+  return gate;
+}
+
+static void
+gum_stalker_deinit_departure_gate (void)
+{
+  gum_memory_free (gum_departure_gate, gum_query_page_size ());
+}
+
 static void
 gum_stalker_thaw (GumStalker * self,
                   gpointer code,
@@ -2540,7 +2586,7 @@ gum_exec_ctx_new (GumStalker * stalker,
   ctx->observer = NULL;
 
   ctx->thunks = base + stalker->thunks_offset;
-  ctx->infect_thunk = ctx->thunks;
+  gum_exec_ctx_write_departure_thunk (ctx);
 
   gum_spinlock_init (&ctx->code_lock);
 
@@ -2587,6 +2633,36 @@ gum_exec_ctx_new (GumStalker * stalker,
 #endif
 
   return ctx;
+}
+
+static void
+gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx)
+{
+  GumStalker * stalker = ctx->stalker;
+  GumX86Writer * cw = &ctx->code_writer;
+  gpointer state_location;
+  gconstpointer state_location_slot;
+
+  gum_stalker_thaw (stalker, ctx->thunks, stalker->thunks_size);
+  gum_x86_writer_reset (cw, ctx->thunks);
+
+  state_location = (gpointer) &ctx->state;
+  state_location_slot = gum_x86_writer_cur (cw);
+  gum_x86_writer_put_bytes (cw, (const guint8 *) &state_location,
+      sizeof (state_location));
+
+  ctx->departure_thunk = gum_x86_writer_cur (cw);
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
+      -GUM_RED_ZONE_SIZE);
+  gum_x86_writer_put_push_near_ptr (cw, GUM_ADDRESS (&ctx->departure_target));
+  gum_x86_writer_put_push_near_ptr (cw, GUM_ADDRESS (state_location_slot));
+  gum_x86_writer_put_jmp_address (cw,
+      GUM_ADDRESS (gum_stalker_obtain_departure_gate (stalker)));
+
+  ctx->infect_thunk = gum_x86_writer_cur (cw);
+
+  gum_x86_writer_flush (cw);
+  gum_stalker_freeze (stalker, cw->base, gum_x86_writer_offset (cw));
 }
 
 static void
@@ -2758,11 +2834,11 @@ gum_exec_ctx_unfollow (GumExecCtx * ctx,
 {
   ctx->current_block = NULL;
 
-  ctx->resume_at = resume_at;
+  ctx->departure_target = resume_at;
+  ctx->resume_at = ctx->departure_thunk;
 
   g_private_set (&gum_stalker_exec_ctx_private, NULL);
 
-  ctx->destroy_pending_since = g_get_monotonic_time ();
   g_atomic_int_set (&ctx->state, GUM_EXEC_CTX_DESTROY_PENDING);
 }
 
@@ -2866,6 +2942,8 @@ gum_exec_ctx_switch_block (GumExecCtx * ctx,
                            gpointer start_address,
                            gpointer from_insn)
 {
+  gpointer * target;
+
   if (ctx->observer != NULL)
     gum_stalker_observer_increment_total (ctx->observer);
 
@@ -2921,8 +2999,11 @@ gum_exec_ctx_switch_block (GumExecCtx * ctx,
    * provide a consistent result when called multiple times with the same
    * inputs.
    */
+  target = (g_atomic_int_get (&ctx->state) == GUM_EXEC_CTX_DESTROY_PENDING)
+      ? &ctx->departure_target
+      : &ctx->resume_at;
   gum_exec_ctx_query_block_switch_callback (ctx, block, start_address,
-      from_insn, &ctx->resume_at);
+      from_insn, target);
 
   return ctx->resume_at;
 }
