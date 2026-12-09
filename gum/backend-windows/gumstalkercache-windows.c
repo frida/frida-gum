@@ -480,6 +480,10 @@ _gum_stalker_cache_fs_open (const gchar * path,
       access = GENERIC_READ;
       disposition = OPEN_EXISTING;
       break;
+    case GUM_STALKER_CACHE_FS_EXECUTE:
+      access = GENERIC_READ | GENERIC_EXECUTE;
+      disposition = OPEN_EXISTING;
+      break;
     case GUM_STALKER_CACHE_FS_UPDATE:
       access = GENERIC_READ | GENERIC_WRITE;
       disposition = OPEN_ALWAYS;
@@ -631,6 +635,73 @@ _gum_stalker_cache_fs_unmap (gpointer data,
                              gsize size)
 {
   UnmapViewOfFile (data);
+}
+
+gpointer
+_gum_stalker_cache_fs_map_private (GumStalkerCacheFsHandle handle,
+                                   guint64 offset,
+                                   gsize size,
+                                   gpointer address)
+{
+  SYSTEM_INFO info;
+  guint64 view_offset;
+  gsize view_size;
+  HANDLE mapping;
+  guint8 * base, * data;
+  DWORD old_protection;
+
+  GetSystemInfo (&info);
+  view_offset = offset - (offset % info.dwAllocationGranularity);
+  view_size = (gsize) (offset - view_offset) + size;
+
+  mapping = CreateFileMappingW (handle, NULL, PAGE_EXECUTE_WRITECOPY, 0, 0,
+      NULL);
+  if (mapping == NULL)
+    return NULL;
+
+  base = MapViewOfFileEx (mapping, FILE_MAP_COPY | FILE_MAP_EXECUTE,
+      (DWORD) (view_offset >> 32), (DWORD) view_offset, view_size,
+      (guint8 *) address - (offset - view_offset));
+
+  CloseHandle (mapping);
+
+  if (base == NULL)
+    return NULL;
+
+  data = base + (offset - view_offset);
+  if (!VirtualProtect (base, view_size, PAGE_READONLY, &old_protection))
+  {
+    UnmapViewOfFile (base);
+    return NULL;
+  }
+
+  return data;
+}
+
+gboolean
+_gum_stalker_cache_fs_protect (gpointer address,
+                               gsize size,
+                               GumStalkerCacheFsAccess access)
+{
+  DWORD old_protection;
+
+  return VirtualProtect (address, size, (access == GUM_STALKER_CACHE_FS_CODE)
+      ? PAGE_EXECUTE_READ
+      : PAGE_WRITECOPY, &old_protection);
+}
+
+void
+_gum_stalker_cache_fs_patch_code (gpointer page,
+                                  gsize page_size,
+                                  guint32 * location,
+                                  guint32 insn)
+{
+  DWORD old_protection;
+
+  VirtualProtect (page, page_size, PAGE_EXECUTE_WRITECOPY, &old_protection);
+  InterlockedExchange ((volatile LONG *) location, (LONG) insn);
+  VirtualProtect (page, page_size, PAGE_EXECUTE_READ, &old_protection);
+  FlushInstructionCache (GetCurrentProcess (), location, sizeof (insn));
 }
 
 gboolean

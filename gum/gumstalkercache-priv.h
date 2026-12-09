@@ -39,6 +39,7 @@ typedef gpointer GumStalkerCacheFsHandle;
 typedef gint GumStalkerCacheFsHandle;
 #endif
 typedef enum _GumStalkerCacheFsMode GumStalkerCacheFsMode;
+typedef enum _GumStalkerCacheFsAccess GumStalkerCacheFsAccess;
 
 struct _GumStalkerCacheModule
 {
@@ -68,8 +69,15 @@ struct _GumStalkerCacheImageHeader
 enum _GumStalkerCacheFsMode
 {
   GUM_STALKER_CACHE_FS_READ,
+  GUM_STALKER_CACHE_FS_EXECUTE,
   GUM_STALKER_CACHE_FS_UPDATE,
   GUM_STALKER_CACHE_FS_REPLACE,
+};
+
+enum _GumStalkerCacheFsAccess
+{
+  GUM_STALKER_CACHE_FS_CODE,
+  GUM_STALKER_CACHE_FS_DATA,
 };
 
 struct _GumStalkerCacheContainer
@@ -118,6 +126,13 @@ G_GNUC_INTERNAL gboolean _gum_stalker_cache_fs_query_size (
 G_GNUC_INTERNAL gpointer _gum_stalker_cache_fs_map (
     GumStalkerCacheFsHandle handle, gsize size);
 G_GNUC_INTERNAL void _gum_stalker_cache_fs_unmap (gpointer data, gsize size);
+G_GNUC_INTERNAL gpointer _gum_stalker_cache_fs_map_private (
+    GumStalkerCacheFsHandle handle, guint64 offset, gsize size,
+    gpointer address);
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_fs_protect (gpointer address,
+    gsize size, GumStalkerCacheFsAccess access);
+G_GNUC_INTERNAL void _gum_stalker_cache_fs_patch_code (gpointer page,
+    gsize page_size, guint32 * location, guint32 insn);
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_fs_sync (
     GumStalkerCacheFsHandle handle);
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_fs_remove (const gchar * path);

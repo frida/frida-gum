@@ -138,6 +138,9 @@ G_GNUC_INTERNAL gboolean _gum_stalker_cache_lookup (GumStalkerCache * self,
     guint64 key, GumStalkerCacheRecord * record);
 G_GNUC_INTERNAL void _gum_stalker_cache_record_release (
     GumStalkerCacheRecord * record);
+G_GNUC_INTERNAL gpointer _gum_stalker_cache_record_map_private (
+    const GumStalkerCacheRecord * record, gconstpointer data, gsize size,
+    gpointer address);
 G_GNUC_INTERNAL void _gum_stalker_cache_store (GumStalkerCache * self,
     GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
     guint64 key, gconstpointer data, gsize size);
