@@ -6744,7 +6744,7 @@ put_blr_loop (GumArm64Writer * cw, arm64_reg target_reg, guint64 callee)
   gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X0, 0);
   gum_arm64_writer_put_label (cw, &blr_loop_tag);
   gum_arm64_writer_put_ldr_reg_u64 (cw, target_reg, callee);
-  gum_arm64_writer_put_blr_reg (cw, target_reg);
+  gum_arm64_writer_put_blr_reg_no_auth (cw, target_reg);
   gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_X19, ARM64_REG_X19, 1);
   gum_arm64_writer_put_cbnz_reg_label (cw, ARM64_REG_X19, &blr_loop_tag);
   gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
@@ -7740,14 +7740,14 @@ indirect_site_code_init (IndirectSiteCode * self,
     gum_arm64_writer_put_cbz_reg_label (&cw, ARM64_REG_X2, done);
     gum_arm64_writer_put_sub_reg_reg_imm (&cw, ARM64_REG_X2, ARM64_REG_X2, 1);
     self->site = self->code + gum_arm64_writer_offset (&cw);
-    gum_arm64_writer_put_br_reg (&cw, ARM64_REG_X1);
+    gum_arm64_writer_put_br_reg_no_auth (&cw, ARM64_REG_X1);
   }
   else
   {
     gum_arm64_writer_put_cbz_reg_label (&cw, ARM64_REG_X2, done);
     gum_arm64_writer_put_label (&cw, loop);
     self->site = self->code + gum_arm64_writer_offset (&cw);
-    gum_arm64_writer_put_blr_reg (&cw, ARM64_REG_X1);
+    gum_arm64_writer_put_blr_reg_no_auth (&cw, ARM64_REG_X1);
     gum_arm64_writer_put_sub_reg_reg_imm (&cw, ARM64_REG_X2, ARM64_REG_X2, 1);
     gum_arm64_writer_put_cbnz_reg_label (&cw, ARM64_REG_X2, loop);
   }
@@ -7801,7 +7801,7 @@ shared_target_code_init (SharedTargetCode * self)
   {
     jump_stubs[i] = cw.pc;
     gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X9, target);
-    gum_arm64_writer_put_br_reg (&cw, ARM64_REG_X9);
+    gum_arm64_writer_put_br_reg_no_auth (&cw, ARM64_REG_X9);
 
     return_stubs[i] = cw.pc;
     gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X9, target);
@@ -7823,14 +7823,14 @@ shared_target_code_init (SharedTargetCode * self)
     if (calls_first)
     {
       gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X9, target);
-      gum_arm64_writer_put_blr_reg (&cw, ARM64_REG_X9);
+      gum_arm64_writer_put_blr_reg_no_auth (&cw, ARM64_REG_X9);
     }
     gum_arm64_writer_put_bl_imm (&cw, jump_stubs[i]);
     gum_arm64_writer_put_bl_imm (&cw, return_stubs[i]);
     if (!calls_first)
     {
       gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X9, target);
-      gum_arm64_writer_put_blr_reg (&cw, ARM64_REG_X9);
+      gum_arm64_writer_put_blr_reg_no_auth (&cw, ARM64_REG_X9);
     }
   }
   gum_arm64_writer_put_sub_reg_reg_imm (&cw, ARM64_REG_X2, ARM64_REG_X2, 1);
@@ -7893,12 +7893,12 @@ edge_site_code_init (EdgeSiteCode * self,
     gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X9, target);
     if (kind == EDGE_SITE_JUMPS)
       self->edge_sources[i] = GSIZE_TO_POINTER (cw.pc);
-    gum_arm64_writer_put_br_reg (&cw, ARM64_REG_X9);
+    gum_arm64_writer_put_br_reg_no_auth (&cw, ARM64_REG_X9);
   }
 
   dispatch = cw.pc;
   gum_arm64_writer_put_push_reg_reg (&cw, ARM64_REG_X29, ARM64_REG_X30);
-  gum_arm64_writer_put_blr_reg (&cw, ARM64_REG_X9);
+  gum_arm64_writer_put_blr_reg_no_auth (&cw, ARM64_REG_X9);
   if (kind == EDGE_SITE_RETURNS)
     self->target = GSIZE_TO_POINTER (cw.pc);
   gum_arm64_writer_put_pop_reg_reg (&cw, ARM64_REG_X29, ARM64_REG_X30);
@@ -7923,7 +7923,7 @@ edge_site_code_init (EdgeSiteCode * self,
       case EDGE_SITE_CALLS:
         gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X9, target);
         self->edge_sources[i] = GSIZE_TO_POINTER (cw.pc);
-        gum_arm64_writer_put_blr_reg (&cw, ARM64_REG_X9);
+        gum_arm64_writer_put_blr_reg_no_auth (&cw, ARM64_REG_X9);
         break;
       case EDGE_SITE_RETURNS:
         gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X9, callees[i]);
@@ -11070,9 +11070,10 @@ TESTCASE (cache_should_sign_image_for_the_kernel)
 
 TESTCASE (cache_should_copy_image_with_damaged_signature)
 {
-  gchar * cache_dir, * path;
+  gchar * cache_dir, * intact_dir, * path;
   guint64 real_offset;
-  LateLinkRun cold = { 0, }, warm = { 0, };
+  LateLinkRun cold = { 0, }, warm = { 0, }, intact_cold = { 0, },
+      intact_warm = { 0, };
   gchar * file;
   gsize size;
   CacheImageSignature signature;
@@ -11100,10 +11101,19 @@ TESTCASE (cache_should_copy_image_with_damaged_signature)
 
   run_late_link_workload (cache_dir, &warm);
 
+  intact_dir = make_cache_dir ();
+  run_late_link_workload (intact_dir, &intact_cold);
+  remove_cache_records (intact_dir);
+  run_late_link_workload (intact_dir, &intact_warm);
+
   g_assert_cmpuint (warm.result, ==, cold.result);
   g_assert_cmpuint (warm.n_spans, >, 0);
   g_assert_cmpuint (warm.n_mapped_spans, ==, 0);
+  g_assert_cmpuint (intact_warm.result, ==, cold.result);
+  g_assert_cmpuint (intact_warm.n_mapped_spans, ==,
+      cache_spans_should_map (intact_dir) ? intact_warm.n_spans : 0);
 
+  remove_cache_dir (intact_dir);
   g_free (path);
   remove_cache_dir (cache_dir);
 }
@@ -12335,7 +12345,8 @@ transform_itrace_style (GumStalkerIterator * iterator,
           CACHE_TEST_FRAME_SIZE);
 
       gum_stalker_iterator_put_callout (iterator,
-          GSIZE_TO_POINTER (state->count_callout), state, NULL);
+          gum_sign_code_pointer (GSIZE_TO_POINTER (state->count_callout)),
+          state, NULL);
 
       is_first = FALSE;
     }
