@@ -248,9 +248,7 @@ TESTLIST_BEGIN (stalker)
 #endif
   TESTENTRY (unfollow_should_handle_terminated_thread)
   TESTENTRY (unfollow_should_take_effect_in_chained_code)
-#ifndef HAVE_WINDOWS
   TESTENTRY (unfollow_should_take_effect_after_blocking_read)
-#endif
   TESTENTRY (unfollow_should_take_effect_after_sleep)
   TESTENTRY (unfollow_should_take_effect_after_condition_wait)
   TESTENTRY (unfollow_should_take_effect_after_call_from_transform)
@@ -361,9 +359,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_keep_returns_off_slow_path_in_image)
     TESTENTRY (cache_should_widen_branch_target_table_of_shared_store)
     TESTENTRY (cache_should_summon_thread_spinning_in_linked_code)
-#ifndef HAVE_WINDOWS
     TESTENTRY (cache_should_refollow_thread_waiting_in_syscall)
-#endif
     TESTENTRY (cache_should_refollow_thread_waiting_in_excluded_call)
     TESTENTRY (cache_should_drop_refollow_unfollowed_before_thread_wakes)
     TESTENTRY (cache_should_let_latest_refollow_take_over)
@@ -1121,9 +1117,7 @@ struct _BlockingCallLoop
 enum _TestWaitKind
 {
   TEST_WAIT_NONE,
-#ifndef HAVE_WINDOWS
   TEST_WAIT_READ,
-#endif
   TEST_WAIT_SLEEP,
   TEST_WAIT_CONDITION
 };
@@ -1134,7 +1128,9 @@ struct _WaitLoop
   volatile GumThreadId thread_id;
   volatile gboolean stop;
   volatile guint iterations;
-#ifndef HAVE_WINDOWS
+#ifdef HAVE_WINDOWS
+  HANDLE pipe_handles[2];
+#else
   gint pipe_fds[2];
 #endif
   GMutex mutex;
@@ -5826,14 +5822,10 @@ TESTCASE (unfollow_should_take_effect_in_chained_code)
   test_unfollow_of_looping_thread (fixture, TEST_WAIT_NONE);
 }
 
-#ifndef HAVE_WINDOWS
-
 TESTCASE (unfollow_should_take_effect_after_blocking_read)
 {
   test_unfollow_of_looping_thread (fixture, TEST_WAIT_READ);
 }
-
-#endif
 
 TESTCASE (unfollow_should_take_effect_after_sleep)
 {
@@ -5891,7 +5883,10 @@ wait_loop_init (WaitLoop * self,
   self->thread_id = 0;
   self->stop = FALSE;
   self->iterations = 0;
-#ifndef HAVE_WINDOWS
+#ifdef HAVE_WINDOWS
+  g_assert_true (CreatePipe (&self->pipe_handles[0], &self->pipe_handles[1],
+      NULL, 0));
+#else
   g_assert_cmpint (pipe (self->pipe_fds), ==, 0);
 #endif
   g_mutex_init (&self->mutex);
@@ -5904,7 +5899,10 @@ wait_loop_clear (WaitLoop * self)
 {
   g_cond_clear (&self->cond);
   g_mutex_clear (&self->mutex);
-#ifndef HAVE_WINDOWS
+#ifdef HAVE_WINDOWS
+  CloseHandle (self->pipe_handles[1]);
+  CloseHandle (self->pipe_handles[0]);
+#else
   close (self->pipe_fds[1]);
   close (self->pipe_fds[0]);
 #endif
@@ -5929,17 +5927,22 @@ wait_loop_wake (WaitLoop * self)
     case TEST_WAIT_NONE:
     case TEST_WAIT_SLEEP:
       break;
-#ifndef HAVE_WINDOWS
     case TEST_WAIT_READ:
     {
       const guint8 byte = 0;
+#ifdef HAVE_WINDOWS
+      DWORD n;
 
+      g_assert_true (WriteFile (self->pipe_handles[1], &byte, sizeof (byte),
+          &n, NULL));
+      g_assert_cmpuint (n, ==, sizeof (byte));
+#else
       g_assert_cmpint (write (self->pipe_fds[1], &byte, sizeof (byte)), ==,
           sizeof (byte));
+#endif
 
       break;
     }
-#endif
     case TEST_WAIT_CONDITION:
       g_mutex_lock (&self->mutex);
       self->wakeups++;
@@ -5972,17 +5975,22 @@ wait_loop_wait (WaitLoop * self)
   {
     case TEST_WAIT_NONE:
       break;
-#ifndef HAVE_WINDOWS
     case TEST_WAIT_READ:
     {
       guint8 byte;
+#ifdef HAVE_WINDOWS
+      DWORD n;
 
+      g_assert_true (ReadFile (self->pipe_handles[0], &byte, sizeof (byte), &n,
+          NULL));
+      g_assert_cmpuint (n, ==, sizeof (byte));
+#else
       g_assert_cmpint (read (self->pipe_fds[0], &byte, sizeof (byte)), ==,
           sizeof (byte));
+#endif
 
       break;
     }
-#endif
     case TEST_WAIT_SLEEP:
       g_usleep (10000);
       break;
@@ -11835,8 +11843,6 @@ TESTCASE (cache_should_summon_thread_spinning_in_linked_code)
   remove_cache_dir (cache_dir);
 }
 
-#ifndef HAVE_WINDOWS
-
 TESTCASE (cache_should_refollow_thread_waiting_in_syscall)
 {
   if (skip_if_cache_is_unavailable ())
@@ -11844,8 +11850,6 @@ TESTCASE (cache_should_refollow_thread_waiting_in_syscall)
 
   test_cache_refollow (TEST_WAIT_READ);
 }
-
-#endif
 
 TESTCASE (cache_should_refollow_thread_waiting_in_excluded_call)
 {
