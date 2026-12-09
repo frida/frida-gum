@@ -33,6 +33,7 @@ typedef void (* GumFoundStalkerCacheModuleFunc) (
 typedef struct _GumStalkerCacheTarget GumStalkerCacheTarget;
 typedef struct _GumStalkerCacheImageHeader GumStalkerCacheImageHeader;
 typedef struct _GumStalkerCacheContainer GumStalkerCacheContainer;
+typedef struct _GumStalkerCacheCodePatch GumStalkerCacheCodePatch;
 #ifdef HAVE_WINDOWS
 typedef gpointer GumStalkerCacheFsHandle;
 #else
@@ -92,6 +93,12 @@ struct _GumStalkerCacheContainer
       gconstpointer file, gsize size);
 };
 
+struct _GumStalkerCacheCodePatch
+{
+  guint32 * location;
+  guint32 insn;
+};
+
 G_GNUC_INTERNAL GumStalkerCacheModuleTracker *
     _gum_stalker_cache_module_tracker_new (void);
 G_GNUC_INTERNAL void _gum_stalker_cache_module_tracker_free (
@@ -138,7 +145,8 @@ G_GNUC_INTERNAL gpointer _gum_stalker_cache_fs_map_private (
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_fs_protect (gpointer address,
     gsize size, GumStalkerCacheFsAccess access);
 G_GNUC_INTERNAL void _gum_stalker_cache_fs_patch_code (gpointer page,
-    gsize page_size, guint32 * location, guint32 insn);
+    gsize page_size, const GumStalkerCacheCodePatch * patches,
+    guint n_patches);
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_fs_sync (
     GumStalkerCacheFsHandle handle);
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_fs_remove (const gchar * path);

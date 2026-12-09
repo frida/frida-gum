@@ -205,26 +205,34 @@ _gum_stalker_cache_fs_protect (gpointer address,
 void
 _gum_stalker_cache_fs_patch_code (gpointer page,
                                   gsize page_size,
-                                  guint32 * location,
-                                  guint32 insn)
+                                  const GumStalkerCacheCodePatch * patches,
+                                  guint n_patches)
 {
+  guint i;
 #if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
   guint8 * copy;
 
   copy = mmap (NULL, page_size, PROT_READ | PROT_WRITE,
       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   memcpy (copy, page, page_size);
-  *((guint32 *) (copy + ((guint8 *) location - (guint8 *) page))) = insn;
+  for (i = 0; i != n_patches; i++)
+  {
+    const GumStalkerCacheCodePatch * patch = &patches[i];
+
+    *((guint32 *) (copy + ((guint8 *) patch->location - (guint8 *) page))) =
+        patch->insn;
+  }
   gum_clear_cache (copy, page_size);
   mprotect (copy, page_size, PROT_READ | PROT_EXEC);
 
   gum_swap_in_page (copy, page, page_size);
 #else
   mprotect (page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
-  g_atomic_int_set ((gint *) location, insn);
+  for (i = 0; i != n_patches; i++)
+    g_atomic_int_set ((gint *) patches[i].location, patches[i].insn);
   mprotect (page, page_size, PROT_READ | PROT_EXEC);
 #endif
-  gum_clear_cache (location, sizeof (guint32));
+  gum_clear_cache (page, page_size);
 }
 
 gboolean

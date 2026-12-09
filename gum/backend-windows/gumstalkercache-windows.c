@@ -750,15 +750,20 @@ _gum_stalker_cache_fs_protect (gpointer address,
 void
 _gum_stalker_cache_fs_patch_code (gpointer page,
                                   gsize page_size,
-                                  guint32 * location,
-                                  guint32 insn)
+                                  const GumStalkerCacheCodePatch * patches,
+                                  guint n_patches)
 {
   DWORD old_protection;
+  guint i;
 
   VirtualProtect (page, page_size, PAGE_EXECUTE_WRITECOPY, &old_protection);
-  InterlockedExchange ((volatile LONG *) location, (LONG) insn);
+  for (i = 0; i != n_patches; i++)
+  {
+    InterlockedExchange ((volatile LONG *) patches[i].location,
+        (LONG) patches[i].insn);
+  }
   VirtualProtect (page, page_size, PAGE_EXECUTE_READ, &old_protection);
-  FlushInstructionCache (GetCurrentProcess (), location, sizeof (insn));
+  FlushInstructionCache (GetCurrentProcess (), page, page_size);
 }
 
 gboolean

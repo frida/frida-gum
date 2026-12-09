@@ -61,6 +61,8 @@ G_GNUC_INTERNAL void _gum_stalker_set_cache_journal_threshold (
 G_GNUC_INTERNAL void _gum_stalker_set_cache_load_mode (GumStalker * self,
     GumStalkerCacheLoadMode mode);
 G_GNUC_INTERNAL guint _gum_stalker_get_cached_block_loads (GumStalker * self);
+G_GNUC_INTERNAL guint _gum_stalker_count_summoned_image_blocks (
+    GumStalker * self, GumThreadId thread_id, guint * n_blocks);
 G_GNUC_INTERNAL void _gum_stalker_enumerate_current_cache_spans (
     GumFoundStalkerCacheSpanFunc func, gpointer user_data);
 #endif
