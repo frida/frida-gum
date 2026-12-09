@@ -213,6 +213,9 @@ GUM_API gboolean gum_arm64_writer_put_ldr_reg_reg_offset (GumArm64Writer * self,
 GUM_API gboolean gum_arm64_writer_put_ldr_reg_reg_offset_mode (
     GumArm64Writer * self, arm64_reg dst_reg, arm64_reg src_reg,
     gssize src_offset, GumArm64IndexMode mode);
+GUM_API gboolean gum_arm64_writer_put_ldur_reg_reg_offset (
+    GumArm64Writer * self, arm64_reg dst_reg, arm64_reg src_reg,
+    gssize src_offset);
 GUM_API gboolean gum_arm64_writer_put_ldrsw_reg_reg_offset (
     GumArm64Writer * self, arm64_reg dst_reg, arm64_reg src_reg,
     gsize src_offset);

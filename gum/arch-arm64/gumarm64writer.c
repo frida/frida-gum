@@ -1282,6 +1282,52 @@ gum_arm64_writer_put_ldr_reg_reg_offset_mode (GumArm64Writer * self,
 }
 
 gboolean
+gum_arm64_writer_put_ldur_reg_reg_offset (GumArm64Writer * self,
+                                          arm64_reg dst_reg,
+                                          arm64_reg src_reg,
+                                          gssize src_offset)
+{
+  GumArm64RegInfo rd, rs;
+  guint32 size, v, opc;
+
+  gum_arm64_writer_describe_reg (self, dst_reg, &rd);
+  gum_arm64_writer_describe_reg (self, src_reg, &rs);
+
+  opc = 1;
+  if (rd.is_integer)
+  {
+    size = (rd.width == 64) ? 3 : 2;
+    v = 0;
+  }
+  else
+  {
+    if (rd.width == 128)
+    {
+      size = 0;
+      opc |= 2;
+    }
+    else
+    {
+      size = (rd.width == 64) ? 3 : 2;
+    }
+    v = 1;
+  }
+
+  if (rs.width != 64)
+    return FALSE;
+
+  if (src_offset < -256 || src_offset > 255)
+    return FALSE;
+
+  gum_arm64_writer_put_instruction (self, 0x38000000 |
+      (size << 30) | (v << 26) | (opc << 22) |
+      (((guint32) src_offset) & 0x1ff) << 12 |
+      (rs.index << 5) | rd.index);
+
+  return TRUE;
+}
+
+gboolean
 gum_arm64_writer_put_ldrsw_reg_reg_offset (GumArm64Writer * self,
                                            arm64_reg dst_reg,
                                            arm64_reg src_reg,
