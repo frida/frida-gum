@@ -137,7 +137,7 @@
 #define GUM_N_HELPERS                   5
 #define GUM_INVALIDATOR_HELPER          4
 #define GUM_CACHE_IMAGE_MAGIC           0x6d696773
-#define GUM_CACHE_IMAGE_FORMAT_VERSION  4
+#define GUM_CACHE_IMAGE_FORMAT_VERSION  5
 #define GUM_CACHE_IMAGE_PAGE_SIZE       (16 * 1024)
 #define GUM_CACHE_IMAGE_MAX_UNITS       64
 #define GUM_CACHE_IMAGE_MAX_REGIONS     64
@@ -220,12 +220,16 @@ typedef guint GumImageAdoption;
 typedef struct _GumCacheImageHeader GumCacheImageHeader;
 typedef struct _GumCacheImageSection GumCacheImageSection;
 typedef guint GumCacheImageSectionId;
+typedef struct _GumStoreImageSpan GumStoreImageSpan;
 typedef struct _GumCacheImageBlock GumCacheImageBlock;
+typedef struct _GumCacheImageLookupEntry GumCacheImageLookupEntry;
+typedef struct _GumCacheImageSpan GumCacheImageSpan;
+typedef struct _GumCacheImageChunk GumCacheImageChunk;
 typedef struct _GumCacheImageSlotGroup GumCacheImageSlotGroup;
 typedef struct _GumCacheImageLink GumCacheImageLink;
+typedef struct _GumCacheImagePendingLink GumCacheImagePendingLink;
 typedef struct _GumCacheImageBuilder GumCacheImageBuilder;
 typedef struct _GumCacheImagePlan GumCacheImagePlan;
-typedef struct _GumCacheImageChunk GumCacheImageChunk;
 #endif
 
 #ifdef HAVE_LINUX
@@ -306,6 +310,7 @@ struct _GumStalker
   gchar * cache_dir;
 #ifdef GUM_HAVE_STALKER_CACHE
   GumStalkerCache * cache;
+  gsize cache_image_span_size;
 #endif
   volatile gboolean any_probes_attached;
   volatile gint last_probe_id;
@@ -847,6 +852,7 @@ struct _GumCacheRecipe
   guint32 cpu_features;
   GumExecCtxSlotLayout exec_ctx_slot_layout;
   guint64 recompile_impl_offset;
+  guint32 image_span_size;
 };
 
 struct _GumCachedBlockHeader
@@ -874,6 +880,7 @@ enum _GumCachedBlockFlags
   GUM_CACHED_BLOCK_CALL_CHECKED  = 1 << 0,
   GUM_CACHED_BLOCK_CALL_EXCLUDED = 1 << 1,
   GUM_CACHED_BLOCK_WITHHELD      = 1 << 2,
+  GUM_CACHED_BLOCK_DEAD          = 1 << 3,
 };
 
 enum _GumCachedBlockLookup
@@ -974,12 +981,15 @@ struct _GumStoreImage
 
   const GumCacheImageBlock * blocks;
   guint n_blocks;
+  const GumCacheImageLookupEntry * lookup;
+  guint n_lookup_entries;
   const GumCacheImageLink * links;
   guint n_links;
   const GumCachedExcludedCall * excluded_calls;
   const guint8 * cache_data;
 
-  guint8 * code;
+  GumStoreImageSpan * spans;
+  guint n_spans;
   GumExecBlock * exec_blocks;
   guint8 * block_flags;
   guint8 * ic_tables;
@@ -992,6 +1002,13 @@ struct _GumStoreImage
   const GumStalkerCacheRegion * regions[GUM_CACHE_IMAGE_MAX_REGIONS];
   guint64 unresolved_units;
   guint64 unresolved_regions;
+};
+
+struct _GumStoreImageSpan
+{
+  guint8 * code;
+  guint8 * origin;
+  guint32 size;
 
   GumCodeSlab code_slab;
   GumSlowSlab slow_slab;
@@ -1007,11 +1024,15 @@ struct _GumCacheImageSection
 enum _GumCacheImageSectionId
 {
   GUM_CACHE_IMAGE_SECTION_BLOCKS,
+  GUM_CACHE_IMAGE_SECTION_LOOKUP,
+  GUM_CACHE_IMAGE_SECTION_SPANS,
+  GUM_CACHE_IMAGE_SECTION_CHUNKS,
   GUM_CACHE_IMAGE_SECTION_UNITS,
   GUM_CACHE_IMAGE_SECTION_REGION_NAMES,
   GUM_CACHE_IMAGE_SECTION_REGION_EXTENTS,
   GUM_CACHE_IMAGE_SECTION_EXCLUDED_CALLS,
   GUM_CACHE_IMAGE_SECTION_LINKS,
+  GUM_CACHE_IMAGE_SECTION_PENDING_LINKS,
   GUM_CACHE_IMAGE_SECTION_CACHE_DATA,
   GUM_CACHE_IMAGE_SECTION_SLOT_GROUPS,
   GUM_CACHE_IMAGE_SECTION_SLOTS,
@@ -1025,6 +1046,9 @@ struct _GumCacheImageHeader
   guint32 magic;
   guint32 format_version;
   guint32 helpers[GUM_N_HELPERS];
+  guint32 helpers_size;
+  guint32 helpers_literals;
+  guint32 invalidator_literal;
   guint32 n_ic_tables;
   GumCacheImageSection sections[GUM_CACHE_IMAGE_N_SECTIONS];
 };
@@ -1051,10 +1075,29 @@ struct _GumCacheImageBlock
   guint32 cache_data_size;
 };
 
+struct _GumCacheImageLookupEntry
+{
+  guint32 real_offset;
+  guint32 block;
+};
+
+struct _GumCacheImageSpan
+{
+  guint32 code_offset;
+  guint32 code_size;
+};
+
+struct _GumCacheImageChunk
+{
+  guint32 sizes[GUM_N_CODE_PARTS];
+  guint32 bases[GUM_N_CODE_PARTS];
+};
+
 struct _GumCacheImageSlotGroup
 {
-  guint16 kind;
-  guint16 arg;
+  guint8 kind;
+  guint8 arg;
+  guint16 span;
   guint32 n_slots;
 };
 
@@ -1066,14 +1109,24 @@ struct _GumCacheImageLink
   guint32 target;
 };
 
+struct _GumCacheImagePendingLink
+{
+  guint32 source;
+  guint32 site;
+  guint32 target_offset;
+};
+
 struct _GumCacheImageBuilder
 {
   const GumCacheRecipe * recipe;
   gsize ic_size;
 
   GumMetalArray plans;
+  GumMetalArray spans;
   GumMetalArray chunks;
+  GumMetalArray lookup;
   GumMetalArray links;
+  GumMetalArray pending_links;
   GumMetalArray unit_ids;
   GumMetalArray region_names;
   guint64 region_extents[GUM_CACHE_IMAGE_MAX_REGIONS];
@@ -1099,13 +1152,14 @@ struct _GumCacheImageBuilder
   guint32 cache_data_size;
   guint32 n_slot_groups;
   guint32 n_slots;
-  guint32 slot_counts[GUM_CACHED_FIXUP_PCREL_CODE][GUM_CACHE_IMAGE_MAX_UNITS];
-  guint32 slot_cursors[GUM_CACHED_FIXUP_PCREL_CODE][GUM_CACHE_IMAGE_MAX_UNITS];
+  guint32 * slot_counts;
+  guint32 * slot_cursors;
 };
 
 struct _GumCacheImagePlan
 {
   guint64 real_offset;
+  guint64 checksum;
   GumCachedBlock cached;
   guint8 units[GUM_CACHED_BLOCK_MAX_UNITS];
   guint8 regions[GUM_CACHED_BLOCK_MAX_REGIONS];
@@ -1114,14 +1168,9 @@ struct _GumCacheImagePlan
   gboolean included;
   guint32 index;
 
+  guint span;
   guint chunk;
   guint32 offsets[GUM_N_CODE_PARTS];
-};
-
-struct _GumCacheImageChunk
-{
-  guint32 sizes[GUM_N_CODE_PARTS];
-  guint32 bases[GUM_N_CODE_PARTS];
 };
 
 #endif
@@ -1412,12 +1461,13 @@ static void gum_code_store_load_image (GumCodeStore * store, GumExecCtx * ctx,
     GumStoreImage * image);
 static gboolean gum_code_store_can_place_image (GumCodeStore * store,
     const GumCacheImageHeader * header);
+static GumStoreRange * gum_code_store_find_image_range (GumCodeStore * store,
+    gsize code_size, gsize data_size);
+static void gum_code_store_place_image_span (GumCodeStore * store,
+    GumStoreImage * image, const GumCacheImageHeader * header,
+    const GumCacheImageSpan * entry, GumStoreImageSpan * span);
 static void gum_code_store_apply_image_slots (GumCodeStore * store,
-    GumStoreImage * image, const GumCacheImageHeader * header,
-    gssize writable_delta);
-static void gum_code_store_add_image_slab (GumCodeStore * store,
-    GumStoreImage * image, const GumCacheImageHeader * header,
-    gssize writable_delta);
+    GumStoreImage * image, const GumCacheImageHeader * header);
 static gboolean gum_code_store_call_verdict_holds (GumCodeStore * store,
     GumCachedBlockFlags flags, GumAddress target);
 static gboolean gum_exec_ctx_may_link_image (GumExecCtx * ctx);
@@ -1436,22 +1486,24 @@ static void gum_store_image_resolve_regions (GumStoreImage * self,
 static gboolean gum_store_image_resolve_slot_base (GumStoreImage * self,
     GumCodeStore * store, const GumCacheImageSlotGroup * group,
     GumAddress * base);
-static const GumCacheImageBlock * gum_store_image_find_block (
-    GumStoreImage * self, guint64 real_offset);
+static gboolean gum_store_image_find_block (GumStoreImage * self,
+    guint64 real_offset, guint * index);
 static void gum_store_image_prepare_blocks (GumStoreImage * self,
-    GumExecCtx * ctx, gssize writable_delta);
+    GumExecCtx * ctx);
+static GumStoreImageSpan * gum_store_image_find_span (GumStoreImage * self,
+    guint32 code_offset);
 static void gum_store_image_prepare_block (GumStoreImage * self,
-    const GumCacheImageBlock * entry, GumExecBlock * block,
-    GumCodeStore * store, gpointer real_address);
+    GumStoreImageSpan * span, const GumCacheImageBlock * entry,
+    GumExecBlock * block, GumCodeStore * store, gpointer real_address);
 static gboolean gum_store_image_block_is_valid (GumStoreImage * self,
-    const GumCacheImageBlock * entry, GumCodeStore * store,
-    gpointer real_address);
+    GumStoreImageSpan * span, const GumCacheImageBlock * entry,
+    GumCodeStore * store, gpointer real_address);
 static void gum_store_image_fail_block (GumStoreImage * self,
-    GumExecBlock * block, gssize writable_delta);
+    GumExecBlock * block);
 static void gum_store_image_route_activation_targets (GumStoreImage * self,
-    GumCodeStore * store, gssize writable_delta);
+    GumCodeStore * store);
 static void gum_store_image_apply_links (GumStoreImage * self,
-    const GumCacheImageHeader * header, gssize writable_delta);
+    const GumCacheImageHeader * header);
 static void gum_store_image_publish_branch_targets (GumStoreImage * self,
     GumCodeStore * store);
 static void gum_store_image_verify_units (GumStoreImage * self,
@@ -1461,6 +1513,10 @@ static void gum_store_image_invalidate_units (GumStoreImage * self,
 
 static gboolean gum_cache_image_header_is_valid (
     const GumCacheImageHeader * header, gsize size);
+static gboolean gum_cache_image_spans_are_valid (
+    const GumCacheImageHeader * header);
+static gboolean gum_cache_image_lookup_is_valid (
+    const GumCacheImageHeader * header);
 static gboolean gum_cache_image_slot_groups_are_valid (
     const GumCacheImageHeader * header);
 static gboolean gum_cache_image_regions_are_valid (
@@ -1475,7 +1531,6 @@ static guint gum_cache_image_section_length (const GumCacheImageHeader * header,
 static void gum_cache_image_build (gconstpointer recipe, gsize recipe_size,
     const guint8 * unit_id, GumStalkerCacheEntry * entries, guint n_entries,
     GumStalkerCacheImage * image);
-static gint gum_compare_cache_entries (gconstpointer a, gconstpointer b);
 static void gum_cache_image_builder_init (GumCacheImageBuilder * self,
     gconstpointer recipe, guint n_entries);
 static void gum_cache_image_builder_clear (GumCacheImageBuilder * self);
@@ -1499,13 +1554,29 @@ static gboolean gum_cache_image_builder_map_regions (
     GumCacheImageBuilder * self, GumCacheImagePlan * plan);
 static void gum_cache_image_builder_note_region_extents (
     GumCacheImageBuilder * self, const GumCacheImagePlan * plan);
+static void gum_cache_image_builder_sort_plans (GumCacheImageBuilder * self);
+static gint gum_compare_lookup_entries (gconstpointer a, gconstpointer b);
 static void gum_cache_image_builder_lay_out (GumCacheImageBuilder * self);
+static gboolean gum_cache_image_builder_chunk_can_take (
+    GumCacheImageBuilder * self, const GumCacheImageChunk * chunk,
+    const guint32 * sizes);
+static GumCacheImageChunk * gum_cache_image_builder_open_chunk (
+    GumCacheImageBuilder * self, const guint32 * sizes);
+static void gum_cache_image_builder_open_span (GumCacheImageBuilder * self);
+static void gum_cache_image_builder_close_chunk (GumCacheImageBuilder * self,
+    GumCacheImageChunk * chunk);
+static guint32 gum_cache_image_builder_measure_helpers (
+    GumCacheImageBuilder * self);
 static gboolean gum_cache_image_builder_can_relocate (
     GumCacheImageBuilder * self, const GumCacheImagePlan * plan);
 static void gum_cache_image_builder_locate_parts (GumCacheImageBuilder * self,
     const GumCacheImagePlan * plan, guint32 * positions);
+static guint32 gum_cache_image_builder_locate_helper (
+    GumCacheImageBuilder * self, guint span, guint helper);
 static gboolean gum_cache_image_builder_relocate (GumCacheImageBuilder * self,
-    const guint32 * positions, const GumCachedFixup * fixup, guint32 * insn);
+    const GumCacheImagePlan * plan, const guint32 * positions,
+    const GumCachedFixup * fixup, guint32 * insn);
+static void gum_cache_image_builder_index_blocks (GumCacheImageBuilder * self);
 static void gum_cache_image_builder_resolve_links (GumCacheImageBuilder * self,
     const guint8 * unit_id);
 static const GumCacheImagePlan * gum_cache_image_builder_find_plan (
@@ -1513,20 +1584,23 @@ static const GumCacheImagePlan * gum_cache_image_builder_find_plan (
 static void gum_cache_image_builder_count (GumCacheImageBuilder * self);
 static void gum_cache_image_builder_emit (GumCacheImageBuilder * self,
     GumStalkerCacheImage * image);
+static void gum_cache_image_builder_emit_span (GumCacheImageBuilder * self,
+    guint index);
 static void gum_cache_image_builder_emit_block (GumCacheImageBuilder * self,
-    const GumCacheImagePlan * plan, guint index);
+    const GumCacheImagePlan * plan, GumStalkerCacheImage * image);
 static void gum_cache_image_builder_write_trampoline (
-    GumCacheImageBuilder * self, const guint32 * positions, guint index);
+    GumCacheImageBuilder * self, const GumCacheImagePlan * plan,
+    const guint32 * positions);
 static void gum_cache_image_builder_fill_slot (GumCacheImageBuilder * self,
-    const GumCacheImagePlan * plan, const guint32 * positions, guint index,
+    const GumCacheImagePlan * plan, const guint32 * positions,
     const GumCachedFixup * fixup);
 static void gum_cache_image_builder_add_slot (GumCacheImageBuilder * self,
-    guint kind, guint arg, guint32 location);
+    guint span, guint kind, guint arg, guint32 location);
 static void gum_cache_image_builder_describe (GumCacheImageBuilder * self,
     GumStalkerCacheImage * image);
-static void gum_cache_image_builder_describe_chunk (
-    GumCacheImageBuilder * self, guint chunk_index, guint * plan_index,
-    GumStalkerCacheImage * image);
+static guint32 gum_cache_image_measure_chunk (const guint32 * sizes);
+static guint gum_cache_image_slot_group_index (guint span, guint kind,
+    guint arg);
 
 static guint gum_cache_image_plan_map_arg (const GumCacheImagePlan * self,
     const GumCachedFixup * fixup);
@@ -1927,6 +2001,9 @@ gum_stalker_init (GumStalker * self)
       0;
   self->shared_code_range_size = GUM_SHARED_CODE_RANGE_SIZE;
   self->private_code_range_size = GUM_PRIVATE_CODE_RANGE_SIZE;
+#ifdef GUM_HAVE_STALKER_CACHE
+  self->cache_image_span_size = GUM_DIRECT_BRANCH_REACH;
+#endif
   self->range_header_size = GUM_ALIGN_SIZE (sizeof (GumStoreRange), page_size);
   self->store_header_size = GUM_ALIGN_SIZE (sizeof (GumCodeStore), page_size);
   self->store_size =
@@ -3301,6 +3378,17 @@ _gum_stalker_set_code_range_size (GumStalker * self,
   self->private_code_range_size = size;
 }
 
+#ifdef GUM_HAVE_STALKER_CACHE
+
+void
+_gum_stalker_set_cache_image_span_size (GumStalker * self,
+                                        gsize size)
+{
+  self->cache_image_span_size = size;
+}
+
+#endif
+
 static GumExecCtx *
 gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
                                         GumThreadId thread_id)
@@ -4190,7 +4278,6 @@ gum_exec_ctx_adopt_image_block (GumExecCtx * ctx,
 {
   GumCodeStore * store = ctx->store;
   GumStoreImage * image;
-  const GumCacheImageBlock * entry;
   guint index;
   GumExecBlock * candidate;
   guint8 * flags;
@@ -4201,12 +4288,12 @@ gum_exec_ctx_adopt_image_block (GumExecCtx * ctx,
 
   gum_store_image_verify_units (image, store->cache);
 
-  entry = gum_store_image_find_block (image,
-      GUM_ADDRESS (real_address) - unit->base);
-  if (entry == NULL)
+  if (!gum_store_image_find_block (image,
+      GUM_ADDRESS (real_address) - unit->base, &index))
+  {
     return GUM_IMAGE_ADOPTION_UNAVAILABLE;
+  }
 
-  index = entry - image->blocks;
   candidate = &image->exec_blocks[index];
   flags = &image->block_flags[index];
 
@@ -6396,13 +6483,12 @@ gum_code_store_new (GumStalker * stalker,
   store->branch_target_index_bits = (owner == NULL)
       ? GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS
       : GUM_STALKER_PRIVATE_BRANCH_TARGET_INDEX_BITS;
+  store->range = range;
 #ifdef GUM_HAVE_STALKER_CACHE
   gum_code_store_setup_cache (store);
 #endif
 
   gum_spinlock_init (&store->code_lock);
-
-  store->range = range;
 
   pool_slab = (GumDataSlab *) (base + stalker->pool_slab_offset);
   gum_data_slab_init (pool_slab, stalker->pool_slab_size_initial);
@@ -6640,6 +6726,8 @@ gum_code_store_setup_cache (GumCodeStore * store)
   recipe.exec_ctx_slot_layout = store->ctx_slot->layout;
   recipe.recompile_impl_offset = gum_strip_code_address (
       GUM_ADDRESS (gum_exec_ctx_recompile_and_switch_block)) - libgum->base;
+  recipe.image_span_size =
+      MIN (stalker->cache_image_span_size, store->range->code_size);
 
   recipe_bytes = g_byte_array_new ();
   g_byte_array_append (recipe_bytes, (const guint8 *) &recipe,
@@ -6712,7 +6800,7 @@ gum_code_store_obtain_image (GumCodeStore * store,
     gum_code_store_load_image (store, ctx, image);
   }
 
-  return (image->code != NULL) ? image : NULL;
+  return (image->spans != NULL) ? image : NULL;
 }
 
 static void
@@ -6721,11 +6809,11 @@ gum_code_store_load_image (GumCodeStore * store,
                            GumStoreImage * image)
 {
   GumStalker * stalker = store->stalker;
-  GumStoreRange * range = store->range;
   const GumCacheImageHeader * header;
-  gsize code_size;
-  guint8 * code;
-  gsize ic_tables_size;
+  gsize exec_blocks_size, ic_tables_size;
+  guint8 * data;
+  const GumCacheImageSpan * span_entries;
+  guint i;
 
   if (!_gum_stalker_cache_map_image (store->cache, store->cache_recipe,
       image->unit, &image->file))
@@ -6748,6 +6836,10 @@ gum_code_store_load_image (GumCodeStore * store,
       gum_cache_image_section_data (header, GUM_CACHE_IMAGE_SECTION_BLOCKS);
   image->n_blocks = gum_cache_image_section_length (header,
       GUM_CACHE_IMAGE_SECTION_BLOCKS, sizeof (GumCacheImageBlock));
+  image->lookup =
+      gum_cache_image_section_data (header, GUM_CACHE_IMAGE_SECTION_LOOKUP);
+  image->n_lookup_entries = gum_cache_image_section_length (header,
+      GUM_CACHE_IMAGE_SECTION_LOOKUP, sizeof (GumCacheImageLookupEntry));
   image->excluded_calls = gum_cache_image_section_data (header,
       GUM_CACHE_IMAGE_SECTION_EXCLUDED_CALLS);
   image->cache_data = gum_cache_image_section_data (header,
@@ -6756,39 +6848,45 @@ gum_code_store_load_image (GumCodeStore * store,
   gum_store_image_resolve_units (image, store->cache, header);
   gum_store_image_resolve_regions (image, store, header);
 
-  code_size = header->sections[GUM_CACHE_IMAGE_SECTION_CODE].size;
-  code = gum_store_range_take_code (range, code_size);
-  memcpy (code + range->writable_delta,
-      gum_cache_image_section_data (header, GUM_CACHE_IMAGE_SECTION_CODE),
-      code_size);
-  image->code = code;
+  exec_blocks_size = GUM_ALIGN_SIZE (image->n_blocks * sizeof (GumExecBlock),
+      stalker->page_size);
+  ic_tables_size = GUM_ALIGN_SIZE (
+      header->n_ic_tables * gum_stalker_get_ic_entry_size (stalker),
+      stalker->page_size);
+  data = gum_store_range_take_data (gum_code_store_find_image_range (store, 0,
+      exec_blocks_size + ic_tables_size), exec_blocks_size + ic_tables_size);
+  image->exec_blocks = (GumExecBlock *) data;
+  image->ic_tables = data + exec_blocks_size;
+  memset (data, 0, exec_blocks_size + ic_tables_size);
 
-  image->exec_blocks = gum_store_range_take_data (range, GUM_ALIGN_SIZE (
-        image->n_blocks * sizeof (GumExecBlock), stalker->page_size));
-  memset (image->exec_blocks, 0, image->n_blocks * sizeof (GumExecBlock));
+  span_entries =
+      gum_cache_image_section_data (header, GUM_CACHE_IMAGE_SECTION_SPANS);
+  image->n_spans = gum_cache_image_section_length (header,
+      GUM_CACHE_IMAGE_SECTION_SPANS, sizeof (GumCacheImageSpan));
+  image->spans = gum_internal_calloc (image->n_spans,
+      sizeof (GumStoreImageSpan));
+  for (i = 0; i != image->n_spans; i++)
+  {
+    gum_code_store_place_image_span (store, image, header, &span_entries[i],
+        &image->spans[i]);
+  }
 
-  ic_tables_size =
-      header->n_ic_tables * gum_stalker_get_ic_entry_size (stalker);
-  image->ic_tables = gum_store_range_take_data (range,
-      GUM_ALIGN_SIZE (ic_tables_size, stalker->page_size));
-  memset (image->ic_tables, 0, ic_tables_size);
-
-  gum_code_store_apply_image_slots (store, image, header,
-      range->writable_delta);
-
-  gum_code_store_add_image_slab (store, image, header,
-      range->writable_delta);
+  gum_code_store_apply_image_slots (store, image, header);
 
   image->block_flags = gum_internal_calloc (image->n_blocks, sizeof (guint8));
-  gum_store_image_prepare_blocks (image, ctx, range->writable_delta);
-  gum_store_image_route_activation_targets (image, store,
-      range->writable_delta);
+  gum_store_image_prepare_blocks (image, ctx);
+  gum_store_image_route_activation_targets (image, store);
 
   if (gum_exec_ctx_may_link_image (ctx))
-    gum_store_image_apply_links (image, header, range->writable_delta);
+    gum_store_image_apply_links (image, header);
 
-  gum_stalker_seal_code (stalker, code, code_size);
-  gum_stalker_freeze (stalker, code, code_size);
+  for (i = 0; i != image->n_spans; i++)
+  {
+    const GumStoreImageSpan * span = &image->spans[i];
+
+    gum_stalker_seal_code (stalker, span->code, span->size);
+    gum_stalker_freeze (stalker, span->code, span->size);
+  }
 
   if ((store->key.sink_mask & GUM_COMPILE) == 0)
     gum_store_image_publish_branch_targets (image, store);
@@ -6800,7 +6898,18 @@ gum_code_store_can_place_image (GumCodeStore * store,
 {
   GumStalker * stalker = store->stalker;
   GumStoreRange * range = store->range;
+  const GumCacheImageSpan * spans;
+  guint n_spans, i;
   guint64 blocks_size, ic_tables_size;
+
+  spans = gum_cache_image_section_data (header, GUM_CACHE_IMAGE_SECTION_SPANS);
+  n_spans = gum_cache_image_section_length (header,
+      GUM_CACHE_IMAGE_SECTION_SPANS, sizeof (GumCacheImageSpan));
+  for (i = 0; i != n_spans; i++)
+  {
+    if (spans[i].code_size > range->code_size)
+      return FALSE;
+  }
 
   blocks_size = (guint64) gum_cache_image_section_length (header,
       GUM_CACHE_IMAGE_SECTION_BLOCKS, sizeof (GumCacheImageBlock)) *
@@ -6808,35 +6917,107 @@ gum_code_store_can_place_image (GumCodeStore * store,
   ic_tables_size = (guint64) header->n_ic_tables *
       gum_stalker_get_ic_entry_size (stalker);
 
-  return header->sections[GUM_CACHE_IMAGE_SECTION_CODE].size <=
-          range->code_size - range->code_used &&
-      GUM_ALIGN_SIZE (blocks_size, stalker->page_size) +
-          GUM_ALIGN_SIZE (ic_tables_size, stalker->page_size) <=
-          range->data_size - range->data_used;
+  return GUM_ALIGN_SIZE (blocks_size, stalker->page_size) +
+      GUM_ALIGN_SIZE (ic_tables_size, stalker->page_size) <=
+      range->data_size - stalker->range_header_size;
+}
+
+static GumStoreRange *
+gum_code_store_find_image_range (GumCodeStore * store,
+                                 gsize code_size,
+                                 gsize data_size)
+{
+  GumStoreRange * current = store->range;
+  GumStoreRange * range;
+
+  for (range = current; range != NULL; range = range->next)
+  {
+    if (range->code_size - range->code_used >= code_size &&
+        range->data_size - range->data_used >= data_size)
+    {
+      return range;
+    }
+  }
+
+  range = gum_store_range_new (store->stalker, current->code_size);
+  range->next = current->next;
+  g_atomic_pointer_set (&current->next, range);
+
+  return range;
+}
+
+static void
+gum_code_store_place_image_span (GumCodeStore * store,
+                                 GumStoreImage * image,
+                                 const GumCacheImageHeader * header,
+                                 const GumCacheImageSpan * entry,
+                                 GumStoreImageSpan * span)
+{
+  GumStoreRange * range;
+  GumSlab * code = &span->code_slab.slab;
+  GumSlab * slow = &span->slow_slab.slab;
+  GumSlab * pool = &span->pool.slab;
+  GumSlab * head = &store->code_slab->slab;
+  gpointer invalidator;
+
+  range = gum_code_store_find_image_range (store, entry->code_size, 0);
+
+  span->code = gum_store_range_take_code (range, entry->code_size);
+  span->origin = span->code - entry->code_offset;
+  span->size = entry->code_size;
+
+  memcpy (span->code + range->writable_delta,
+      (const guint8 *) gum_cache_image_section_data (header,
+        GUM_CACHE_IMAGE_SECTION_CODE) + entry->code_offset,
+      entry->code_size);
+
+  invalidator = span->code + header->helpers[GUM_INVALIDATOR_HELPER];
+
+  pool->data = span->code;
+  pool->writable_delta = 0;
+  pool->offset = 0;
+  pool->size = 0;
+  pool->next = NULL;
+
+  code->data = span->code;
+  code->writable_delta = range->writable_delta;
+  code->offset = entry->code_size;
+  code->size = entry->code_size;
+  span->code_slab.pool = &span->pool;
+  span->code_slab.invalidator = invalidator;
+
+  *slow = *code;
+  slow->next = NULL;
+  span->slow_slab.pool = &span->pool;
+  span->slow_slab.invalidator = invalidator;
+
+  code->next = head->next;
+  head->next = code;
 }
 
 static void
 gum_code_store_apply_image_slots (GumCodeStore * store,
                                   GumStoreImage * image,
-                                  const GumCacheImageHeader * header,
-                                  gssize writable_delta)
+                                  const GumCacheImageHeader * header)
 {
   const GumCacheImageSlotGroup * groups;
   guint n_groups, i;
   const guint32 * slots;
-  guint8 * code;
 
   groups = gum_cache_image_section_data (header,
       GUM_CACHE_IMAGE_SECTION_SLOT_GROUPS);
   n_groups = gum_cache_image_section_length (header,
       GUM_CACHE_IMAGE_SECTION_SLOT_GROUPS, sizeof (GumCacheImageSlotGroup));
   slots = gum_cache_image_section_data (header, GUM_CACHE_IMAGE_SECTION_SLOTS);
-  code = image->code + writable_delta;
 
   for (i = 0; i != n_groups; i++)
   {
     const GumCacheImageSlotGroup * group = &groups[i];
+    GumStoreImageSpan * span = &image->spans[group->span];
+    guint8 * code;
     GumAddress base;
+
+    code = span->origin + span->code_slab.slab.writable_delta;
 
     if (gum_store_image_resolve_slot_base (image, store, group, &base))
     {
@@ -6856,42 +7037,6 @@ gum_code_store_apply_image_slots (GumCodeStore * store,
 
     slots += group->n_slots;
   }
-}
-
-static void
-gum_code_store_add_image_slab (GumCodeStore * store,
-                               GumStoreImage * image,
-                               const GumCacheImageHeader * header,
-                               gssize writable_delta)
-{
-  GumSlab * code = &image->code_slab.slab;
-  GumSlab * slow = &image->slow_slab.slab;
-  GumSlab * pool = &image->pool.slab;
-  GumSlab * head = &store->code_slab->slab;
-  gpointer invalidator;
-
-  invalidator = image->code + header->helpers[GUM_INVALIDATOR_HELPER];
-
-  pool->data = image->code;
-  pool->writable_delta = 0;
-  pool->offset = 0;
-  pool->size = 0;
-  pool->next = NULL;
-
-  code->data = image->code;
-  code->writable_delta = writable_delta;
-  code->offset = header->sections[GUM_CACHE_IMAGE_SECTION_CODE].size;
-  code->size = code->offset;
-  image->code_slab.pool = &image->pool;
-  image->code_slab.invalidator = invalidator;
-
-  *slow = *code;
-  slow->next = NULL;
-  image->slow_slab.pool = &image->pool;
-  image->slow_slab.invalidator = invalidator;
-
-  code->next = head->next;
-  head->next = code;
 }
 
 static gboolean
@@ -6933,7 +7078,6 @@ gum_code_store_find_image_block (GumCodeStore * store,
 {
   const GumStalkerCacheUnit * unit;
   GumStoreImage * image;
-  const GumCacheImageBlock * entry;
 
   if (store->cache == NULL)
     return NULL;
@@ -6943,15 +7087,14 @@ gum_code_store_find_image_block (GumCodeStore * store,
     return NULL;
 
   image = gum_metal_hash_table_lookup (store->images, unit);
-  if (image == NULL || image->code == NULL || unit->base != image->unit_base)
+  if (image == NULL || image->spans == NULL || unit->base != image->unit_base)
     return NULL;
 
-  entry = gum_store_image_find_block (image,
-      GUM_ADDRESS (address) - unit->base);
-  if (entry == NULL)
+  if (!gum_store_image_find_block (image, GUM_ADDRESS (address) - unit->base,
+      index))
+  {
     return NULL;
-
-  *index = entry - image->blocks;
+  }
 
   return image;
 }
@@ -6970,7 +7113,7 @@ gum_code_store_summon_image_blocks (GumCodeStore * store)
   {
     guint i;
 
-    if (image->code == NULL)
+    if (image->spans == NULL)
       continue;
 
     for (i = 0; i != image->n_blocks; i++)
@@ -6999,7 +7142,7 @@ gum_code_store_clear_image_blocks (GumCodeStore * store)
   {
     guint i;
 
-    if (image->code == NULL)
+    if (image->spans == NULL)
       continue;
 
     for (i = 0; i != image->n_blocks; i++)
@@ -7014,6 +7157,7 @@ gum_store_image_free (GumStoreImage * self)
     _gum_stalker_cache_record_release (&self->file);
 
   gum_internal_free (self->block_flags);
+  gum_internal_free (self->spans);
   gum_internal_free (self);
 }
 
@@ -7104,7 +7248,7 @@ gum_store_image_resolve_slot_base (GumStoreImage * self,
       *base = GUM_ADDRESS (self->ic_tables);
       return TRUE;
     case GUM_CACHED_FIXUP_SLOT_CODE:
-      *base = GUM_ADDRESS (self->code);
+      *base = GUM_ADDRESS (self->spans[group->span].origin);
       return TRUE;
     case GUM_CACHED_FIXUP_SLOT_IMAGE:
     case GUM_CACHED_FIXUP_SLOT_SIGNED_IMAGE:
@@ -7123,22 +7267,26 @@ gum_store_image_resolve_slot_base (GumStoreImage * self,
   }
 }
 
-static const GumCacheImageBlock *
+static gboolean
 gum_store_image_find_block (GumStoreImage * self,
-                            guint64 real_offset)
+                            guint64 real_offset,
+                            guint * index)
 {
   guint low, high;
 
   low = 0;
-  high = self->n_blocks;
+  high = self->n_lookup_entries;
 
   while (low != high)
   {
     guint mid = low + ((high - low) / 2);
-    const GumCacheImageBlock * entry = &self->blocks[mid];
+    const GumCacheImageLookupEntry * entry = &self->lookup[mid];
 
     if (entry->real_offset == real_offset)
-      return entry;
+    {
+      *index = entry->block;
+      return TRUE;
+    }
 
     if (entry->real_offset < real_offset)
       low = mid + 1;
@@ -7146,13 +7294,12 @@ gum_store_image_find_block (GumStoreImage * self,
       high = mid;
   }
 
-  return NULL;
+  return FALSE;
 }
 
 static void
 gum_store_image_prepare_blocks (GumStoreImage * self,
-                                GumExecCtx * ctx,
-                                gssize writable_delta)
+                                GumExecCtx * ctx)
 {
   GumCodeStore * store = ctx->store;
   const gint trust_threshold = store->stalker->trust_threshold;
@@ -7162,25 +7309,31 @@ gum_store_image_prepare_blocks (GumStoreImage * self,
   {
     const GumCacheImageBlock * entry = &self->blocks[i];
     GumExecBlock * block = &self->exec_blocks[i];
+    GumStoreImageSpan * span;
     gpointer real_address;
 
+    span = gum_store_image_find_span (self, entry->code_offset);
     real_address = GSIZE_TO_POINTER (self->unit_base + entry->real_offset);
 
-    gum_store_image_prepare_block (self, entry, block, store, real_address);
+    gum_store_image_prepare_block (self, span, entry, block, store,
+        real_address);
 
-    if (!gum_store_image_block_is_valid (self, entry, store, real_address))
+    if ((entry->flags & GUM_CACHED_BLOCK_DEAD) != 0 ||
+        !gum_store_image_block_is_valid (self, span, entry, store,
+          real_address))
     {
       self->block_flags[i] = GUM_IMAGE_BLOCK_FAILED;
     }
     else if (!gum_exec_ctx_restore_block (ctx, block,
-        self->cache_data + entry->cache_data_offset, entry->cache_data_size))
+        self->cache_data + entry->cache_data_offset,
+        entry->cache_data_size))
     {
       self->block_flags[i] = GUM_IMAGE_BLOCK_FAILED | GUM_IMAGE_BLOCK_REJECTED;
     }
 
     if ((self->block_flags[i] & GUM_IMAGE_BLOCK_FAILED) != 0)
     {
-      gum_store_image_fail_block (self, block, writable_delta);
+      gum_store_image_fail_block (self, block);
       continue;
     }
 
@@ -7192,8 +7345,26 @@ gum_store_image_prepare_blocks (GumStoreImage * self,
   }
 }
 
+static GumStoreImageSpan *
+gum_store_image_find_span (GumStoreImage * self,
+                           guint32 code_offset)
+{
+  guint i;
+
+  for (i = self->n_spans - 1; i != 0; i--)
+  {
+    const GumStoreImageSpan * span = &self->spans[i];
+
+    if (code_offset >= (guint32) (span->code - span->origin))
+      break;
+  }
+
+  return &self->spans[i];
+}
+
 static void
 gum_store_image_prepare_block (GumStoreImage * self,
+                               GumStoreImageSpan * span,
                                const GumCacheImageBlock * entry,
                                GumExecBlock * block,
                                GumCodeStore * store,
@@ -7203,12 +7374,12 @@ gum_store_image_prepare_block (GumStoreImage * self,
 
   block->next = NULL;
   block->store = store;
-  block->code_slab = &self->code_slab;
-  block->slow_slab = &self->slow_slab;
+  block->code_slab = &span->code_slab;
+  block->slow_slab = &span->slow_slab;
   block->storage_block = NULL;
   block->real_start = real_address;
-  block->code_start = self->code + entry->code_offset;
-  block->slow_start = self->code + entry->slow_offset;
+  block->code_start = span->origin + entry->code_offset;
+  block->slow_start = span->origin + entry->slow_offset;
   block->real_size = entry->real_size;
   block->code_size = entry->code_size;
   block->slow_size = entry->slow_size;
@@ -7216,7 +7387,7 @@ gum_store_image_prepare_block (GumStoreImage * self,
       gum_stalker_snapshot_space_needed_for (stalker, entry->real_size);
   block->last_callout =
       (entry->last_callout_offset != GUM_CACHED_BLOCK_NO_CALLOUT)
-      ? (GumCalloutEntry *) (self->code + entry->last_callout_offset)
+      ? (GumCalloutEntry *) (span->origin + entry->last_callout_offset)
       : NULL;
   block->flags = 0;
   block->recycle_count = 0;
@@ -7230,6 +7401,7 @@ gum_store_image_prepare_block (GumStoreImage * self,
 
 static gboolean
 gum_store_image_block_is_valid (GumStoreImage * self,
+                                GumStoreImageSpan * span,
                                 const GumCacheImageBlock * entry,
                                 GumCodeStore * store,
                                 gpointer real_address)
@@ -7246,7 +7418,8 @@ gum_store_image_block_is_valid (GumStoreImage * self,
   }
 
   gum_ensure_code_readable (real_address, stalker->page_size);
-  if (memcmp (real_address, self->code + entry->code_offset + entry->code_size,
+  if (memcmp (real_address,
+      span->origin + entry->code_offset + entry->code_size,
       entry->real_size) != 0)
   {
     return FALSE;
@@ -7265,8 +7438,7 @@ gum_store_image_block_is_valid (GumStoreImage * self,
 
 static void
 gum_store_image_fail_block (GumStoreImage * self,
-                            GumExecBlock * block,
-                            gssize writable_delta)
+                            GumExecBlock * block)
 {
   GumCodeStore * store = block->store;
   gpointer patch_point = gum_exec_block_get_patch_point (block);
@@ -7274,15 +7446,14 @@ gum_store_image_fail_block (GumStoreImage * self,
   block->last_callout = NULL;
   block->invalidated = TRUE;
 
-  *((guint32 *) ((guint8 *) patch_point + writable_delta)) =
+  *((guint32 *) gum_slab_writable (&block->code_slab->slab, patch_point)) =
       gum_code_store_encode_branch (store, patch_point,
         gum_exec_block_get_trampoline (block));
 }
 
 static void
 gum_store_image_route_activation_targets (GumStoreImage * self,
-                                          GumCodeStore * store,
-                                          gssize writable_delta)
+                                          GumCodeStore * store)
 {
   GumMetalArray * activations = &store->pending_activations;
   guint i;
@@ -7291,19 +7462,20 @@ gum_store_image_route_activation_targets (GumStoreImage * self,
   {
     const GumPendingActivation * activation =
         gum_metal_array_element_at (activations, i);
-    const GumCacheImageBlock * entry;
+    guint index;
     GumExecBlock * block;
     gpointer patch_point;
 
-    entry = gum_store_image_find_block (self,
-        GUM_ADDRESS (activation->target) - self->unit_base);
-    if (entry == NULL)
+    if (!gum_store_image_find_block (self,
+        GUM_ADDRESS (activation->target) - self->unit_base, &index))
+    {
       continue;
+    }
 
-    block = &self->exec_blocks[entry - self->blocks];
+    block = &self->exec_blocks[index];
     patch_point = gum_exec_block_get_patch_point (block);
 
-    *((guint32 *) ((guint8 *) patch_point + writable_delta)) =
+    *((guint32 *) gum_slab_writable (&block->code_slab->slab, patch_point)) =
         gum_code_store_encode_branch (store, patch_point,
           gum_exec_block_get_trampoline (block));
   }
@@ -7311,8 +7483,7 @@ gum_store_image_route_activation_targets (GumStoreImage * self,
 
 static void
 gum_store_image_apply_links (GumStoreImage * self,
-                             const GumCacheImageHeader * header,
-                             gssize writable_delta)
+                             const GumCacheImageHeader * header)
 {
   guint i;
 
@@ -7324,8 +7495,14 @@ gum_store_image_apply_links (GumStoreImage * self,
   for (i = 0; i != self->n_links; i++)
   {
     const GumCacheImageLink * link = &self->links[i];
+    GumExecBlock * source = &self->exec_blocks[link->source];
+    guint8 * site;
 
-    *((guint32 *) (self->code + writable_delta + link->site)) = link->insn;
+    site = source->code_start - self->blocks[link->source].code_offset +
+        link->site;
+
+    *((guint32 *) gum_slab_writable (&source->code_slab->slab, site)) =
+        link->insn;
   }
 }
 
@@ -7430,6 +7607,10 @@ gum_cache_image_header_is_valid (const GumCacheImageHeader * header,
 
   return sections[GUM_CACHE_IMAGE_SECTION_BLOCKS].size %
           sizeof (GumCacheImageBlock) == 0 &&
+      sections[GUM_CACHE_IMAGE_SECTION_LOOKUP].size %
+          sizeof (GumCacheImageLookupEntry) == 0 &&
+      sections[GUM_CACHE_IMAGE_SECTION_SPANS].size %
+          sizeof (GumCacheImageSpan) == 0 &&
       sections[GUM_CACHE_IMAGE_SECTION_UNITS].size %
           GUM_STALKER_CACHE_UNIT_ID_SIZE == 0 &&
       sections[GUM_CACHE_IMAGE_SECTION_UNITS].size <=
@@ -7441,27 +7622,80 @@ gum_cache_image_header_is_valid (const GumCacheImageHeader * header,
       sections[GUM_CACHE_IMAGE_SECTION_SLOT_GROUPS].size %
           sizeof (GumCacheImageSlotGroup) == 0 &&
       sections[GUM_CACHE_IMAGE_SECTION_SLOTS].size % sizeof (guint32) == 0 &&
-      sections[GUM_CACHE_IMAGE_SECTION_CODE].size != 0 &&
-      sections[GUM_CACHE_IMAGE_SECTION_CODE].size %
-          GUM_CACHE_IMAGE_PAGE_SIZE == 0 &&
       header->helpers[GUM_INVALIDATOR_HELPER] <=
-          sections[GUM_CACHE_IMAGE_SECTION_CODE].size - sizeof (guint32) &&
+          GUM_CACHE_IMAGE_PAGE_SIZE - sizeof (guint32) &&
+      gum_cache_image_spans_are_valid (header) &&
+      gum_cache_image_lookup_is_valid (header) &&
       gum_cache_image_regions_are_valid (header) &&
       gum_cache_image_slot_groups_are_valid (header) &&
       gum_cache_image_links_are_valid (header);
 }
 
 static gboolean
+gum_cache_image_spans_are_valid (const GumCacheImageHeader * header)
+{
+  const GumCacheImageSpan * spans;
+  guint n_spans, i;
+  guint64 code_end;
+
+  spans = gum_cache_image_section_data (header, GUM_CACHE_IMAGE_SECTION_SPANS);
+  n_spans = gum_cache_image_section_length (header,
+      GUM_CACHE_IMAGE_SECTION_SPANS, sizeof (GumCacheImageSpan));
+
+  code_end = 0;
+  for (i = 0; i != n_spans; i++)
+  {
+    const GumCacheImageSpan * span = &spans[i];
+
+    if (span->code_offset != code_end ||
+        span->code_size < GUM_CACHE_IMAGE_PAGE_SIZE ||
+        span->code_size % GUM_CACHE_IMAGE_PAGE_SIZE != 0)
+    {
+      return FALSE;
+    }
+
+    code_end += span->code_size;
+  }
+
+  return n_spans != 0 &&
+      code_end == header->sections[GUM_CACHE_IMAGE_SECTION_CODE].size;
+}
+
+static gboolean
+gum_cache_image_lookup_is_valid (const GumCacheImageHeader * header)
+{
+  const GumCacheImageLookupEntry * entries;
+  guint n_entries, n_blocks, i;
+
+  entries =
+      gum_cache_image_section_data (header, GUM_CACHE_IMAGE_SECTION_LOOKUP);
+  n_entries = gum_cache_image_section_length (header,
+      GUM_CACHE_IMAGE_SECTION_LOOKUP, sizeof (GumCacheImageLookupEntry));
+  n_blocks = gum_cache_image_section_length (header,
+      GUM_CACHE_IMAGE_SECTION_BLOCKS, sizeof (GumCacheImageBlock));
+
+  for (i = 0; i != n_entries; i++)
+  {
+    if (entries[i].block >= n_blocks)
+      return FALSE;
+  }
+
+  return TRUE;
+}
+
+static gboolean
 gum_cache_image_slot_groups_are_valid (const GumCacheImageHeader * header)
 {
   const GumCacheImageSlotGroup * groups;
-  guint n_groups, i;
+  guint n_groups, n_spans, i;
   guint64 n_slots;
 
   groups = gum_cache_image_section_data (header,
       GUM_CACHE_IMAGE_SECTION_SLOT_GROUPS);
   n_groups = gum_cache_image_section_length (header,
       GUM_CACHE_IMAGE_SECTION_SLOT_GROUPS, sizeof (GumCacheImageSlotGroup));
+  n_spans = gum_cache_image_section_length (header,
+      GUM_CACHE_IMAGE_SECTION_SPANS, sizeof (GumCacheImageSpan));
 
   n_slots = 0;
   for (i = 0; i != n_groups; i++)
@@ -7470,7 +7704,8 @@ gum_cache_image_slot_groups_are_valid (const GumCacheImageHeader * header)
 
     if (group->kind < GUM_CACHED_FIXUP_SLOT_BLOCK ||
         group->kind > GUM_CACHED_FIXUP_SLOT_USER_DATA ||
-        group->arg >= GUM_CACHE_IMAGE_MAX_UNITS)
+        group->arg >= GUM_CACHE_IMAGE_MAX_UNITS ||
+        group->span >= n_spans)
     {
       return FALSE;
     }
@@ -7565,9 +7800,6 @@ gum_cache_image_build (gconstpointer recipe,
   GumCacheImageBuilder builder;
   guint i;
 
-  qsort (entries, n_entries, sizeof (GumStalkerCacheEntry),
-      gum_compare_cache_entries);
-
   gum_cache_image_builder_init (&builder, recipe, n_entries);
 
   if (!gum_cache_image_builder_write_helpers (&builder))
@@ -7579,7 +7811,9 @@ gum_cache_image_build (gconstpointer recipe,
   for (i = 0; i != n_entries; i++)
     gum_cache_image_builder_plan_block (&builder, &entries[i]);
 
+  gum_cache_image_builder_sort_plans (&builder);
   gum_cache_image_builder_lay_out (&builder);
+  gum_cache_image_builder_index_blocks (&builder);
   gum_cache_image_builder_resolve_links (&builder, unit_id);
   gum_cache_image_builder_count (&builder);
 
@@ -7590,20 +7824,6 @@ gum_cache_image_build (gconstpointer recipe,
   }
 
   gum_cache_image_builder_clear (&builder);
-}
-
-static gint
-gum_compare_cache_entries (gconstpointer a,
-                           gconstpointer b)
-{
-  const GumStalkerCacheEntry * entry_a = a;
-  const GumStalkerCacheEntry * entry_b = b;
-
-  if (entry_a->key < entry_b->key)
-    return -1;
-  if (entry_a->key > entry_b->key)
-    return 1;
-  return 0;
 }
 
 static void
@@ -7618,8 +7838,12 @@ gum_cache_image_builder_init (GumCacheImageBuilder * self,
 
   gum_metal_array_init (&self->plans, sizeof (GumCacheImagePlan));
   gum_metal_array_ensure_capacity (&self->plans, n_entries);
+  gum_metal_array_init (&self->spans, sizeof (GumCacheImageSpan));
   gum_metal_array_init (&self->chunks, sizeof (GumCacheImageChunk));
+  gum_metal_array_init (&self->lookup, sizeof (GumCacheImageLookupEntry));
   gum_metal_array_init (&self->links, sizeof (GumCacheImageLink));
+  gum_metal_array_init (&self->pending_links,
+      sizeof (GumCacheImagePendingLink));
   gum_metal_array_init (&self->unit_ids, GUM_STALKER_CACHE_UNIT_ID_SIZE);
   gum_metal_array_init (&self->region_names, sizeof (const gchar *));
   gum_metal_array_init (&self->helpers_code, sizeof (guint8));
@@ -7628,11 +7852,16 @@ gum_cache_image_builder_init (GumCacheImageBuilder * self,
 static void
 gum_cache_image_builder_clear (GumCacheImageBuilder * self)
 {
+  gum_internal_free (self->slot_cursors);
+  gum_internal_free (self->slot_counts);
   gum_metal_array_free (&self->helpers_code);
   gum_metal_array_free (&self->region_names);
   gum_metal_array_free (&self->unit_ids);
+  gum_metal_array_free (&self->pending_links);
   gum_metal_array_free (&self->links);
+  gum_metal_array_free (&self->lookup);
   gum_metal_array_free (&self->chunks);
+  gum_metal_array_free (&self->spans);
   gum_metal_array_free (&self->plans);
 }
 
@@ -7799,9 +8028,11 @@ gum_cache_image_builder_plan_block (GumCacheImageBuilder * self,
 
   memset (&plan, 0, sizeof (plan));
   plan.real_offset = entry->key;
+  plan.checksum = entry->checksum;
   plan.unit_mask = G_GUINT64_CONSTANT (1) << self->libgum_unit;
 
-  if (!gum_cached_block_parse (&plan.cached, entry->data, entry->size) ||
+  if (entry->key > G_MAXUINT32 ||
+      !gum_cached_block_parse (&plan.cached, entry->data, entry->size) ||
       !gum_cached_block_is_well_formed (&plan.cached) ||
       !gum_cache_image_builder_accepts_fixups (self, &plan.cached) ||
       !gum_cache_image_builder_map_units (self, &plan) ||
@@ -7972,47 +8203,83 @@ gum_cache_image_builder_note_region_extents (GumCacheImageBuilder * self,
 }
 
 static void
+gum_cache_image_builder_sort_plans (GumCacheImageBuilder * self)
+{
+  guint i;
+
+  gum_metal_array_ensure_capacity (&self->lookup, self->plans.length);
+
+  for (i = 0; i != self->plans.length; i++)
+  {
+    const GumCacheImagePlan * plan =
+        gum_metal_array_element_at (&self->plans, i);
+    GumCacheImageLookupEntry * entry;
+
+    if (!plan->included)
+      continue;
+
+    entry = gum_metal_array_append (&self->lookup);
+    entry->real_offset = plan->real_offset;
+    entry->block = i;
+  }
+
+  qsort (self->lookup.data, self->lookup.length,
+      sizeof (GumCacheImageLookupEntry), gum_compare_lookup_entries);
+}
+
+static gint
+gum_compare_lookup_entries (gconstpointer a,
+                            gconstpointer b)
+{
+  const GumCacheImageLookupEntry * entry_a = a;
+  const GumCacheImageLookupEntry * entry_b = b;
+
+  if (entry_a->real_offset < entry_b->real_offset)
+    return -1;
+  if (entry_a->real_offset > entry_b->real_offset)
+    return 1;
+  return 0;
+}
+
+static void
 gum_cache_image_builder_lay_out (GumCacheImageBuilder * self)
 {
-  const guint32 part_limits[GUM_N_CODE_PARTS] = {
-    GUM_CODE_SLAB_SIZE_DYNAMIC,
-    GUM_SLOW_SLAB_SIZE_DYNAMIC,
-    GUM_POOL_SLAB_SIZE_DYNAMIC,
-  };
-  const GumCodePart part_order[GUM_N_CODE_PARTS] = {
-    GUM_CODE_PART_FAST,
-    GUM_CODE_PART_POOL,
-    GUM_CODE_PART_SLOW,
-  };
   GumCacheImageChunk * chunk;
   guint i, part;
 
-  self->code_size =
-      GUM_ALIGN_SIZE (self->helpers_code.length, GUM_CACHE_IMAGE_PAGE_SIZE);
-
   chunk = NULL;
-  for (i = 0; i != self->plans.length; i++)
+  for (i = 0; i != self->lookup.length; i++)
   {
-    GumCacheImagePlan * plan = gum_metal_array_element_at (&self->plans, i);
+    const GumCacheImageLookupEntry * entry =
+        gum_metal_array_element_at (&self->lookup, i);
+    GumCacheImagePlan * plan =
+        gum_metal_array_element_at (&self->plans, entry->block);
     const GumCachedBlockHeader * header = plan->cached.header;
     guint32 sizes[GUM_N_CODE_PARTS];
-    gboolean fits;
 
     sizes[GUM_CODE_PART_FAST] = GUM_INVALIDATE_TRAMPOLINE_SIZE +
         header->code_size + GUM_ALIGN_SIZE (header->real_size, 4);
     sizes[GUM_CODE_PART_SLOW] = header->slow_size;
     sizes[GUM_CODE_PART_POOL] = sizeof (guint64) + header->pool_size;
 
-    fits = chunk != NULL;
-    for (part = 0; part != GUM_N_CODE_PARTS && fits; part++)
-      fits = chunk->sizes[part] + sizes[part] <= part_limits[part];
-
-    if (!fits)
+    if (chunk != NULL &&
+        !gum_cache_image_builder_chunk_can_take (self, chunk, sizes))
     {
-      chunk = gum_metal_array_append (&self->chunks);
-      memset (chunk, 0, sizeof (GumCacheImageChunk));
+      gum_cache_image_builder_close_chunk (self, chunk);
+      chunk = NULL;
     }
 
+    if (chunk == NULL)
+    {
+      chunk = gum_cache_image_builder_open_chunk (self, sizes);
+      if (chunk == NULL)
+      {
+        plan->included = FALSE;
+        continue;
+      }
+    }
+
+    plan->span = self->spans.length - 1;
     plan->chunk = self->chunks.length - 1;
     for (part = 0; part != GUM_N_CODE_PARTS; part++)
     {
@@ -8021,26 +8288,121 @@ gum_cache_image_builder_lay_out (GumCacheImageBuilder * self)
     }
   }
 
-  for (i = 0; i != self->chunks.length; i++)
-  {
-    chunk = gum_metal_array_element_at (&self->chunks, i);
-
-    for (part = 0; part != GUM_N_CODE_PARTS; part++)
-    {
-      GumCodePart id = part_order[part];
-
-      chunk->bases[id] = self->code_size;
-      self->code_size +=
-          GUM_ALIGN_SIZE (chunk->sizes[id], GUM_CACHE_IMAGE_PAGE_SIZE);
-    }
-  }
+  if (chunk != NULL)
+    gum_cache_image_builder_close_chunk (self, chunk);
 
   for (i = 0; i != self->plans.length; i++)
   {
     GumCacheImagePlan * plan = gum_metal_array_element_at (&self->plans, i);
 
-    plan->included = gum_cache_image_builder_can_relocate (self, plan);
+    if (plan->included)
+      plan->included = gum_cache_image_builder_can_relocate (self, plan);
   }
+}
+
+static gboolean
+gum_cache_image_builder_chunk_can_take (GumCacheImageBuilder * self,
+                                        const GumCacheImageChunk * chunk,
+                                        const guint32 * sizes)
+{
+  const guint32 part_limits[GUM_N_CODE_PARTS] = {
+    GUM_CODE_SLAB_SIZE_DYNAMIC,
+    GUM_SLOW_SLAB_SIZE_DYNAMIC,
+    GUM_POOL_SLAB_SIZE_DYNAMIC,
+  };
+  const GumCacheImageSpan * span;
+  guint32 grown[GUM_N_CODE_PARTS];
+  guint part;
+
+  for (part = 0; part != GUM_N_CODE_PARTS; part++)
+  {
+    grown[part] = chunk->sizes[part] + sizes[part];
+    if (grown[part] > part_limits[part])
+      return FALSE;
+  }
+
+  span = gum_metal_array_element_at (&self->spans, self->spans.length - 1);
+
+  return (guint64) self->code_size + gum_cache_image_measure_chunk (grown) <=
+      (guint64) span->code_offset + self->recipe->image_span_size;
+}
+
+static GumCacheImageChunk *
+gum_cache_image_builder_open_chunk (GumCacheImageBuilder * self,
+                                    const guint32 * sizes)
+{
+  guint64 chunk_size, span_end;
+  GumCacheImageChunk * chunk;
+
+  chunk_size = gum_cache_image_measure_chunk (sizes);
+
+  span_end = 0;
+  if (self->spans.length != 0)
+  {
+    const GumCacheImageSpan * span = gum_metal_array_element_at (&self->spans,
+        self->spans.length - 1);
+
+    span_end = (guint64) span->code_offset + self->recipe->image_span_size;
+  }
+
+  if (self->code_size + chunk_size > span_end)
+  {
+    if (gum_cache_image_builder_measure_helpers (self) + chunk_size >
+        self->recipe->image_span_size)
+    {
+      return NULL;
+    }
+
+    gum_cache_image_builder_open_span (self);
+  }
+
+  chunk = gum_metal_array_append (&self->chunks);
+  memset (chunk, 0, sizeof (GumCacheImageChunk));
+
+  return chunk;
+}
+
+static void
+gum_cache_image_builder_open_span (GumCacheImageBuilder * self)
+{
+  GumCacheImageSpan * span;
+
+  span = gum_metal_array_append (&self->spans);
+  span->code_offset = self->code_size;
+  span->code_size = gum_cache_image_builder_measure_helpers (self);
+
+  self->code_size += span->code_size;
+}
+
+static void
+gum_cache_image_builder_close_chunk (GumCacheImageBuilder * self,
+                                     GumCacheImageChunk * chunk)
+{
+  const GumCodePart part_order[GUM_N_CODE_PARTS] = {
+    GUM_CODE_PART_FAST,
+    GUM_CODE_PART_POOL,
+    GUM_CODE_PART_SLOW,
+  };
+  GumCacheImageSpan * span;
+  guint part;
+
+  for (part = 0; part != GUM_N_CODE_PARTS; part++)
+  {
+    GumCodePart id = part_order[part];
+
+    chunk->bases[id] = self->code_size;
+    self->code_size +=
+        GUM_ALIGN_SIZE (chunk->sizes[id], GUM_CACHE_IMAGE_PAGE_SIZE);
+  }
+
+  span = gum_metal_array_element_at (&self->spans, self->spans.length - 1);
+  span->code_size = self->code_size - span->code_offset;
+}
+
+static guint32
+gum_cache_image_builder_measure_helpers (GumCacheImageBuilder * self)
+{
+  return GUM_ALIGN_SIZE (self->helpers_code.length, GUM_CACHE_IMAGE_PAGE_SIZE);
 }
 
 static gboolean
@@ -8065,7 +8427,8 @@ gum_cache_image_builder_can_relocate (GumCacheImageBuilder * self,
 
   insn = GUINT32_TO_LE (GUM_B_IMM);
   if (!gum_encode_pc_relative (&insn, trampoline + sizeof (guint32),
-      self->helpers[GUM_INVALIDATOR_HELPER]))
+      gum_cache_image_builder_locate_helper (self, plan->span,
+        GUM_INVALIDATOR_HELPER)))
   {
     return FALSE;
   }
@@ -8079,8 +8442,11 @@ gum_cache_image_builder_can_relocate (GumCacheImageBuilder * self,
 
     memcpy (&insn, gum_cache_image_plan_get_source (plan, fixup->part) +
         fixup->offset, sizeof (insn));
-    if (!gum_cache_image_builder_relocate (self, positions, fixup, &insn))
+    if (!gum_cache_image_builder_relocate (self, plan, positions, fixup,
+        &insn))
+    {
       return FALSE;
+    }
   }
 
   return TRUE;
@@ -8102,25 +8468,59 @@ gum_cache_image_builder_locate_parts (GumCacheImageBuilder * self,
       plan->offsets[GUM_CODE_PART_POOL] + sizeof (guint64);
 }
 
+static guint32
+gum_cache_image_builder_locate_helper (GumCacheImageBuilder * self,
+                                       guint span,
+                                       guint helper)
+{
+  const GumCacheImageSpan * entry =
+      gum_metal_array_element_at (&self->spans, span);
+
+  return entry->code_offset + self->helpers[helper];
+}
+
 static gboolean
 gum_cache_image_builder_relocate (GumCacheImageBuilder * self,
+                                  const GumCacheImagePlan * plan,
                                   const guint32 * positions,
                                   const GumCachedFixup * fixup,
                                   guint32 * insn)
 {
   GumAddress target = (fixup->kind == GUM_CACHED_FIXUP_PCREL_CODE)
       ? positions[fixup->arg] + fixup->value
-      : self->helpers[fixup->arg];
+      : gum_cache_image_builder_locate_helper (self, plan->span, fixup->arg);
 
   return gum_encode_pc_relative (insn, positions[fixup->part] + fixup->offset,
       target);
 }
 
 static void
+gum_cache_image_builder_index_blocks (GumCacheImageBuilder * self)
+{
+  GumCacheImagePlan * plans = self->plans.data;
+  GumCacheImageLookupEntry * lookup = self->lookup.data;
+  guint i, n;
+
+  for (i = 0; i != self->plans.length; i++)
+  {
+    if (plans[i].included)
+      plans[i].index = self->n_blocks++;
+  }
+
+  n = 0;
+  for (i = 0; i != self->lookup.length; i++)
+  {
+    if (plans[lookup[i].block].included)
+      lookup[n++] = lookup[i];
+  }
+  self->lookup.length = n;
+}
+
+static void
 gum_cache_image_builder_resolve_links (GumCacheImageBuilder * self,
                                        const guint8 * unit_id)
 {
-  guint own_unit, n_blocks, n_links, i, j;
+  guint own_unit, n_links, i, j;
 
   if (self->recipe->trust_class < 0 ||
       !gum_cache_image_builder_find_unit (self, unit_id, &own_unit))
@@ -8128,17 +8528,14 @@ gum_cache_image_builder_resolve_links (GumCacheImageBuilder * self,
     return;
   }
 
-  n_blocks = 0;
   n_links = 0;
   for (i = 0; i != self->plans.length; i++)
   {
-    GumCacheImagePlan * plan = gum_metal_array_element_at (&self->plans, i);
+    const GumCacheImagePlan * plan =
+        gum_metal_array_element_at (&self->plans, i);
 
-    if (!plan->included)
-      continue;
-
-    plan->index = n_blocks++;
-    n_links += plan->cached.header->n_links;
+    if (plan->included)
+      n_links += plan->cached.header->n_links;
   }
   gum_metal_array_ensure_capacity (&self->links, n_links);
 
@@ -8157,21 +8554,37 @@ gum_cache_image_builder_resolve_links (GumCacheImageBuilder * self,
     for (j = 0; j != cached->header->n_links; j++)
     {
       const GumCachedLink * link = &cached->links[j];
+      guint32 site, insn;
       const GumCacheImagePlan * target;
       guint32 target_positions[GUM_N_CODE_PARTS];
-      guint32 site, insn;
       GumCacheImageLink * resolved;
 
       if (plan->units[link->target_unit] != own_unit)
         continue;
 
+      site = positions[GUM_CODE_PART_FAST] + link->code_offset;
+
       target = gum_cache_image_builder_find_plan (self, link->target_offset);
-      if (target == NULL || !target->included)
+      if (target == NULL)
+      {
+        if (link->target_offset <= G_MAXUINT32)
+        {
+          GumCacheImagePendingLink * pending =
+              gum_metal_array_append (&self->pending_links);
+
+          pending->source = plan->index;
+          pending->site = site;
+          pending->target_offset = link->target_offset;
+        }
+
+        continue;
+      }
+
+      if (target->span != plan->span)
         continue;
 
       gum_cache_image_builder_locate_parts (self, target, target_positions);
 
-      site = positions[GUM_CODE_PART_FAST] + link->code_offset;
       insn = GUINT32_TO_LE (GUM_B_IMM);
       if (!gum_encode_pc_relative (&insn, site,
           target_positions[GUM_CODE_PART_FAST] + GUM_RESTORATION_PROLOG_SIZE))
@@ -8192,21 +8605,21 @@ static const GumCacheImagePlan *
 gum_cache_image_builder_find_plan (GumCacheImageBuilder * self,
                                    guint64 real_offset)
 {
-  const GumCacheImagePlan * plans = self->plans.data;
+  const GumCacheImageLookupEntry * entries = self->lookup.data;
   guint low, high;
 
   low = 0;
-  high = self->plans.length;
+  high = self->lookup.length;
 
   while (low != high)
   {
     guint mid = low + ((high - low) / 2);
-    const GumCacheImagePlan * plan = &plans[mid];
+    const GumCacheImageLookupEntry * entry = &entries[mid];
 
-    if (plan->real_offset == real_offset)
-      return plan;
+    if (entry->real_offset == real_offset)
+      return gum_metal_array_element_at (&self->plans, entry->block);
 
-    if (plan->real_offset < real_offset)
+    if (entry->real_offset < real_offset)
       low = mid + 1;
     else
       high = mid;
@@ -8218,7 +8631,12 @@ gum_cache_image_builder_find_plan (GumCacheImageBuilder * self,
 static void
 gum_cache_image_builder_count (GumCacheImageBuilder * self)
 {
-  guint i, j, kind, arg;
+  guint n_groups, i, j;
+
+  n_groups = self->spans.length * GUM_CACHED_FIXUP_PCREL_CODE *
+      GUM_CACHE_IMAGE_MAX_UNITS;
+  self->slot_counts = gum_internal_calloc (n_groups, sizeof (guint32));
+  self->slot_cursors = gum_internal_calloc (n_groups, sizeof (guint32));
 
   for (i = 0; i != self->plans.length; i++)
   {
@@ -8230,12 +8648,12 @@ gum_cache_image_builder_count (GumCacheImageBuilder * self)
     if (!plan->included)
       continue;
 
-    self->n_blocks++;
     self->n_ic_tables += header->n_ic_tables;
     self->n_excluded_calls += header->n_excluded_calls;
     self->cache_data_size += GUM_ALIGN_SIZE (header->cache_data_size, 8);
 
-    self->slot_counts[GUM_CACHED_FIXUP_SLOT_BLOCK][0]++;
+    self->slot_counts[gum_cache_image_slot_group_index (plan->span,
+        GUM_CACHED_FIXUP_SLOT_BLOCK, 0)]++;
 
     for (j = 0; j != header->n_fixups; j++)
     {
@@ -8243,27 +8661,28 @@ gum_cache_image_builder_count (GumCacheImageBuilder * self)
 
       if (gum_cached_block_owns_slot (cached, j))
       {
-        self->slot_counts[fixup->kind]
-            [gum_cache_image_plan_map_arg (plan, fixup)]++;
+        self->slot_counts[gum_cache_image_slot_group_index (plan->span,
+            fixup->kind, gum_cache_image_plan_map_arg (plan, fixup))]++;
       }
     }
   }
 
-  self->slot_counts[self->invalidator_literal_kind][self->libgum_unit]++;
-
-  for (kind = 0; kind != GUM_CACHED_FIXUP_PCREL_CODE; kind++)
+  for (i = 0; i != self->spans.length; i++)
   {
-    for (arg = 0; arg != GUM_CACHE_IMAGE_MAX_UNITS; arg++)
-    {
-      guint32 count = self->slot_counts[kind][arg];
+    self->slot_counts[gum_cache_image_slot_group_index (i,
+        self->invalidator_literal_kind, self->libgum_unit)]++;
+  }
 
-      if (count == 0)
-        continue;
+  for (i = 0; i != n_groups; i++)
+  {
+    guint32 count = self->slot_counts[i];
 
-      self->slot_cursors[kind][arg] = self->n_slots;
-      self->n_slot_groups++;
-      self->n_slots += count;
-    }
+    if (count == 0)
+      continue;
+
+    self->slot_cursors[i] = self->n_slots;
+    self->n_slot_groups++;
+    self->n_slots += count;
   }
 }
 
@@ -8276,9 +8695,11 @@ gum_cache_image_builder_emit (GumCacheImageBuilder * self,
   GumCacheImageSection sections[GUM_CACHE_IMAGE_N_SECTIONS];
   guint32 offset;
   GumCacheImageHeader * header;
+  GumCacheImageLookupEntry * lookup;
+  GumCacheImagePlan * plans;
   guint8 * cursor;
   GumCacheImageSlotGroup * group;
-  guint kind, arg, index;
+  guint n_groups;
 
   region_names_size = 0;
   for (i = 0; i != self->region_names.length; i++)
@@ -8288,10 +8709,15 @@ gum_cache_image_builder_emit (GumCacheImageBuilder * self,
   }
 
   memset (sections, 0, sizeof (sections));
-  offset = GUM_ALIGN_SIZE (sizeof (GumCacheImageHeader), 8);
 
   sections[GUM_CACHE_IMAGE_SECTION_BLOCKS].size =
       self->n_blocks * sizeof (GumCacheImageBlock);
+  sections[GUM_CACHE_IMAGE_SECTION_LOOKUP].size =
+      self->lookup.length * sizeof (GumCacheImageLookupEntry);
+  sections[GUM_CACHE_IMAGE_SECTION_SPANS].size =
+      self->spans.length * sizeof (GumCacheImageSpan);
+  sections[GUM_CACHE_IMAGE_SECTION_CHUNKS].size =
+      self->chunks.length * sizeof (GumCacheImageChunk);
   sections[GUM_CACHE_IMAGE_SECTION_UNITS].size =
       self->unit_ids.length * GUM_STALKER_CACHE_UNIT_ID_SIZE;
   sections[GUM_CACHE_IMAGE_SECTION_REGION_NAMES].size = region_names_size;
@@ -8301,6 +8727,8 @@ gum_cache_image_builder_emit (GumCacheImageBuilder * self,
       self->n_excluded_calls * sizeof (GumCachedExcludedCall);
   sections[GUM_CACHE_IMAGE_SECTION_LINKS].size =
       self->links.length * sizeof (GumCacheImageLink);
+  sections[GUM_CACHE_IMAGE_SECTION_PENDING_LINKS].size =
+      self->pending_links.length * sizeof (GumCacheImagePendingLink);
   sections[GUM_CACHE_IMAGE_SECTION_CACHE_DATA].size = self->cache_data_size;
   sections[GUM_CACHE_IMAGE_SECTION_SLOT_GROUPS].size =
       self->n_slot_groups * sizeof (GumCacheImageSlotGroup);
@@ -8308,7 +8736,8 @@ gum_cache_image_builder_emit (GumCacheImageBuilder * self,
       self->n_slots * sizeof (guint32);
   sections[GUM_CACHE_IMAGE_SECTION_CODE].size = self->code_size;
 
-  offset = GUM_ALIGN_SIZE (offset, GUM_CACHE_IMAGE_PAGE_SIZE);
+  offset = GUM_ALIGN_SIZE (sizeof (GumCacheImageHeader),
+      GUM_CACHE_IMAGE_PAGE_SIZE);
   sections[GUM_CACHE_IMAGE_SECTION_CODE].offset = offset;
   offset += self->code_size;
   for (i = 0; i != GUM_CACHE_IMAGE_SECTION_CODE; i++)
@@ -8325,11 +8754,32 @@ gum_cache_image_builder_emit (GumCacheImageBuilder * self,
   header->magic = GUM_CACHE_IMAGE_MAGIC;
   header->format_version = GUM_CACHE_IMAGE_FORMAT_VERSION;
   memcpy (header->helpers, self->helpers, sizeof (self->helpers));
+  header->helpers_size = self->helpers_code.length;
+  header->helpers_literals = self->helpers_literals;
+  header->invalidator_literal = self->invalidator_literal;
   header->n_ic_tables = self->n_ic_tables;
   memcpy (header->sections, sections, sizeof (header->sections));
 
   self->payload = image->payload.data;
   self->header = header;
+
+  memcpy (self->payload + sections[GUM_CACHE_IMAGE_SECTION_SPANS].offset,
+      self->spans.data, sections[GUM_CACHE_IMAGE_SECTION_SPANS].size);
+
+  memcpy (self->payload + sections[GUM_CACHE_IMAGE_SECTION_CHUNKS].offset,
+      self->chunks.data, sections[GUM_CACHE_IMAGE_SECTION_CHUNKS].size);
+
+  lookup = (GumCacheImageLookupEntry *)
+      (self->payload + sections[GUM_CACHE_IMAGE_SECTION_LOOKUP].offset);
+  plans = self->plans.data;
+  for (i = 0; i != self->lookup.length; i++)
+  {
+    const GumCacheImageLookupEntry * entry =
+        gum_metal_array_element_at (&self->lookup, i);
+
+    lookup[i].real_offset = entry->real_offset;
+    lookup[i].block = plans[entry->block].index;
+  }
 
   memcpy (self->payload + sections[GUM_CACHE_IMAGE_SECTION_UNITS].offset,
       self->unit_ids.data, sections[GUM_CACHE_IMAGE_SECTION_UNITS].size);
@@ -8353,44 +8803,63 @@ gum_cache_image_builder_emit (GumCacheImageBuilder * self,
   memcpy (self->payload + sections[GUM_CACHE_IMAGE_SECTION_LINKS].offset,
       self->links.data, sections[GUM_CACHE_IMAGE_SECTION_LINKS].size);
 
+  memcpy (self->payload +
+      sections[GUM_CACHE_IMAGE_SECTION_PENDING_LINKS].offset,
+      self->pending_links.data,
+      sections[GUM_CACHE_IMAGE_SECTION_PENDING_LINKS].size);
+
   group = (GumCacheImageSlotGroup *)
       (self->payload + sections[GUM_CACHE_IMAGE_SECTION_SLOT_GROUPS].offset);
-  for (kind = 0; kind != GUM_CACHED_FIXUP_PCREL_CODE; kind++)
+  n_groups = self->spans.length * GUM_CACHED_FIXUP_PCREL_CODE *
+      GUM_CACHE_IMAGE_MAX_UNITS;
+  for (i = 0; i != n_groups; i++)
   {
-    for (arg = 0; arg != GUM_CACHE_IMAGE_MAX_UNITS; arg++)
-    {
-      if (self->slot_counts[kind][arg] == 0)
-        continue;
+    if (self->slot_counts[i] == 0)
+      continue;
 
-      group->kind = kind;
-      group->arg = arg;
-      group->n_slots = self->slot_counts[kind][arg];
-      group++;
-    }
+    group->kind = (i / GUM_CACHE_IMAGE_MAX_UNITS) % GUM_CACHED_FIXUP_PCREL_CODE;
+    group->arg = i % GUM_CACHE_IMAGE_MAX_UNITS;
+    group->span = i / (GUM_CACHED_FIXUP_PCREL_CODE * GUM_CACHE_IMAGE_MAX_UNITS);
+    group->n_slots = self->slot_counts[i];
+    group++;
   }
 
-  cursor = self->payload + sections[GUM_CACHE_IMAGE_SECTION_CODE].offset;
-  memcpy (cursor, self->helpers_code.data, self->helpers_code.length);
-  memcpy (cursor + self->invalidator_literal,
-      &self->invalidator_literal_value, sizeof (guint64));
-  gum_cache_image_builder_add_slot (self, self->invalidator_literal_kind,
-      self->libgum_unit, self->invalidator_literal);
+  for (i = 0; i != self->spans.length; i++)
+    gum_cache_image_builder_emit_span (self, i);
 
-  index = 0;
   for (i = 0; i != self->plans.length; i++)
   {
-    const GumCacheImagePlan * plan =
-        gum_metal_array_element_at (&self->plans, i);
+    const GumCacheImagePlan * plan = &plans[i];
 
     if (plan->included)
-      gum_cache_image_builder_emit_block (self, plan, index++);
+      gum_cache_image_builder_emit_block (self, plan, image);
   }
+}
+
+static void
+gum_cache_image_builder_emit_span (GumCacheImageBuilder * self,
+                                   guint index)
+{
+  const GumCacheImageSpan * span =
+      gum_metal_array_element_at (&self->spans, index);
+  guint8 * code;
+
+  code = self->payload +
+      self->header->sections[GUM_CACHE_IMAGE_SECTION_CODE].offset +
+      span->code_offset;
+
+  memcpy (code, self->helpers_code.data, self->helpers_code.length);
+  memcpy (code + self->invalidator_literal, &self->invalidator_literal_value,
+      sizeof (guint64));
+  gum_cache_image_builder_add_slot (self, index,
+      self->invalidator_literal_kind, self->libgum_unit,
+      span->code_offset + self->invalidator_literal);
 }
 
 static void
 gum_cache_image_builder_emit_block (GumCacheImageBuilder * self,
                                     const GumCacheImagePlan * plan,
-                                    guint index)
+                                    GumStalkerCacheImage * image)
 {
   const GumCachedBlock * cached = &plan->cached;
   const GumCachedBlockHeader * header = cached->header;
@@ -8412,7 +8881,7 @@ gum_cache_image_builder_emit_block (GumCacheImageBuilder * self,
   memcpy (code + positions[GUM_CODE_PART_POOL], cached->pool,
       header->pool_size);
 
-  gum_cache_image_builder_write_trampoline (self, positions, index);
+  gum_cache_image_builder_write_trampoline (self, plan, positions);
 
   for (i = 0; i != header->n_fixups; i++)
   {
@@ -8420,18 +8889,18 @@ gum_cache_image_builder_emit_block (GumCacheImageBuilder * self,
 
     if (fixup->kind >= GUM_CACHED_FIXUP_PCREL_CODE)
     {
-      gum_cache_image_builder_relocate (self, positions, fixup,
+      gum_cache_image_builder_relocate (self, plan, positions, fixup,
           (guint32 *) (code + positions[fixup->part] + fixup->offset));
     }
     else if (gum_cached_block_owns_slot (cached, i))
     {
-      gum_cache_image_builder_fill_slot (self, plan, positions, index, fixup);
+      gum_cache_image_builder_fill_slot (self, plan, positions, fixup);
     }
   }
 
   entry = (GumCacheImageBlock *)
       (self->payload + sections[GUM_CACHE_IMAGE_SECTION_BLOCKS].offset) +
-      index;
+      plan->index;
   entry->real_offset = plan->real_offset;
   entry->call_target_offset = header->call_target_offset;
   entry->unit_mask = plan->unit_mask;
@@ -8468,12 +8937,15 @@ gum_cache_image_builder_emit_block (GumCacheImageBuilder * self,
   self->ic_table_cursor += header->n_ic_tables;
   self->excluded_call_cursor += header->n_excluded_calls;
   self->cache_data_cursor += GUM_ALIGN_SIZE (header->cache_data_size, 8);
+
+  _gum_stalker_cache_image_add_manifest_entry (image, plan->real_offset,
+      plan->checksum, FALSE);
 }
 
 static void
 gum_cache_image_builder_write_trampoline (GumCacheImageBuilder * self,
-                                          const guint32 * positions,
-                                          guint index)
+                                          const GumCacheImagePlan * plan,
+                                          const guint32 * positions)
 {
   guint8 * code;
   guint32 trampoline, literal;
@@ -8490,19 +8962,19 @@ gum_cache_image_builder_write_trampoline (GumCacheImageBuilder * self,
   insns[1] = GUINT32_TO_LE (GUM_B_IMM);
   gum_encode_pc_relative (&insns[0], trampoline, literal);
   gum_encode_pc_relative (&insns[1], trampoline + sizeof (guint32),
-      self->helpers[GUM_INVALIDATOR_HELPER]);
+      gum_cache_image_builder_locate_helper (self, plan->span,
+        GUM_INVALIDATOR_HELPER));
 
-  value = (guint64) index * sizeof (GumExecBlock);
+  value = (guint64) plan->index * sizeof (GumExecBlock);
   memcpy (code + literal, &value, sizeof (value));
-  gum_cache_image_builder_add_slot (self, GUM_CACHED_FIXUP_SLOT_BLOCK, 0,
-      literal);
+  gum_cache_image_builder_add_slot (self, plan->span,
+      GUM_CACHED_FIXUP_SLOT_BLOCK, 0, literal);
 }
 
 static void
 gum_cache_image_builder_fill_slot (GumCacheImageBuilder * self,
                                    const GumCacheImagePlan * plan,
                                    const guint32 * positions,
-                                   guint index,
                                    const GumCachedFixup * fixup)
 {
   guint8 * code;
@@ -8516,7 +8988,7 @@ gum_cache_image_builder_fill_slot (GumCacheImageBuilder * self,
   switch (fixup->kind)
   {
     case GUM_CACHED_FIXUP_SLOT_BLOCK:
-      value = ((guint64) index * sizeof (GumExecBlock)) + fixup->value;
+      value = ((guint64) plan->index * sizeof (GumExecBlock)) + fixup->value;
       break;
     case GUM_CACHED_FIXUP_SLOT_IC:
       value = ((guint64) (self->ic_table_cursor + fixup->arg) *
@@ -8536,12 +9008,13 @@ gum_cache_image_builder_fill_slot (GumCacheImageBuilder * self,
   }
 
   memcpy (code + location, &value, sizeof (value));
-  gum_cache_image_builder_add_slot (self, fixup->kind,
+  gum_cache_image_builder_add_slot (self, plan->span, fixup->kind,
       gum_cache_image_plan_map_arg (plan, fixup), location);
 }
 
 static void
 gum_cache_image_builder_add_slot (GumCacheImageBuilder * self,
+                                  guint span,
                                   guint kind,
                                   guint arg,
                                   guint32 location)
@@ -8549,7 +9022,8 @@ gum_cache_image_builder_add_slot (GumCacheImageBuilder * self,
   guint32 * slots = (guint32 *) (self->payload +
       self->header->sections[GUM_CACHE_IMAGE_SECTION_SLOTS].offset);
 
-  slots[self->slot_cursors[kind][arg]++] = location;
+  slots[self->slot_cursors[
+      gum_cache_image_slot_group_index (span, kind, arg)]++] = location;
 }
 
 static void
@@ -8558,27 +9032,35 @@ gum_cache_image_builder_describe (GumCacheImageBuilder * self,
 {
   static const gchar * section_names[GUM_CACHE_IMAGE_SECTION_CODE] = {
     "blocks",
+    "lookup",
+    "spans",
+    "chunks",
     "units",
     "region_names",
     "region_extents",
     "excluded_calls",
     "links",
+    "pending_links",
     "cache_data",
     "slot_groups",
     "slots",
   };
-  const GumCacheImageSection * sections = self->header->sections;
+  const GumCacheImageHeader * header = self->header;
+  const GumCacheImageSection * sections = header->sections;
   const GumCacheImageSection * code = &sections[GUM_CACHE_IMAGE_SECTION_CODE];
-  guint i, plan_index;
+  const GumCacheImageSpan * spans = self->spans.data;
+  const GumCacheImageChunk * chunks = self->chunks.data;
+  const GumCacheImageBlock * blocks;
+  guint i, j;
 
   image->cpu_type = GUM_CPU_ARM64;
   image->code.offset = code->offset;
   image->code.size = code->size;
 
   gum_metal_array_ensure_capacity (&image->function_starts,
-      GUM_N_HELPERS + (2 * self->n_blocks));
+      (self->spans.length * GUM_N_HELPERS) + (2 * self->n_blocks));
   gum_metal_array_ensure_capacity (&image->data_in_code,
-      1 + self->n_blocks + self->chunks.length);
+      self->spans.length + self->chunks.length + self->n_blocks);
 
   _gum_stalker_cache_image_add_table (image, "header", 0,
       sizeof (GumCacheImageHeader));
@@ -8588,77 +9070,69 @@ gum_cache_image_builder_describe (GumCacheImageBuilder * self,
         sections[i].offset, sections[i].size);
   }
 
-  for (i = 0; i != GUM_N_HELPERS; i++)
+  for (i = 0; i != self->spans.length; i++)
   {
-    _gum_stalker_cache_image_add_function_start (image,
-        code->offset + self->helpers[i]);
+    const guint32 span_start = code->offset + spans[i].code_offset;
+
+    for (j = 0; j != GUM_N_HELPERS; j++)
+    {
+      _gum_stalker_cache_image_add_function_start (image,
+          span_start + header->helpers[j]);
+    }
+    _gum_stalker_cache_image_add_data_in_code (image,
+        GUM_STALKER_CACHE_IMAGE_DATA_LITERAL_POOL,
+        span_start + header->helpers_literals,
+        header->helpers_size - header->helpers_literals);
   }
-  _gum_stalker_cache_image_add_data_in_code (image,
-      GUM_STALKER_CACHE_IMAGE_DATA_LITERAL_POOL,
-      code->offset + self->helpers_literals,
-      self->helpers_code.length - self->helpers_literals);
 
-  plan_index = 0;
   for (i = 0; i != self->chunks.length; i++)
-    gum_cache_image_builder_describe_chunk (self, i, &plan_index, image);
-}
-
-static void
-gum_cache_image_builder_describe_chunk (GumCacheImageBuilder * self,
-                                        guint chunk_index,
-                                        guint * plan_index,
-                                        GumStalkerCacheImage * image)
-{
-  const GumCacheImageChunk * chunk =
-      gum_metal_array_element_at (&self->chunks, chunk_index);
-  guint32 code_offset;
-  guint first, end;
-  guint32 positions[GUM_N_CODE_PARTS];
-  guint i;
-
-  code_offset = self->header->sections[GUM_CACHE_IMAGE_SECTION_CODE].offset;
-
-  first = *plan_index;
-  for (end = first; end != self->plans.length; end++)
   {
-    const GumCacheImagePlan * plan =
-        gum_metal_array_element_at (&self->plans, end);
-    const GumCachedBlockHeader * header = plan->cached.header;
+    _gum_stalker_cache_image_add_data_in_code (image,
+        GUM_STALKER_CACHE_IMAGE_DATA_LITERAL_POOL,
+        code->offset + chunks[i].bases[GUM_CODE_PART_POOL],
+        chunks[i].sizes[GUM_CODE_PART_POOL]);
+  }
 
-    if (plan->chunk != chunk_index)
-      break;
-    if (!plan->included)
-      continue;
-
-    gum_cache_image_builder_locate_parts (self, plan, positions);
+  blocks = gum_cache_image_section_data (header,
+      GUM_CACHE_IMAGE_SECTION_BLOCKS);
+  for (i = 0; i != self->n_blocks; i++)
+  {
+    const GumCacheImageBlock * block = &blocks[i];
 
     _gum_stalker_cache_image_add_function_start (image,
-        code_offset + positions[GUM_CODE_PART_FAST]);
+        code->offset + block->code_offset);
     _gum_stalker_cache_image_add_data_in_code (image,
         GUM_STALKER_CACHE_IMAGE_DATA_CODE_SNAPSHOT,
-        code_offset + positions[GUM_CODE_PART_FAST] + header->code_size,
-        GUM_ALIGN_SIZE (header->real_size, 4));
+        code->offset + block->code_offset + block->code_size,
+        GUM_ALIGN_SIZE (block->real_size, 4));
+    if (block->slow_size != 0)
+    {
+      _gum_stalker_cache_image_add_function_start (image,
+          code->offset + block->slow_offset);
+    }
   }
-  *plan_index = end;
+}
 
-  _gum_stalker_cache_image_add_data_in_code (image,
-      GUM_STALKER_CACHE_IMAGE_DATA_LITERAL_POOL,
-      code_offset + chunk->bases[GUM_CODE_PART_POOL],
-      chunk->sizes[GUM_CODE_PART_POOL]);
+static guint32
+gum_cache_image_measure_chunk (const guint32 * sizes)
+{
+  guint32 size;
+  guint part;
 
-  for (i = first; i != end; i++)
-  {
-    const GumCacheImagePlan * plan =
-        gum_metal_array_element_at (&self->plans, i);
+  size = 0;
+  for (part = 0; part != GUM_N_CODE_PARTS; part++)
+    size += GUM_ALIGN_SIZE (sizes[part], GUM_CACHE_IMAGE_PAGE_SIZE);
 
-    if (!plan->included || plan->cached.header->slow_size == 0)
-      continue;
+  return size;
+}
 
-    gum_cache_image_builder_locate_parts (self, plan, positions);
-
-    _gum_stalker_cache_image_add_function_start (image,
-        code_offset + positions[GUM_CODE_PART_SLOW]);
-  }
+static guint
+gum_cache_image_slot_group_index (guint span,
+                                  guint kind,
+                                  guint arg)
+{
+  return (((span * GUM_CACHED_FIXUP_PCREL_CODE) + kind) *
+      GUM_CACHE_IMAGE_MAX_UNITS) + arg;
 }
 
 static guint

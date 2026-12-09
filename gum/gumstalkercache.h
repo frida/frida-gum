@@ -24,6 +24,7 @@ typedef struct _GumStalkerCacheImage GumStalkerCacheImage;
 typedef struct _GumStalkerCacheImageRange GumStalkerCacheImageRange;
 typedef struct _GumStalkerCacheImageTable GumStalkerCacheImageTable;
 typedef struct _GumStalkerCacheImageData GumStalkerCacheImageData;
+typedef struct _GumStalkerCacheManifestEntry GumStalkerCacheManifestEntry;
 typedef void (* GumStalkerCacheBuildImageFunc) (gconstpointer recipe,
     gsize recipe_size, const guint8 * unit_id, GumStalkerCacheEntry * entries,
     guint n_entries, GumStalkerCacheImage * image);
@@ -73,6 +74,12 @@ struct _GumStalkerCacheImageData
   GumStalkerCacheImageRange range;
 };
 
+struct _GumStalkerCacheManifestEntry
+{
+  guint64 key;
+  guint64 checksum;
+};
+
 struct _GumStalkerCacheImage
 {
   GumCpuType cpu_type;
@@ -81,6 +88,8 @@ struct _GumStalkerCacheImage
   GumMetalArray tables;
   GumMetalArray function_starts;
   GumMetalArray data_in_code;
+  GumMetalArray live_manifest;
+  GumMetalArray dead_manifest;
 };
 
 G_GNUC_INTERNAL void _gum_stalker_cache_image_add_table (
@@ -91,6 +100,9 @@ G_GNUC_INTERNAL void _gum_stalker_cache_image_add_function_start (
 G_GNUC_INTERNAL void _gum_stalker_cache_image_add_data_in_code (
     GumStalkerCacheImage * self, GumStalkerCacheImageDataKind kind,
     guint32 offset, guint32 size);
+G_GNUC_INTERNAL void _gum_stalker_cache_image_add_manifest_entry (
+    GumStalkerCacheImage * self, guint64 key, guint64 checksum,
+    gboolean dead);
 
 G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_new (
     const gchar * directory);

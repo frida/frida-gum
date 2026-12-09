@@ -27,7 +27,7 @@
 #define GUM_STALKER_CACHE_FLUSH_THRESHOLD (512 * 1024)
 #define GUM_STALKER_CACHE_RECIPE_NAME_LENGTH 32
 #define GUM_STALKER_CACHE_IMAGE_MAGIC  0x67616d69
-#define GUM_STALKER_CACHE_IMAGE_VERSION 2
+#define GUM_STALKER_CACHE_IMAGE_VERSION 3
 #define GUM_STALKER_CACHE_IMAGE_PAYLOAD_OFFSET (16 * 1024)
 #define GUM_STALKER_CACHE_RECORDS_SUFFIX ".cache"
 #define GUM_STALKER_CACHE_IMAGE_SUFFIX ".image"
@@ -143,11 +143,11 @@ struct _GumStalkerCacheIndexEntry
 struct _GumStalkerCacheImageIdentity
 {
   guint64 lane;
+  guint32 version;
   guint8 unit_id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
   gchar recipe[GUM_STALKER_CACHE_RECIPE_NAME_LENGTH];
-  GumStalkerCacheImageHeader header;
   GumStalkerCacheTarget target;
-  guint64 entries[GUM_STALKER_CACHE_IMAGE_ID_LANES];
+  guint64 manifest[GUM_STALKER_CACHE_IMAGE_ID_LANES];
 };
 
 static guint gum_hash_unit_id (gconstpointer id);
@@ -204,13 +204,13 @@ static void gum_stalker_cache_file_maybe_build_image (
 static guint64 gum_stalker_cache_file_query_image_source (
     GumStalkerCacheFile * self, GumStalkerCache * cache);
 static void gum_stalker_cache_file_collect_entries (GumStalkerCacheFile * self,
-    GumMetalArray * entries, guint64 * digest);
+    GumMetalArray * entries);
+static gint gum_compare_entries_by_position (gconstpointer a,
+    gconstpointer b);
 static void gum_stalker_cache_file_write_image (GumStalkerCacheFile * self,
-    GumStalkerCache * cache, const GumStalkerCacheImage * image,
-    const guint64 * entries_digest);
+    GumStalkerCache * cache, GumStalkerCacheImage * image);
 static void gum_stalker_cache_file_derive_image_id (GumStalkerCacheFile * self,
-    const GumStalkerCacheImageHeader * header,
-    const GumStalkerCacheTarget * target, const guint64 * entries_digest,
+    const GumStalkerCacheImage * image, const GumStalkerCacheTarget * target,
     guint8 * id);
 static gboolean gum_stalker_cache_file_read_header (GumStalkerCacheFile * self,
     GumStalkerCacheFileHeader * header);
@@ -233,6 +233,13 @@ static void gum_stalker_cache_file_put_index (GumStalkerCacheFile * self,
 static void gum_stalker_cache_file_clear_pending (GumStalkerCacheFile * self);
 
 static void gum_stalker_cache_image_init (GumStalkerCacheImage * image);
+static void gum_stalker_cache_image_put_manifest (GumStalkerCacheImage * self,
+    GumStalkerCacheImageHeader * header);
+static gint gum_compare_manifest_entries (gconstpointer a, gconstpointer b);
+static void gum_stalker_cache_image_sort_code_markers (
+    GumStalkerCacheImage * self);
+static gint gum_compare_function_starts (gconstpointer a, gconstpointer b);
+static gint gum_compare_image_data (gconstpointer a, gconstpointer b);
 static void gum_stalker_cache_image_clear (GumStalkerCacheImage * image);
 
 static gboolean gum_stalker_cache_image_header_is_valid (
@@ -1211,7 +1218,6 @@ gum_stalker_cache_file_maybe_build_image (GumStalkerCacheFile * self,
 {
   guint64 source_size;
   GumMetalArray entries;
-  guint64 entries_digest[GUM_STALKER_CACHE_IMAGE_ID_LANES];
   GumStalkerCacheImage image;
 
   source_size = gum_stalker_cache_file_query_image_source (self, cache);
@@ -1224,7 +1230,7 @@ gum_stalker_cache_file_maybe_build_image (GumStalkerCacheFile * self,
   }
 
   gum_metal_array_init (&entries, sizeof (GumStalkerCacheEntry));
-  gum_stalker_cache_file_collect_entries (self, &entries, entries_digest);
+  gum_stalker_cache_file_collect_entries (self, &entries);
 
   gum_stalker_cache_image_init (&image);
   if (entries.length != 0)
@@ -1234,7 +1240,7 @@ gum_stalker_cache_file_maybe_build_image (GumStalkerCacheFile * self,
   }
 
   if (image.payload.length != 0)
-    gum_stalker_cache_file_write_image (self, cache, &image, entries_digest);
+    gum_stalker_cache_file_write_image (self, cache, &image);
   self->image_outdated = FALSE;
 
   gum_stalker_cache_image_clear (&image);
@@ -1267,8 +1273,7 @@ gum_stalker_cache_file_query_image_source (GumStalkerCacheFile * self,
 
 static void
 gum_stalker_cache_file_collect_entries (GumStalkerCacheFile * self,
-                                        GumMetalArray * entries,
-                                        guint64 * digest)
+                                        GumMetalArray * entries)
 {
   GumMetalHashTableIter iter;
   gpointer key, position;
@@ -1276,14 +1281,10 @@ gum_stalker_cache_file_collect_entries (GumStalkerCacheFile * self,
 
   gum_metal_array_ensure_capacity (entries,
       gum_metal_hash_table_size (self->index));
-  digest[0] = 0;
-  digest[1] = 0;
 
   gum_metal_hash_table_iter_init (&iter, self->index);
   while (gum_metal_hash_table_iter_next (&iter, &key, &position))
   {
-    guint64 mixed;
-
     if (!gum_stalker_cache_file_read_record (self, GPOINTER_TO_SIZE (key),
         GPOINTER_TO_SIZE (position), &entry))
     {
@@ -1291,18 +1292,30 @@ gum_stalker_cache_file_collect_entries (GumStalkerCacheFile * self,
     }
 
     *((GumStalkerCacheEntry *) gum_metal_array_append (entries)) = entry;
-
-    mixed = gum_mix (entry.key ^ gum_mix (entry.checksum));
-    digest[0] += mixed;
-    digest[1] += gum_mix (mixed ^ entry.checksum);
   }
+
+  qsort (entries->data, entries->length, sizeof (GumStalkerCacheEntry),
+      gum_compare_entries_by_position);
+}
+
+static gint
+gum_compare_entries_by_position (gconstpointer a,
+                                 gconstpointer b)
+{
+  const GumStalkerCacheEntry * entry_a = a;
+  const GumStalkerCacheEntry * entry_b = b;
+
+  if (entry_a->data < entry_b->data)
+    return -1;
+  if (entry_a->data > entry_b->data)
+    return 1;
+  return 0;
 }
 
 static void
 gum_stalker_cache_file_write_image (GumStalkerCacheFile * self,
                                     GumStalkerCache * cache,
-                                    const GumStalkerCacheImage * image,
-                                    const guint64 * entries_digest)
+                                    GumStalkerCacheImage * image)
 {
   gchar path[PATH_MAX], temp_path[PATH_MAX];
   GumStalkerCacheImageHeader header;
@@ -1326,11 +1339,12 @@ gum_stalker_cache_file_write_image (GumStalkerCacheFile * self,
   header.version = GUM_STALKER_CACHE_IMAGE_VERSION;
   header.records_size = self->committed_size;
   header.payload_offset = GUM_STALKER_CACHE_IMAGE_PAYLOAD_OFFSET;
+  gum_stalker_cache_image_put_manifest (image, &header);
   header.payload_size = image->payload.length;
+  gum_stalker_cache_image_sort_code_markers (image);
 
   _gum_stalker_cache_query_target (&target);
-  gum_stalker_cache_file_derive_image_id (self, &header, &target,
-      entries_digest, id);
+  gum_stalker_cache_file_derive_image_id (self, image, &target, id);
 
   gum_metal_array_init (&prefix, sizeof (guint8));
   gum_metal_array_init (&suffix, sizeof (guint8));
@@ -1359,23 +1373,30 @@ gum_stalker_cache_file_write_image (GumStalkerCacheFile * self,
 }
 
 static void
-gum_stalker_cache_file_derive_image_id (
-    GumStalkerCacheFile * self,
-    const GumStalkerCacheImageHeader * header,
-    const GumStalkerCacheTarget * target,
-    const guint64 * entries_digest,
-    guint8 * id)
+gum_stalker_cache_file_derive_image_id (GumStalkerCacheFile * self,
+                                        const GumStalkerCacheImage * image,
+                                        const GumStalkerCacheTarget * target,
+                                        guint8 * id)
 {
   GumStalkerCacheImageIdentity identity;
+  const GumStalkerCacheManifestEntry * entries;
   guint64 lanes[GUM_STALKER_CACHE_IMAGE_ID_LANES];
   guint i;
 
   memset (&identity, 0, sizeof (identity));
+  identity.version = GUM_STALKER_CACHE_IMAGE_VERSION;
   memcpy (identity.unit_id, self->unit->id, sizeof (identity.unit_id));
   memcpy (identity.recipe, self->recipe->name, sizeof (identity.recipe));
-  identity.header = *header;
   identity.target = *target;
-  memcpy (identity.entries, entries_digest, sizeof (identity.entries));
+
+  entries = image->live_manifest.data;
+  for (i = 0; i != image->live_manifest.length; i++)
+  {
+    guint64 mixed = gum_mix (entries[i].key ^ gum_mix (entries[i].checksum));
+
+    identity.manifest[0] += mixed;
+    identity.manifest[1] += gum_mix (mixed ^ entries[i].checksum);
+  }
 
   for (i = 0; i != GUM_STALKER_CACHE_IMAGE_ID_LANES; i++)
   {
@@ -1666,6 +1687,10 @@ gum_stalker_cache_image_init (GumStalkerCacheImage * image)
   gum_metal_array_init (&image->function_starts, sizeof (guint32));
   gum_metal_array_init (&image->data_in_code,
       sizeof (GumStalkerCacheImageData));
+  gum_metal_array_init (&image->live_manifest,
+      sizeof (GumStalkerCacheManifestEntry));
+  gum_metal_array_init (&image->dead_manifest,
+      sizeof (GumStalkerCacheManifestEntry));
 }
 
 void
@@ -1706,9 +1731,111 @@ _gum_stalker_cache_image_add_data_in_code (GumStalkerCacheImage * self,
   data->range.size = size;
 }
 
+void
+_gum_stalker_cache_image_add_manifest_entry (GumStalkerCacheImage * self,
+                                             guint64 key,
+                                             guint64 checksum,
+                                             gboolean dead)
+{
+  GumStalkerCacheManifestEntry * entry;
+
+  entry = gum_metal_array_append (
+      dead ? &self->dead_manifest : &self->live_manifest);
+  entry->key = key;
+  entry->checksum = checksum;
+}
+
+static void
+gum_stalker_cache_image_put_manifest (GumStalkerCacheImage * self,
+                                      GumStalkerCacheImageHeader * header)
+{
+  gsize live_size, dead_size;
+  guint8 * manifest;
+
+  qsort (self->live_manifest.data, self->live_manifest.length,
+      sizeof (GumStalkerCacheManifestEntry), gum_compare_manifest_entries);
+  qsort (self->dead_manifest.data, self->dead_manifest.length,
+      sizeof (GumStalkerCacheManifestEntry), gum_compare_manifest_entries);
+
+  live_size = self->live_manifest.length *
+      sizeof (GumStalkerCacheManifestEntry);
+  dead_size = self->dead_manifest.length *
+      sizeof (GumStalkerCacheManifestEntry);
+
+  header->manifest_offset = GUM_ALIGN_SIZE (self->payload.length, 8);
+  header->n_live_entries = self->live_manifest.length;
+  header->n_dead_entries = self->dead_manifest.length;
+
+  gum_metal_array_ensure_capacity (&self->payload,
+      header->manifest_offset + live_size + dead_size);
+  memset ((guint8 *) self->payload.data + self->payload.length, 0,
+      header->manifest_offset - self->payload.length);
+  self->payload.length = header->manifest_offset + live_size + dead_size;
+
+  manifest = (guint8 *) self->payload.data + header->manifest_offset;
+  memcpy (manifest, self->live_manifest.data, live_size);
+  memcpy (manifest + live_size, self->dead_manifest.data, dead_size);
+
+  _gum_stalker_cache_image_add_table (self, "manifest",
+      header->manifest_offset, live_size + dead_size);
+}
+
+static gint
+gum_compare_manifest_entries (gconstpointer a,
+                              gconstpointer b)
+{
+  const GumStalkerCacheManifestEntry * entry_a = a;
+  const GumStalkerCacheManifestEntry * entry_b = b;
+
+  if (entry_a->key < entry_b->key)
+    return -1;
+  if (entry_a->key > entry_b->key)
+    return 1;
+  return 0;
+}
+
+static void
+gum_stalker_cache_image_sort_code_markers (GumStalkerCacheImage * self)
+{
+  qsort (self->function_starts.data, self->function_starts.length,
+      sizeof (guint32), gum_compare_function_starts);
+  qsort (self->data_in_code.data, self->data_in_code.length,
+      sizeof (GumStalkerCacheImageData), gum_compare_image_data);
+}
+
+static gint
+gum_compare_function_starts (gconstpointer a,
+                             gconstpointer b)
+{
+  guint32 start_a = *((const guint32 *) a);
+  guint32 start_b = *((const guint32 *) b);
+
+  if (start_a < start_b)
+    return -1;
+  if (start_a > start_b)
+    return 1;
+  return 0;
+}
+
+static gint
+gum_compare_image_data (gconstpointer a,
+                        gconstpointer b)
+{
+  const GumStalkerCacheImageData * data_a = a;
+  const GumStalkerCacheImageData * data_b = b;
+
+  if (data_a->range.offset < data_b->range.offset)
+    return -1;
+  if (data_a->range.offset > data_b->range.offset)
+    return 1;
+  return 0;
+}
+
 static void
 gum_stalker_cache_image_clear (GumStalkerCacheImage * image)
 {
+  gum_metal_array_free (&image->dead_manifest);
+  gum_metal_array_free (&image->live_manifest);
   gum_metal_array_free (&image->data_in_code);
   gum_metal_array_free (&image->function_starts);
   gum_metal_array_free (&image->tables);
@@ -1723,7 +1850,12 @@ gum_stalker_cache_image_header_is_valid (
   return header->magic == GUM_STALKER_CACHE_IMAGE_MAGIC &&
       header->version == GUM_STALKER_CACHE_IMAGE_VERSION &&
       header->payload_offset <= file_size &&
-      header->payload_size <= file_size - header->payload_offset;
+      header->payload_size <= file_size - header->payload_offset &&
+      header->manifest_offset % 8 == 0 &&
+      header->manifest_offset <= header->payload_size &&
+      ((guint64) header->n_live_entries + header->n_dead_entries) *
+        sizeof (GumStalkerCacheManifestEntry) <=
+        header->payload_size - header->manifest_offset;
 }
 
 static GumStalkerCacheBlob *

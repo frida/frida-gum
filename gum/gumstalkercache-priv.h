@@ -42,6 +42,9 @@ struct _GumStalkerCacheImageHeader
   guint64 records_size;
   guint64 payload_offset;
   guint64 payload_size;
+  guint64 manifest_offset;
+  guint32 n_live_entries;
+  guint32 n_dead_entries;
 };
 
 struct _GumStalkerCacheContainer
