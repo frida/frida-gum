@@ -1098,6 +1098,8 @@ gum_tcc_cmodule_relocate (GumTccCModule * self,
   if (gum_memory_can_remap_writable ())
   {
     GumTccApplyContext ctx;
+    gpointer data;
+    size_t data_size;
 
     ctx.module = self;
     ctx.executable_base = base;
@@ -1105,15 +1107,26 @@ gum_tcc_cmodule_relocate (GumTccCModule * self,
 
     gum_memory_patch_code (base, self->size, gum_tcc_cmodule_relocate_views,
         &ctx);
+    if (!ctx.success)
+      return FALSE;
 
-    return ctx.success;
+    data = tcc_get_mem_range (self->state, TCC_MEM_RW, &data_size);
+    if (data_size != 0)
+      gum_mprotect (data, data_size, GUM_PAGE_RW);
+
+    return TRUE;
   }
   else
   {
+    gpointer code;
+    size_t code_size;
+
     if (tcc_relocate_ex (self->state, base, 0) == -1)
       return FALSE;
 
-    gum_memory_mark_code (base, self->size);
+    code = tcc_get_mem_range (self->state, TCC_MEM_RX, &code_size);
+    if (code_size != 0)
+      gum_memory_mark_code (code, code_size);
 
     return TRUE;
   }
