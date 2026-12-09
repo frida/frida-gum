@@ -81,6 +81,8 @@ struct _GumStalkerCacheFile
 
   GumMetalHashTable * pending;
   gsize pending_size;
+
+  gboolean image_outdated;
 };
 
 struct _GumStalkerCacheFileHeader
@@ -407,6 +409,18 @@ _gum_stalker_cache_store (GumStalkerCache * self,
 
   gum_stalker_cache_file_store (
       gum_stalker_cache_obtain_file (self, recipe, unit), key, data, size);
+
+  g_mutex_unlock (&self->mutex);
+}
+
+void
+_gum_stalker_cache_outdate_image (GumStalkerCache * self,
+                                  GumStalkerCacheRecipe * recipe,
+                                  const GumStalkerCacheUnit * unit)
+{
+  g_mutex_lock (&self->mutex);
+
+  gum_stalker_cache_obtain_file (self, recipe, unit)->image_outdated = TRUE;
 
   g_mutex_unlock (&self->mutex);
 }
@@ -1030,7 +1044,8 @@ gum_stalker_cache_file_maybe_build_image (GumStalkerCacheFile * self,
   GumMetalArray entries, payload;
 
   source_size = gum_stalker_cache_file_query_image_source (self, cache);
-  if (source_size != 0 &&
+  if (!self->image_outdated &&
+      source_size != 0 &&
       self->committed_size >= source_size &&
       self->committed_size - source_size <= source_size / 8)
   {
@@ -1044,11 +1059,12 @@ gum_stalker_cache_file_maybe_build_image (GumStalkerCacheFile * self,
   if (entries.length != 0)
   {
     self->recipe->build_image (self->recipe->data, self->recipe->size,
-        entries.data, entries.length, &payload);
+        self->unit->id, entries.data, entries.length, &payload);
   }
 
   if (payload.length != 0)
     gum_stalker_cache_file_write_image (self, cache, &payload);
+  self->image_outdated = FALSE;
 
   gum_metal_array_free (&payload);
   gum_metal_array_free (&entries);

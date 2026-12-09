@@ -65,13 +65,15 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
 #ifdef HAVE_DARWIN
 
 # define CACHE_WORKLOAD_ITERATIONS 100
+# define EXCLUSIVE_WORKLOAD_ITERATIONS 1000
+# define EXCLUSIVE_WORKLOAD_TIMEOUT 30
 # define CACHE_TEST_FRAME_SIZE (128 + 32)
 # define CACHE_HELPER_DIR_ENV "GUM_STALKER_CACHE_TEST_DIR"
 # define CACHE_HELPER_LZMA_DIR_ENV "GUM_STALKER_CACHE_TEST_LZMA_DIR"
 # define CACHE_HELPER_WARM_ENV "GUM_STALKER_CACHE_TEST_WARM"
 # define CACHE_RECORDS_SUFFIX ".cache"
 # define CACHE_IMAGE_SUFFIX ".image"
-# define CACHE_IMAGE_CODE_SIZE_OFFSET ((16 * 1024) + 100)
+# define CACHE_IMAGE_CODE_SIZE_OFFSET ((16 * 1024) + 108)
 # define CACHE_HELPER_RESULT_FORMAT "lzma_transforms=%u transforms=%u " \
     "blocks=%" G_GUINT64_FORMAT " callouts=%" G_GUINT64_FORMAT
 
@@ -262,6 +264,11 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_restore_blocks_from_image)
     TESTENTRY (cache_should_recompile_invalidated_image_blocks)
     TESTENTRY (cache_should_not_change_events_when_serving_from_image)
+    TESTENTRY (cache_should_link_blocks_in_image)
+    TESTENTRY (cache_should_unfollow_thread_spinning_in_linked_blocks)
+    TESTENTRY (cache_should_not_instrument_exclusive_access_from_image)
+    TESTENTRY (cache_should_not_instrument_exclusive_access_from_records)
+    TESTENTRY (cache_should_not_instrument_exclusive_access_from_stale_image)
     TESTENTRY (cache_helper)
   TESTGROUP_END ()
 #endif
@@ -291,6 +298,7 @@ struct _GumTestStalkerObserver
   guint64 n_call_regs;
   guint64 n_rets;
   guint64 n_jmp_regs;
+  guint64 n_static_branches;
 
   guint8 * recorded_backpatches;
   gsize recorded_size;
@@ -346,6 +354,8 @@ typedef struct _VersioningState VersioningState;
 typedef struct _VersionedCallout VersionedCallout;
 typedef struct _CacheTestState CacheTestState;
 typedef struct _InvalidationTestState InvalidationTestState;
+typedef struct _SpinLoop SpinLoop;
+typedef struct _CachePeerRun CachePeerRun;
 typedef guint (* CacheWorkloadRunFunc) (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumEventSink * sink);
 typedef enum _HeapReferenceKind HeapReferenceKind;
@@ -542,6 +552,26 @@ struct _InvalidationTestState
   guint n_transforms;
   gboolean mark_leaf;
   guint n_marked_runs;
+};
+
+struct _CachePeerRun
+{
+  GumStalker * stalker;
+  GumStalkerTransformer * transformer;
+  GumEventSink * sink;
+  guint result;
+};
+
+struct _SpinLoop
+{
+  GumStalker * stalker;
+  GumStalkerTransformer * transformer;
+
+  GThread * thread;
+  volatile GumThreadId thread_id;
+  volatile gint stop;
+  volatile guint rounds;
+  volatile gboolean followed;
 };
 
 struct _CacheTestState
@@ -911,12 +941,34 @@ static guint run_cached_cache_workload (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumEventSink * sink);
 static guint run_cache_workload_keeping_images (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumEventSink * sink);
+static guint follow_cache_workload (GumStalker * stalker,
+    GumStalkerTransformer * transformer, GumEventSink * sink);
 static guint run_cache_workload_from_image (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumEventSink * sink);
+static guint run_cache_workload_from_image_beside_peer (
+    const gchar * cache_dir, GumStalkerTransformer * transformer,
+    GumEventSink * sink);
+static gpointer run_cache_peer (gpointer data);
+static guint run_observed_cache_workload (const gchar * cache_dir,
+    GumStalkerTransformer * transformer, GumStalkerObserver * observer,
+    const volatile guint64 * counter, guint64 * n_counted);
 static guint cache_workload (guint n);
 static guint cache_workload_leaf (guint x);
 static guint cache_workload_rejected (guint x);
 static guint cache_workload_uncacheable (guint x);
+static void spin_loop_start (SpinLoop * self, const gchar * cache_dir,
+    GumStalkerTransformer * transformer);
+static void spin_loop_await_progress (SpinLoop * self);
+static void spin_loop_stop (SpinLoop * self);
+static gpointer run_spin_loop (gpointer data);
+static void cache_spin (volatile gint * stop, volatile guint * rounds);
+static void test_exclusive_access_events (const gchar * removed_suffix);
+static void assert_sinks_equal (GumFakeEventSink * actual,
+    GumFakeEventSink * expected);
+static guint64 run_exclusive_workload (const gchar * cache_dir,
+    GumStalkerTransformer * transformer, GumEventSink * sink, guint32 abort);
+static guint64 exclusive_workload (guint n, guint32 abort);
+static void exclusive_increment (guint64 * value, guint32 abort);
 static guint return_site_workload (guint n);
 static guint return_site_leaf (guint x);
 static guint indirect_branch_workload (guint n);
@@ -983,6 +1035,8 @@ static void gum_test_stalker_observer_increment_call_reg (
 static void gum_test_stalker_observer_increment_ret (
     GumStalkerObserver * observer);
 static void gum_test_stalker_observer_increment_jmp_reg (
+    GumStalkerObserver * observer);
+static void gum_test_stalker_observer_increment_static_branch (
     GumStalkerObserver * observer);
 static void gum_test_stalker_observer_notify_backpatch (
     GumStalkerObserver * observer, const GumBackpatch * backpatch, gsize size);
@@ -8198,6 +8252,8 @@ TESTCASE (cache_should_not_serve_changed_blocks_from_image)
   GumInvocationListener * listener;
   guint n_leaf_calls = 0;
   GArray * starts;
+  GumTestStalkerObserver * observer;
+  guint64 n_static_branches;
 
   cache_dir = make_cache_dir ();
   expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
@@ -8216,10 +8272,15 @@ TESTCASE (cache_should_not_serve_changed_blocks_from_image)
   g_assert_cmpint (gum_interceptor_attach (interceptor, cache_workload_leaf,
       listener, NULL), ==, GUM_ATTACH_OK);
 
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+  observer->backpatch_target =
+      gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (cache_workload_leaf));
+
   starts = g_array_new (FALSE, FALSE, sizeof (GumAddress));
   transformer = make_recording_transformer (starts);
-  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
-      NULL), ==, expected_result);
+  g_assert_cmpuint (run_observed_cache_workload (cache_dir, transformer,
+      GUM_STALKER_OBSERVER (observer), &observer->n_static_branches,
+      &n_static_branches), ==, expected_result);
   g_object_unref (transformer);
 
   gum_interceptor_detach (interceptor, listener);
@@ -8229,6 +8290,9 @@ TESTCASE (cache_should_not_serve_changed_blocks_from_image)
   g_assert_cmpuint (n_leaf_calls, ==, CACHE_WORKLOAD_ITERATIONS);
   g_assert_true (block_starts_contain (starts, cache_workload_leaf));
   g_assert_false (block_starts_contain (starts, cache_workload));
+  g_assert_cmpuint (observer->n_backpatches_to_target, ==, 0);
+
+  g_object_unref (observer);
 
   g_array_free (starts, TRUE);
   remove_cache_dir (cache_dir);
@@ -8346,6 +8410,7 @@ TESTCASE (cache_should_recompile_invalidated_image_blocks)
   guint expected_result, first_result, second_result;
   InvalidationTestState state = { 0, };
   GumStalkerTransformer * transformer;
+  GumTestStalkerObserver * observer;
   GumStalker * stalker;
   guint n_transforms_before;
 
@@ -8357,15 +8422,21 @@ TESTCASE (cache_should_recompile_invalidated_image_blocks)
       ==, expected_result);
   remove_cache_records (cache_dir);
 
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+  observer->backpatch_target =
+      gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (cache_workload_leaf));
+
   stalker = gum_stalker_new ();
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
+  gum_stalker_set_observer (stalker, GUM_STALKER_OBSERVER (observer));
   first_result = cache_workload (iterations);
   n_transforms_before = state.n_transforms;
   state.mark_leaf = TRUE;
   gum_stalker_invalidate (stalker, cache_workload_leaf);
   second_result = cache_workload (iterations);
+  gum_stalker_set_observer (stalker, NULL);
   gum_stalker_unfollow_me (stalker);
 
   while (gum_stalker_garbage_collect (stalker))
@@ -8377,6 +8448,9 @@ TESTCASE (cache_should_recompile_invalidated_image_blocks)
   g_assert_cmpuint (second_result, ==, expected_result);
   g_assert_cmpuint (state.n_transforms, >, n_transforms_before);
   g_assert_cmpuint (state.n_marked_runs, ==, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (observer->n_backpatches_to_target, ==, 0);
+
+  g_object_unref (observer);
 
   remove_cache_dir (cache_dir);
 }
@@ -8385,6 +8459,153 @@ TESTCASE (cache_should_not_change_events_when_serving_from_image)
 {
   test_cache_events (GUM_CALL | GUM_RET, run_cache_workload_from_image);
   test_cache_events (GUM_BLOCK, run_cache_workload_from_image);
+  test_cache_events (GUM_COMPILE, run_cache_workload_from_image);
+  test_cache_events (GUM_COMPILE, run_cache_workload_from_image_beside_peer);
+}
+
+TESTCASE (cache_should_link_blocks_in_image)
+{
+  gchar * cache_dir;
+  guint expected_result, n_transforms;
+  GumStalkerTransformer * transformer;
+  GumTestStalkerObserver * observer;
+  guint64 n_compiled, n_linked;
+
+  cache_dir = make_cache_dir ();
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+
+  remove_cache_images (cache_dir);
+  g_assert_cmpuint (run_observed_cache_workload (cache_dir, transformer,
+      GUM_STALKER_OBSERVER (observer), &observer->n_static_branches,
+      &n_compiled), ==, expected_result);
+  remove_cache_records (cache_dir);
+
+  n_transforms = 0;
+  g_assert_cmpuint (run_observed_cache_workload (cache_dir, transformer,
+      GUM_STALKER_OBSERVER (observer), &observer->n_static_branches,
+      &n_linked), ==, expected_result);
+
+  g_assert_cmpuint (n_compiled, >, 0);
+  g_assert_cmpuint (n_linked, ==, 0);
+  g_assert_cmpuint (n_transforms, ==, 0);
+
+  g_object_unref (observer);
+  g_object_unref (transformer);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_unfollow_thread_spinning_in_linked_blocks)
+{
+  gchar * cache_dir;
+  guint n_transforms;
+  GumStalkerTransformer * transformer;
+  SpinLoop loop;
+  gint64 deadline;
+
+  cache_dir = make_cache_dir ();
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  spin_loop_start (&loop, cache_dir, transformer);
+  spin_loop_stop (&loop);
+  g_assert_true (loop.followed);
+  remove_cache_records (cache_dir);
+
+  n_transforms = 0;
+  spin_loop_start (&loop, cache_dir, transformer);
+  g_assert_cmpuint (n_transforms, ==, 0);
+
+  gum_stalker_unfollow (loop.stalker, loop.thread_id);
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (loop.stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (1000);
+  }
+  g_assert_false (gum_stalker_garbage_collect (loop.stalker));
+  spin_loop_await_progress (&loop);
+
+  spin_loop_stop (&loop);
+  g_assert_false (loop.followed);
+
+  g_object_unref (transformer);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_not_instrument_exclusive_access_from_image)
+{
+  test_exclusive_access_events (CACHE_RECORDS_SUFFIX);
+}
+
+TESTCASE (cache_should_not_instrument_exclusive_access_from_records)
+{
+  test_exclusive_access_events (CACHE_IMAGE_SUFFIX);
+}
+
+TESTCASE (cache_should_not_instrument_exclusive_access_from_stale_image)
+{
+  gchar * cache_dir;
+  guint expected_result;
+  GumFakeEventSink * aborted_sink, * compiled_sink, * cached_sink;
+  guint n_transforms;
+  GumStalkerTransformer * transformer;
+  GHashTable * before_run, * after_run;
+  GHashTableIter iter;
+  gpointer name, inode;
+  guint n_rebuilt;
+
+  cache_dir = make_cache_dir ();
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+
+  aborted_sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  aborted_sink->mask = GUM_EXEC;
+  compiled_sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  compiled_sink->mask = GUM_EXEC;
+  cached_sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  cached_sink->mask = GUM_EXEC;
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      GUM_EVENT_SINK (aborted_sink)), ==, expected_result);
+  remove_cache_images (cache_dir);
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, transformer,
+      GUM_EVENT_SINK (aborted_sink), TRUE), ==, 0);
+  before_run = snapshot_cache_image_inodes (cache_dir);
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, transformer,
+      GUM_EVENT_SINK (cached_sink), FALSE), ==,
+      EXCLUSIVE_WORKLOAD_ITERATIONS);
+  after_run = snapshot_cache_image_inodes (cache_dir);
+
+  remove_cache_images (cache_dir);
+  remove_cache_records (cache_dir);
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, transformer,
+      GUM_EVENT_SINK (compiled_sink), FALSE), ==,
+      EXCLUSIVE_WORKLOAD_ITERATIONS);
+
+  assert_sinks_equal (cached_sink, compiled_sink);
+
+  n_rebuilt = 0;
+  g_hash_table_iter_init (&iter, before_run);
+  while (g_hash_table_iter_next (&iter, &name, &inode))
+  {
+    if (g_hash_table_lookup (after_run, name) != inode)
+      n_rebuilt++;
+  }
+  g_assert_cmpuint (n_rebuilt, >, 0);
+
+  g_hash_table_unref (after_run);
+  g_hash_table_unref (before_run);
+  g_object_unref (cached_sink);
+  g_object_unref (compiled_sink);
+  g_object_unref (aborted_sink);
+  g_object_unref (transformer);
+  remove_cache_dir (cache_dir);
 }
 
 TESTCASE (cache_helper)
@@ -8427,6 +8648,56 @@ TESTCASE (cache_helper)
 
   g_print ("<" CACHE_HELPER_RESULT_FORMAT "> ", n_lzma_transforms,
       n_transforms, state.block_count, state.callout_count);
+}
+
+static void
+test_exclusive_access_events (const gchar * removed_suffix)
+{
+  gchar * cache_dir;
+  GumFakeEventSink * compiled_sink, * cached_sink;
+  guint n_transforms;
+  GumStalkerTransformer * transformer;
+
+  cache_dir = make_cache_dir ();
+
+  compiled_sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  compiled_sink->mask = GUM_EXEC;
+  cached_sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  cached_sink->mask = GUM_EXEC;
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  remove_cache_images (cache_dir);
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, transformer,
+      GUM_EVENT_SINK (compiled_sink), FALSE), ==,
+      EXCLUSIVE_WORKLOAD_ITERATIONS);
+  remove_cache_files (cache_dir, removed_suffix);
+  g_assert_cmpuint (run_exclusive_workload (cache_dir, transformer,
+      GUM_EVENT_SINK (cached_sink), FALSE), ==,
+      EXCLUSIVE_WORKLOAD_ITERATIONS);
+
+  assert_sinks_equal (cached_sink, compiled_sink);
+
+  g_object_unref (cached_sink);
+  g_object_unref (compiled_sink);
+  g_object_unref (transformer);
+  remove_cache_dir (cache_dir);
+}
+
+static void
+assert_sinks_equal (GumFakeEventSink * actual,
+                    GumFakeEventSink * expected)
+{
+  guint i;
+
+  g_assert_cmpuint (expected->events->length, >, 0);
+  g_assert_cmpuint (actual->events->length, ==, expected->events->length);
+  for (i = 0; i != expected->events->length; i++)
+  {
+    assert_events_equal (gum_metal_array_element_at (actual->events, i),
+        gum_metal_array_element_at (expected->events, i));
+  }
 }
 
 static void
@@ -8493,9 +8764,16 @@ assert_events_equal (const GumEvent * actual,
       g_assert_true (actual->ret.target == expected->ret.target);
       g_assert_cmpint (actual->ret.depth, ==, expected->ret.depth);
       break;
+    case GUM_EXEC:
+      g_assert_true (actual->exec.location == expected->exec.location);
+      break;
     case GUM_BLOCK:
       g_assert_true (actual->block.start == expected->block.start);
       g_assert_true (actual->block.end == expected->block.end);
+      break;
+    case GUM_COMPILE:
+      g_assert_true (actual->compile.start == expected->compile.start);
+      g_assert_true (actual->compile.end == expected->compile.end);
       break;
     default:
       g_assert_not_reached ();
@@ -9007,6 +9285,56 @@ run_cache_workload_from_image (const gchar * cache_dir,
 }
 
 static guint
+run_cache_workload_from_image_beside_peer (const gchar * cache_dir,
+                                           GumStalkerTransformer * transformer,
+                                           GumEventSink * sink)
+{
+  volatile guint iterations = CACHE_WORKLOAD_ITERATIONS;
+  CachePeerRun run;
+  guint n_peer_transforms;
+  GumStalkerTransformer * peer_transformer;
+  GumEventSink * peer_sink;
+  GThread * thread;
+
+  remove_cache_records (cache_dir);
+
+  run.stalker = gum_stalker_new ();
+  gum_stalker_set_cache_dir (run.stalker, cache_dir);
+  run.transformer = transformer;
+  run.sink = sink;
+  run.result = 0;
+
+  n_peer_transforms = 0;
+  peer_transformer = make_counting_transformer (&n_peer_transforms, TRUE);
+  peer_sink = gum_fake_event_sink_new ();
+
+  gum_stalker_follow_me (run.stalker, peer_transformer, peer_sink);
+  cache_workload (iterations);
+  thread = g_thread_new ("stalker-test-peer", run_cache_peer, &run);
+  g_thread_join (thread);
+  gum_stalker_unfollow_me (run.stalker);
+
+  while (gum_stalker_garbage_collect (run.stalker))
+    g_usleep (10000);
+  g_object_unref (run.stalker);
+  g_object_unref (peer_sink);
+  g_object_unref (peer_transformer);
+
+  return run.result;
+}
+
+static gpointer
+run_cache_peer (gpointer data)
+{
+  CachePeerRun * run = data;
+
+  run->result = follow_cache_workload (run->stalker, run->transformer,
+      run->sink);
+
+  return NULL;
+}
+
+static guint
 run_cache_workload_keeping_images (const gchar * cache_dir,
                                    GumStalkerTransformer * transformer,
                                    GumEventSink * sink)
@@ -9017,8 +9345,50 @@ run_cache_workload_keeping_images (const gchar * cache_dir,
   stalker = gum_stalker_new ();
   gum_stalker_set_cache_dir (stalker, cache_dir);
 
+  result = follow_cache_workload (stalker, transformer, sink);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+
+  return result;
+}
+
+GUM_NOINLINE static guint
+follow_cache_workload (GumStalker * stalker,
+                       GumStalkerTransformer * transformer,
+                       GumEventSink * sink)
+{
+  guint result;
+
   gum_stalker_follow_me (stalker, transformer, sink);
   result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+  gum_stalker_unfollow_me (stalker);
+
+  return result;
+}
+
+static guint
+run_observed_cache_workload (const gchar * cache_dir,
+                             GumStalkerTransformer * transformer,
+                             GumStalkerObserver * observer,
+                             const volatile guint64 * counter,
+                             guint64 * n_counted)
+{
+  volatile guint iterations = CACHE_WORKLOAD_ITERATIONS;
+  guint result;
+  GumStalker * stalker;
+  guint64 n_before;
+
+  stalker = gum_stalker_new ();
+  gum_stalker_set_cache_dir (stalker, cache_dir);
+
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  gum_stalker_set_observer (stalker, observer);
+  n_before = *counter;
+  result = cache_workload (iterations);
+  *n_counted = *counter - n_before;
+  gum_stalker_set_observer (stalker, NULL);
   gum_stalker_unfollow_me (stalker);
 
   while (gum_stalker_garbage_collect (stalker))
@@ -9060,6 +9430,143 @@ GUM_NOINLINE static guint
 cache_workload_uncacheable (guint x)
 {
   return x + 7;
+}
+
+static void
+spin_loop_start (SpinLoop * self,
+                 const gchar * cache_dir,
+                 GumStalkerTransformer * transformer)
+{
+  self->stalker = gum_stalker_new ();
+  gum_stalker_set_cache_dir (self->stalker, cache_dir);
+  self->transformer = transformer;
+
+  self->thread_id = 0;
+  self->stop = FALSE;
+  self->rounds = 0;
+  self->followed = FALSE;
+  self->thread = g_thread_new ("stalker-test-spinner", run_spin_loop, self);
+  while (self->thread_id == 0)
+    g_thread_yield ();
+
+  spin_loop_await_progress (self);
+}
+
+static void
+spin_loop_await_progress (SpinLoop * self)
+{
+  guint target;
+  gint64 deadline;
+
+  target = self->rounds + 1000;
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (self->rounds < target && g_get_monotonic_time () < deadline)
+    g_usleep (1000);
+  g_assert_cmpuint (self->rounds, >=, target);
+}
+
+static void
+spin_loop_stop (SpinLoop * self)
+{
+  self->stop = TRUE;
+  g_thread_join (self->thread);
+
+  while (gum_stalker_garbage_collect (self->stalker))
+    g_usleep (10000);
+  g_object_unref (self->stalker);
+}
+
+static gpointer
+run_spin_loop (gpointer data)
+{
+  SpinLoop * self = data;
+
+  gum_stalker_follow_me (self->stalker, self->transformer, NULL);
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  cache_spin (&self->stop, &self->rounds);
+
+  self->followed = gum_stalker_is_following_me (self->stalker);
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
+GUM_NOINLINE static void
+cache_spin (volatile gint * stop,
+            volatile guint * rounds)
+{
+  (*rounds)++;
+
+  do
+    (*rounds)++;
+  while (!*stop);
+}
+
+static guint64
+run_exclusive_workload (const gchar * cache_dir,
+                        GumStalkerTransformer * transformer,
+                        GumEventSink * sink,
+                        guint32 abort)
+{
+  volatile guint iterations = EXCLUSIVE_WORKLOAD_ITERATIONS;
+  guint64 result;
+  GumStalker * stalker;
+
+  stalker = gum_stalker_new ();
+  gum_stalker_set_cache_dir (stalker, cache_dir);
+
+  alarm (EXCLUSIVE_WORKLOAD_TIMEOUT);
+  gum_stalker_follow_me (stalker, transformer, sink);
+  result = exclusive_workload (iterations, abort);
+  gum_stalker_unfollow_me (stalker);
+  alarm (0);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+
+  return result;
+}
+
+GUM_NOINLINE static guint64
+exclusive_workload (guint n,
+                    guint32 abort)
+{
+  guint64 value = 0;
+  guint i;
+
+  for (i = 0; i != n; i++)
+    exclusive_increment (&value, abort);
+
+  return value;
+}
+
+GUM_NOINLINE static void
+exclusive_increment (guint64 * value,
+                     guint32 abort)
+{
+  guint64 scratch;
+  guint32 failed;
+
+  asm volatile (
+      "1:\n\t"
+      "ldxr %0, [%2]\n\t"
+      "b 2f\n\t"
+      "2:\n\t"
+      "add %0, %0, #1\n\t"
+      "b 3f\n\t"
+      "3:\n\t"
+      "cbnz %w3, 4f\n\t"
+      "stxr %w1, %0, [%2]\n\t"
+      "cbnz %w1, 1b\n\t"
+      "b 5f\n\t"
+      "4:\n\t"
+      "clrex\n\t"
+      "5:\n\t"
+      : "=&r" (scratch), "=&r" (failed)
+      : "r" (value), "r" (abort)
+      : "memory");
 }
 
 GUM_NOINLINE static guint
@@ -9731,6 +10238,18 @@ gum_test_stalker_observer_iface_init (gpointer g_iface,
   iface->increment_call_reg = gum_test_stalker_observer_increment_call_reg;
   iface->increment_ret = gum_test_stalker_observer_increment_ret;
   iface->increment_jmp_reg = gum_test_stalker_observer_increment_jmp_reg;
+  iface->increment_call_imm = gum_test_stalker_observer_increment_static_branch;
+  iface->increment_jmp_imm = gum_test_stalker_observer_increment_static_branch;
+  iface->increment_jmp_cond_cc =
+      gum_test_stalker_observer_increment_static_branch;
+  iface->increment_jmp_cond_cbz =
+      gum_test_stalker_observer_increment_static_branch;
+  iface->increment_jmp_cond_cbnz =
+      gum_test_stalker_observer_increment_static_branch;
+  iface->increment_jmp_cond_tbz =
+      gum_test_stalker_observer_increment_static_branch;
+  iface->increment_jmp_cond_tbnz =
+      gum_test_stalker_observer_increment_static_branch;
   iface->notify_backpatch = gum_test_stalker_observer_notify_backpatch;
 }
 
@@ -9766,6 +10285,13 @@ static void
 gum_test_stalker_observer_increment_jmp_reg (GumStalkerObserver * observer)
 {
   GUM_TEST_STALKER_OBSERVER (observer)->n_jmp_regs++;
+}
+
+static void
+gum_test_stalker_observer_increment_static_branch (
+    GumStalkerObserver * observer)
+{
+  GUM_TEST_STALKER_OBSERVER (observer)->n_static_branches++;
 }
 
 static void
