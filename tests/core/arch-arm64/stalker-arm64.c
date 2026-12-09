@@ -355,6 +355,12 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_keep_returns_off_slow_path_in_image)
     TESTENTRY (cache_should_widen_branch_target_table_of_shared_store)
     TESTENTRY (cache_should_unfollow_thread_spinning_in_linked_blocks)
+#ifndef HAVE_WINDOWS
+    TESTENTRY (cache_should_refollow_thread_waiting_in_syscall)
+#endif
+    TESTENTRY (cache_should_refollow_thread_waiting_in_excluded_call)
+    TESTENTRY (cache_should_drop_refollow_unfollowed_before_thread_wakes)
+    TESTENTRY (cache_should_let_latest_refollow_take_over)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_image)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_records)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_stale_image)
@@ -483,6 +489,8 @@ typedef struct _VersionedCallout VersionedCallout;
 typedef struct _CacheTestState CacheTestState;
 typedef struct _InvalidationTestState InvalidationTestState;
 typedef struct _SpinLoop SpinLoop;
+typedef struct _CacheWorker CacheWorker;
+typedef struct _CacheRefollow CacheRefollow;
 typedef struct _CachePeerRun CachePeerRun;
 typedef guint (* CacheWorkloadRunFunc) (const gchar * cache_dir,
     GumStalkerTransformer * transformer, GumEventSink * sink);
@@ -1119,6 +1127,28 @@ struct _WaitLoop
   guint wakeups;
 };
 
+#ifdef GUM_HAVE_STALKER_CACHE
+
+struct _CacheWorker
+{
+  WaitLoop loop;
+  GThread * thread;
+  guint result;
+};
+
+struct _CacheRefollow
+{
+  guint expected_result;
+  gchar * cache_dir;
+  GumStalker * stalker;
+  CacheTestState runtime_state;
+  GumStalkerCacheRegion region;
+  gpointer runtime;
+  CacheWorker worker;
+};
+
+#endif
+
 static void insert_extra_add_after_sub (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void store_x0 (GumCpuContext * cpu_context, gpointer user_data);
@@ -1384,6 +1414,10 @@ static void run_itrace_workload_keeping_images (const gchar * cache_dir,
 static void perform_itrace_workload (const gchar * cache_dir,
     GumStalkerUserDataUse user_data_use, gsize journal_threshold,
     CacheTestState * state);
+static gpointer make_itrace_runtime (CacheTestState * state,
+    GumStalkerCacheRegion * region);
+static GumStalkerTransformer * make_itrace_transformer (CacheTestState * state,
+    const GumStalkerCacheRegion * region, GumStalkerUserDataUse user_data_use);
 static void transform_itrace_style (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void count_itrace_callout (GumCpuContext * cpu_context,
@@ -1442,6 +1476,22 @@ static void spin_loop_await_progress (SpinLoop * self);
 static void spin_loop_stop (SpinLoop * self);
 static gpointer run_spin_loop (gpointer data);
 static void cache_spin (volatile gint * stop, volatile guint * rounds);
+static void test_cache_refollow (TestWaitKind kind);
+static void cache_refollow_init (CacheRefollow * self, TestWaitKind kind);
+static void cache_refollow_finalize (CacheRefollow * self);
+static void cache_refollow_follow (CacheRefollow * self,
+    CacheTestState * state);
+static void cache_refollow_serve (CacheRefollow * self);
+static void cache_refollow_unfollow (CacheRefollow * self);
+static void cache_worker_start (CacheWorker * self, TestWaitKind kind);
+static void cache_worker_serve (CacheWorker * self);
+static void cache_worker_await_waiting (CacheWorker * self);
+static gboolean cache_worker_is_waiting (CacheWorker * self);
+static gboolean capture_thread_state (const GumThreadDetails * details,
+    gpointer user_data);
+static void cache_worker_stop (CacheWorker * self);
+static gpointer run_cache_worker (gpointer data);
+static void serve_cache_workloads (CacheWorker * self);
 static void test_exclusive_access_events (gsize journal_threshold);
 static void assert_sinks_equal (GumFakeEventSink * actual,
     GumFakeEventSink * expected);
@@ -11558,6 +11608,77 @@ TESTCASE (cache_should_unfollow_thread_spinning_in_linked_blocks)
   remove_cache_dir (cache_dir);
 }
 
+#ifndef HAVE_WINDOWS
+
+TESTCASE (cache_should_refollow_thread_waiting_in_syscall)
+{
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_cache_refollow (TEST_WAIT_READ);
+}
+
+#endif
+
+TESTCASE (cache_should_refollow_thread_waiting_in_excluded_call)
+{
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_cache_refollow (TEST_WAIT_CONDITION);
+}
+
+TESTCASE (cache_should_drop_refollow_unfollowed_before_thread_wakes)
+{
+  CacheRefollow refollow;
+  CacheTestState first, second;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_refollow_init (&refollow, TEST_WAIT_CONDITION);
+
+  cache_refollow_follow (&refollow, &first);
+  cache_refollow_serve (&refollow);
+  cache_refollow_unfollow (&refollow);
+
+  cache_refollow_follow (&refollow, &second);
+  cache_refollow_unfollow (&refollow);
+  cache_refollow_serve (&refollow);
+
+  cache_refollow_finalize (&refollow);
+
+  g_assert_cmpuint (first.block_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (second.block_count, ==, 0);
+}
+
+TESTCASE (cache_should_let_latest_refollow_take_over)
+{
+  CacheRefollow refollow;
+  CacheTestState first, second, third;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_refollow_init (&refollow, TEST_WAIT_CONDITION);
+
+  cache_refollow_follow (&refollow, &first);
+  cache_refollow_serve (&refollow);
+  cache_refollow_unfollow (&refollow);
+
+  cache_refollow_follow (&refollow, &second);
+  cache_refollow_follow (&refollow, &third);
+  cache_refollow_serve (&refollow);
+  cache_refollow_unfollow (&refollow);
+
+  cache_refollow_finalize (&refollow);
+
+  g_assert_cmpuint (first.block_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (second.block_count, ==, 0);
+  g_assert_cmpuint (third.block_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (third.callout_count, ==, third.block_count);
+}
+
 TESTCASE (cache_should_not_instrument_exclusive_access_from_image)
 {
   if (skip_if_cache_is_unavailable ())
@@ -12382,43 +12503,17 @@ perform_itrace_workload (const gchar * cache_dir,
                          CacheTestState * state)
 {
   gsize page_size, spacer_size;
-  gpointer spacer, region_page;
-  GumArm64Writer cw;
+  gpointer spacer, runtime;
   GumStalkerCacheRegion region;
-  GumStalkerTransformer * inner, * transformer;
+  GumStalkerTransformer * transformer;
   GumStalker * stalker;
 
   page_size = gum_query_page_size ();
   spacer_size = page_size * g_random_int_range (1, 16);
   spacer = gum_memory_allocate (NULL, spacer_size, page_size, GUM_PAGE_RW);
-  region_page = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  runtime = make_itrace_runtime (state, &region);
 
-  gum_arm64_writer_init (&cw, region_page);
-  state->bump_block_count = cw.pc;
-  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X16, ARM64_REG_X0,
-      G_STRUCT_OFFSET (CacheTestState, block_count));
-  gum_arm64_writer_put_add_reg_reg_imm (&cw, ARM64_REG_X16, ARM64_REG_X16, 1);
-  gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X16, ARM64_REG_X0,
-      G_STRUCT_OFFSET (CacheTestState, block_count));
-  gum_arm64_writer_put_ret (&cw);
-  state->count_callout = cw.pc;
-  gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X16,
-      GUM_ADDRESS (count_itrace_callout));
-  gum_arm64_writer_put_br_reg (&cw, ARM64_REG_X16);
-  gum_arm64_writer_clear (&cw);
-
-  gum_mprotect (region_page, page_size, GUM_PAGE_RX);
-  gum_clear_cache (region_page, page_size);
-
-  region.name = "itrace-runtime";
-  region.range.base_address = GUM_ADDRESS (region_page);
-  region.range.size = page_size;
-
-  inner = gum_stalker_transformer_make_from_callback (transform_itrace_style,
-      state, NULL);
-  transformer = gum_stalker_transformer_make_cacheable (inner, "itrace-style",
-      &region, 1, user_data_use, restore_itrace_block, state, NULL);
-  g_object_unref (inner);
+  transformer = make_itrace_transformer (state, &region, user_data_use);
 
   stalker = make_cache_stalker (cache_dir, journal_threshold);
 
@@ -12432,8 +12527,59 @@ perform_itrace_workload (const gchar * cache_dir,
 
   g_object_unref (transformer);
 
-  gum_memory_free (region_page, page_size);
+  gum_memory_free (runtime, page_size);
   gum_memory_free (spacer, spacer_size);
+}
+
+static gpointer
+make_itrace_runtime (CacheTestState * state,
+                     GumStalkerCacheRegion * region)
+{
+  gsize page_size;
+  gpointer page;
+  GumArm64Writer cw;
+
+  page_size = gum_query_page_size ();
+  page = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+
+  gum_arm64_writer_init (&cw, page);
+  state->bump_block_count = cw.pc;
+  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X16, ARM64_REG_X0,
+      G_STRUCT_OFFSET (CacheTestState, block_count));
+  gum_arm64_writer_put_add_reg_reg_imm (&cw, ARM64_REG_X16, ARM64_REG_X16, 1);
+  gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X16, ARM64_REG_X0,
+      G_STRUCT_OFFSET (CacheTestState, block_count));
+  gum_arm64_writer_put_ret (&cw);
+  state->count_callout = cw.pc;
+  gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X16,
+      GUM_ADDRESS (count_itrace_callout));
+  gum_arm64_writer_put_br_reg (&cw, ARM64_REG_X16);
+  gum_arm64_writer_clear (&cw);
+
+  gum_mprotect (page, page_size, GUM_PAGE_RX);
+  gum_clear_cache (page, page_size);
+
+  region->name = "itrace-runtime";
+  region->range.base_address = GUM_ADDRESS (page);
+  region->range.size = page_size;
+
+  return page;
+}
+
+static GumStalkerTransformer *
+make_itrace_transformer (CacheTestState * state,
+                         const GumStalkerCacheRegion * region,
+                         GumStalkerUserDataUse user_data_use)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  inner = gum_stalker_transformer_make_from_callback (transform_itrace_style,
+      state, NULL);
+  transformer = gum_stalker_transformer_make_cacheable (inner, "itrace-style",
+      region, 1, user_data_use, restore_itrace_block, state, NULL);
+  g_object_unref (inner);
+
+  return transformer;
 }
 
 static void
@@ -13000,6 +13146,204 @@ cache_spin (volatile gint * stop,
   do
     (*rounds)++;
   while (!*stop);
+}
+
+static void
+test_cache_refollow (TestWaitKind kind)
+{
+  CacheRefollow refollow;
+  CacheTestState first, second;
+
+  cache_refollow_init (&refollow, kind);
+
+  cache_refollow_follow (&refollow, &first);
+  cache_refollow_serve (&refollow);
+  cache_refollow_unfollow (&refollow);
+
+  cache_refollow_follow (&refollow, &second);
+  cache_refollow_serve (&refollow);
+  cache_refollow_unfollow (&refollow);
+
+  cache_refollow_finalize (&refollow);
+
+  g_assert_cmpuint (first.block_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (first.callout_count, ==, first.block_count);
+  g_assert_cmpuint (second.block_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (second.callout_count, ==, second.block_count);
+}
+
+static void
+cache_refollow_init (CacheRefollow * self,
+                     TestWaitKind kind)
+{
+  self->expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+  self->cache_dir = make_cache_dir ();
+  self->stalker = make_cache_stalker (self->cache_dir, CACHE_KEEP_JOURNAL);
+
+  cache_test_state_init (&self->runtime_state);
+  self->runtime = make_itrace_runtime (&self->runtime_state, &self->region);
+
+  cache_worker_start (&self->worker, kind);
+}
+
+static void
+cache_refollow_finalize (CacheRefollow * self)
+{
+  gint64 deadline;
+
+  cache_worker_stop (&self->worker);
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (self->stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (1000);
+  }
+  g_assert_false (gum_stalker_garbage_collect (self->stalker));
+  g_object_unref (self->stalker);
+
+  gum_memory_free (self->runtime, gum_query_page_size ());
+  remove_cache_dir (self->cache_dir);
+}
+
+static void
+cache_refollow_follow (CacheRefollow * self,
+                       CacheTestState * state)
+{
+  GumStalkerTransformer * transformer;
+
+  cache_test_state_init (state);
+  state->bump_block_count = self->runtime_state.bump_block_count;
+  state->count_callout = self->runtime_state.count_callout;
+
+  transformer = make_itrace_transformer (state, &self->region,
+      GUM_STALKER_USER_DATA_EMBEDDED);
+  gum_stalker_follow (self->stalker, self->worker.loop.thread_id, transformer,
+      NULL);
+  g_object_unref (transformer);
+}
+
+static void
+cache_refollow_serve (CacheRefollow * self)
+{
+  cache_worker_serve (&self->worker);
+  g_assert_cmpuint (self->worker.result, ==, self->expected_result);
+}
+
+static void
+cache_refollow_unfollow (CacheRefollow * self)
+{
+  cache_worker_await_waiting (&self->worker);
+  gum_stalker_unfollow (self->stalker, self->worker.loop.thread_id);
+}
+
+static void
+cache_worker_start (CacheWorker * self,
+                    TestWaitKind kind)
+{
+  wait_loop_init (&self->loop, kind);
+
+  self->thread = g_thread_new ("stalker-test-worker", run_cache_worker, self);
+  while (self->loop.thread_id == 0)
+    g_thread_yield ();
+
+  cache_worker_await_waiting (self);
+}
+
+static void
+cache_worker_serve (CacheWorker * self)
+{
+  guint iterations;
+  gint64 deadline;
+
+  iterations = self->loop.iterations;
+
+  wait_loop_wake (&self->loop);
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (self->loop.iterations == iterations &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (1000);
+  }
+  g_assert_cmpuint (self->loop.iterations, !=, iterations);
+}
+
+static void
+cache_worker_await_waiting (CacheWorker * self)
+{
+  gint64 deadline;
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (!cache_worker_is_waiting (self) &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (1000);
+  }
+  g_assert_true (cache_worker_is_waiting (self));
+}
+
+static gboolean
+cache_worker_is_waiting (CacheWorker * self)
+{
+  GumThreadDetails details;
+
+  details.id = self->loop.thread_id;
+  details.state = GUM_THREAD_RUNNING;
+  gum_process_enumerate_threads (capture_thread_state, &details,
+      GUM_THREAD_FLAGS_STATE);
+
+  return details.state == GUM_THREAD_WAITING;
+}
+
+static gboolean
+capture_thread_state (const GumThreadDetails * details,
+                      gpointer user_data)
+{
+  GumThreadDetails * captured = user_data;
+
+  if (details->id != captured->id)
+    return TRUE;
+
+  captured->state = details->state;
+
+  return FALSE;
+}
+
+static void
+cache_worker_stop (CacheWorker * self)
+{
+  self->loop.stop = TRUE;
+  wait_loop_wake (&self->loop);
+  g_thread_join (self->thread);
+
+  wait_loop_clear (&self->loop);
+}
+
+static gpointer
+run_cache_worker (gpointer data)
+{
+  CacheWorker * self = data;
+
+  self->loop.thread_id = gum_process_get_current_thread_id ();
+
+  serve_cache_workloads (self);
+
+  return NULL;
+}
+
+STALKED_CODE static void
+serve_cache_workloads (CacheWorker * self)
+{
+  while (TRUE)
+  {
+    wait_loop_wait (&self->loop);
+    if (self->loop.stop)
+      break;
+
+    self->result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+    self->loop.iterations++;
+  }
 }
 
 static guint64
