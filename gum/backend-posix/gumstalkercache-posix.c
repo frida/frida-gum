@@ -18,6 +18,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 
+static gboolean gum_system_maps_files_executable (
+    GumStalkerCacheFsHandle handle);
+static gboolean gum_probe_executable_mapping (GumStalkerCacheFsHandle handle);
 #if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
 static void gum_swap_in_page (gpointer copy, gpointer page, gsize page_size);
 #endif
@@ -148,10 +151,45 @@ _gum_stalker_cache_fs_map_private (GumStalkerCacheFsHandle handle,
   view->base = NULL;
   view->size = 0;
 
+  if (!gum_system_maps_files_executable (handle))
+    return NULL;
+
   data = mmap (address, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, handle,
       offset);
 
   return (data != MAP_FAILED) ? data : NULL;
+}
+
+static gboolean
+gum_system_maps_files_executable (GumStalkerCacheFsHandle handle)
+{
+  static gsize verdict = 0;
+
+  if (g_once_init_enter (&verdict))
+  {
+    g_once_init_leave (&verdict,
+        gum_probe_executable_mapping (handle) ? 1 : 2);
+  }
+
+  return verdict == 1;
+}
+
+static gboolean
+gum_probe_executable_mapping (GumStalkerCacheFsHandle handle)
+{
+  const gsize page_size = gum_query_page_size ();
+  gpointer page;
+  gboolean executable;
+
+  page = mmap (NULL, page_size, PROT_READ, MAP_PRIVATE, handle, 0);
+  if (page == MAP_FAILED)
+    return FALSE;
+
+  executable = mprotect (page, page_size, PROT_READ | PROT_EXEC) == 0;
+
+  munmap (page, page_size);
+
+  return executable;
 }
 
 gboolean
