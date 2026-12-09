@@ -6,26 +6,58 @@
 
 #include "gumstalkercache-priv.h"
 
+#include "backend-linux/gumlinux-priv.h"
 #include "gummemory-priv.h"
 #include "gummoduleregistry-elf.h"
 
 #include <elf.h>
 #include <link.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 
 #define GUM_ELF_MAX_PHDRS 32
 #define GUM_ELF_MAX_NOTES_SIZE 1024
 #define GUM_ELF_HEADER_SCAN_LIMIT (64 * 1024 * 1024)
 #define GUM_MODULE_DIGEST_INITIAL G_GUINT64_CONSTANT (0xcbf29ce484222325)
 #define GUM_MODULE_DIGEST_PRIME   G_GUINT64_CONSTANT (0x100000001b3)
+#define GUM_FILE_IDENTITY_TAG G_GUINT64_CONSTANT (0x656c69662d6d7567)
+#define GUM_FILE_IDENTITY_C1 G_GUINT64_CONSTANT (0x87c37b91114253d5)
+#define GUM_FILE_IDENTITY_C2 G_GUINT64_CONSTANT (0x4cf5ad432745937f)
 
 typedef struct _GumElfProgramHeaders GumElfProgramHeaders;
+typedef struct _GumMappedFile GumMappedFile;
+typedef struct _GumFileIdentity GumFileIdentity;
 
 struct _GumElfProgramHeaders
 {
   ElfW(Phdr) items[GUM_ELF_MAX_PHDRS];
   guint count;
+};
+
+struct _GumMappedFile
+{
+  GumAddress start;
+  GumAddress end;
+  guint64 offset;
+  guint major;
+  guint minor;
+  guint64 inode;
+  const gchar * path;
+};
+
+struct _GumFileIdentity
+{
+  guint64 tag;
+  guint64 major;
+  guint64 minor;
+  guint64 inode;
+  guint64 size;
+  guint64 mtime_sec;
+  guint64 mtime_nsec;
+  guint64 offset;
 };
 
 struct _GumStalkerCacheModuleTracker
@@ -66,6 +98,13 @@ static gboolean gum_read_build_id (const struct link_map * lm,
 static gboolean gum_find_build_id_note (const guint8 * notes, gsize size,
     gsize alignment, guint8 * id);
 static gboolean gum_r_debug_is_consistent (const struct r_debug * debug);
+static void gum_parse_mapped_file (const gchar * line, GumMappedFile * file);
+static gboolean gum_identify_mapped_file (const GumMappedFile * file,
+    guint8 * id);
+static void gum_hash_file_identity (const GumFileIdentity * identity,
+    guint8 * id);
+static guint64 gum_finalize_hash (guint64 hash);
+static guint64 gum_rotate_left (guint64 value, guint n);
 
 GumStalkerCacheModuleTracker *
 _gum_stalker_cache_module_tracker_new (void)
@@ -414,4 +453,136 @@ static gboolean
 gum_r_debug_is_consistent (const struct r_debug * debug)
 {
   return g_atomic_int_get ((const gint *) &debug->r_state) == RT_CONSISTENT;
+}
+
+gboolean
+_gum_stalker_cache_module_tracker_identify_module (
+    GumStalkerCacheModuleTracker * self,
+    GumAddress base,
+    guint8 * id)
+{
+  gboolean identified = FALSE;
+  GumProcMapsIter iter;
+  const gchar * line;
+
+  gum_proc_maps_iter_init_for_self (&iter);
+
+  while (gum_proc_maps_iter_next (&iter, &line))
+  {
+    GumMappedFile file;
+
+    gum_parse_mapped_file (line, &file);
+    if (base < file.start)
+      break;
+
+    if (base < file.end)
+    {
+      identified = gum_identify_mapped_file (&file, id);
+      break;
+    }
+  }
+
+  gum_proc_maps_iter_destroy (&iter);
+
+  return identified;
+}
+
+static void
+gum_parse_mapped_file (const gchar * line,
+                       GumMappedFile * file)
+{
+  gchar * cursor;
+
+  file->start = strtoull (line, &cursor, 16);
+  file->end = strtoull (cursor + 1, &cursor, 16);
+  cursor = strchr (cursor + 1, ' ');
+  file->offset = strtoull (cursor, &cursor, 16);
+  file->major = strtoul (cursor, &cursor, 16);
+  file->minor = strtoul (cursor + 1, &cursor, 16);
+  file->inode = strtoull (cursor, &cursor, 10);
+  file->path = cursor + strspn (cursor, " ");
+}
+
+static gboolean
+gum_identify_mapped_file (const GumMappedFile * file,
+                          guint8 * id)
+{
+  struct stat st;
+  GumFileIdentity identity;
+
+  if (stat (file->path, &st) != 0 ||
+      major (st.st_dev) != file->major ||
+      minor (st.st_dev) != file->minor ||
+      st.st_ino != file->inode)
+  {
+    return FALSE;
+  }
+
+  identity.tag = GUM_FILE_IDENTITY_TAG;
+  identity.major = file->major;
+  identity.minor = file->minor;
+  identity.inode = file->inode;
+  identity.size = st.st_size;
+  identity.mtime_sec = st.st_mtim.tv_sec;
+  identity.mtime_nsec = st.st_mtim.tv_nsec;
+  identity.offset = file->offset;
+
+  gum_hash_file_identity (&identity, id);
+
+  return TRUE;
+}
+
+static void
+gum_hash_file_identity (const GumFileIdentity * identity,
+                        guint8 * id)
+{
+  const guint64 * words = (const guint64 *) identity;
+  guint64 h1 = 0;
+  guint64 h2 = 0;
+  guint i;
+
+  for (i = 0; i != sizeof (GumFileIdentity) / sizeof (guint64); i += 2)
+  {
+    h1 ^= gum_rotate_left (words[i] * GUM_FILE_IDENTITY_C1, 31) *
+        GUM_FILE_IDENTITY_C2;
+    h1 = (gum_rotate_left (h1, 27) + h2) * 5 + 0x52dce729;
+
+    h2 ^= gum_rotate_left (words[i + 1] * GUM_FILE_IDENTITY_C2, 33) *
+        GUM_FILE_IDENTITY_C1;
+    h2 = (gum_rotate_left (h2, 31) + h1) * 5 + 0x38495ab5;
+  }
+
+  h1 ^= sizeof (GumFileIdentity);
+  h2 ^= sizeof (GumFileIdentity);
+
+  h1 += h2;
+  h2 += h1;
+
+  h1 = gum_finalize_hash (h1);
+  h2 = gum_finalize_hash (h2);
+
+  h1 += h2;
+  h2 += h1;
+
+  memcpy (id, &h1, sizeof (h1));
+  memcpy (id + sizeof (h1), &h2, sizeof (h2));
+}
+
+static guint64
+gum_finalize_hash (guint64 hash)
+{
+  hash ^= hash >> 33;
+  hash *= G_GUINT64_CONSTANT (0xff51afd7ed558ccd);
+  hash ^= hash >> 33;
+  hash *= G_GUINT64_CONSTANT (0xc4ceb9fe1a85ec53);
+  hash ^= hash >> 33;
+
+  return hash;
+}
+
+static guint64
+gum_rotate_left (guint64 value,
+                 guint n)
+{
+  return (value << n) | (value >> (64 - n));
 }

@@ -33,6 +33,8 @@
 #define GUM_STALKER_CACHE_IMAGE_SUFFIX ".image"
 #define GUM_STALKER_CACHE_IMAGE_TEMP_SUFFIX ".image.tmp"
 
+typedef struct _GumStalkerCacheUnidentifiedModule
+    GumStalkerCacheUnidentifiedModule;
 typedef struct _GumStalkerCacheFile GumStalkerCacheFile;
 typedef struct _GumStalkerCacheFileHeader GumStalkerCacheFileHeader;
 typedef struct _GumStalkerCacheRecordHeader GumStalkerCacheRecordHeader;
@@ -49,13 +51,20 @@ struct _GumStalkerCache
 
   GumMetalHashTable * units;
   GumMetalArray loaded_units;
-  GumMetalArray anonymous_modules;
+  GumMetalArray unidentified_modules;
   GumStalkerCacheModuleTracker * tracker;
   GumMetalArray discovered_units;
-  GumMetalArray discovered_anonymous_modules;
+  GumMetalArray discovered_unidentified_modules;
   gint unit_generation;
 
   GumMetalArray recipes;
+};
+
+struct _GumStalkerCacheUnidentifiedModule
+{
+  GumAddress base;
+  gsize size;
+  gboolean unidentifiable;
 };
 
 struct _GumStalkerCacheRecipe
@@ -138,12 +147,21 @@ static void gum_stalker_cache_discover_units (GumStalkerCache * self);
 static void gum_stalker_cache_collect_module (
     const GumStalkerCacheModule * module, gpointer user_data);
 static void gum_stalker_cache_flush_files (GumStalkerCache * self);
-static gboolean gum_stalker_cache_has_anonymous_module_at (
-    GumStalkerCache * self, GumAddress address);
-static gboolean gum_stalker_cache_unit_is_loaded (GumStalkerCache * self,
-    GumStalkerCacheUnit * unit);
 static GumStalkerCacheUnit * gum_stalker_cache_lookup_loaded_unit (
     GumStalkerCache * self, GumAddress address);
+static GumStalkerCacheUnit * gum_stalker_cache_discover_unit_at (
+    GumStalkerCache * self, GumAddress address);
+static GumStalkerCacheUnidentifiedModule *
+    gum_stalker_cache_lookup_unidentified_module (GumStalkerCache * self,
+    GumAddress address);
+static GumStalkerCacheUnit * gum_stalker_cache_identify_module (
+    GumStalkerCache * self, GumStalkerCacheUnidentifiedModule * module);
+static void gum_stalker_cache_insert_loaded_unit (GumStalkerCache * self,
+    GumStalkerCacheUnit * unit);
+static GumStalkerCacheUnit * gum_stalker_cache_lookup_unit_by_id (
+    GumStalkerCache * self, const guint8 * id);
+static void gum_stalker_cache_identify_remaining_modules (
+    GumStalkerCache * self);
 static GumStalkerCacheFile * gum_stalker_cache_obtain_file (
     GumStalkerCache * self, GumStalkerCacheRecipe * recipe,
     const GumStalkerCacheUnit * unit);
@@ -151,7 +169,8 @@ static gboolean gum_stalker_cache_format_path (GumStalkerCache * self,
     GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
     const gchar * suffix, gchar * path);
 static gint gum_compare_units (gconstpointer a, gconstpointer b);
-static gint gum_compare_ranges (gconstpointer a, gconstpointer b);
+static gint gum_compare_unidentified_modules (gconstpointer a,
+    gconstpointer b);
 static GumStalkerCacheUnit * gum_stalker_cache_obtain_unit (
     GumStalkerCache * self, const guint8 * id);
 
@@ -224,11 +243,12 @@ _gum_stalker_cache_new (const gchar * directory)
   self->units = gum_metal_hash_table_new_full (gum_hash_unit_id,
       gum_unit_ids_equal, NULL, gum_internal_free);
   gum_metal_array_init (&self->loaded_units, sizeof (GumStalkerCacheUnit *));
-  gum_metal_array_init (&self->anonymous_modules, sizeof (GumMemoryRange));
+  gum_metal_array_init (&self->unidentified_modules,
+      sizeof (GumStalkerCacheUnidentifiedModule));
   self->tracker = _gum_stalker_cache_module_tracker_new ();
   gum_metal_array_init (&self->discovered_units, sizeof (GumStalkerCacheUnit));
-  gum_metal_array_init (&self->discovered_anonymous_modules,
-      sizeof (GumMemoryRange));
+  gum_metal_array_init (&self->discovered_unidentified_modules,
+      sizeof (GumStalkerCacheUnidentifiedModule));
 
   gum_stalker_cache_discover_units (self);
 
@@ -262,10 +282,10 @@ _gum_stalker_cache_unref (GumStalkerCache * self)
   }
   gum_metal_array_free (&self->recipes);
 
-  gum_metal_array_free (&self->discovered_anonymous_modules);
+  gum_metal_array_free (&self->discovered_unidentified_modules);
   gum_metal_array_free (&self->discovered_units);
   _gum_stalker_cache_module_tracker_free (self->tracker);
-  gum_metal_array_free (&self->anonymous_modules);
+  gum_metal_array_free (&self->unidentified_modules);
   gum_metal_array_free (&self->loaded_units);
   gum_metal_hash_table_unref (self->units);
 
@@ -284,13 +304,8 @@ _gum_stalker_cache_find_unit (GumStalkerCache * self,
   g_mutex_lock (&self->mutex);
 
   unit = gum_stalker_cache_lookup_loaded_unit (self, address);
-  if (unit == NULL &&
-      !gum_stalker_cache_has_anonymous_module_at (self, address) &&
-      _gum_stalker_cache_module_tracker_has_changed (self->tracker))
-  {
-    gum_stalker_cache_discover_units (self);
-    unit = gum_stalker_cache_lookup_loaded_unit (self, address);
-  }
+  if (unit == NULL)
+    unit = gum_stalker_cache_discover_unit_at (self, address);
 
   g_mutex_unlock (&self->mutex);
 
@@ -305,16 +320,19 @@ _gum_stalker_cache_find_unit_by_id (GumStalkerCache * self,
 
   g_mutex_lock (&self->mutex);
 
-  unit = gum_metal_hash_table_lookup (self->units, id);
-  if ((unit == NULL || !gum_stalker_cache_unit_is_loaded (self, unit)) &&
+  unit = gum_stalker_cache_lookup_unit_by_id (self, id);
+  if (unit == NULL &&
       _gum_stalker_cache_module_tracker_has_changed (self->tracker))
   {
     gum_stalker_cache_discover_units (self);
-    unit = gum_metal_hash_table_lookup (self->units, id);
+    unit = gum_stalker_cache_lookup_unit_by_id (self, id);
   }
 
-  if (unit != NULL && !gum_stalker_cache_unit_is_loaded (self, unit))
-    unit = NULL;
+  if (unit == NULL)
+  {
+    gum_stalker_cache_identify_remaining_modules (self);
+    unit = gum_stalker_cache_lookup_unit_by_id (self, id);
+  }
 
   g_mutex_unlock (&self->mutex);
 
@@ -499,11 +517,11 @@ gum_unit_ids_equal (gconstpointer a,
 static void
 gum_stalker_cache_discover_units (GumStalkerCache * self)
 {
-  GumMetalArray anonymous_modules;
+  GumMetalArray unidentified_modules;
   guint i;
 
   gum_metal_array_remove_all (&self->discovered_units);
-  gum_metal_array_remove_all (&self->discovered_anonymous_modules);
+  gum_metal_array_remove_all (&self->discovered_unidentified_modules);
 
   if (!_gum_stalker_cache_module_tracker_enumerate_modules (self->tracker,
       gum_stalker_cache_collect_module, self))
@@ -530,12 +548,13 @@ gum_stalker_cache_discover_units (GumStalkerCache * self)
   qsort (self->loaded_units.data, self->loaded_units.length,
       sizeof (GumStalkerCacheUnit *), gum_compare_units);
 
-  anonymous_modules = self->anonymous_modules;
-  self->anonymous_modules = self->discovered_anonymous_modules;
-  self->discovered_anonymous_modules = anonymous_modules;
+  unidentified_modules = self->unidentified_modules;
+  self->unidentified_modules = self->discovered_unidentified_modules;
+  self->discovered_unidentified_modules = unidentified_modules;
 
-  qsort (self->anonymous_modules.data, self->anonymous_modules.length,
-      sizeof (GumMemoryRange), gum_compare_ranges);
+  qsort (self->unidentified_modules.data, self->unidentified_modules.length,
+      sizeof (GumStalkerCacheUnidentifiedModule),
+      gum_compare_unidentified_modules);
 
   g_atomic_int_inc (&self->unit_generation);
 }
@@ -557,11 +576,12 @@ gum_stalker_cache_collect_module (const GumStalkerCacheModule * module,
   }
   else
   {
-    GumMemoryRange * range =
-        gum_metal_array_append (&self->discovered_anonymous_modules);
+    GumStalkerCacheUnidentifiedModule * unidentified =
+        gum_metal_array_append (&self->discovered_unidentified_modules);
 
-    range->base_address = module->base;
-    range->size = module->size;
+    unidentified->base = module->base;
+    unidentified->size = module->size;
+    unidentified->unidentifiable = FALSE;
   }
 }
 
@@ -584,38 +604,6 @@ gum_stalker_cache_flush_files (GumStalkerCache * self)
       gum_stalker_cache_file_update_image (file, self);
     }
   }
-}
-
-static gboolean
-gum_stalker_cache_has_anonymous_module_at (GumStalkerCache * self,
-                                           GumAddress address)
-{
-  const GumMemoryRange * ranges = self->anonymous_modules.data;
-  guint low, high;
-
-  low = 0;
-  high = self->anonymous_modules.length;
-  while (low != high)
-  {
-    guint middle = low + ((high - low) / 2);
-    const GumMemoryRange * range = &ranges[middle];
-
-    if (address < range->base_address)
-      high = middle;
-    else if (address >= range->base_address + range->size)
-      low = middle + 1;
-    else
-      return TRUE;
-  }
-
-  return FALSE;
-}
-
-static gboolean
-gum_stalker_cache_unit_is_loaded (GumStalkerCache * self,
-                                  GumStalkerCacheUnit * unit)
-{
-  return gum_stalker_cache_lookup_loaded_unit (self, unit->base) == unit;
 }
 
 static GumStalkerCacheUnit *
@@ -641,6 +629,146 @@ gum_stalker_cache_lookup_loaded_unit (GumStalkerCache * self,
   }
 
   return NULL;
+}
+
+static GumStalkerCacheUnit *
+gum_stalker_cache_discover_unit_at (GumStalkerCache * self,
+                                    GumAddress address)
+{
+  GumStalkerCacheUnidentifiedModule * module;
+
+  module = gum_stalker_cache_lookup_unidentified_module (self, address);
+  if (module != NULL && module->unidentifiable)
+    return NULL;
+
+  if (_gum_stalker_cache_module_tracker_has_changed (self->tracker))
+  {
+    GumStalkerCacheUnit * unit;
+
+    gum_stalker_cache_discover_units (self);
+
+    unit = gum_stalker_cache_lookup_loaded_unit (self, address);
+    if (unit != NULL)
+      return unit;
+
+    module = gum_stalker_cache_lookup_unidentified_module (self, address);
+  }
+
+  if (module == NULL)
+    return NULL;
+
+  return gum_stalker_cache_identify_module (self, module);
+}
+
+static GumStalkerCacheUnidentifiedModule *
+gum_stalker_cache_lookup_unidentified_module (GumStalkerCache * self,
+                                              GumAddress address)
+{
+  GumStalkerCacheUnidentifiedModule * modules =
+      self->unidentified_modules.data;
+  guint low, high;
+
+  low = 0;
+  high = self->unidentified_modules.length;
+  while (low != high)
+  {
+    guint middle = low + ((high - low) / 2);
+    GumStalkerCacheUnidentifiedModule * module = &modules[middle];
+
+    if (address < module->base)
+      high = middle;
+    else if (address >= module->base + module->size)
+      low = middle + 1;
+    else
+      return module;
+  }
+
+  return NULL;
+}
+
+static GumStalkerCacheUnit *
+gum_stalker_cache_identify_module (GumStalkerCache * self,
+                                   GumStalkerCacheUnidentifiedModule * module)
+{
+  guint8 id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
+  GumStalkerCacheUnit * unit;
+
+  if (!_gum_stalker_cache_module_tracker_identify_module (self->tracker,
+      module->base, id))
+  {
+    module->unidentifiable = TRUE;
+    return NULL;
+  }
+
+  unit = gum_stalker_cache_obtain_unit (self, id);
+  unit->base = module->base;
+  unit->size = module->size;
+
+  gum_stalker_cache_insert_loaded_unit (self, unit);
+
+  gum_metal_array_remove_at (&self->unidentified_modules,
+      module - (GumStalkerCacheUnidentifiedModule *)
+          self->unidentified_modules.data);
+
+  return unit;
+}
+
+static void
+gum_stalker_cache_insert_loaded_unit (GumStalkerCache * self,
+                                      GumStalkerCacheUnit * unit)
+{
+  GumStalkerCacheUnit ** units = self->loaded_units.data;
+  guint low, high;
+
+  low = 0;
+  high = self->loaded_units.length;
+  while (low != high)
+  {
+    guint middle = low + ((high - low) / 2);
+
+    if (unit->base < units[middle]->base)
+      high = middle;
+    else
+      low = middle + 1;
+  }
+
+  *((GumStalkerCacheUnit **) gum_metal_array_insert_at (&self->loaded_units,
+      low)) = unit;
+}
+
+static GumStalkerCacheUnit *
+gum_stalker_cache_lookup_unit_by_id (GumStalkerCache * self,
+                                     const guint8 * id)
+{
+  GumStalkerCacheUnit * unit;
+
+  unit = gum_metal_hash_table_lookup (self->units, id);
+  if (unit == NULL ||
+      gum_stalker_cache_lookup_loaded_unit (self, unit->base) != unit)
+  {
+    return NULL;
+  }
+
+  return unit;
+}
+
+static void
+gum_stalker_cache_identify_remaining_modules (GumStalkerCache * self)
+{
+  guint i;
+
+  i = 0;
+  while (i != self->unidentified_modules.length)
+  {
+    GumStalkerCacheUnidentifiedModule * module =
+        gum_metal_array_element_at (&self->unidentified_modules, i);
+
+    if (module->unidentifiable ||
+        gum_stalker_cache_identify_module (self, module) == NULL)
+    {
+      i++;
+    }
+  }
 }
 
 static GumStalkerCacheFile *
@@ -717,15 +845,15 @@ gum_compare_units (gconstpointer a,
 }
 
 static gint
-gum_compare_ranges (gconstpointer a,
-                    gconstpointer b)
+gum_compare_unidentified_modules (gconstpointer a,
+                                  gconstpointer b)
 {
-  const GumMemoryRange * range_a = a;
-  const GumMemoryRange * range_b = b;
+  const GumStalkerCacheUnidentifiedModule * module_a = a;
+  const GumStalkerCacheUnidentifiedModule * module_b = b;
 
-  if (range_a->base_address < range_b->base_address)
+  if (module_a->base < module_b->base)
     return -1;
-  if (range_a->base_address > range_b->base_address)
+  if (module_a->base > module_b->base)
     return 1;
   return 0;
 }
