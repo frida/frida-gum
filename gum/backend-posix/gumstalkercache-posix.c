@@ -177,7 +177,7 @@ _gum_stalker_cache_fs_patch_code (gpointer page,
       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   memcpy (copy, page, page_size);
   *((guint32 *) (copy + ((guint8 *) location - (guint8 *) page))) = insn;
-  __builtin___clear_cache ((gchar *) copy, (gchar *) copy + page_size);
+  gum_clear_cache (copy, page_size);
   mprotect (copy, page_size, PROT_READ | PROT_EXEC);
 
   gum_swap_in_page (copy, page, page_size);
@@ -186,7 +186,7 @@ _gum_stalker_cache_fs_patch_code (gpointer page,
   g_atomic_int_set ((gint *) location, insn);
   mprotect (page, page_size, PROT_READ | PROT_EXEC);
 #endif
-  __builtin___clear_cache ((gchar *) location, (gchar *) (location + 1));
+  gum_clear_cache (location, sizeof (guint32));
 }
 
 gboolean
