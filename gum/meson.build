@@ -75,7 +75,6 @@ gum_sources = [
   'gumleb.c',
   'gumlibc.c',
   'gummachomodule.c',
-  'gummachowriter.c',
   'gummapper.c',
   'gummemory.c',
   'gummemoryaccessmonitor.c',
@@ -175,6 +174,7 @@ if host_os_family == 'darwin'
     'backend-darwin' / 'gummachomapper.c',
     'backend-darwin' / 'gumdarwinmoduleresolver.c',
     'gumstalkercache.c',
+    'gummachowriter.c',
     'backend-darwin' / 'gumstalkercache-darwin.c',
     'backend-posix' / 'gumstalkercache-posix.c',
   ]

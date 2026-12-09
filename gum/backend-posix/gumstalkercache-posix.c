@@ -6,6 +6,10 @@
 
 #include "gumstalkercache-priv.h"
 
+#ifdef HAVE_DARWIN
+# include "gum/gumdarwin.h"
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -13,6 +17,10 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+
+#if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+static void gum_swap_in_page (gpointer copy, gpointer page, gsize page_size);
+#endif
 
 GumStalkerCacheFsHandle
 _gum_stalker_cache_fs_open (const gchar * path,
@@ -110,6 +118,24 @@ _gum_stalker_cache_fs_unmap (gpointer data,
   munmap (data, size);
 }
 
+#ifdef HAVE_DARWIN
+
+gboolean
+_gum_stalker_cache_fs_attach_signature (GumStalkerCacheFsHandle handle,
+                                        guint64 offset,
+                                        gsize size)
+{
+  fsignatures_t signatures;
+
+  signatures.fs_file_start = 0;
+  signatures.fs_blob_start = GSIZE_TO_POINTER (offset);
+  signatures.fs_blob_size = size;
+
+  return fcntl (handle, F_ADDFILESIGS_RETURN, &signatures) == 0;
+}
+
+#endif
+
 gpointer
 _gum_stalker_cache_fs_map_private (GumStalkerCacheFsHandle handle,
                                    guint64 offset,
@@ -117,9 +143,6 @@ _gum_stalker_cache_fs_map_private (GumStalkerCacheFsHandle handle,
                                    gpointer address,
                                    GumStalkerCacheView * view)
 {
-#ifdef HAVE_DARWIN
-  return NULL;
-#else
   gpointer data;
 
   view->base = NULL;
@@ -129,7 +152,6 @@ _gum_stalker_cache_fs_map_private (GumStalkerCacheFsHandle handle,
       offset);
 
   return (data != MAP_FAILED) ? data : NULL;
-#endif
 }
 
 gboolean
@@ -148,7 +170,7 @@ _gum_stalker_cache_fs_patch_code (gpointer page,
                                   guint32 * location,
                                   guint32 insn)
 {
-#ifdef HAVE_LINUX
+#if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
   guint8 * copy;
 
   copy = mmap (NULL, page_size, PROT_READ | PROT_WRITE,
@@ -158,7 +180,7 @@ _gum_stalker_cache_fs_patch_code (gpointer page,
   __builtin___clear_cache ((gchar *) copy, (gchar *) copy + page_size);
   mprotect (copy, page_size, PROT_READ | PROT_EXEC);
 
-  mremap (copy, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, page);
+  gum_swap_in_page (copy, page, page_size);
 #else
   mprotect (page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
   g_atomic_int_set ((gint *) location, insn);
@@ -188,3 +210,32 @@ _gum_stalker_cache_fs_remove (const gchar * path)
 {
   return unlink (path) == 0 || errno == ENOENT;
 }
+
+#if defined (HAVE_DARWIN)
+
+static void
+gum_swap_in_page (gpointer copy,
+                  gpointer page,
+                  gsize page_size)
+{
+  mach_vm_address_t target;
+  vm_prot_t cur_prot, max_prot;
+
+  target = GPOINTER_TO_SIZE (page);
+  mach_vm_remap (mach_task_self (), &target, page_size, 0,
+      VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self (),
+      GPOINTER_TO_SIZE (copy), TRUE, &cur_prot, &max_prot, VM_INHERIT_COPY);
+  munmap (copy, page_size);
+}
+
+#elif defined (HAVE_LINUX)
+
+static void
+gum_swap_in_page (gpointer copy,
+                  gpointer page,
+                  gsize page_size)
+{
+  mremap (copy, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, page);
+}
+
+#endif

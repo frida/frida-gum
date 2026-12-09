@@ -12,6 +12,8 @@
 #include "backend-arm64/gumstalker-arm64-priv.h"
 #ifdef HAVE_DARWIN
 # include "gummachomodule-priv.h"
+
+# include <CommonCrypto/CommonDigest.h>
 #else
 # include "gumelfmodule-priv.h"
 #endif
@@ -20,6 +22,7 @@
 #include <glib/gstdio.h>
 #ifdef HAVE_WINDOWS
 # include <windows.h>
+# include <psapi.h>
 #else
 # include <fcntl.h>
 # include <unistd.h>
@@ -112,6 +115,8 @@ typedef void (* ScratchProbeFunc) (guint64 * table);
 # define CACHE_MAP_HELPER_RESULT_FORMAT "result=%u spans=%u mapped_spans=%u"
 # define PAGEMAP_PRESENT (G_GUINT64_CONSTANT (1) << 63)
 # define PAGEMAP_FILE (G_GUINT64_CONSTANT (1) << 61)
+# define CACHE_DOOR_STRESS_PASSES 50
+# define CACHE_DOOR_STRESS_INVALIDATIONS 1000
 # ifdef HAVE_WINDOWS
 #  define CACHE_TARGET_FILENAME "stalker-cache-target-without-build-id.dll"
 #  define MODIFICATION_TIME_UNITS_PER_SECOND G_GUINT64_CONSTANT (10000000)
@@ -311,6 +316,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_take_late_links_through_data_cells)
     TESTENTRY (cache_should_leave_image_code_pages_unmodified)
     TESTENTRY (cache_should_only_patch_invalidated_image_blocks)
+    TESTENTRY (cache_should_patch_image_page_while_it_executes)
     TESTENTRY (cache_should_keep_image_data_in_data_runs)
     TESTENTRY (cache_should_map_image_spans_when_system_allows)
     TESTENTRY (cache_should_copy_image_spans_for_store_that_must_not_link)
@@ -336,6 +342,8 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_keep_residue_across_builds)
 #ifdef HAVE_DARWIN
     TESTENTRY (cache_should_write_image_as_mach_o_bundle)
+    TESTENTRY (cache_should_sign_image_for_the_kernel)
+    TESTENTRY (cache_should_copy_image_with_damaged_signature)
 #else
     TESTENTRY (cache_should_write_image_as_elf_shared_object)
 #endif
@@ -503,6 +511,10 @@ typedef struct _CacheImageView CacheImageView;
 typedef struct _CacheImageSnapshot CacheImageSnapshot;
 typedef struct _LateLinkRun LateLinkRun;
 typedef struct _FarExclusiveRun FarExclusiveRun;
+typedef struct _DoorHammer DoorHammer;
+#ifdef HAVE_DARWIN
+typedef struct _CacheImageSignature CacheImageSignature;
+#endif
 typedef void (* CacheTestFunc) (TestArm64StalkerFixture * fixture,
     gconstpointer data);
 typedef void (* CacheHeadDamageFunc) (const gchar * prefix);
@@ -979,6 +991,7 @@ struct _LateLinkRun
 {
   const CacheImageView * view;
   gboolean invalidate_leaf;
+  gboolean hammer_leaf;
   gboolean cache_everything;
   gboolean compile_events;
   GThreadFunc midway;
@@ -1000,7 +1013,32 @@ struct _LateLinkRun
   guint n_code_pages;
   guint n_differing_words;
   guint n_private_code_pages;
+  guint n_hammer_invalidations;
+  guint n_hammer_gate_visits;
   guint64 generation_after_midway;
+};
+
+#ifdef HAVE_DARWIN
+
+struct _CacheImageSignature
+{
+  guint64 text_end;
+  guint64 code_offset;
+  guint64 linkedit_end;
+  guint32 offset;
+  guint32 size;
+};
+
+#endif
+
+struct _DoorHammer
+{
+  GumStalker * stalker;
+  GumThreadId target;
+  volatile gint stop;
+  volatile gint n_invalidations;
+  guint gate_visits_before;
+  GThread * thread;
 };
 
 struct _FarExclusiveRun
@@ -1475,19 +1513,18 @@ static gchar * find_cache_image_with_code (const gchar * cache_dir,
     gconstpointer code, guint64 * real_offset);
 static void run_late_link_workload (const gchar * cache_dir,
     LateLinkRun * run);
+static void start_door_hammer (DoorHammer * hammer, GumStalker * stalker);
+static gpointer hammer_leaf (gpointer data);
+static void stop_door_hammer (DoorHammer * hammer, LateLinkRun * run);
 static void leave_uncacheable_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static gboolean inspect_cache_span (
     const GumStalkerCacheSpanDetails * details, gpointer user_data);
 static void compare_cache_span_with_file (
     const GumStalkerCacheSpanDetails * details, LateLinkRun * run);
-# ifdef HAVE_LINUX
 static guint count_private_pages (gconstpointer start, gsize size);
-# endif
 static gboolean cache_spans_should_map (const gchar * cache_dir);
-# ifndef HAVE_DARWIN
 static gboolean probe_private_executable_mapping (const gchar * cache_dir);
-# endif
 static gpointer run_peer_late_link_workload (gpointer data);
 static gpointer run_peer_map_helper (gpointer data);
 static gpointer replace_cache_generation (gpointer data);
@@ -1512,6 +1549,8 @@ static gconstpointer cache_image_view_read_table (CacheImageView * self,
 static void cache_image_view_close (CacheImageView * self);
 static gboolean cache_image_view_find_block (const CacheImageView * self,
     guint64 real_offset, guint * index);
+static gsize find_cache_image_page (const CacheImageView * view,
+    gconstpointer function, GumAddress unit_base);
 static guint cache_image_view_count_dead_blocks (const CacheImageView * self);
 static guint cache_image_view_count_links_to (const CacheImageView * self,
     guint target);
@@ -1538,6 +1577,10 @@ static void compare_cache_image_snapshots (GHashTable * before,
     GHashTable * after, guint * n_identical, guint * n_changed);
 static void assert_cache_images_are_wrapped (const gchar * cache_dir);
 # ifdef HAVE_DARWIN
+static void read_cache_image_signature (const guint8 * file, gsize size,
+    CacheImageSignature * signature);
+static guint64 attach_cache_image_signature (const gchar * path,
+    const CacheImageSignature * signature);
 static gchar * read_cache_image_id (const gchar * path);
 static GumMachoModule * load_cache_image (const gchar * path);
 static gboolean find_cache_image_section (GumMachoModule * module,
@@ -9676,10 +9719,48 @@ TESTCASE (cache_should_only_patch_invalidated_image_blocks)
       cache_spans_should_map (cache_dir) ? warm.n_spans : 0);
   g_assert_cmpuint (warm.n_code_pages, >, 0);
   g_assert_cmpuint (warm.n_differing_words, ==, 1);
-#ifdef HAVE_LINUX
   g_assert_cmpuint (warm.n_private_code_pages, ==,
       (warm.n_mapped_spans != 0) ? 1 : 0);
-#endif
+
+  cache_image_view_close (&view);
+  g_free (path);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_patch_image_page_while_it_executes)
+{
+  gchar * cache_dir, * path;
+  guint64 real_offset;
+  CacheImageView view;
+  LateLinkRun cold = { 0, }, warm = { 0, };
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+
+  run_late_link_workload (cache_dir, &cold);
+  remove_cache_records (cache_dir);
+
+  path = find_cache_image_with_code (cache_dir, cache_workload, &real_offset);
+  cache_image_view_open (&view, path);
+  g_assert_cmpuint (
+      find_cache_image_page (&view, cache_workload, cold.unit_base), ==,
+      find_cache_image_page (&view, cache_workload_leaf, cold.unit_base));
+
+  warm.view = &view;
+  warm.hammer_leaf = TRUE;
+  run_late_link_workload (cache_dir, &warm);
+
+  g_assert_cmpuint (warm.result, ==, cold.result);
+  g_assert_cmpuint (warm.n_hammer_invalidations, >=,
+      CACHE_DOOR_STRESS_INVALIDATIONS);
+  g_assert_cmpuint (warm.n_hammer_gate_visits, >, 0);
+  g_assert_cmpuint (warm.n_mapped_spans, ==,
+      cache_spans_should_map (cache_dir) ? warm.n_spans : 0);
+  g_assert_cmpuint (warm.n_differing_words, ==, 1);
+  g_assert_cmpuint (warm.n_private_code_pages, ==,
+      (warm.n_mapped_spans != 0) ? 1 : 0);
 
   cache_image_view_close (&view);
   g_free (path);
@@ -10902,6 +10983,131 @@ TESTCASE (cache_should_keep_residue_across_builds)
   g_free (prefix);
   remove_cache_dir (cache_dir);
 }
+
+#ifdef HAVE_DARWIN
+
+TESTCASE (cache_should_sign_image_for_the_kernel)
+{
+  gchar * cache_dir, * path, * damaged_path;
+  guint64 real_offset;
+  LateLinkRun cold = { 0, };
+  guint8 * file;
+  gsize size;
+  CacheImageSignature signature;
+  const GumCsSuperBlob * sb;
+  const GumCsDirectory * cd;
+  const guint8 * hashes;
+  guint32 code_limit, page_size, n_pages, i;
+  guint8 digest[CC_SHA256_DIGEST_LENGTH];
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  run_late_link_workload (cache_dir, &cold);
+  path = find_cache_image_with_code (cache_dir, cache_workload, &real_offset);
+
+  g_assert_true (g_file_get_contents (path, (gchar **) &file, &size, NULL));
+  read_cache_image_signature (file, size, &signature);
+  g_assert_cmpuint (signature.offset + signature.size, ==, size);
+  g_assert_cmpuint (signature.linkedit_end, ==, size);
+
+  sb = (const GumCsSuperBlob *) (file + signature.offset);
+  g_assert_cmphex (GUINT32_FROM_BE (sb->magic), ==,
+      GUM_CS_MAGIC_EMBEDDED_SIGNATURE);
+  g_assert_cmpuint (GUINT32_FROM_BE (sb->length), ==, signature.size);
+  g_assert_cmpuint (GUINT32_FROM_BE (sb->count), ==, 1);
+  g_assert_cmpuint (GUINT32_FROM_BE (sb->index[0].type), ==,
+      GUM_CS_SLOT_CODE_DIRECTORY);
+
+  cd = (const GumCsDirectory *) ((const guint8 *) sb +
+      GUINT32_FROM_BE (sb->index[0].offset));
+  g_assert_cmphex (GUINT32_FROM_BE (cd->magic), ==,
+      GUM_CS_MAGIC_CODE_DIRECTORY);
+  g_assert_cmphex (GUINT32_FROM_BE (cd->version), ==,
+      GUM_CS_CD_VERSION_EXECSEG);
+  g_assert_cmphex (GUINT32_FROM_BE (cd->flags), ==, GUM_CS_ADHOC);
+  g_assert_cmpuint (cd->hash_type, ==, GUM_CS_HASH_SHA256);
+  g_assert_cmpuint (cd->hash_size, ==, CC_SHA256_DIGEST_LENGTH);
+
+  code_limit = GUINT32_FROM_BE (cd->code_limit);
+  page_size = 1 << cd->page_size;
+  n_pages = (code_limit + page_size - 1) / page_size;
+  g_assert_cmpuint (code_limit, ==, signature.offset);
+  g_assert_cmpuint (GUINT32_FROM_BE (cd->num_code_slots), ==, n_pages);
+
+  hashes = (const guint8 *) cd + GUINT32_FROM_BE (cd->hash_offset);
+  for (i = 0; i != n_pages; i++)
+  {
+    CC_SHA256 (file + (i * page_size),
+        MIN (page_size, code_limit - (i * page_size)), digest);
+    g_assert_cmpint (memcmp (digest, hashes + (i * sizeof (digest)),
+        sizeof (digest)), ==, 0);
+  }
+
+  g_assert_cmpuint (attach_cache_image_signature (path, &signature), >=,
+      signature.text_end);
+
+  file[signature.code_offset] ^= 0xff;
+  CC_SHA256 (file + (signature.code_offset & ~(guint64) (page_size - 1)),
+      page_size, digest);
+  g_assert_cmpint (memcmp (digest,
+      hashes + ((signature.code_offset / page_size) * sizeof (digest)),
+      sizeof (digest)), !=, 0);
+  damaged_path = g_build_filename (cache_dir, "damaged", NULL);
+  g_assert_true (g_file_set_contents (damaged_path, (const gchar *) file, size,
+      NULL));
+  g_assert_cmpuint (attach_cache_image_signature (damaged_path, &signature),
+      >=, signature.text_end);
+  g_assert_cmpint (g_unlink (damaged_path), ==, 0);
+
+  g_free (damaged_path);
+  g_free (file);
+  g_free (path);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_copy_image_with_damaged_signature)
+{
+  gchar * cache_dir, * path;
+  guint64 real_offset;
+  LateLinkRun cold = { 0, }, warm = { 0, };
+  gchar * file;
+  gsize size;
+  CacheImageSignature signature;
+  gint fd;
+  const guint32 damage = 0;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+
+  run_late_link_workload (cache_dir, &cold);
+  remove_cache_records (cache_dir);
+
+  path = find_cache_image_with_code (cache_dir, cache_workload, &real_offset);
+  g_assert_true (g_file_get_contents (path, &file, &size, NULL));
+  read_cache_image_signature ((const guint8 *) file, size, &signature);
+  g_free (file);
+
+  fd = open (path, O_WRONLY);
+  g_assert_cmpint (fd, !=, -1);
+  g_assert_cmpint (pwrite (fd, &damage, sizeof (damage), signature.offset), ==,
+      sizeof (damage));
+  close (fd);
+
+  run_late_link_workload (cache_dir, &warm);
+
+  g_assert_cmpuint (warm.result, ==, cold.result);
+  g_assert_cmpuint (warm.n_spans, >, 0);
+  g_assert_cmpuint (warm.n_mapped_spans, ==, 0);
+
+  g_free (path);
+  remove_cache_dir (cache_dir);
+}
+
+#endif
 
 #ifdef HAVE_DARWIN
 TESTCASE (cache_should_write_image_as_mach_o_bundle)
@@ -13581,6 +13787,8 @@ run_late_link_workload (const gchar * cache_dir,
   GumTestStalkerObserver * observer;
   GumEventSink * sink = NULL;
   GumStalker * stalker;
+  DoorHammer hammer;
+  guint i;
   guint n_transforms_before;
   guint64 n_static_branches_before;
 
@@ -13612,6 +13820,19 @@ run_late_link_workload (const gchar * cache_dir,
     g_thread_join (g_thread_new ("stalker-test-midway", run->midway, run));
   if (run->invalidate_leaf)
     gum_stalker_invalidate (stalker, cache_workload_leaf);
+  if (run->hammer_leaf)
+  {
+    start_door_hammer (&hammer, stalker);
+    for (i = 0;
+        i < CACHE_DOOR_STRESS_PASSES ||
+        g_atomic_int_get (&hammer.n_invalidations) <
+          CACHE_DOOR_STRESS_INVALIDATIONS;
+        i++)
+    {
+      g_assert_cmpuint (cache_workload (iterations), ==, run->result);
+    }
+    stop_door_hammer (&hammer, run);
+  }
   n_transforms_before = run->n_transforms;
   n_static_branches_before = observer->n_static_branches;
   run->result = cache_workload (iterations);
@@ -13629,6 +13850,46 @@ run_late_link_workload (const gchar * cache_dir,
   g_clear_object (&sink);
   g_object_unref (observer);
   g_object_unref (transformer);
+}
+
+static void
+start_door_hammer (DoorHammer * hammer,
+                   GumStalker * stalker)
+{
+  hammer->stalker = stalker;
+  hammer->target = gum_process_get_current_thread_id ();
+  hammer->stop = FALSE;
+  hammer->n_invalidations = 0;
+  hammer->gate_visits_before = _gum_stalker_get_entry_gate_visits (stalker);
+  hammer->thread =
+      g_thread_new ("stalker-test-door-hammer", hammer_leaf, hammer);
+}
+
+static gpointer
+hammer_leaf (gpointer data)
+{
+  DoorHammer * hammer = data;
+
+  while (!g_atomic_int_get (&hammer->stop))
+  {
+    gum_stalker_invalidate_for_thread (hammer->stalker, hammer->target,
+        cache_workload_leaf);
+    g_atomic_int_inc (&hammer->n_invalidations);
+  }
+
+  return NULL;
+}
+
+static void
+stop_door_hammer (DoorHammer * hammer,
+                  LateLinkRun * run)
+{
+  g_atomic_int_set (&hammer->stop, TRUE);
+  g_thread_join (hammer->thread);
+
+  run->n_hammer_invalidations = hammer->n_invalidations;
+  run->n_hammer_gate_visits = _gum_stalker_get_entry_gate_visits (
+      hammer->stalker) - hammer->gate_visits_before;
 }
 
 static void
@@ -13697,10 +13958,8 @@ compare_cache_span_with_file (const GumStalkerCacheSpanDetails * details,
     run->n_code_pages++;
 
     loaded = (const guint32 *) ((const guint8 *) details->code + offset);
-#ifdef HAVE_LINUX
     if (details->mapped && count_private_pages (loaded, page_size) != 0)
       run->n_private_code_pages++;
-#endif
 
     file = (const guint32 *) (view->code + location);
     for (i = 0; i != page_size / sizeof (guint32); i++)
@@ -13711,7 +13970,60 @@ compare_cache_span_with_file (const GumStalkerCacheSpanDetails * details,
   }
 }
 
-#ifdef HAVE_LINUX
+#if defined (HAVE_WINDOWS)
+
+static guint
+count_private_pages (gconstpointer start,
+                     gsize size)
+{
+  guint n = 0;
+  const gsize page_size = gum_query_page_size ();
+  BOOL (WINAPI * query_working_set_ex) (HANDLE process, PVOID pv, DWORD cb);
+  gsize offset;
+
+  query_working_set_ex = GSIZE_TO_POINTER (GetProcAddress (
+      GetModuleHandleW (L"kernel32.dll"), "K32QueryWorkingSetEx"));
+
+  for (offset = 0; offset != size; offset += page_size)
+  {
+    PSAPI_WORKING_SET_EX_INFORMATION page;
+
+    page.VirtualAddress = (guint8 *) start + offset;
+    g_assert_true (query_working_set_ex (GetCurrentProcess (), &page,
+        sizeof (page)));
+    if (page.VirtualAttributes.Valid && !page.VirtualAttributes.Shared)
+      n++;
+  }
+
+  return n;
+}
+
+#elif defined (HAVE_DARWIN)
+
+static guint
+count_private_pages (gconstpointer start,
+                     gsize size)
+{
+  guint n = 0;
+  const gsize page_size = gum_query_page_size ();
+  gchar * vec;
+  gsize i;
+
+  vec = g_malloc (size / page_size);
+  g_assert_cmpint (mincore ((gpointer) start, size, vec), ==, 0);
+
+  for (i = 0; i != size / page_size; i++)
+  {
+    if ((vec[i] & MINCORE_INCORE) != 0 && (vec[i] & MINCORE_ANONYMOUS) != 0)
+      n++;
+  }
+
+  g_free (vec);
+
+  return n;
+}
+
+#else
 
 static guint
 count_private_pages (gconstpointer start,
@@ -13746,13 +14058,9 @@ count_private_pages (gconstpointer start,
 static gboolean
 cache_spans_should_map (const gchar * cache_dir)
 {
-#ifdef HAVE_DARWIN
-  return FALSE;
-#else
   return cache_load_mode == GUM_STALKER_CACHE_LOAD_AUTOMATIC &&
       16384 % gum_query_page_size () == 0 &&
       probe_private_executable_mapping (cache_dir);
-#endif
 }
 
 #if defined (HAVE_WINDOWS)
@@ -13797,7 +14105,32 @@ probe_private_executable_mapping (const gchar * cache_dir)
   return mapped;
 }
 
-#elif !defined (HAVE_DARWIN)
+#elif defined (HAVE_DARWIN)
+
+static gboolean
+probe_private_executable_mapping (const gchar * cache_dir)
+{
+  gboolean mapped;
+  const gsize size = gum_query_page_size ();
+  GumModule * module;
+  gint fd;
+  gpointer view;
+
+  module = gum_process_get_main_module ();
+  fd = open (gum_module_get_path (module), O_RDONLY);
+  g_assert_cmpint (fd, !=, -1);
+
+  view = mmap (NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+  mapped = view != MAP_FAILED;
+
+  if (mapped)
+    munmap (view, size);
+  close (fd);
+
+  return mapped;
+}
+
+#else
 
 static gboolean
 probe_private_executable_mapping (const gchar * cache_dir)
@@ -14171,6 +14504,20 @@ cache_image_view_find_block (const CacheImageView * self,
   return FALSE;
 }
 
+static gsize
+find_cache_image_page (const CacheImageView * view,
+                       gconstpointer function,
+                       GumAddress unit_base)
+{
+  guint index;
+
+  g_assert_true (cache_image_view_find_block (view,
+      GUM_ADDRESS (gum_strip_code_pointer ((gpointer) function)) - unit_base,
+      &index));
+
+  return view->blocks[index].code_offset / gum_query_page_size ();
+}
+
 static guint
 cache_image_view_count_dead_blocks (const CacheImageView * self)
 {
@@ -14517,6 +14864,77 @@ assert_cache_images_are_wrapped (const gchar * cache_dir)
 }
 
 #ifdef HAVE_DARWIN
+
+static void
+read_cache_image_signature (const guint8 * file,
+                            gsize size,
+                            CacheImageSignature * signature)
+{
+  const GumMachHeader64 * mh = (const GumMachHeader64 *) file;
+  const guint8 * command;
+  guint32 i;
+
+  memset (signature, 0, sizeof (CacheImageSignature));
+
+  g_assert_cmphex (mh->magic, ==, GUM_MH_MAGIC_64);
+
+  command = (const guint8 *) (mh + 1);
+  for (i = 0; i != mh->ncmds; i++)
+  {
+    const GumLoadCommand * lc = (const GumLoadCommand *) command;
+
+    if (lc->cmd == GUM_LC_SEGMENT_64)
+    {
+      const GumSegmentCommand64 * segment = (const GumSegmentCommand64 *) lc;
+      const GumSection64 * sections = (const GumSection64 *) (segment + 1);
+      guint32 j;
+
+      if (strcmp (segment->segname, "__TEXT") == 0)
+        signature->text_end = segment->fileoff + segment->filesize;
+      if (strcmp (segment->segname, "__LINKEDIT") == 0)
+        signature->linkedit_end = segment->fileoff + segment->filesize;
+
+      for (j = 0; j != segment->nsects; j++)
+      {
+        if (strcmp (sections[j].sectname, "__text") == 0)
+          signature->code_offset = sections[j].offset;
+      }
+    }
+    else if (lc->cmd == GUM_LC_CODE_SIGNATURE)
+    {
+      const GumLinkeditDataCommand * data =
+          (const GumLinkeditDataCommand *) lc;
+
+      signature->offset = data->dataoff;
+      signature->size = data->datasize;
+    }
+
+    command += lc->cmdsize;
+  }
+
+  g_assert_cmpuint (signature->size, !=, 0);
+  g_assert_cmpuint (signature->code_offset, !=, 0);
+}
+
+static guint64
+attach_cache_image_signature (const gchar * path,
+                              const CacheImageSignature * signature)
+{
+  gint fd;
+  fsignatures_t signatures;
+
+  fd = open (path, O_RDONLY);
+  g_assert_cmpint (fd, !=, -1);
+
+  signatures.fs_file_start = 0;
+  signatures.fs_blob_start = GSIZE_TO_POINTER (signature->offset);
+  signatures.fs_blob_size = signature->size;
+  g_assert_cmpint (fcntl (fd, F_ADDFILESIGS_RETURN, &signatures), ==, 0);
+
+  close (fd);
+
+  return signatures.fs_file_start;
+}
 
 static gchar *
 read_cache_image_id (const gchar * path)

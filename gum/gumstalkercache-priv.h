@@ -88,6 +88,8 @@ struct _GumStalkerCacheContainer
       GumMetalArray * prefix, GumMetalArray * suffix, guint64 * suffix_offset);
   gboolean (* find_header) (gconstpointer file, gsize size,
       GumStalkerCacheImageHeader * header);
+  gboolean (* prepare_mapping) (GumStalkerCacheFsHandle handle,
+      gconstpointer file, gsize size);
 };
 
 G_GNUC_INTERNAL GumStalkerCacheModuleTracker *
@@ -126,6 +128,10 @@ G_GNUC_INTERNAL gboolean _gum_stalker_cache_fs_query_size (
 G_GNUC_INTERNAL gpointer _gum_stalker_cache_fs_map (
     GumStalkerCacheFsHandle handle, gsize size);
 G_GNUC_INTERNAL void _gum_stalker_cache_fs_unmap (gpointer data, gsize size);
+#ifdef HAVE_DARWIN
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_fs_attach_signature (
+    GumStalkerCacheFsHandle handle, guint64 offset, gsize size);
+#endif
 G_GNUC_INTERNAL gpointer _gum_stalker_cache_fs_map_private (
     GumStalkerCacheFsHandle handle, guint64 offset, gsize size,
     gpointer address, GumStalkerCacheView * view);

@@ -7,7 +7,9 @@
 #include "gumstalkercache-priv.h"
 
 #include "gummachomodule-priv.h"
+#include "gummemory-priv.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <string.h>
 
 #define GUM_MACHO_SEGMENT_ALIGNMENT (16 * 1024)
@@ -21,8 +23,17 @@
 #define GUM_MACHO_TABLES_SEGMENT "__GUM_TABLES"
 #define GUM_MACHO_LINKEDIT_SEGMENT "__LINKEDIT"
 #define GUM_MACHO_LIBSYSTEM "/usr/lib/libSystem.B.dylib"
+#define GUM_MACHO_CODE_SIGNATURE_ALIGNMENT 16
+#define GUM_MACHO_CODE_SIGNATURE_PAGE_SHIFT 14
+#define GUM_MACHO_CODE_SIGNATURE_PAGE_SIZE \
+    (1 << GUM_MACHO_CODE_SIGNATURE_PAGE_SHIFT)
+#define GUM_MACHO_CODE_SIGNATURE_IDENTIFIER "re.frida.gum.stalker-cache"
+#define GUM_MACHO_CODE_SIGNATURE_FLAGS GUM_CS_ADHOC
 
 typedef struct _GumMachoLinkedit GumMachoLinkedit;
+typedef struct _GumMachoFilePiece GumMachoFilePiece;
+typedef gboolean (* GumMachoFoundCommandFunc) (const GumLoadCommand * command,
+    gconstpointer file, gsize size, gpointer user_data);
 
 struct _GumMachoLinkedit
 {
@@ -31,6 +42,15 @@ struct _GumMachoLinkedit
   guint32 function_starts_size;
   guint32 data_in_code_offset;
   guint32 data_in_code_size;
+  guint32 code_signature_offset;
+  guint32 code_signature_size;
+};
+
+struct _GumMachoFilePiece
+{
+  const guint8 * data;
+  guint64 offset;
+  guint64 size;
 };
 
 static void gum_macho_wrap_cache_image (const GumStalkerCacheImage * image,
@@ -46,6 +66,18 @@ static void gum_macho_put_data_in_code (const GumStalkerCacheImage * image,
 static void gum_macho_put_bytes (GumMetalArray * array, gconstpointer data,
     gsize size);
 static void gum_macho_put_padding (GumMetalArray * array, gsize alignment);
+static gsize gum_macho_measure_code_signature (guint64 code_limit);
+static gsize gum_macho_measure_code_directory (guint64 code_limit);
+static guint64 gum_macho_count_code_pages (guint64 code_limit);
+static void gum_macho_put_code_signature (const GumMetalArray * prefix,
+    const GumStalkerCacheImage * image,
+    const GumStalkerCacheImageHeader * header,
+    const GumMachoLinkedit * linkedit, GumMetalArray * suffix);
+static void gum_macho_hash_pages (const GumMachoFilePiece * pieces,
+    guint n_pieces, guint64 code_limit, guint8 * hashes);
+static void gum_macho_assemble_page (const GumMachoFilePiece * pieces,
+    guint n_pieces, guint64 start, guint64 size, guint8 * page);
+static void gum_macho_put_u64_be (guint8 * location, guint64 value);
 static void gum_macho_add_text_segment (GumMachHeader64 * mh,
     const GumStalkerCacheImage * image,
     const GumStalkerCacheImageHeader * header);
@@ -84,12 +116,20 @@ static gboolean gum_macho_find_cache_header (gconstpointer file, gsize size,
     GumStalkerCacheImageHeader * header);
 static gboolean gum_macho_segment_find_cache_header (
     const GumLoadCommand * command, gconstpointer file, gsize size,
-    GumStalkerCacheImageHeader * header);
+    gpointer user_data);
+static gboolean gum_macho_prepare_mapping (GumStalkerCacheFsHandle handle,
+    gconstpointer file, gsize size);
+static gboolean gum_macho_command_find_code_signature (
+    const GumLoadCommand * command, gconstpointer file, gsize size,
+    gpointer user_data);
+static gboolean gum_macho_find_command (gconstpointer file, gsize size,
+    GumMachoFoundCommandFunc func, gpointer user_data);
 
 const GumStalkerCacheContainer _gum_stalker_cache_macho_container =
 {
   gum_macho_wrap_cache_image,
   gum_macho_find_cache_header,
+  gum_macho_prepare_mapping,
 };
 
 static void
@@ -119,6 +159,14 @@ gum_macho_wrap_cache_image (const GumStalkerCacheImage * image,
   gum_macho_put_data_in_code (image, header->payload_offset, suffix);
   linkedit.data_in_code_size = suffix->length - linkedit.data_in_code_offset;
 
+  gum_macho_put_padding (suffix, GUM_MACHO_CODE_SIGNATURE_ALIGNMENT);
+  linkedit.code_signature_offset = suffix->length;
+  linkedit.code_signature_size = gum_macho_measure_code_signature (
+      linkedit.offset + linkedit.code_signature_offset);
+  gum_metal_array_ensure_capacity (suffix,
+      suffix->length + linkedit.code_signature_size);
+  suffix->length += linkedit.code_signature_size;
+
   *suffix_offset = linkedit.offset;
 
   gum_metal_array_ensure_capacity (prefix, header->payload_offset);
@@ -142,9 +190,13 @@ gum_macho_wrap_cache_image (const GumStalkerCacheImage * image,
       linkedit.function_starts_offset, linkedit.function_starts_size);
   gum_macho_add_linkedit_data (mh, GUM_LC_DATA_IN_CODE, linkedit.offset,
       linkedit.data_in_code_offset, linkedit.data_in_code_size);
+  gum_macho_add_linkedit_data (mh, GUM_LC_CODE_SIGNATURE, linkedit.offset,
+      linkedit.code_signature_offset, linkedit.code_signature_size);
 
   memcpy ((guint8 *) prefix->data + header->payload_offset - sizeof (*header),
       header, sizeof (*header));
+
+  gum_macho_put_code_signature (prefix, image, header, &linkedit, suffix);
 }
 
 static gsize
@@ -251,6 +303,154 @@ gum_macho_put_padding (GumMetalArray * array,
   array->length += padding;
 }
 
+static gsize
+gum_macho_measure_code_signature (guint64 code_limit)
+{
+  return sizeof (GumCsSuperBlob) + sizeof (GumCsBlobIndex) +
+      gum_macho_measure_code_directory (code_limit);
+}
+
+static gsize
+gum_macho_measure_code_directory (guint64 code_limit)
+{
+  return GUM_CS_CD_HEADER_SIZE_EXECSEG +
+      sizeof (GUM_MACHO_CODE_SIGNATURE_IDENTIFIER) +
+      (gum_macho_count_code_pages (code_limit) * GUM_CS_HASH_SHA256_SIZE);
+}
+
+static guint64
+gum_macho_count_code_pages (guint64 code_limit)
+{
+  return (code_limit + GUM_MACHO_CODE_SIGNATURE_PAGE_SIZE - 1) /
+      GUM_MACHO_CODE_SIGNATURE_PAGE_SIZE;
+}
+
+static void
+gum_macho_put_code_signature (const GumMetalArray * prefix,
+                              const GumStalkerCacheImage * image,
+                              const GumStalkerCacheImageHeader * header,
+                              const GumMachoLinkedit * linkedit,
+                              GumMetalArray * suffix)
+{
+  guint64 code_limit;
+  gsize directory_size;
+  guint8 * signature, * directory, * hashes;
+  GumCsSuperBlob * sb;
+  GumCsDirectory * cd;
+  const GumMachoFilePiece pieces[] = {
+    { prefix->data, 0, prefix->length },
+    { image->payload.data, header->payload_offset, image->payload.length },
+    { suffix->data, linkedit->offset, linkedit->code_signature_offset },
+  };
+
+  code_limit = linkedit->offset + linkedit->code_signature_offset;
+  directory_size = gum_macho_measure_code_directory (code_limit);
+
+  signature = (guint8 *) suffix->data + linkedit->code_signature_offset;
+  memset (signature, 0, linkedit->code_signature_size);
+
+  sb = (GumCsSuperBlob *) signature;
+  sb->magic = GUINT32_TO_BE (GUM_CS_MAGIC_EMBEDDED_SIGNATURE);
+  sb->length = GUINT32_TO_BE (linkedit->code_signature_size);
+  sb->count = GUINT32_TO_BE (1);
+
+  directory = (guint8 *) &sb->index[1];
+  sb->index[0].type = GUINT32_TO_BE (GUM_CS_SLOT_CODE_DIRECTORY);
+  sb->index[0].offset = GUINT32_TO_BE (directory - signature);
+
+  hashes = directory + GUM_CS_CD_HEADER_SIZE_EXECSEG +
+      sizeof (GUM_MACHO_CODE_SIGNATURE_IDENTIFIER);
+
+  cd = (GumCsDirectory *) directory;
+  cd->magic = GUINT32_TO_BE (GUM_CS_MAGIC_CODE_DIRECTORY);
+  cd->length = GUINT32_TO_BE (directory_size);
+  cd->version = GUINT32_TO_BE (GUM_CS_CD_VERSION_EXECSEG);
+  cd->flags = GUINT32_TO_BE (GUM_MACHO_CODE_SIGNATURE_FLAGS);
+  cd->hash_offset = GUINT32_TO_BE (hashes - directory);
+  cd->ident_offset = GUINT32_TO_BE (GUM_CS_CD_HEADER_SIZE_EXECSEG);
+  cd->num_code_slots = GUINT32_TO_BE (gum_macho_count_code_pages (code_limit));
+  cd->code_limit = GUINT32_TO_BE (code_limit);
+  cd->hash_size = GUM_CS_HASH_SHA256_SIZE;
+  cd->hash_type = GUM_CS_HASH_SHA256;
+  cd->page_size = GUM_MACHO_CODE_SIGNATURE_PAGE_SHIFT;
+  gum_macho_put_u64_be (directory + GUM_CS_CD_EXEC_SEG_LIMIT_OFFSET,
+      header->payload_offset + image->code.offset + image->code.size);
+
+  memcpy (directory + GUM_CS_CD_HEADER_SIZE_EXECSEG,
+      GUM_MACHO_CODE_SIGNATURE_IDENTIFIER,
+      sizeof (GUM_MACHO_CODE_SIGNATURE_IDENTIFIER));
+
+  gum_macho_hash_pages (pieces, G_N_ELEMENTS (pieces), code_limit, hashes);
+}
+
+static void
+gum_macho_hash_pages (const GumMachoFilePiece * pieces,
+                      guint n_pieces,
+                      guint64 code_limit,
+                      guint8 * hashes)
+{
+  guint8 * scratch;
+  guint64 start;
+  guint i;
+
+  scratch = gum_internal_malloc (GUM_MACHO_CODE_SIGNATURE_PAGE_SIZE);
+
+  for (start = 0, i = 0;
+      start < code_limit;
+      start += GUM_MACHO_CODE_SIGNATURE_PAGE_SIZE,
+        hashes += GUM_CS_HASH_SHA256_SIZE)
+  {
+    guint64 size = MIN (GUM_MACHO_CODE_SIGNATURE_PAGE_SIZE, code_limit - start);
+    const GumMachoFilePiece * piece;
+
+    while (pieces[i].offset + pieces[i].size <= start)
+      i++;
+    piece = &pieces[i];
+
+    if (piece->offset <= start && start + size <= piece->offset + piece->size)
+    {
+      CC_SHA256 (piece->data + (start - piece->offset), size, hashes);
+      continue;
+    }
+
+    gum_macho_assemble_page (pieces, n_pieces, start, size, scratch);
+    CC_SHA256 (scratch, size, hashes);
+  }
+
+  gum_internal_free (scratch);
+}
+
+static void
+gum_macho_assemble_page (const GumMachoFilePiece * pieces,
+                         guint n_pieces,
+                         guint64 start,
+                         guint64 size,
+                         guint8 * page)
+{
+  guint i;
+
+  memset (page, 0, size);
+
+  for (i = 0; i != n_pieces; i++)
+  {
+    const GumMachoFilePiece * piece = &pieces[i];
+    guint64 from = MAX (start, piece->offset);
+    guint64 to = MIN (start + size, piece->offset + piece->size);
+
+    if (from < to)
+      memcpy (page + (from - start), piece->data + (from - piece->offset),
+          to - from);
+  }
+}
+
+static void
+gum_macho_put_u64_be (guint8 * location,
+                      guint64 value)
+{
+  value = GUINT64_TO_BE (value);
+  memcpy (location, &value, sizeof (value));
+}
+
 static void
 gum_macho_add_text_segment (GumMachHeader64 * mh,
                             const GumStalkerCacheImage * image,
@@ -330,7 +530,7 @@ gum_macho_add_linkedit_segment (GumMachHeader64 * mh,
                                 const GumMachoLinkedit * linkedit)
 {
   gum_macho_add_segment (mh, GUM_MACHO_LINKEDIT_SEGMENT, linkedit->offset,
-      linkedit->data_in_code_offset + linkedit->data_in_code_size,
+      linkedit->code_signature_offset + linkedit->code_signature_size,
       GUM_VM_PROT_READ, 0);
 }
 
@@ -522,6 +722,90 @@ gum_macho_find_cache_header (gconstpointer file,
                              gsize size,
                              GumStalkerCacheImageHeader * header)
 {
+  return gum_macho_find_command (file, size,
+      gum_macho_segment_find_cache_header, header);
+}
+
+static gboolean
+gum_macho_segment_find_cache_header (const GumLoadCommand * command,
+                                     gconstpointer file,
+                                     gsize size,
+                                     gpointer user_data)
+{
+  GumStalkerCacheImageHeader * header = user_data;
+  const GumSegmentCommand64 * segment = (const GumSegmentCommand64 *) command;
+  const GumSection64 * sections = (const GumSection64 *) (segment + 1);
+  guint32 i;
+
+  if (command->cmd != GUM_LC_SEGMENT_64 ||
+      command->cmdsize < sizeof (GumSegmentCommand64) ||
+      segment->nsects > (command->cmdsize - sizeof (GumSegmentCommand64)) /
+          sizeof (GumSection64))
+  {
+    return FALSE;
+  }
+
+  for (i = 0; i != segment->nsects; i++)
+  {
+    const GumSection64 * section = &sections[i];
+
+    if (strncmp (section->sectname, GUM_MACHO_CACHE_HEADER_SECTION,
+          sizeof (section->sectname)) == 0 &&
+        section->size == sizeof (GumStalkerCacheImageHeader) &&
+        section->offset <= size &&
+        size - section->offset >= sizeof (GumStalkerCacheImageHeader))
+    {
+      memcpy (header, (const guint8 *) file + section->offset,
+          sizeof (GumStalkerCacheImageHeader));
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+static gboolean
+gum_macho_prepare_mapping (GumStalkerCacheFsHandle handle,
+                           gconstpointer file,
+                           gsize size)
+{
+  const GumLinkeditDataCommand * signature;
+
+  return gum_macho_find_command (file, size,
+        gum_macho_command_find_code_signature, &signature) &&
+      _gum_stalker_cache_fs_attach_signature (handle, signature->dataoff,
+        signature->datasize);
+}
+
+static gboolean
+gum_macho_command_find_code_signature (const GumLoadCommand * command,
+                                       gconstpointer file,
+                                       gsize size,
+                                       gpointer user_data)
+{
+  const GumLinkeditDataCommand ** signature = user_data;
+  const GumLinkeditDataCommand * candidate =
+      (const GumLinkeditDataCommand *) command;
+
+  if (command->cmd != GUM_LC_CODE_SIGNATURE ||
+      command->cmdsize < sizeof (GumLinkeditDataCommand) ||
+      candidate->dataoff > size ||
+      size - candidate->dataoff < candidate->datasize)
+  {
+    return FALSE;
+  }
+
+  *signature = candidate;
+
+  return TRUE;
+}
+
+static gboolean
+gum_macho_find_command (gconstpointer file,
+                        gsize size,
+                        GumMachoFoundCommandFunc func,
+                        gpointer user_data)
+{
   const GumMachHeader64 * mh = file;
   const guint8 * command, * end;
   guint32 i;
@@ -547,49 +831,10 @@ gum_macho_find_cache_header (gconstpointer file,
       return FALSE;
     }
 
-    if (lc->cmd == GUM_LC_SEGMENT_64 &&
-        gum_macho_segment_find_cache_header (lc, file, size, header))
-    {
+    if (func (lc, file, size, user_data))
       return TRUE;
-    }
 
     command += lc->cmdsize;
-  }
-
-  return FALSE;
-}
-
-static gboolean
-gum_macho_segment_find_cache_header (const GumLoadCommand * command,
-                                     gconstpointer file,
-                                     gsize size,
-                                     GumStalkerCacheImageHeader * header)
-{
-  const GumSegmentCommand64 * segment = (const GumSegmentCommand64 *) command;
-  const GumSection64 * sections = (const GumSection64 *) (segment + 1);
-  guint32 i;
-
-  if (command->cmdsize < sizeof (GumSegmentCommand64) ||
-      segment->nsects > (command->cmdsize - sizeof (GumSegmentCommand64)) /
-          sizeof (GumSection64))
-  {
-    return FALSE;
-  }
-
-  for (i = 0; i != segment->nsects; i++)
-  {
-    const GumSection64 * section = &sections[i];
-
-    if (strncmp (section->sectname, GUM_MACHO_CACHE_HEADER_SECTION,
-          sizeof (section->sectname)) == 0 &&
-        section->size == sizeof (GumStalkerCacheImageHeader) &&
-        section->offset <= size &&
-        size - section->offset >= sizeof (GumStalkerCacheImageHeader))
-    {
-      memcpy (header, (const guint8 *) file + section->offset,
-          sizeof (GumStalkerCacheImageHeader));
-      return TRUE;
-    }
   }
 
   return FALSE;

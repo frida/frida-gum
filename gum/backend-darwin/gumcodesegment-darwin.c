@@ -10,6 +10,7 @@
 #include "gumtvos.h"
 #include "gum-init.h"
 #include "gumcloak.h"
+#include "gummachomodule-priv.h"
 #include "gum/gumdarwin.h"
 #include "substratedclient.h"
 
@@ -23,30 +24,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define GUM_CS_MAGIC_EMBEDDED_SIGNATURE 0xfade0cc0
-#define GUM_CS_MAGIC_CODE_DIRECTORY 0xfade0c02
-#define GUM_CS_MAGIC_REQUIREMENTS 0xfade0c01
-
-#define GUM_CS_HASH_SHA1 1
-#define GUM_CS_HASH_SHA1_SIZE 20
-#define GUM_CS_HASH_SHA256 2
-#define GUM_CS_HASH_SHA256_SIZE 32
-
-#define GUM_CS_CD_VERSION_LEGACY 0x00020001
-#define GUM_CS_CD_VERSION_EXECSEG 0x00020400
-#define GUM_CS_CD_HEADER_SIZE_LEGACY 44
-#define GUM_CS_CD_HEADER_SIZE_EXECSEG 88
-
-#define GUM_CS_NUM_SPECIAL_SLOTS 2
-
 #define GUM_OFFSET_NONE -1
 
 typedef struct _GumCodeLayout GumCodeLayout;
 typedef struct _GumCsFlavor GumCsFlavor;
-typedef struct _GumCsSuperBlob GumCsSuperBlob;
-typedef struct _GumCsBlobIndex GumCsBlobIndex;
-typedef struct _GumCsDirectory GumCsDirectory;
-typedef struct _GumCsRequirements GumCsRequirements;
 typedef guint GumSandboxFilterType;
 
 struct _GumCodeSegment
@@ -73,45 +54,6 @@ struct _GumCodeLayout
   gsize code_signature_size;
   gsize code_signature_hash_count;
   gsize code_signature_hash_size;
-};
-
-struct _GumCsBlobIndex
-{
-  guint32 type;
-  guint32 offset;
-};
-
-struct _GumCsSuperBlob
-{
-  guint32 magic;
-  guint32 length;
-  guint32 count;
-  GumCsBlobIndex index[];
-};
-
-struct _GumCsDirectory
-{
-  guint32 magic;
-  guint32 length;
-  guint32 version;
-  guint32 flags;
-  guint32 hash_offset;
-  guint32 ident_offset;
-  guint32 num_special_slots;
-  guint32 num_code_slots;
-  guint32 code_limit;
-  guint8 hash_size;
-  guint8 hash_type;
-  guint8 reserved_1;
-  guint8 page_size;
-  guint32 reserved_2;
-};
-
-struct _GumCsRequirements
-{
-  guint32 magic;
-  guint32 length;
-  guint32 count;
 };
 
 struct _GumCsFlavor
