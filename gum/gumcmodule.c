@@ -2043,6 +2043,7 @@ gum_external_cmodule_build_with_msvc (GumExternalCModule * self,
   cl_argv = g_ptr_array_new_with_free_func (g_free);
   g_ptr_array_add (cl_argv, g_strdup ("cl"));
   g_ptr_array_add (cl_argv, g_strdup ("-nologo"));
+  g_ptr_array_add (cl_argv, g_strdup ("-utf-8"));
   g_ptr_array_add (cl_argv, g_strdup ("-LD"));
   g_ptr_array_add (cl_argv, g_strdup ("-O2"));
   g_ptr_array_add (cl_argv, g_strdup ("-I."));
