@@ -1,6 +1,6 @@
 [wrap-git]
 url = https://github.com/frida-forks/tinycc.git
-revision = f816f1edf4a6e67cda4dc5a46a979f77e0159b38
+revision = 55adf914d8658a90947ad8ddd8a8c31ba3d4198e
 depth = 1
 
 [provide]
