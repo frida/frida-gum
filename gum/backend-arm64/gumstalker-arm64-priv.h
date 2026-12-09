@@ -23,6 +23,20 @@
 
 G_BEGIN_DECLS
 
+#ifdef GUM_HAVE_STALKER_CACHE
+typedef struct _GumStalkerCacheSpanDetails GumStalkerCacheSpanDetails;
+typedef gboolean (* GumFoundStalkerCacheSpanFunc) (
+    const GumStalkerCacheSpanDetails * details, gpointer user_data);
+
+struct _GumStalkerCacheSpanDetails
+{
+  GumAddress unit_base;
+  gconstpointer code;
+  guint32 code_offset;
+  guint32 size;
+};
+#endif
+
 G_GNUC_INTERNAL void _gum_stalker_enumerate_current_code (
     GumFoundRangeFunc func, gpointer user_data);
 G_GNUC_INTERNAL guint _gum_stalker_get_current_branch_target_index_bits (void);
@@ -33,6 +47,8 @@ G_GNUC_INTERNAL void _gum_stalker_set_cache_image_span_size (
     GumStalker * self, gsize size);
 G_GNUC_INTERNAL void _gum_stalker_set_cache_journal_threshold (
     GumStalker * self, gsize size);
+G_GNUC_INTERNAL void _gum_stalker_enumerate_current_cache_spans (
+    GumFoundStalkerCacheSpanFunc func, gpointer user_data);
 #endif
 G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
     void);
