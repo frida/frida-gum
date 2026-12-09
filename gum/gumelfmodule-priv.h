@@ -9,10 +9,17 @@
 
 #include "gumelfmodule.h"
 
+#define GUM_ELF_MAGIC "\177ELF"
+#define GUM_ELF_VERSION_CURRENT 1
+
 #define GUM_ELF_ST_BIND(v) ((v) >> 4)
 #define GUM_ELF_ST_TYPE(v) ((v) & GUM_INT4_MASK)
+#define GUM_ELF_ST_INFO(b, t) (((b) << 4) | ((t) & GUM_INT4_MASK))
 
 #define GUM_STN_UNDEF 0
+
+#define GUM_ELF_NOTE_OWNER_GNU "GNU"
+#define GUM_ELF_NOTE_GNU_BUILD_ID 3
 
 G_BEGIN_DECLS
 

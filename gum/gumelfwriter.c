@@ -1,0 +1,503 @@
+/*
+ * Copyright (C) 2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ *
+ * Licence: wxWindows Library Licence, Version 3.1
+ */
+
+#include "gumstalkercache-priv.h"
+
+#include "gumelfmodule-priv.h"
+
+#include <string.h>
+
+#define GUM_ELF_SEGMENT_ALIGNMENT (16 * 1024)
+#define GUM_ELF_N_SEGMENTS 3
+#define GUM_ELF_CODE_ALIGNMENT (16 * 1024)
+#define GUM_ELF_TABLE_ALIGNMENT 8
+#define GUM_ELF_NOTE_ALIGNMENT 4
+#define GUM_ELF_NOTE_OWNER_GUM "Gum"
+#define GUM_ELF_NOTE_GUM_STALKER_CACHE 0x67616d69
+#define GUM_ELF_TABLE_SECTION_PREFIX ".gum."
+#define GUM_ELF_MAPPING_SYMBOL_NAMES "\0$x\0$d"
+#define GUM_ELF_MAPPING_SYMBOL_CODE 1
+#define GUM_ELF_MAPPING_SYMBOL_DATA 4
+
+typedef struct _GumElfSectionTable GumElfSectionTable;
+
+struct _GumElfSectionTable
+{
+  GumMetalArray headers;
+  GumMetalArray names;
+};
+
+static void gum_elf_wrap_cache_image (const GumStalkerCacheImage * image,
+    const GumStalkerCacheImageHeader * header,
+    const GumStalkerCacheTarget * target, const guint8 * id,
+    GumMetalArray * prefix, GumMetalArray * suffix, guint64 * suffix_offset);
+static void gum_elf_add_notes (GumElfSectionTable * sections,
+    const GumStalkerCacheImageHeader * header, const guint8 * id,
+    GumMetalArray * prefix, GumElfPhdr * segment);
+static void gum_elf_add_note (GumElfSectionTable * sections,
+    const gchar * section_name, const gchar * owner, guint32 type,
+    gconstpointer description, gsize description_size,
+    GumMetalArray * prefix);
+static guint gum_elf_add_payload_sections (GumElfSectionTable * sections,
+    const GumStalkerCacheImage * image,
+    const GumStalkerCacheImageHeader * header);
+static void gum_elf_add_table_section (GumElfSectionTable * sections,
+    const GumStalkerCacheImageTable * table, guint64 payload_offset);
+static void gum_elf_add_mapping_symbols (GumElfSectionTable * sections,
+    const GumStalkerCacheImage * image, guint64 payload_offset,
+    guint code_section, GumMetalArray * suffix, guint64 suffix_offset);
+static void gum_elf_put_symbol (GumMetalArray * array, guint32 name,
+    guint16 section, guint64 value);
+static void gum_elf_put_section_headers (GumElfSectionTable * sections,
+    GumMetalArray * prefix, GumElfEhdr * ehdr);
+static void gum_elf_section_table_init (GumElfSectionTable * self);
+static void gum_elf_section_table_free (GumElfSectionTable * self);
+static GumElfShdr * gum_elf_section_table_add (GumElfSectionTable * self,
+    const gchar * prefix, const gchar * name, GumElfSectionType type,
+    guint64 flags, guint64 offset, guint64 size, guint64 alignment);
+static void gum_elf_put_bytes (GumMetalArray * array, gconstpointer data,
+    gsize size);
+static void gum_elf_put_padding (GumMetalArray * array, gsize alignment);
+static void gum_elf_header_init (GumElfEhdr * ehdr, GumCpuType cpu_type);
+static void gum_elf_segment_init (GumElfPhdr * segment, GumElfPhdrType type,
+    guint64 offset, guint64 size, GumElfPhdrFlags flags, guint64 alignment);
+static GumElfMachine gum_elf_machine_from_cpu_type (GumCpuType cpu_type);
+
+static gboolean gum_elf_find_cache_header (gconstpointer file, gsize size,
+    GumStalkerCacheImageHeader * header);
+static gboolean gum_elf_notes_find_cache_header (const guint8 * notes,
+    gsize size, GumStalkerCacheImageHeader * header);
+
+const GumStalkerCacheContainer _gum_stalker_cache_elf_container =
+{
+  gum_elf_wrap_cache_image,
+  gum_elf_find_cache_header,
+};
+
+static void
+gum_elf_wrap_cache_image (const GumStalkerCacheImage * image,
+                          const GumStalkerCacheImageHeader * header,
+                          const GumStalkerCacheTarget * target,
+                          const guint8 * id,
+                          GumMetalArray * prefix,
+                          GumMetalArray * suffix,
+                          guint64 * suffix_offset)
+{
+  GumElfEhdr * ehdr;
+  GumElfPhdr * segments;
+  GumElfSectionTable sections;
+  guint code_section;
+  guint64 code_end, payload_end;
+
+  gum_metal_array_ensure_capacity (prefix, header->payload_offset);
+  memset (prefix->data, 0, header->payload_offset);
+  prefix->length =
+      sizeof (GumElfEhdr) + (GUM_ELF_N_SEGMENTS * sizeof (GumElfPhdr));
+
+  ehdr = prefix->data;
+  segments = (GumElfPhdr *) (ehdr + 1);
+
+  gum_elf_section_table_init (&sections);
+  gum_elf_add_notes (&sections, header, id, prefix, &segments[2]);
+  code_section = gum_elf_add_payload_sections (&sections, image, header);
+
+  code_end = header->payload_offset + image->code.offset + image->code.size;
+  payload_end = header->payload_offset + header->payload_size;
+  *suffix_offset = GUM_ALIGN_SIZE (payload_end, sizeof (guint64));
+
+  gum_elf_add_mapping_symbols (&sections, image, header->payload_offset,
+      code_section, suffix, *suffix_offset);
+  gum_elf_put_section_headers (&sections, prefix, ehdr);
+  gum_elf_section_table_free (&sections);
+
+  prefix->length = header->payload_offset;
+
+  gum_elf_header_init (ehdr, image->cpu_type);
+  gum_elf_segment_init (&segments[0], GUM_ELF_PHDR_LOAD, 0, code_end,
+      GUM_ELF_PHDR_R | GUM_ELF_PHDR_X, GUM_ELF_SEGMENT_ALIGNMENT);
+  gum_elf_segment_init (&segments[1], GUM_ELF_PHDR_LOAD, code_end,
+      payload_end - code_end, GUM_ELF_PHDR_R, GUM_ELF_SEGMENT_ALIGNMENT);
+}
+
+static void
+gum_elf_add_notes (GumElfSectionTable * sections,
+                   const GumStalkerCacheImageHeader * header,
+                   const guint8 * id,
+                   GumMetalArray * prefix,
+                   GumElfPhdr * segment)
+{
+  guint64 start = prefix->length;
+
+  gum_elf_add_note (sections, ".note.gnu.build-id", GUM_ELF_NOTE_OWNER_GNU,
+      GUM_ELF_NOTE_GNU_BUILD_ID, id, GUM_STALKER_CACHE_IMAGE_ID_SIZE, prefix);
+  gum_elf_add_note (sections, ".note.gum.stalker-cache",
+      GUM_ELF_NOTE_OWNER_GUM, GUM_ELF_NOTE_GUM_STALKER_CACHE, header,
+      sizeof (GumStalkerCacheImageHeader), prefix);
+
+  gum_elf_segment_init (segment, GUM_ELF_PHDR_NOTE, start,
+      prefix->length - start, GUM_ELF_PHDR_R, GUM_ELF_NOTE_ALIGNMENT);
+}
+
+static void
+gum_elf_add_note (GumElfSectionTable * sections,
+                  const gchar * section_name,
+                  const gchar * owner,
+                  guint32 type,
+                  gconstpointer description,
+                  gsize description_size,
+                  GumMetalArray * prefix)
+{
+  guint64 offset = prefix->length;
+  GumElfNoteHeader note;
+
+  note.name_size = strlen (owner) + 1;
+  note.desc_size = description_size;
+  note.type = type;
+
+  gum_elf_put_bytes (prefix, &note, sizeof (note));
+  gum_elf_put_bytes (prefix, owner, note.name_size);
+  gum_elf_put_padding (prefix, GUM_ELF_NOTE_ALIGNMENT);
+  gum_elf_put_bytes (prefix, description, description_size);
+  gum_elf_put_padding (prefix, GUM_ELF_NOTE_ALIGNMENT);
+
+  gum_elf_section_table_add (sections, "", section_name, GUM_ELF_SECTION_NOTE,
+      GUM_ELF_SECTION_FLAG_ALLOC, offset, prefix->length - offset,
+      GUM_ELF_NOTE_ALIGNMENT);
+}
+
+static guint
+gum_elf_add_payload_sections (GumElfSectionTable * sections,
+                              const GumStalkerCacheImage * image,
+                              const GumStalkerCacheImageHeader * header)
+{
+  const GumStalkerCacheImageTable * tables = image->tables.data;
+  guint i, code_section;
+
+  for (i = 0; i != image->tables.length &&
+      tables[i].range.offset < image->code.offset; i++)
+  {
+    gum_elf_add_table_section (sections, &tables[i], header->payload_offset);
+  }
+
+  gum_elf_section_table_add (sections, "", ".text",
+      GUM_ELF_SECTION_PROGBITS,
+      GUM_ELF_SECTION_FLAG_ALLOC | GUM_ELF_SECTION_FLAG_EXECINSTR,
+      header->payload_offset + image->code.offset, image->code.size,
+      GUM_ELF_CODE_ALIGNMENT);
+  code_section = sections->headers.length - 1;
+
+  for (; i != image->tables.length; i++)
+    gum_elf_add_table_section (sections, &tables[i], header->payload_offset);
+
+  return code_section;
+}
+
+static void
+gum_elf_add_table_section (GumElfSectionTable * sections,
+                           const GumStalkerCacheImageTable * table,
+                           guint64 payload_offset)
+{
+  gum_elf_section_table_add (sections, GUM_ELF_TABLE_SECTION_PREFIX,
+      table->name, GUM_ELF_SECTION_PROGBITS, GUM_ELF_SECTION_FLAG_ALLOC,
+      payload_offset + table->range.offset, table->range.size,
+      GUM_ELF_TABLE_ALIGNMENT);
+}
+
+static void
+gum_elf_add_mapping_symbols (GumElfSectionTable * sections,
+                             const GumStalkerCacheImage * image,
+                             guint64 payload_offset,
+                             guint code_section,
+                             GumMetalArray * suffix,
+                             guint64 suffix_offset)
+{
+  const GumStalkerCacheImageData * data = image->data_in_code.data;
+  guint64 code_start, code_end, symbols_offset;
+  guint i;
+  GumElfShdr * symbols;
+
+  if (image->cpu_type != GUM_CPU_ARM64)
+    return;
+
+  code_start = payload_offset + image->code.offset;
+  code_end = code_start + image->code.size;
+  symbols_offset = suffix_offset + suffix->length;
+
+  gum_elf_put_symbol (suffix, 0, GUM_ELF_SHDR_INDEX_UNDEF, 0);
+  gum_elf_put_symbol (suffix, GUM_ELF_MAPPING_SYMBOL_CODE, code_section,
+      code_start);
+
+  for (i = 0; i != image->data_in_code.length; i++)
+  {
+    const GumStalkerCacheImageData * entry = &data[i];
+    guint64 start, end;
+
+    if (entry->kind != GUM_STALKER_CACHE_IMAGE_DATA_LITERAL_POOL)
+      continue;
+
+    start = payload_offset + entry->range.offset;
+    end = start + entry->range.size;
+
+    gum_elf_put_symbol (suffix, GUM_ELF_MAPPING_SYMBOL_DATA, code_section,
+        start);
+    if (end != code_end)
+    {
+      gum_elf_put_symbol (suffix, GUM_ELF_MAPPING_SYMBOL_CODE, code_section,
+          end);
+    }
+  }
+
+  symbols = gum_elf_section_table_add (sections, "", ".symtab",
+      GUM_ELF_SECTION_SYMTAB, 0, symbols_offset,
+      suffix_offset + suffix->length - symbols_offset, sizeof (guint64));
+  symbols->link = sections->headers.length;
+  symbols->info = symbols->size / sizeof (GumElfSym);
+  symbols->entsize = sizeof (GumElfSym);
+
+  gum_elf_section_table_add (sections, "", ".strtab", GUM_ELF_SECTION_STRTAB,
+      0, suffix_offset + suffix->length, sizeof (GUM_ELF_MAPPING_SYMBOL_NAMES),
+      1);
+  gum_elf_put_bytes (suffix, GUM_ELF_MAPPING_SYMBOL_NAMES,
+      sizeof (GUM_ELF_MAPPING_SYMBOL_NAMES));
+}
+
+static void
+gum_elf_put_symbol (GumMetalArray * array,
+                    guint32 name,
+                    guint16 section,
+                    guint64 value)
+{
+  GumElfSym symbol;
+
+  symbol.name = name;
+  symbol.info = GUM_ELF_ST_INFO (GUM_ELF_BIND_LOCAL, GUM_ELF_SYMBOL_NOTYPE);
+  symbol.other = 0;
+  symbol.shndx = section;
+  symbol.value = value;
+  symbol.size = 0;
+
+  gum_elf_put_bytes (array, &symbol, sizeof (symbol));
+}
+
+static void
+gum_elf_put_section_headers (GumElfSectionTable * sections,
+                             GumMetalArray * prefix,
+                             GumElfEhdr * ehdr)
+{
+  GumElfShdr * names_section;
+
+  names_section = gum_elf_section_table_add (sections, "", ".shstrtab",
+      GUM_ELF_SECTION_STRTAB, 0, prefix->length, 0, 1);
+  names_section->size = sections->names.length;
+  gum_elf_put_bytes (prefix, sections->names.data, sections->names.length);
+
+  gum_elf_put_padding (prefix, sizeof (guint64));
+  ehdr->shoff = prefix->length;
+  ehdr->shnum = sections->headers.length;
+  ehdr->shstrndx = sections->headers.length - 1;
+  gum_elf_put_bytes (prefix, sections->headers.data,
+      sections->headers.length * sizeof (GumElfShdr));
+}
+
+static void
+gum_elf_section_table_init (GumElfSectionTable * self)
+{
+  gum_metal_array_init (&self->headers, sizeof (GumElfShdr));
+  gum_metal_array_init (&self->names, sizeof (gchar));
+
+  gum_elf_section_table_add (self, "", "", GUM_ELF_SECTION_NULL, 0, 0, 0, 0);
+}
+
+static void
+gum_elf_section_table_free (GumElfSectionTable * self)
+{
+  gum_metal_array_free (&self->names);
+  gum_metal_array_free (&self->headers);
+}
+
+static GumElfShdr *
+gum_elf_section_table_add (GumElfSectionTable * self,
+                           const gchar * prefix,
+                           const gchar * name,
+                           GumElfSectionType type,
+                           guint64 flags,
+                           guint64 offset,
+                           guint64 size,
+                           guint64 alignment)
+{
+  GumElfShdr * section;
+
+  section = gum_metal_array_append (&self->headers);
+  memset (section, 0, sizeof (GumElfShdr));
+  section->name = self->names.length;
+  section->type = type;
+  section->flags = flags;
+  section->addr = ((flags & GUM_ELF_SECTION_FLAG_ALLOC) != 0) ? offset : 0;
+  section->offset = offset;
+  section->size = size;
+  section->addralign = alignment;
+
+  gum_elf_put_bytes (&self->names, prefix, strlen (prefix));
+  gum_elf_put_bytes (&self->names, name, strlen (name) + 1);
+
+  return section;
+}
+
+static void
+gum_elf_put_bytes (GumMetalArray * array,
+                   gconstpointer data,
+                   gsize size)
+{
+  gum_metal_array_ensure_capacity (array, array->length + size);
+  memcpy ((guint8 *) array->data + array->length, data, size);
+  array->length += size;
+}
+
+static void
+gum_elf_put_padding (GumMetalArray * array,
+                     gsize alignment)
+{
+  gsize padding = GUM_ALIGN_SIZE (array->length, alignment) - array->length;
+
+  gum_metal_array_ensure_capacity (array, array->length + padding);
+  memset ((guint8 *) array->data + array->length, 0, padding);
+  array->length += padding;
+}
+
+static void
+gum_elf_header_init (GumElfEhdr * ehdr,
+                     GumCpuType cpu_type)
+{
+  memcpy (&ehdr->identity.magic, GUM_ELF_MAGIC, sizeof (ehdr->identity.magic));
+  ehdr->identity.klass = GUM_ELF_CLASS_64;
+  ehdr->identity.data_encoding = (G_BYTE_ORDER == G_LITTLE_ENDIAN)
+      ? GUM_ELF_DATA_ENCODING_LSB
+      : GUM_ELF_DATA_ENCODING_MSB;
+  ehdr->identity.version = GUM_ELF_VERSION_CURRENT;
+  ehdr->type = GUM_ELF_DYN;
+  ehdr->machine = gum_elf_machine_from_cpu_type (cpu_type);
+  ehdr->version = GUM_ELF_VERSION_CURRENT;
+  ehdr->phoff = sizeof (GumElfEhdr);
+  ehdr->ehsize = sizeof (GumElfEhdr);
+  ehdr->phentsize = sizeof (GumElfPhdr);
+  ehdr->phnum = GUM_ELF_N_SEGMENTS;
+  ehdr->shentsize = sizeof (GumElfShdr);
+}
+
+static void
+gum_elf_segment_init (GumElfPhdr * segment,
+                      GumElfPhdrType type,
+                      guint64 offset,
+                      guint64 size,
+                      GumElfPhdrFlags flags,
+                      guint64 alignment)
+{
+  segment->type = type;
+  segment->flags = flags;
+  segment->offset = offset;
+  segment->vaddr = offset;
+  segment->paddr = offset;
+  segment->filesz = size;
+  segment->memsz = size;
+  segment->align = alignment;
+}
+
+static GumElfMachine
+gum_elf_machine_from_cpu_type (GumCpuType cpu_type)
+{
+  switch (cpu_type)
+  {
+    case GUM_CPU_IA32:
+      return GUM_ELF_MACHINE_386;
+    case GUM_CPU_AMD64:
+      return GUM_ELF_MACHINE_X86_64;
+    case GUM_CPU_ARM:
+      return GUM_ELF_MACHINE_ARM;
+    case GUM_CPU_ARM64:
+      return GUM_ELF_MACHINE_AARCH64;
+    case GUM_CPU_MIPS:
+      return GUM_ELF_MACHINE_MIPS;
+    default:
+      return GUM_ELF_MACHINE_NONE;
+  }
+}
+
+static gboolean
+gum_elf_find_cache_header (gconstpointer file,
+                           gsize size,
+                           GumStalkerCacheImageHeader * header)
+{
+  const GumElfEhdr * ehdr = file;
+  const GumElfPhdr * segments;
+  guint i;
+
+  if (size < sizeof (GumElfEhdr) ||
+      memcmp (&ehdr->identity.magic, GUM_ELF_MAGIC,
+          sizeof (ehdr->identity.magic)) != 0 ||
+      ehdr->identity.klass != GUM_ELF_CLASS_64 ||
+      ehdr->phentsize != sizeof (GumElfPhdr) ||
+      ehdr->phoff > size ||
+      ehdr->phnum > (size - ehdr->phoff) / sizeof (GumElfPhdr))
+  {
+    return FALSE;
+  }
+
+  segments = (const GumElfPhdr *) ((const guint8 *) file + ehdr->phoff);
+
+  for (i = 0; i != ehdr->phnum; i++)
+  {
+    const GumElfPhdr * segment = &segments[i];
+
+    if (segment->type == GUM_ELF_PHDR_NOTE &&
+        segment->offset <= size &&
+        segment->filesz <= size - segment->offset &&
+        gum_elf_notes_find_cache_header (
+          (const guint8 *) file + segment->offset, segment->filesz, header))
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+static gboolean
+gum_elf_notes_find_cache_header (const guint8 * notes,
+                                 gsize size,
+                                 GumStalkerCacheImageHeader * header)
+{
+  gsize offset = 0;
+
+  while (offset + sizeof (GumElfNoteHeader) <= size)
+  {
+    GumElfNoteHeader note;
+    guint64 name_offset, description_offset, description_end;
+
+    memcpy (&note, notes + offset, sizeof (note));
+
+    name_offset = offset + sizeof (GumElfNoteHeader);
+    description_offset = name_offset +
+        GUM_ALIGN_SIZE ((guint64) note.name_size, GUM_ELF_NOTE_ALIGNMENT);
+    description_end = description_offset + note.desc_size;
+    if (description_end > size)
+      return FALSE;
+
+    if (note.type == GUM_ELF_NOTE_GUM_STALKER_CACHE &&
+        note.name_size == sizeof (GUM_ELF_NOTE_OWNER_GUM) &&
+        memcmp (notes + name_offset, GUM_ELF_NOTE_OWNER_GUM,
+          sizeof (GUM_ELF_NOTE_OWNER_GUM)) == 0 &&
+        note.desc_size == sizeof (GumStalkerCacheImageHeader))
+    {
+      memcpy (header, notes + description_offset,
+          sizeof (GumStalkerCacheImageHeader));
+      return TRUE;
+    }
+
+    offset = GUM_ALIGN_SIZE (description_end, GUM_ELF_NOTE_ALIGNMENT);
+  }
+
+  return FALSE;
+}

@@ -37,7 +37,7 @@
 #ifdef HAVE_DARWIN
 # define GUM_STALKER_CACHE_CONTAINER _gum_stalker_cache_macho_container
 #else
-# define GUM_STALKER_CACHE_CONTAINER _gum_stalker_cache_flat_container
+# define GUM_STALKER_CACHE_CONTAINER _gum_stalker_cache_elf_container
 #endif
 
 typedef struct _GumStalkerCacheUnidentifiedModule
@@ -1633,7 +1633,7 @@ gum_stalker_cache_image_init (GumStalkerCacheImage * image)
   gum_metal_array_init (&image->tables, sizeof (GumStalkerCacheImageTable));
   gum_metal_array_init (&image->function_starts, sizeof (guint32));
   gum_metal_array_init (&image->data_in_code,
-      sizeof (GumStalkerCacheImageRange));
+      sizeof (GumStalkerCacheImageData));
 }
 
 void
@@ -1659,17 +1659,19 @@ _gum_stalker_cache_image_add_function_start (GumStalkerCacheImage * self,
 
 void
 _gum_stalker_cache_image_add_data_in_code (GumStalkerCacheImage * self,
+                                           GumStalkerCacheImageDataKind kind,
                                            guint32 offset,
                                            guint32 size)
 {
-  GumStalkerCacheImageRange * range;
+  GumStalkerCacheImageData * data;
 
   if (size == 0)
     return;
 
-  range = gum_metal_array_append (&self->data_in_code);
-  range->offset = offset;
-  range->size = size;
+  data = gum_metal_array_append (&self->data_in_code);
+  data->kind = kind;
+  data->range.offset = offset;
+  data->range.size = size;
 }
 
 static void

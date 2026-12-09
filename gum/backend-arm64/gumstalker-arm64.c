@@ -8594,6 +8594,7 @@ gum_cache_image_builder_describe (GumCacheImageBuilder * self,
         code->offset + self->helpers[i]);
   }
   _gum_stalker_cache_image_add_data_in_code (image,
+      GUM_STALKER_CACHE_IMAGE_DATA_LITERAL_POOL,
       code->offset + self->helpers_literals,
       self->helpers_code.length - self->helpers_literals);
 
@@ -8634,12 +8635,14 @@ gum_cache_image_builder_describe_chunk (GumCacheImageBuilder * self,
     _gum_stalker_cache_image_add_function_start (image,
         code_offset + positions[GUM_CODE_PART_FAST]);
     _gum_stalker_cache_image_add_data_in_code (image,
+        GUM_STALKER_CACHE_IMAGE_DATA_CODE_SNAPSHOT,
         code_offset + positions[GUM_CODE_PART_FAST] + header->code_size,
         GUM_ALIGN_SIZE (header->real_size, 4));
   }
   *plan_index = end;
 
   _gum_stalker_cache_image_add_data_in_code (image,
+      GUM_STALKER_CACHE_IMAGE_DATA_LITERAL_POOL,
       code_offset + chunk->bases[GUM_CODE_PART_POOL],
       chunk->sizes[GUM_CODE_PART_POOL]);
 
