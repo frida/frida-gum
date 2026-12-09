@@ -865,6 +865,7 @@ gum_page_protection_from_image (unsigned protection)
 
 #ifdef HAVE_TINYCC
 
+#include <float.h>
 #include <libtcc.h>
 
 #define GUM_TYPE_TCC_CMODULE (gum_tcc_cmodule_get_type ())
@@ -1290,14 +1291,52 @@ gum_tcc_cmodule_resolve_symbol (void * opaque,
 
 static long long gum_divdi3 (long long a, long long b);
 static long long gum_moddi3 (long long a, long long b);
-static long gum_fixdfdi (double value);
+static unsigned long long gum_udivdi3 (unsigned long long a,
+    unsigned long long b);
+static unsigned long long gum_umoddi3 (unsigned long long a,
+    unsigned long long b);
+static long long gum_ashrdi3 (long long a, int b);
+static unsigned long long gum_lshrdi3 (unsigned long long a, int b);
+static long long gum_ashldi3 (long long a, int b);
+static float gum_floatundisf (unsigned long long value);
+static double gum_floatundidf (unsigned long long value);
+static long long gum_fixsfdi (float value);
+static long long gum_fixdfdi (double value);
+static unsigned long long gum_fixunssfdi (float value);
+static unsigned long long gum_fixunsdfdi (double value);
+#if LDBL_MANT_DIG == 64
+static long double gum_floatundixf (unsigned long long value);
+static long long gum_fixxfdi (long double value);
+static unsigned long long gum_fixunsxfdi (long double value);
+#endif
 
 static void
 gum_add_abi_symbols (TCCState * state)
 {
   tcc_add_symbol (state, "__divdi3", GUM_FUNCPTR_TO_POINTER (gum_divdi3));
   tcc_add_symbol (state, "__moddi3", GUM_FUNCPTR_TO_POINTER (gum_moddi3));
+  tcc_add_symbol (state, "__udivdi3", GUM_FUNCPTR_TO_POINTER (gum_udivdi3));
+  tcc_add_symbol (state, "__umoddi3", GUM_FUNCPTR_TO_POINTER (gum_umoddi3));
+  tcc_add_symbol (state, "__ashrdi3", GUM_FUNCPTR_TO_POINTER (gum_ashrdi3));
+  tcc_add_symbol (state, "__lshrdi3", GUM_FUNCPTR_TO_POINTER (gum_lshrdi3));
+  tcc_add_symbol (state, "__ashldi3", GUM_FUNCPTR_TO_POINTER (gum_ashldi3));
+  tcc_add_symbol (state, "__floatundisf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundisf));
+  tcc_add_symbol (state, "__floatundidf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundidf));
+  tcc_add_symbol (state, "__fixsfdi", GUM_FUNCPTR_TO_POINTER (gum_fixsfdi));
   tcc_add_symbol (state, "__fixdfdi", GUM_FUNCPTR_TO_POINTER (gum_fixdfdi));
+  tcc_add_symbol (state, "__fixunssfdi",
+      GUM_FUNCPTR_TO_POINTER (gum_fixunssfdi));
+  tcc_add_symbol (state, "__fixunsdfdi",
+      GUM_FUNCPTR_TO_POINTER (gum_fixunsdfdi));
+#if LDBL_MANT_DIG == 64
+  tcc_add_symbol (state, "__floatundixf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundixf));
+  tcc_add_symbol (state, "__fixxfdi", GUM_FUNCPTR_TO_POINTER (gum_fixxfdi));
+  tcc_add_symbol (state, "__fixunsxfdi",
+      GUM_FUNCPTR_TO_POINTER (gum_fixunsxfdi));
+#endif
 }
 
 static long long
@@ -1314,22 +1353,164 @@ gum_moddi3 (long long a,
   return a % b;
 }
 
-static long
+static unsigned long long
+gum_udivdi3 (unsigned long long a,
+             unsigned long long b)
+{
+  return a / b;
+}
+
+static unsigned long long
+gum_umoddi3 (unsigned long long a,
+             unsigned long long b)
+{
+  return a % b;
+}
+
+static long long
+gum_ashrdi3 (long long a,
+             int b)
+{
+  return a >> b;
+}
+
+static unsigned long long
+gum_lshrdi3 (unsigned long long a,
+             int b)
+{
+  return a >> b;
+}
+
+static long long
+gum_ashldi3 (long long a,
+             int b)
+{
+  return (long long) ((unsigned long long) a << b);
+}
+
+static float
+gum_floatundisf (unsigned long long value)
+{
+  return value;
+}
+
+static double
+gum_floatundidf (unsigned long long value)
+{
+  return value;
+}
+
+static long long
+gum_fixsfdi (float value)
+{
+  return value;
+}
+
+static long long
 gum_fixdfdi (double value)
 {
   return value;
 }
 
+static unsigned long long
+gum_fixunssfdi (float value)
+{
+  return value;
+}
+
+static unsigned long long
+gum_fixunsdfdi (double value)
+{
+  return value;
+}
+
+#if LDBL_MANT_DIG == 64
+
+static long double
+gum_floatundixf (unsigned long long value)
+{
+  return value;
+}
+
+static long long
+gum_fixxfdi (long double value)
+{
+  return value;
+}
+
+static unsigned long long
+gum_fixunsxfdi (long double value)
+{
+  return value;
+}
+
+#endif
+
 #elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8 && \
     !defined (_MSC_VER) && !defined (__MINGW32__)
 
 extern void * __va_arg (void * ap, int arg_type, int size, int align);
+extern unsigned long long __fixunssfdi (float value);
+extern unsigned long long __fixunsdfdi (double value);
+#if LDBL_MANT_DIG == 64
+extern unsigned long long __fixunsxfdi (long double value);
+#endif
+
+static float gum_floatundisf (unsigned long long value);
+static double gum_floatundidf (unsigned long long value);
+#if LDBL_MANT_DIG == 64
+static long double gum_floatundixf (unsigned long long value);
+static long long gum_fixxfdi (long double value);
+#endif
 
 static void
 gum_add_abi_symbols (TCCState * state)
 {
   tcc_add_symbol (state, "__va_arg", __va_arg);
+  tcc_add_symbol (state, "__floatundisf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundisf));
+  tcc_add_symbol (state, "__floatundidf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundidf));
+  tcc_add_symbol (state, "__fixunssfdi",
+      GUM_FUNCPTR_TO_POINTER (__fixunssfdi));
+  tcc_add_symbol (state, "__fixunsdfdi",
+      GUM_FUNCPTR_TO_POINTER (__fixunsdfdi));
+#if LDBL_MANT_DIG == 64
+  tcc_add_symbol (state, "__floatundixf",
+      GUM_FUNCPTR_TO_POINTER (gum_floatundixf));
+  tcc_add_symbol (state, "__fixxfdi", GUM_FUNCPTR_TO_POINTER (gum_fixxfdi));
+  tcc_add_symbol (state, "__fixunsxfdi",
+      GUM_FUNCPTR_TO_POINTER (__fixunsxfdi));
+#endif
 }
+
+static float
+gum_floatundisf (unsigned long long value)
+{
+  return value;
+}
+
+static double
+gum_floatundidf (unsigned long long value)
+{
+  return value;
+}
+
+#if LDBL_MANT_DIG == 64
+
+static long double
+gum_floatundixf (unsigned long long value)
+{
+  return value;
+}
+
+static long long
+gum_fixxfdi (long double value)
+{
+  return value;
+}
+
+#endif
 
 #elif defined (HAVE_ARM)
 
