@@ -265,6 +265,8 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_recompile_invalidated_image_blocks)
     TESTENTRY (cache_should_not_change_events_when_serving_from_image)
     TESTENTRY (cache_should_link_blocks_in_image)
+    TESTENTRY (cache_should_keep_returns_off_slow_path_in_image)
+    TESTENTRY (cache_should_widen_branch_target_table_of_shared_store)
     TESTENTRY (cache_should_unfollow_thread_spinning_in_linked_blocks)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_image)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_records)
@@ -956,6 +958,8 @@ static guint cache_workload (guint n);
 static guint cache_workload_leaf (guint x);
 static guint cache_workload_rejected (guint x);
 static guint cache_workload_uncacheable (guint x);
+static guint query_branch_target_index_bits (GumStalker * stalker,
+    GumStalkerTransformer * transformer);
 static void spin_loop_start (SpinLoop * self, const gchar * cache_dir,
     GumStalkerTransformer * transformer);
 static void spin_loop_await_progress (SpinLoop * self);
@@ -7881,11 +7885,13 @@ TESTCASE (cache_should_keep_returns_off_slow_path)
   expected_result = return_site_workload (RETURN_SITE_ITERATIONS);
 
   n_transforms_first = 0;
+  remove_cache_images (cache_dir);
   n_slow_returns_first = run_cached_return_site_workload (cache_dir,
       &n_transforms_first, &result);
   g_assert_cmpuint (result, ==, expected_result);
 
   n_transforms_second = 0;
+  remove_cache_images (cache_dir);
   n_slow_returns_second = run_cached_return_site_workload (cache_dir,
       &n_transforms_second, &result);
   g_assert_cmpuint (result, ==, expected_result);
@@ -7912,8 +7918,6 @@ run_cached_return_site_workload (const gchar * cache_dir,
   transformer = make_counting_transformer (n_transforms, TRUE);
   test_observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
   observer = GUM_STALKER_OBSERVER (test_observer);
-
-  remove_cache_images (cache_dir);
 
   stalker = gum_stalker_new ();
   gum_stalker_set_trust_threshold (stalker, 0);
@@ -8496,6 +8500,63 @@ TESTCASE (cache_should_link_blocks_in_image)
   g_object_unref (observer);
   g_object_unref (transformer);
   remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_keep_returns_off_slow_path_in_image)
+{
+  gchar * cache_dir;
+  guint expected_result, n_transforms, result;
+  guint64 n_slow_returns;
+
+  cache_dir = make_cache_dir ();
+  expected_result = return_site_workload (RETURN_SITE_ITERATIONS);
+
+  n_transforms = 0;
+  remove_cache_images (cache_dir);
+  run_cached_return_site_workload (cache_dir, &n_transforms, &result);
+  g_assert_cmpuint (result, ==, expected_result);
+  remove_cache_records (cache_dir);
+
+  n_transforms = 0;
+  n_slow_returns = run_cached_return_site_workload (cache_dir, &n_transforms,
+      &result);
+  g_assert_cmpuint (result, ==, expected_result);
+
+  g_assert_cmpuint (n_transforms, ==, 0);
+  g_assert_cmpuint (n_slow_returns, ==, 0);
+
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_widen_branch_target_table_of_shared_store)
+{
+  guint n_transforms;
+  GumStalkerTransformer * private_transformer, * shared_transformer;
+
+  n_transforms = 0;
+  private_transformer = make_counting_transformer (&n_transforms, FALSE);
+  shared_transformer = make_counting_transformer (&n_transforms, TRUE);
+
+  g_assert_cmpuint (query_branch_target_index_bits (fixture->stalker,
+      private_transformer), ==, GUM_STALKER_PRIVATE_BRANCH_TARGET_INDEX_BITS);
+  g_assert_cmpuint (query_branch_target_index_bits (fixture->stalker,
+      shared_transformer), ==, GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS);
+
+  g_object_unref (shared_transformer);
+  g_object_unref (private_transformer);
+}
+
+static guint
+query_branch_target_index_bits (GumStalker * stalker,
+                                GumStalkerTransformer * transformer)
+{
+  guint index_bits;
+
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  index_bits = _gum_stalker_get_current_branch_target_index_bits ();
+  gum_stalker_unfollow_me (stalker);
+
+  return index_bits;
 }
 
 TESTCASE (cache_should_unfollow_thread_spinning_in_linked_blocks)
