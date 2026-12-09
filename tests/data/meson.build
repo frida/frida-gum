@@ -126,6 +126,11 @@ shared_module('module-observer-target', 'module-observer-target.c',
   name_prefix: '',
 )
 
+shared_module('stalker-workload', 'stalker-workload.c',
+  name_prefix: '',
+  dependencies: [lzma_dep],
+)
+
 if host_os_family == 'windows'
   executable('module-registry-program', 'module-registry-program.c')
 endif

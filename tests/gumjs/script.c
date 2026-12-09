@@ -5399,8 +5399,7 @@ TESTCASE (execution_can_be_traced)
 
   COMPILE_AND_LOAD_SCRIPT (
       "Stalker.queueDrainInterval = 0;"
-      "const testsRange = Process.getModuleByName('%s');"
-      "Stalker.exclude(testsRange);"
+      EXCLUDE_TEST_RUNNER_CODE
 
       "Stalker.follow(%" G_GSIZE_FORMAT ", {"
       "  events: {"
@@ -5421,7 +5420,6 @@ TESTCASE (execution_can_be_traced)
       "  Stalker.flush();"
       "});",
 
-      GUM_TESTS_MODULE_NAME,
       test_thread_id,
       test_thread_id);
   EXPECT_NO_MESSAGES ();
@@ -5446,6 +5444,7 @@ TESTCASE (get_user_data_reg_returns_register_name)
   COMPILE_AND_LOAD_SCRIPT (
       "const targetThreadId = %" G_GSIZE_FORMAT ";"
       "let sent = false;"
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(targetThreadId, {"
       "  transform(iterator) {"
       "    let instruction;"
@@ -5523,6 +5522,7 @@ TESTCASE (chaining_jump_can_be_put_by_transformer)
       "const targetThreadId = %" G_GSIZE_FORMAT ";"
       "const target = ptr('0x%" G_GSIZE_MODIFIER "x');"
       "const replacement = " GUM_PTR_CONST ";"
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(targetThreadId, {"
       "  transform(iterator) {"
       "    let instruction;"
@@ -5597,8 +5597,7 @@ TESTCASE (execution_can_be_traced_with_custom_transformer)
   test_thread_id = gum_process_get_current_thread_id ();
 
   COMPILE_AND_LOAD_SCRIPT (
-      "const testsRange = Process.getModuleByName('%s');"
-      "Stalker.exclude(testsRange);"
+      EXCLUDE_TEST_RUNNER_CODE
 
       "let instructionsSeen = 0;"
       "Stalker.follow(%" G_GSIZE_FORMAT ", {"
@@ -5627,7 +5626,6 @@ TESTCASE (execution_can_be_traced_with_custom_transformer)
       "  send(instructionsSeen > 0);"
       "});",
 
-      GUM_TESTS_MODULE_NAME,
       test_thread_id,
       test_thread_id);
   g_usleep (1);
@@ -5654,8 +5652,7 @@ TESTCASE (execution_can_be_traced_with_faulty_transformer)
   test_thread_id = gum_process_get_current_thread_id ();
 
   COMPILE_AND_LOAD_SCRIPT (
-      "const testsRange = Process.getModuleByName('%s');"
-      "Stalker.exclude(testsRange);"
+      EXCLUDE_TEST_RUNNER_CODE
 
       "Stalker.follow(%" G_GSIZE_FORMAT ", {"
       "  transform(iterator) {"
@@ -5663,7 +5660,6 @@ TESTCASE (execution_can_be_traced_with_faulty_transformer)
       "  }"
       "});",
 
-      GUM_TESTS_MODULE_NAME,
       test_thread_id);
   g_usleep (1);
   EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: oh no I am buggy");
@@ -5677,8 +5673,7 @@ TESTCASE (execution_can_be_traced_during_immediate_native_function_call)
 {
   COMPILE_AND_LOAD_SCRIPT (
       "Stalker.queueDrainInterval = 0;"
-      "const testsRange = Process.getModuleByName('%s');"
-      "Stalker.exclude(testsRange);"
+      EXCLUDE_TEST_RUNNER_CODE
 
       "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
           "{ traps: 'all', exceptions: 'propagate' });"
@@ -5700,7 +5695,6 @@ TESTCASE (execution_can_be_traced_during_immediate_native_function_call)
       "Stalker.unfollow();"
       "Stalker.flush();",
 
-      GUM_TESTS_MODULE_NAME,
       target_function_nested_a);
   EXPECT_SEND_MESSAGE_WITH ("true");
   EXPECT_SEND_MESSAGE_WITH ("2");
@@ -5711,8 +5705,7 @@ TESTCASE (execution_can_be_traced_during_scheduled_native_function_call)
 {
   COMPILE_AND_LOAD_SCRIPT (
       "Stalker.queueDrainInterval = 0;"
-      "const testsRange = Process.getModuleByName('%s');"
-      "Stalker.exclude(testsRange);"
+      EXCLUDE_TEST_RUNNER_CODE
 
       "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
           "{ traps: 'all' });"
@@ -5736,7 +5729,6 @@ TESTCASE (execution_can_be_traced_during_scheduled_native_function_call)
         "Stalker.flush();"
       "});",
 
-      GUM_TESTS_MODULE_NAME,
       target_function_nested_a);
   EXPECT_SEND_MESSAGE_WITH ("true");
   EXPECT_SEND_MESSAGE_WITH ("2");
@@ -5765,8 +5757,7 @@ TESTCASE (execution_can_be_traced_after_native_function_call_from_hook)
 
   COMPILE_AND_LOAD_SCRIPT (
       "Stalker.queueDrainInterval = 0;"
-      "const testsRange = Process.getModuleByName('%s');"
-      "Stalker.exclude(testsRange);"
+      EXCLUDE_TEST_RUNNER_CODE
 
       "const targetThreadId = %" G_GSIZE_FORMAT ";"
       "const targetFuncInt = " GUM_PTR_CONST ";"
@@ -5795,7 +5786,6 @@ TESTCASE (execution_can_be_traced_after_native_function_call_from_hook)
 
       "send('ready');",
 
-      GUM_TESTS_MODULE_NAME,
       thread_id,
       target_function_int,
       target_function_nested_a);
@@ -5853,6 +5843,7 @@ TESTCASE (events_can_be_flushed_from_hook_during_drain)
 
       "const targetThreadId = %" G_GSIZE_FORMAT ";"
 
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(targetThreadId, {"
       "  events: {"
       "    call: true,"
@@ -5928,6 +5919,7 @@ TESTCASE (basic_block_can_be_invalidated_for_current_thread)
       "let instrumentationVersion = 0;"
       "let calls = 0;"
 
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(targetThreadId, {"
       "  transform(iterator) {"
       "    let i = 0;"
@@ -6036,6 +6028,7 @@ TESTCASE (basic_block_can_be_invalidated_for_specific_thread)
 
       "let instrumentationVersion = 0;"
 
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(targetThreadId, {"
       "  transform(iterator) {"
       "    let i = 0;"
@@ -6141,6 +6134,7 @@ TESTCASE (transform_should_be_released_after_unfollow)
       "      iterator.keep();"
       "  };"
       "}"
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(%" G_GSIZE_FORMAT ", { transform: makeTransform() });"
       "recv('unfollow', message => {"
       "  Stalker.unfollow(%" G_GSIZE_FORMAT ");"
@@ -6205,6 +6199,7 @@ TESTCASE (call_can_be_probed)
       "  send(args[0].toInt32());"
       "});"
 
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(targetThreadId);"
 
       "recv('stop', message => {"
@@ -6260,6 +6255,7 @@ TESTCASE (follow_can_exclude_ranges_of_its_own)
       "const funcB = " GUM_PTR_CONST ".strip();"
       "const resumePoint = " GUM_PTR_CONST ".strip();"
       "const blocks = new Set();"
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(targetThreadId, {"
       "  transform(iterator) {"
       "    let instruction = iterator.next();"
@@ -6279,7 +6275,7 @@ TESTCASE (follow_can_exclude_ranges_of_its_own)
       thread_id,
       target_function_nested_a,
       target_function_nested_b,
-      sdc_put_run_confirmation);
+      target_function_int);
   EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
 
   EXPECT_NO_MESSAGES ();
@@ -6307,6 +6303,7 @@ run_stalked_through_nested_functions (gpointer data)
   sdc_await_follow_confirmation (channel);
 
   target_function_nested_a (42);
+  target_function_int (42);
 
   sdc_put_run_confirmation (channel);
 
@@ -11222,6 +11219,7 @@ TESTCASE (cmodule_can_be_used_with_stalker_events)
       "  numEvents: " GUM_PTR_CONST ","
       "  seenUserData: " GUM_PTR_CONST
       "});"
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(%" G_GSIZE_FORMAT ", {"
       "  events: { compile: true, call: true, ret: true },"
       "  onEvent: m.process,"
@@ -11327,6 +11325,7 @@ TESTCASE (cmodule_can_be_used_with_stalker_transform)
       "  numTransforms: " GUM_PTR_CONST ","
       "  seenUserData: " GUM_PTR_CONST
       "});"
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(%" G_GSIZE_FORMAT ", {"
       "  transform: m.transform,"
       "  data: ptr(3)"
@@ -11389,6 +11388,7 @@ TESTCASE (cmodule_can_be_used_with_stalker_callout)
       "  seenUserData: " GUM_PTR_CONST
       "});"
       "let instructionsSeen = 0;"
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(%" G_GSIZE_FORMAT ", {"
       "  transform(iterator) {"
       "    let instruction;"
@@ -11454,6 +11454,7 @@ TESTCASE (cmodule_stalker_callout_can_call_native_callback)
       "}\\n"
       "', { on_callout: onCallout });"
       "let instructionsSeen = 0;"
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(%" G_GSIZE_FORMAT ", {"
       "  transform(iterator) {"
       "    let instruction;"
@@ -11516,6 +11517,7 @@ TESTCASE (cmodule_can_be_used_with_stalker_call_probe)
           "['pointer'])"
       "});"
       "Stalker.addCallProbe(" GUM_PTR_CONST ", m.onCall, ptr(12));"
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(%" G_GSIZE_FORMAT ");"
       "recv('stop', message => {"
       "  Stalker.unfollow(%" G_GSIZE_FORMAT ");"
@@ -11588,6 +11590,7 @@ TESTCASE (cmodule_should_outlive_stalker_code_that_uses_it)
       "}\\n"
       "', { finalized: " GUM_PTR_CONST " });"
       "let count = Memory.alloc(Process.pageSize);"
+      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(%" G_GSIZE_FORMAT ", {"
       "  transform: m.transform,"
       "  data: count"

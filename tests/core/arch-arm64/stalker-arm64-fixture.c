@@ -36,7 +36,6 @@
 #define MANY_CALLOUTS_INSN_COUNT 1500
 #define WORKLOAD_THREAD_COUNT 4
 #define WORKLOAD_INPUT_SIZE 16384
-#define WORKLOAD_OUTPUT_CAPACITY (2 * WORKLOAD_INPUT_SIZE)
 
 typedef struct _TestArm64StalkerFixture
 {
@@ -91,6 +90,7 @@ test_arm64_stalker_fixture_setup (TestArm64StalkerFixture * fixture,
                                   gconstpointer data)
 {
   fixture->stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (fixture->stalker);
   fixture->transformer = NULL;
   fixture->sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
   fixture->runner_range = gum_module_get_range (gum_process_get_main_module ());

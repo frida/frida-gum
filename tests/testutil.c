@@ -58,6 +58,8 @@ TESTLIST_BEGIN (testutil)
 TESTLIST_END ()
 
 static gchar * find_data_dir_from_executable_path (const gchar * path);
+static gboolean exclude_runner_code_section (const GumSectionDetails * details,
+    gpointer user_data);
 
 static gchar * byte_array_to_hex_string (const guint8 * bytes, guint length);
 static gchar * byte_array_to_bin_string (const guint8 * bytes, guint length);
@@ -433,6 +435,30 @@ test_util_heap_apis (void)
   if (_test_util_heap_apis == NULL)
     _test_util_heap_apis = gum_process_find_heap_apis ();
   return _test_util_heap_apis;
+}
+
+void
+test_util_exclude_runner_code (GumStalker * stalker)
+{
+  gum_module_enumerate_sections (gum_process_get_main_module (),
+      exclude_runner_code_section, stalker);
+}
+
+static gboolean
+exclude_runner_code_section (const GumSectionDetails * details,
+                             gpointer user_data)
+{
+  GumStalker * stalker = user_data;
+  GumMemoryRange range;
+
+  if (strcmp (details->name, GUM_TESTS_CODE_SECTION_NAME) != 0)
+    return TRUE;
+
+  range.base_address = details->address;
+  range.size = details->size;
+  gum_stalker_exclude (stalker, &range);
+
+  return FALSE;
 }
 
 gboolean

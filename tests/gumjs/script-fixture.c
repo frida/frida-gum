@@ -123,6 +123,11 @@
     _test_script_fixture_pop_message (fixture, G_STRFUNC, __FILE__, __LINE__)
 
 #define GUM_PTR_CONST "ptr(\"0x%" G_GSIZE_MODIFIER "x\")"
+#define EXCLUDE_TEST_RUNNER_CODE \
+    "Stalker.exclude(Process.getModuleByName('" GUM_TESTS_MODULE_NAME "')" \
+        ".enumerateSections()" \
+        ".filter(s => s.name === '" GUM_TESTS_CODE_SECTION_NAME "')" \
+        ".map(s => ({ base: s.address, size: s.size }))[0]);"
 
 #define gum_assert_cmpstr(func, file, line, s1, cmp, s2) \
     G_STMT_START \
