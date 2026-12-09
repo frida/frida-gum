@@ -23,6 +23,7 @@
 #define GUM_STALKER_CACHE_FS_SHARE_ALL \
     (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 #define GUM_STALKER_CACHE_FS_LOCK_OFFSET (G_GUINT64_CONSTANT (1) << 62)
+#define GUM_NEAR_VIEW_MAX_DISTANCE ((gsize) G_MAXINT32)
 
 typedef struct _GumTeb GumTeb;
 typedef struct _GumPeb GumPeb;
@@ -138,6 +139,8 @@ static gboolean gum_widen_path (const gchar * path, WCHAR * wide_path);
 static gboolean gum_delete_file (const WCHAR * path);
 static gboolean gum_file_is_delete_pending (const WCHAR * path);
 static void gum_overlapped_init (OVERLAPPED * overlapped, guint64 offset);
+static gpointer gum_find_free_area_near (gpointer address, gsize size,
+    const SYSTEM_INFO * info);
 
 GumStalkerCacheModuleTracker *
 _gum_stalker_cache_module_tracker_new (void)
@@ -641,7 +644,8 @@ gpointer
 _gum_stalker_cache_fs_map_private (GumStalkerCacheFsHandle handle,
                                    guint64 offset,
                                    gsize size,
-                                   gpointer address)
+                                   gpointer address,
+                                   GumStalkerCacheView * view)
 {
   SYSTEM_INFO info;
   guint64 view_offset;
@@ -661,7 +665,12 @@ _gum_stalker_cache_fs_map_private (GumStalkerCacheFsHandle handle,
 
   base = MapViewOfFileEx (mapping, FILE_MAP_COPY | FILE_MAP_EXECUTE,
       (DWORD) (view_offset >> 32), (DWORD) view_offset, view_size,
-      (guint8 *) address - (offset - view_offset));
+      gum_find_free_area_near (address, view_size, &info));
+  if (base == NULL)
+  {
+    base = MapViewOfFile (mapping, FILE_MAP_COPY | FILE_MAP_EXECUTE,
+        (DWORD) (view_offset >> 32), (DWORD) view_offset, view_size);
+  }
 
   CloseHandle (mapping);
 
@@ -675,7 +684,55 @@ _gum_stalker_cache_fs_map_private (GumStalkerCacheFsHandle handle,
     return NULL;
   }
 
+  view->base = base;
+  view->size = view_size;
+
   return data;
+}
+
+static gpointer
+gum_find_free_area_near (gpointer address,
+                         gsize size,
+                         const SYSTEM_INFO * info)
+{
+  const gsize hint = GPOINTER_TO_SIZE (address);
+  const gsize granularity = info->dwAllocationGranularity;
+  gsize lowest, highest, best, best_distance, cursor;
+  MEMORY_BASIC_INFORMATION mbi;
+
+  lowest = MAX (GPOINTER_TO_SIZE (info->lpMinimumApplicationAddress),
+      (hint > GUM_NEAR_VIEW_MAX_DISTANCE)
+        ? hint - GUM_NEAR_VIEW_MAX_DISTANCE
+        : 0);
+  highest = MIN (GPOINTER_TO_SIZE (info->lpMaximumApplicationAddress),
+      hint + GUM_NEAR_VIEW_MAX_DISTANCE);
+
+  best = 0;
+  best_distance = G_MAXSIZE;
+  for (cursor = lowest;
+      cursor < highest &&
+      VirtualQuery (GSIZE_TO_POINTER (cursor), &mbi, sizeof (mbi)) != 0;
+      cursor = GPOINTER_TO_SIZE (mbi.BaseAddress) + mbi.RegionSize)
+  {
+    const gsize first =
+        GUM_ALIGN_SIZE (GPOINTER_TO_SIZE (mbi.BaseAddress), granularity);
+    const gsize end = GPOINTER_TO_SIZE (mbi.BaseAddress) + mbi.RegionSize;
+    gsize candidate, distance;
+
+    if (mbi.State != MEM_FREE || first > end || end - first < size)
+      continue;
+
+    candidate = CLAMP (hint & ~(granularity - 1), first,
+        (end - size) & ~(granularity - 1));
+    distance = (candidate > hint) ? candidate - hint : hint - candidate;
+    if (distance < best_distance)
+    {
+      best = candidate;
+      best_distance = distance;
+    }
+  }
+
+  return GSIZE_TO_POINTER (best);
 }
 
 gboolean
