@@ -132,7 +132,7 @@
 
 #define GUM_INSTRUCTION_OFFSET_NONE (-1)
 
-#define GUM_CACHED_BLOCK_FORMAT_VERSION 9
+#define GUM_CACHED_BLOCK_FORMAT_VERSION 10
 #define GUM_CACHED_BLOCK_MAX_UNITS      32
 #define GUM_CACHED_BLOCK_MAX_REGIONS    32
 #define GUM_CACHE_CONSTANT_LIMIT        (1024 * 1024)
@@ -2129,6 +2129,8 @@ static void gum_exec_block_write_call_invoke_code (GumExecBlock * block,
 static void gum_exec_ctx_write_begin_call (GumExecCtx * ctx,
     GumArm64Writer * cw, gpointer ret_addr);
 static void gum_exec_ctx_write_end_call (GumExecCtx * ctx, GumArm64Writer * cw);
+static void gum_write_scratch_regs_to_shadow (GumArm64Writer * cw,
+    arm64_reg ctx_reg);
 static void gum_exec_block_write_load_branch_target (GumExecBlock * block,
     const GumBranchTarget * target, GumGeneratorContext * gc,
     GumArm64Writer * cw);
@@ -4320,6 +4322,7 @@ gum_stalker_install_unwind_resume_context (GumUnwindPcTranslator * translator,
 #ifdef HAVE_LINUX
   GumExecCtx * ctx;
   gpointer resume_ip;
+  guint i;
 
   ctx = gum_stalker_get_exec_ctx ();
   if (ctx == NULL)
@@ -4329,6 +4332,12 @@ gum_stalker_install_unwind_resume_context (GumUnwindPcTranslator * translator,
       GSIZE_TO_POINTER (real_resume_ip), NULL) + GUM_RESTORATION_PROLOG_SIZE;
   _Unwind_SetIP ((struct _Unwind_Context *) unwind_context,
       GPOINTER_TO_SIZE (resume_ip));
+
+  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
+  {
+    ctx->scratch_shadow[i] = _Unwind_GetGR (unwind_context,
+        GUM_SCRATCH_REG_BOTTOM - ARM64_REG_X0 + i);
+  }
 
   ctx->pending_calls--;
 
@@ -7266,6 +7275,19 @@ gum_write_epilog_helper (GumPrologType type,
 
   if (type == GUM_PROLOG_FULL)
   {
+    gum_write_load_ctx_from_prolog_frame (cw, ARM64_REG_X21);
+    for (i = ARM64_REG_X21; i <= ARM64_REG_X28; i += 2)
+    {
+      gum_arm64_writer_put_ldp_reg_reg_reg_offset (cw,
+          ARM64_REG_X22, ARM64_REG_X23,
+          ARM64_REG_X20, G_STRUCT_OFFSET (GumCpuContext, x[i - ARM64_REG_X0]),
+          GUM_INDEX_SIGNED_OFFSET);
+      gum_arm64_writer_put_stp_reg_reg_reg_offset (cw,
+          ARM64_REG_X22, ARM64_REG_X23,
+          ARM64_REG_X21, gum_scratch_shadow_offset (i),
+          GUM_INDEX_SIGNED_OFFSET);
+    }
+
     for (i = ARM64_REG_X21; i <= ARM64_REG_X28; i += 2)
     {
       gum_arm64_writer_put_ldp_reg_reg_reg_offset (cw,
@@ -14760,8 +14782,13 @@ static void
 gum_exec_ctx_write_end_call (GumExecCtx * ctx,
                              GumArm64Writer * cw)
 {
-  gum_exec_ctx_write_spill_pair (ctx, cw, ARM64_REG_X16, ARM64_REG_X17);
+  gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
+      GUM_RED_ZONE_SIZE + 16);
+  gum_arm64_writer_put_stp_reg_reg_reg_offset (cw, ARM64_REG_X16,
+      ARM64_REG_X17, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
+
   gum_exec_ctx_write_load_current_ctx (ctx, cw, ARM64_REG_X16);
+  gum_write_scratch_regs_to_shadow (cw, ARM64_REG_X16);
 
   /* ctx->pending_calls-- */
   gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X17, ARM64_REG_X16,
@@ -14770,7 +14797,23 @@ gum_exec_ctx_write_end_call (GumExecCtx * ctx,
   gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X17, ARM64_REG_X16,
       G_STRUCT_OFFSET (GumExecCtx, pending_calls));
 
-  gum_exec_ctx_write_restore_pair (ctx, cw, ARM64_REG_X16, ARM64_REG_X17);
+  gum_arm64_writer_put_ldp_reg_reg_reg_offset (cw, ARM64_REG_X16,
+      ARM64_REG_X17, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
+  gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
+      GUM_RED_ZONE_SIZE + 16);
+}
+
+static void
+gum_write_scratch_regs_to_shadow (GumArm64Writer * cw,
+                                  arm64_reg ctx_reg)
+{
+  arm64_reg reg;
+
+  for (reg = GUM_SCRATCH_REG_BOTTOM; reg <= GUM_SCRATCH_REG_TOP; reg += 2)
+  {
+    gum_arm64_writer_put_stp_reg_reg_reg_offset (cw, reg, reg + 1, ctx_reg,
+        gum_scratch_shadow_offset (reg), GUM_INDEX_SIGNED_OFFSET);
+  }
 }
 
 static void
