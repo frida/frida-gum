@@ -15,7 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/auxv.h>
+#ifndef HAVE_GLIBC
+# include <sys/auxv.h>
+#endif
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/utsname.h>
@@ -74,6 +76,10 @@ struct _GumStalkerCacheModuleTracker
 
 static void gum_stalker_cache_module_tracker_init_program (
     GumStalkerCacheModuleTracker * self);
+#ifdef HAVE_GLIBC
+static int gum_store_program_phdrs (struct dl_phdr_info * info, size_t size,
+    void * data);
+#endif
 static void gum_stalker_cache_module_tracker_measure (
     GumStalkerCacheModuleTracker * self, guint * count, guint64 * digest);
 static guint64 gum_mix_module_digest (guint64 digest,
@@ -130,13 +136,22 @@ static void
 gum_stalker_cache_module_tracker_init_program (
     GumStalkerCacheModuleTracker * self)
 {
+#ifdef HAVE_GLIBC
+  struct dl_phdr_info program = { 0, };
+#endif
   const ElfW(Phdr) * phdrs;
   guint count, i;
   const ElfW(Phdr) * self_phdr = NULL;
   const ElfW(Phdr) * dynamic_phdr = NULL;
 
+#ifdef HAVE_GLIBC
+  dl_iterate_phdr (gum_store_program_phdrs, &program);
+  phdrs = program.dlpi_phdr;
+  count = program.dlpi_phnum;
+#else
   phdrs = GSIZE_TO_POINTER (getauxval (AT_PHDR));
   count = getauxval (AT_PHNUM);
+#endif
   if (phdrs == NULL || count > GUM_ELF_MAX_PHDRS)
     return;
 
@@ -157,6 +172,23 @@ gum_stalker_cache_module_tracker_init_program (
   memcpy (self->program_phdrs.items, phdrs, count * sizeof (ElfW(Phdr)));
   self->program_phdrs.count = count;
 }
+
+#ifdef HAVE_GLIBC
+
+static int
+gum_store_program_phdrs (struct dl_phdr_info * info,
+                         size_t size,
+                         void * data)
+{
+  struct dl_phdr_info * program = data;
+
+  program->dlpi_phdr = info->dlpi_phdr;
+  program->dlpi_phnum = info->dlpi_phnum;
+
+  return 1;
+}
+
+#endif
 
 gboolean
 _gum_stalker_cache_module_tracker_has_changed (
