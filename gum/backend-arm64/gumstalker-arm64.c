@@ -156,6 +156,7 @@
 #define GUM_STALKER_UNLOCK(o) g_mutex_unlock (&(o)->mutex)
 
 typedef guint GumCodeWriteMode;
+typedef enum _GumSuccession GumSuccession;
 typedef struct _GumInfectContext GumInfectContext;
 typedef struct _GumDisinfectContext GumDisinfectContext;
 typedef struct _GumActivation GumActivation;
@@ -350,6 +351,13 @@ enum _GumCodeWriteMode
   GUM_CODE_WRITE_WHILE_THAWED,
 };
 
+enum _GumSuccession
+{
+  GUM_SUCCESSION_NONE,
+  GUM_SUCCESSION_QUEUED,
+  GUM_SUCCESSION_AWAITING_DEPARTURE
+};
+
 struct _GumInfectContext
 {
   GumStalker * stalker;
@@ -408,6 +416,7 @@ struct _GumBlockRecorder
 struct _GumExecCtx
 {
   volatile gint state;
+  GumExecCtx * successor;
 
   GumStalker * stalker;
   GumThreadId thread_id;
@@ -1343,8 +1352,14 @@ G_STATIC_ASSERT (GUM_PRIVATE_CODE_RANGE_SIZE <= GUM_DIRECT_BRANCH_REACH);
 G_GNUC_INTERNAL GumFollowResult _gum_stalker_do_follow_me (GumStalker * self,
     GumStalkerTransformer * transformer, GumEventSink * sink,
     gpointer ret_addr);
+static gboolean gum_stalker_queue_behind_departing_exec_ctx (
+    GumStalker * self, GumExecCtx * ctx);
+static GumSuccession gum_stalker_try_queue_exec_ctx (GumStalker * self,
+    GumExecCtx * ctx);
 static void gum_stalker_infect (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
+static gpointer gum_exec_ctx_write_infect_thunk (GumExecCtx * ctx,
+    gconstpointer svc, gpointer code_address);
 static void gum_stalker_disinfect (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 G_GNUC_INTERNAL GumGlueResult _gum_stalker_do_activate (GumStalker * self,
@@ -1386,6 +1401,8 @@ static const GumTlsKeyData * gum_tls_key_data_from_layout (
 static gpointer gum_mask_exec_ctx (gpointer ctx);
 static GumExecCtx * gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
     GumThreadId thread_id);
+static GumExecCtx * gum_stalker_find_exec_ctx_by_stack_address (
+    GumStalker * self, GumThreadId thread_id, gsize address);
 
 static gsize gum_stalker_snapshot_space_needed_for (GumStalker * self,
     gsize real_size);
@@ -1427,6 +1444,10 @@ static gboolean gum_exec_ctx_maybe_unfollow (GumExecCtx * ctx,
     gpointer resume_at);
 static void gum_exec_ctx_unfollow (GumExecCtx * ctx, gpointer resume_at);
 static void gum_exec_ctx_retire (GumExecCtx * ctx, gpointer resume_at);
+static GumExecCtx * gum_exec_ctx_close_succession (GumExecCtx * ctx);
+static gpointer gum_exec_ctx_take_over (GumExecCtx * ctx,
+    GumExecCtx * predecessor, gpointer real_address);
+static void gum_exec_ctx_retire_unentered (GumExecCtx * ctx);
 static gboolean gum_exec_ctx_has_executed (GumExecCtx * ctx);
 static gpointer gum_exec_ctx_switch_block (GumExecCtx * ctx,
     GumExecBlock * block, gpointer start_address, gpointer from_insn);
@@ -2662,6 +2683,9 @@ gum_stalker_follow (GumStalker * self,
     ctx.exec_ctx = gum_stalker_create_exec_ctx (self, thread_id, transformer,
         sink);
 
+    if (gum_stalker_queue_behind_departing_exec_ctx (self, ctx.exec_ctx))
+      return;
+
     gum_process_modify_thread (thread_id, gum_stalker_infect, &ctx,
         GUM_MODIFY_THREAD_FLAGS_NONE);
 
@@ -2711,6 +2735,101 @@ gum_stalker_unfollow (GumStalker * self,
   }
 }
 
+static gboolean
+gum_stalker_queue_behind_departing_exec_ctx (GumStalker * self,
+                                             GumExecCtx * ctx)
+{
+  GumSuccession succession;
+
+  while ((succession = gum_stalker_try_queue_exec_ctx (self, ctx)) ==
+      GUM_SUCCESSION_AWAITING_DEPARTURE)
+  {
+    g_thread_yield ();
+  }
+
+  return succession == GUM_SUCCESSION_QUEUED;
+}
+
+static GumSuccession
+gum_stalker_try_queue_exec_ctx (GumStalker * self,
+                                GumExecCtx * ctx)
+{
+  GumSuccession succession;
+  GumExecCtx * latest, * predecessor;
+  gboolean departing;
+  GSList * cur;
+
+  latest = NULL;
+  predecessor = NULL;
+  departing = FALSE;
+
+  GUM_STALKER_LOCK (self);
+
+  for (cur = self->contexts; cur != NULL; cur = cur->next)
+  {
+    GumExecCtx * candidate = cur->data;
+    gint state;
+
+    if (candidate == ctx || candidate->thread_id != ctx->thread_id)
+      continue;
+
+    state = g_atomic_int_get (&candidate->state);
+    if (state == GUM_EXEC_CTX_DEPARTED)
+      continue;
+
+    if (state == GUM_EXEC_CTX_DESTROY_PENDING)
+      departing = TRUE;
+
+    if (latest == NULL)
+      latest = candidate;
+    else if (g_atomic_pointer_get (&candidate->successor) == latest)
+      predecessor = candidate;
+  }
+
+  if (departing)
+  {
+    succession = GUM_SUCCESSION_AWAITING_DEPARTURE;
+  }
+  else if (latest == NULL)
+  {
+    succession = GUM_SUCCESSION_NONE;
+  }
+  else if (g_atomic_int_get (&latest->state) == GUM_EXEC_CTX_UNFOLLOW_PENDING)
+  {
+    if (g_atomic_pointer_compare_and_exchange (&latest->successor, NULL, ctx))
+      succession = GUM_SUCCESSION_QUEUED;
+    else
+      succession = GUM_SUCCESSION_AWAITING_DEPARTURE;
+  }
+  else if (predecessor != NULL)
+  {
+    if (g_atomic_pointer_compare_and_exchange (&predecessor->successor, latest,
+        ctx))
+    {
+      gum_exec_ctx_retire_unentered (latest);
+      succession = GUM_SUCCESSION_QUEUED;
+    }
+    else
+    {
+      succession = GUM_SUCCESSION_AWAITING_DEPARTURE;
+    }
+  }
+  else
+  {
+    succession = GUM_SUCCESSION_NONE;
+  }
+
+  GUM_STALKER_UNLOCK (self);
+
+  if (succession == GUM_SUCCESSION_AWAITING_DEPARTURE &&
+      !gum_process_has_thread (ctx->thread_id))
+  {
+    succession = GUM_SUCCESSION_NONE;
+  }
+
+  return succession;
+}
+
 static void
 gum_stalker_infect (GumThreadId thread_id,
                     GumCpuContext * cpu_context,
@@ -2721,9 +2840,9 @@ gum_stalker_infect (GumThreadId thread_id,
   GumExecCtx * ctx;
   guint8 * pc;
   gpointer code_address;
-  GumArm64Writer cw;
   const guint potential_svc_size = 4;
   GumPageProtection prot;
+  gconstpointer svc;
 
   ctx = g_steal_pointer (&infect_context->exec_ctx);
   gum_exec_ctx_seed_scratch_shadow (ctx,
@@ -2739,11 +2858,6 @@ gum_stalker_infect (GumThreadId thread_id,
     return;
   }
 
-  gum_stalker_thaw (self, ctx->thunks, self->thunks_size);
-  gum_arm64_writer_init (&cw, NULL);
-  gum_reset_code_writer (&cw, ctx->infect_thunk, ctx->thunks_writable_delta,
-      NULL);
-
   /*
    * In case the thread is in a Linux system call we should allow it to be
    * restarted by bringing along the SVC instruction.
@@ -2752,10 +2866,39 @@ gum_stalker_infect (GumThreadId thread_id,
       (gum_memory_query_protection (pc - potential_svc_size, &prot) &&
        (prot & GUM_PAGE_READ) != 0))
   {
-    gum_arm64_writer_put_bytes (&cw, pc - potential_svc_size,
-        potential_svc_size);
+    svc = pc - potential_svc_size;
+  }
+  else
+  {
+    svc = NULL;
   }
 
+  gum_exec_ctx_write_infect_thunk (ctx, svc, code_address);
+
+  gum_event_sink_start (ctx->sink);
+  ctx->sink_started = TRUE;
+
+  cpu_context->pc = ctx->infect_body;
+}
+
+static gpointer
+gum_exec_ctx_write_infect_thunk (GumExecCtx * ctx,
+                                 gconstpointer svc,
+                                 gpointer code_address)
+{
+  GumStalker * stalker = ctx->stalker;
+  GumArm64Writer cw;
+  gpointer body;
+
+  gum_stalker_thaw (stalker, ctx->thunks, stalker->thunks_size);
+  gum_arm64_writer_init (&cw, NULL);
+  gum_reset_code_writer (&cw, ctx->infect_thunk, ctx->thunks_writable_delta,
+      NULL);
+
+  if (svc != NULL)
+    gum_arm64_writer_put_bytes (&cw, svc, 4);
+
+  body = GSIZE_TO_POINTER (cw.pc);
   ctx->infect_body = cw.pc;
 #ifdef HAVE_PTRAUTH
   ctx->infect_body = GPOINTER_TO_SIZE (ptrauth_sign_unauthenticated (
@@ -2771,13 +2914,11 @@ gum_stalker_infect (GumThreadId thread_id,
   gum_exec_ctx_write_thunk_jmp_to_block (ctx, &cw, code_address);
 
   gum_arm64_writer_flush (&cw);
-  gum_stalker_freeze (self, ctx->infect_thunk, gum_arm64_writer_offset (&cw));
+  gum_stalker_freeze (stalker, ctx->infect_thunk,
+      gum_arm64_writer_offset (&cw));
   gum_arm64_writer_clear (&cw);
 
-  gum_event_sink_start (ctx->sink);
-  ctx->sink_started = TRUE;
-
-  cpu_context->pc = ctx->infect_body;
+  return body;
 }
 
 static void
@@ -3615,16 +3756,17 @@ gum_stalker_get_current_stack_range (GumStalker * self,
   if (g_type_class_peek (GUM_TYPE_STALKER) == NULL)
     return FALSE;
 
+  here = GPOINTER_TO_SIZE (&marker);
+
   ctx = gum_stalker_get_exec_ctx ();
   if (ctx == NULL && self != NULL)
   {
-    ctx = gum_stalker_find_exec_ctx_by_thread_id (self,
-        gum_process_get_current_thread_id ());
+    ctx = gum_stalker_find_exec_ctx_by_stack_address (self,
+        gum_process_get_current_thread_id (), here);
   }
   if (ctx == NULL)
     return FALSE;
 
-  here = GPOINTER_TO_SIZE (&marker);
   if (here < GPOINTER_TO_SIZE (ctx->stack_base) ||
       here >= GPOINTER_TO_SIZE (ctx->stack_top))
     return FALSE;
@@ -3764,7 +3906,36 @@ gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
   {
     GumExecCtx * candidate = cur->data;
 
-    if (candidate->thread_id == thread_id)
+    if (candidate->thread_id == thread_id &&
+        g_atomic_int_get (&candidate->state) < GUM_EXEC_CTX_DESTROY_PENDING)
+    {
+      ctx = candidate;
+      break;
+    }
+  }
+
+  GUM_STALKER_UNLOCK (self);
+
+  return ctx;
+}
+
+static GumExecCtx *
+gum_stalker_find_exec_ctx_by_stack_address (GumStalker * self,
+                                            GumThreadId thread_id,
+                                            gsize address)
+{
+  GumExecCtx * ctx = NULL;
+  GSList * cur;
+
+  GUM_STALKER_LOCK (self);
+
+  for (cur = self->contexts; cur != NULL; cur = cur->next)
+  {
+    GumExecCtx * candidate = cur->data;
+
+    if (candidate->thread_id == thread_id &&
+        address >= GPOINTER_TO_SIZE (candidate->stack_base) &&
+        address < GPOINTER_TO_SIZE (candidate->stack_top))
     {
       ctx = candidate;
       break;
@@ -4181,12 +4352,63 @@ static void
 gum_exec_ctx_retire (GumExecCtx * ctx,
                      gpointer resume_at)
 {
+  GumExecCtx * successor;
+
   ctx->current_block = NULL;
 
-  ctx->departure_target = resume_at;
+  successor = gum_exec_ctx_close_succession (ctx);
+  ctx->departure_target = (successor != NULL)
+      ? gum_exec_ctx_take_over (successor, ctx, resume_at)
+      : resume_at;
   ctx->resume_at = ctx->departure_thunk;
 
   g_atomic_int_set (&ctx->state, GUM_EXEC_CTX_DESTROY_PENDING);
+}
+
+static GumExecCtx *
+gum_exec_ctx_close_succession (GumExecCtx * ctx)
+{
+  return g_atomic_pointer_exchange (&ctx->successor, ctx);
+}
+
+static gpointer
+gum_exec_ctx_take_over (GumExecCtx * ctx,
+                        GumExecCtx * predecessor,
+                        gpointer real_address)
+{
+  gpointer code_address;
+
+  if (real_address == NULL)
+  {
+    gum_exec_ctx_retire_unentered (ctx);
+    return NULL;
+  }
+
+  if (real_address == gum_thread_exit_address)
+  {
+    gum_exec_ctx_retire (ctx, real_address);
+    return ctx->resume_at;
+  }
+
+  gum_exec_ctx_seed_scratch_shadow (ctx, predecessor->scratch_shadow);
+
+  ctx->current_block = gum_exec_ctx_obtain_block_for (ctx, real_address,
+      &code_address);
+
+  if (gum_exec_ctx_maybe_unfollow (ctx, real_address))
+    return ctx->resume_at;
+
+  gum_event_sink_start (ctx->sink);
+  ctx->sink_started = TRUE;
+
+  return gum_exec_ctx_write_infect_thunk (ctx, NULL, code_address);
+}
+
+static void
+gum_exec_ctx_retire_unentered (GumExecCtx * ctx)
+{
+  gum_exec_ctx_retire (ctx, NULL);
+  g_atomic_int_set (&ctx->state, GUM_EXEC_CTX_DEPARTED);
 }
 
 static gboolean
