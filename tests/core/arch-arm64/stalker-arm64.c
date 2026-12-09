@@ -354,7 +354,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_link_blocks_in_image)
     TESTENTRY (cache_should_keep_returns_off_slow_path_in_image)
     TESTENTRY (cache_should_widen_branch_target_table_of_shared_store)
-    TESTENTRY (cache_should_unfollow_thread_spinning_in_linked_blocks)
+    TESTENTRY (cache_should_summon_thread_spinning_in_linked_code)
 #ifndef HAVE_WINDOWS
     TESTENTRY (cache_should_refollow_thread_waiting_in_syscall)
 #endif
@@ -391,6 +391,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (cache_should_reach_far_invalidated_replacement_when_copying)
     TESTENTRY (cache_should_reach_far_withheld_replacement_when_copying)
     TESTENTRY (cache_should_reach_far_dead_block_diversion_when_copying)
+    TESTENTRY (cache_should_summon_thread_spinning_in_linked_code_when_copying)
     TESTENTRY (cache_helper)
     TESTENTRY (cache_preset_helper)
     TESTENTRY (cache_map_helper)
@@ -11567,13 +11568,14 @@ query_branch_target_index_bits (GumStalker * stalker,
   return index_bits;
 }
 
-TESTCASE (cache_should_unfollow_thread_spinning_in_linked_blocks)
+TESTCASE (cache_should_summon_thread_spinning_in_linked_code)
 {
   gchar * cache_dir;
   guint n_transforms;
   GumStalkerTransformer * transformer;
   SpinLoop loop;
   gint64 deadline;
+  guint n_image_blocks, n_summoned;
 
   if (skip_if_cache_is_unavailable ())
     return;
@@ -11593,6 +11595,15 @@ TESTCASE (cache_should_unfollow_thread_spinning_in_linked_blocks)
 
   gum_stalker_unfollow (loop.stalker, loop.thread_id);
   deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  do
+  {
+    n_summoned = _gum_stalker_count_summoned_image_blocks (loop.stalker,
+        loop.thread_id, &n_image_blocks);
+  }
+  while (n_summoned != n_image_blocks && g_get_monotonic_time () < deadline);
+  g_assert_cmpuint (n_image_blocks, >, 0);
+  g_assert_cmpuint (n_summoned, ==, n_image_blocks);
+
   while (gum_stalker_garbage_collect (loop.stalker) &&
       g_get_monotonic_time () < deadline)
   {
@@ -11974,6 +11985,13 @@ TESTCASE (cache_should_reach_far_dead_block_diversion_when_copying)
 {
   run_when_copying (
       test_arm64_stalker_cache_should_reach_far_dead_block_diversion,
+      fixture, data);
+}
+
+TESTCASE (cache_should_summon_thread_spinning_in_linked_code_when_copying)
+{
+  run_when_copying (
+      test_arm64_stalker_cache_should_summon_thread_spinning_in_linked_code,
       fixture, data);
 }
 
