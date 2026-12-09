@@ -7,7 +7,10 @@
 #ifndef __GUM_STALKER_CACHE_PRIV_H__
 #define __GUM_STALKER_CACHE_PRIV_H__
 
+#include "gumprocess.h"
 #include "gumstalkercache.h"
+
+#define GUM_STALKER_CACHE_IMAGE_ID_SIZE 16
 
 G_BEGIN_DECLS
 
@@ -15,12 +18,40 @@ typedef struct _GumStalkerCacheModuleTracker GumStalkerCacheModuleTracker;
 typedef struct _GumStalkerCacheModule GumStalkerCacheModule;
 typedef void (* GumFoundStalkerCacheModuleFunc) (
     const GumStalkerCacheModule * module, gpointer user_data);
+typedef struct _GumStalkerCacheTarget GumStalkerCacheTarget;
+typedef struct _GumStalkerCacheImageHeader GumStalkerCacheImageHeader;
+typedef struct _GumStalkerCacheContainer GumStalkerCacheContainer;
 
 struct _GumStalkerCacheModule
 {
   const guint8 * id;
   GumAddress base;
   gsize size;
+};
+
+struct _GumStalkerCacheTarget
+{
+  GumOS os;
+  guint32 os_version;
+};
+
+struct _GumStalkerCacheImageHeader
+{
+  guint32 magic;
+  guint32 version;
+  guint64 records_size;
+  guint64 payload_offset;
+  guint64 payload_size;
+};
+
+struct _GumStalkerCacheContainer
+{
+  void (* wrap) (const GumStalkerCacheImage * image,
+      const GumStalkerCacheImageHeader * header,
+      const GumStalkerCacheTarget * target, const guint8 * id,
+      GumMetalArray * prefix, GumMetalArray * suffix, guint64 * suffix_offset);
+  gboolean (* find_header) (gconstpointer file, gsize size,
+      GumStalkerCacheImageHeader * header);
 };
 
 G_GNUC_INTERNAL GumStalkerCacheModuleTracker *
@@ -34,6 +65,14 @@ G_GNUC_INTERNAL gboolean _gum_stalker_cache_module_tracker_enumerate_modules (
     gpointer user_data);
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_module_tracker_identify_module (
     GumStalkerCacheModuleTracker * self, GumAddress base, guint8 * id);
+
+G_GNUC_INTERNAL void _gum_stalker_cache_query_target (
+    GumStalkerCacheTarget * target);
+
+G_GNUC_INTERNAL extern const GumStalkerCacheContainer
+    _gum_stalker_cache_macho_container;
+G_GNUC_INTERNAL extern const GumStalkerCacheContainer
+    _gum_stalker_cache_flat_container;
 
 G_END_DECLS
 

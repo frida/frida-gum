@@ -8,9 +8,11 @@
 
 #include "gum/gumdarwin.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <mach-o/dyld_images.h>
 #include <mach-o/loader.h>
+#include <sys/sysctl.h>
 
 struct _GumStalkerCacheModuleTracker
 {
@@ -173,4 +175,23 @@ _gum_stalker_cache_module_tracker_identify_module (
     guint8 * id)
 {
   return FALSE;
+}
+
+void
+_gum_stalker_cache_query_target (GumStalkerCacheTarget * target)
+{
+  gchar version[32] = { 0, };
+  size_t size;
+  guint major, minor, patch;
+
+  size = sizeof (version) - 1;
+  sysctlbyname ("kern.osproductversion", version, &size, NULL, 0);
+
+  major = 0;
+  minor = 0;
+  patch = 0;
+  sscanf (version, "%u.%u.%u", &major, &minor, &patch);
+
+  target->os = gum_process_get_native_os ();
+  target->os_version = (major << 16) | ((minor & 0xff) << 8) | (patch & 0xff);
 }
