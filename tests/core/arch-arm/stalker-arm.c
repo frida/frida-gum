@@ -414,6 +414,8 @@ static gboolean is_link_site_at (const guint8 * code, gsize offset,
 static void test_entry_rerouting_while_executing (
     TestArmStalkerFixture * fixture, const guint32 * code, guint code_size,
     guint replacement_offset, cs_mode mode);
+static gboolean reroute_and_await_sighting (RerouteSpinner * spinner,
+    RerouteFunc target, volatile gint * sightings, gint64 deadline);
 static gpointer run_reroute_spinner (gpointer data);
 static guint count_entries_followed_by_wide_instruction (
     const CodeSnapshot * snapshot);
@@ -4496,7 +4498,8 @@ is_link_site_at (const guint8 * code,
       (mode == CS_MODE_THUMB) ? thumb_ldr_pc : arm_ldr_pc, 4) == 0;
 }
 
-#define REROUTE_MIN_SIGHTINGS 1000
+#define REROUTE_ROUNDS 1000
+#define REROUTE_DEADLINE_SECONDS 60
 
 TESTCODE (arm_reroute,
   0x01, 0x00, 0xa0, 0xe3, /* mov r0, 1        */
@@ -4535,6 +4538,7 @@ test_entry_rerouting_while_executing (TestArmStalkerFixture * fixture,
   GumAddress func;
   GThread * thread;
   CodeSnapshot snapshot;
+  guint round;
   gint64 deadline;
 
   if (!gum_query_is_rwx_supported ())
@@ -4559,23 +4563,24 @@ test_entry_rerouting_while_executing (TestArmStalkerFixture * fixture,
   snapshot.thread_id = spinner.thread_id;
   code_snapshot_take (&snapshot);
 
-  deadline = g_get_monotonic_time () + 10 * G_USEC_PER_SEC;
-  while ((spinner.seen_original < REROUTE_MIN_SIGHTINGS ||
-        spinner.seen_replacement < REROUTE_MIN_SIGHTINGS) &&
-      g_get_monotonic_time () < deadline)
+  deadline = g_get_monotonic_time () +
+      (REROUTE_DEADLINE_SECONDS * G_USEC_PER_SEC);
+  for (round = 0; round != REROUTE_ROUNDS; round++)
   {
-    _gum_stalker_route_entry (fixture->stalker, spinner.thread_id,
-        spinner.original, spinner.replacement);
-    _gum_stalker_route_entry (fixture->stalker, spinner.thread_id,
-        spinner.original, spinner.original);
+    if (!reroute_and_await_sighting (&spinner, spinner.replacement,
+          &spinner.seen_replacement, deadline) ||
+        !reroute_and_await_sighting (&spinner, spinner.original,
+          &spinner.seen_original, deadline))
+    {
+      break;
+    }
   }
 
   g_atomic_int_set (&spinner.stop, TRUE);
   g_thread_join (thread);
 
+  g_assert_cmpuint (round, ==, REROUTE_ROUNDS);
   g_assert_cmpint (spinner.seen_other, ==, 0);
-  g_assert_cmpint (spinner.seen_original, >=, REROUTE_MIN_SIGHTINGS);
-  g_assert_cmpint (spinner.seen_replacement, >=, REROUTE_MIN_SIGHTINGS);
 
   if (mode == CS_MODE_THUMB)
   {
@@ -4585,6 +4590,26 @@ test_entry_rerouting_while_executing (TestArmStalkerFixture * fixture,
   }
 
   code_snapshot_clear (&snapshot);
+}
+
+static gboolean
+reroute_and_await_sighting (RerouteSpinner * spinner,
+                            RerouteFunc target,
+                            volatile gint * sightings,
+                            gint64 deadline)
+{
+  gint previous = g_atomic_int_get (sightings);
+
+  _gum_stalker_route_entry (spinner->stalker, spinner->thread_id,
+      spinner->original, target);
+
+  while (g_atomic_int_get (sightings) == previous &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_thread_yield ();
+  }
+
+  return g_atomic_int_get (sightings) != previous;
 }
 
 static gpointer
