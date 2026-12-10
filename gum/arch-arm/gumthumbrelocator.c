@@ -61,8 +61,11 @@ static void gum_thumb_relocator_rewrite_it_block_else (GumThumbRelocator * self,
     GumITBlock * block);
 static void gum_thumb_relocator_rewrite_it_block_end (GumThumbRelocator * self,
     GumITBlock * block);
+static void gum_thumb_relocator_put_it_child_test (GumThumbRelocator * self,
+    GumITBlock * block);
 static void gum_thumb_relocator_parse_it_block (GumThumbRelocator * self,
     GumITBlock * block, guint16 it_insn);
+static gboolean gum_thumb_relocator_writes_flags (const cs_insn * insn);
 
 static void gum_commit_it_branch (GumThumbWriter * writer, gpointer * id);
 
@@ -456,6 +459,18 @@ gum_stalker_relocator_write_it_branches (GumThumbRelocator * self)
 
   if (!block->active)
     return;
+
+  if (block->tests_each_child)
+  {
+    gum_commit_it_branch (self->output, &block->skip_label);
+
+    if (block->offset == block->size)
+      block->active = FALSE;
+    else
+      gum_thumb_relocator_put_it_child_test (self, block);
+
+    return;
+  }
 
   if (block->offset == block->size)
   {
@@ -1082,8 +1097,9 @@ gum_thumb_relocator_rewrite_it_block_start (GumThumbRelocator * self,
   block->cc = cc;
   block->then_label = self->output->code + 1;
   block->end_label = NULL;
+  block->skip_label = NULL;
 
-  if (block->cc == ARM_CC_AL)
+  if (block->tests_each_child || block->cc == ARM_CC_AL)
     return TRUE;
 
   switch (self->it_branch_type)
@@ -1139,38 +1155,102 @@ gum_thumb_relocator_rewrite_it_block_end (GumThumbRelocator * self,
 }
 
 static void
+gum_thumb_relocator_put_it_child_test (GumThumbRelocator * self,
+                                       GumITBlock * block)
+{
+  arm_cc cc, inverted_cc;
+
+  cc = block->insns[block->offset]->detail->arm.cc;
+  if (cc == ARM_CC_AL)
+    return;
+
+  inverted_cc = (((cc - 1) ^ 1) + 1);
+  block->skip_label = self->output->code + 1;
+
+  switch (self->it_branch_type)
+  {
+    case GUM_IT_BRANCH_SHORT:
+      gum_thumb_writer_put_b_cond_label (self->output, inverted_cc,
+          block->skip_label);
+      break;
+    case GUM_IT_BRANCH_LONG:
+      gum_thumb_writer_put_b_cond_label_wide (self->output, inverted_cc,
+          block->skip_label);
+      break;
+    default:
+      g_assert_not_reached ();
+  }
+}
+
+static void
 gum_thumb_relocator_parse_it_block (GumThumbRelocator * self,
                                     GumITBlock * block,
                                     guint16 it_insn)
 {
   guint8 then_bit, then_insn_count, i;
+  const cs_insn * children[4];
   const cs_insn * then_insn[4];
 
   block->offset = 0;
   block->size = gum_parse_it_instruction_block_size (it_insn);
   block->else_region_size = 0;
+  block->tests_each_child = FALSE;
+
+  for (i = 0; i != block->size; i++)
+  {
+    children[i] = gum_thumb_relocator_peek_next_write_insn (self);
+    g_assert (children[i] != NULL);
+    gum_thumb_relocator_increment_outpos (self);
+
+    if (i != block->size - 1 && gum_thumb_relocator_writes_flags (children[i]))
+      block->tests_each_child = TRUE;
+  }
+
+  if (block->tests_each_child)
+  {
+    for (i = 0; i != block->size; i++)
+      block->insns[i] = children[i];
+    return;
+  }
 
   then_bit = (it_insn >> 4) & 1;
   then_insn_count = 0;
 
   for (i = 0; i != block->size; i++)
   {
-    const cs_insn * child;
-    guint8 cond_bit;
+    guint8 cond_bit = (it_insn >> (4 - i)) & 1;
 
-    child = gum_thumb_relocator_peek_next_write_insn (self);
-    g_assert (child != NULL);
-    gum_thumb_relocator_increment_outpos (self);
-
-    cond_bit = (it_insn >> (4 - i)) & 1;
     if (cond_bit != then_bit)
-      block->insns[block->else_region_size++] = child;
+      block->insns[block->else_region_size++] = children[i];
     else
-      then_insn[then_insn_count++] = child;
+      then_insn[then_insn_count++] = children[i];
   }
 
   for (i = block->else_region_size; i != block->size; i++)
     block->insns[i] = then_insn[i - block->else_region_size];
+}
+
+static gboolean
+gum_thumb_relocator_writes_flags (const cs_insn * insn)
+{
+  const cs_arm * arm = &insn->detail->arm;
+
+  if (arm->update_flags)
+    return TRUE;
+
+  switch (insn->id)
+  {
+    case ARM_INS_CMP:
+    case ARM_INS_CMN:
+    case ARM_INS_TST:
+    case ARM_INS_TEQ:
+    case ARM_INS_MSR:
+      return TRUE;
+    case ARM_INS_VMRS:
+      return arm->operands[0].reg == ARM_REG_APSR_NZCV;
+    default:
+      return FALSE;
+  }
 }
 
 static void

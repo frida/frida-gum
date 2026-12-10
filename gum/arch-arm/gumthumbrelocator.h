@@ -26,9 +26,11 @@ struct _GumITBlock
   guint8 offset;
   guint8 size;
   guint8 else_region_size;
+  gboolean tests_each_child;
 
   gpointer then_label;
   gpointer end_label;
+  gpointer skip_label;
 };
 
 struct _GumThumbRelocator

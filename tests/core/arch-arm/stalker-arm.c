@@ -197,6 +197,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_conditional_branch_can_be_forced)
   TESTENTRY (thumb_it_block_child_should_leave_flags_intact)
   TESTENTRY (thumb_it_block_child_should_be_able_to_set_flags)
+  TESTENTRY (thumb_it_block_child_should_see_flags_set_by_compare)
+  TESTENTRY (thumb_it_block_child_should_see_flags_set_by_sibling)
 
   TESTENTRY (arm_exclusive_load_store_should_not_be_disturbed)
   TESTENTRY (thumb_exclusive_load_store_should_not_be_disturbed)
@@ -6120,6 +6122,55 @@ TESTCASE (thumb_it_block_child_should_be_able_to_set_flags)
 
   g_assert_cmpint (native, ==, 8);
   g_assert_cmpint (followed, ==, 8);
+}
+
+TESTCODE (thumb_it_block_with_compare,
+  0x00, 0x28,             /* cmp r0, 0          */
+  0x1c, 0xbf,             /* itt ne             */
+  0x88, 0x42,             /* cmpne r0, r1       */
+  0x07, 0x20,             /* movne r0, 7        */
+  0x70, 0x47,             /* bx lr              */
+);
+
+TESTCASE (thumb_it_block_child_should_see_flags_set_by_compare)
+{
+  GumAddress code = DUP_TESTCODE (thumb_it_block_with_compare);
+  gint (* seven_unless_zero_or_equal) (gint a, gint b) =
+      GSIZE_TO_POINTER (code + 1);
+  gint native, followed;
+
+  native = seven_unless_zero_or_equal (5, 5);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  followed = seven_unless_zero_or_equal (5, 5);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (native, ==, 5);
+  g_assert_cmpint (followed, ==, 5);
+}
+
+TESTCODE (thumb_it_block_with_flag_setting_sibling,
+  0x00, 0x28,             /* cmp r0, 0          */
+  0x0c, 0xbf,             /* ite eq             */
+  0x10, 0xf1, 0x01, 0x00, /* addseq.w r0, r0, 1 */
+  0x07, 0x20,             /* movne r0, 7        */
+  0x70, 0x47,             /* bx lr              */
+);
+
+TESTCASE (thumb_it_block_child_should_see_flags_set_by_sibling)
+{
+  GumAddress code = DUP_TESTCODE (thumb_it_block_with_flag_setting_sibling);
+  gint (* increment_then_seven) (gint a) = GSIZE_TO_POINTER (code + 1);
+  gint native, followed;
+
+  native = increment_then_seven (0);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  followed = increment_then_seven (0);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (native, ==, 7);
+  g_assert_cmpint (followed, ==, 7);
 }
 
 TESTCODE (arm_ldrex_strex,
