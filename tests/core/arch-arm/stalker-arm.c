@@ -165,6 +165,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_backpatch_should_not_clobber_literals)
   TESTENTRY (arm_backpatch_should_only_rewrite_a_link_literal)
   TESTENTRY (thumb_backpatch_should_only_rewrite_a_link_literal)
+  TESTENTRY (arm_entry_should_be_rerouted_while_executing)
+  TESTENTRY (thumb_entry_should_be_rerouted_while_executing)
   TESTENTRY (arm_callout_should_be_able_to_write_scratch_registers)
   TESTENTRY (thumb_callout_should_be_able_to_write_scratch_registers)
   TESTENTRY (arm_call_probe_should_be_able_to_write_scratch_registers)
@@ -232,6 +234,8 @@ typedef struct _BlockingCallLoop BlockingCallLoop;
 typedef enum _TestWaitKind TestWaitKind;
 typedef struct _WaitLoop WaitLoop;
 typedef struct _CodeSnapshot CodeSnapshot;
+typedef struct _RerouteSpinner RerouteSpinner;
+typedef gint (* RerouteFunc) (void);
 typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
     guint32 preset, guint32 * checksum);
 
@@ -310,6 +314,18 @@ struct _CodeSnapshot
   GPtrArray * copies;
 };
 
+struct _RerouteSpinner
+{
+  GumStalker * stalker;
+  RerouteFunc original;
+  RerouteFunc replacement;
+  volatile GumThreadId thread_id;
+  volatile gint stop;
+  volatile gint seen_original;
+  volatile gint seen_replacement;
+  volatile gint seen_other;
+};
+
 static void store_plt_slot (gpointer mem, gpointer user_data);
 static void test_excluded_callee_registers (TestArmStalkerFixture * fixture,
     GumAddress code, GumAddress func, guint callee_offset, guint callee_size,
@@ -386,6 +402,12 @@ static guint count_rewritten_link_literals (const CodeSnapshot * before,
     const CodeSnapshot * after);
 static gboolean is_link_site_at (const guint8 * code, gsize offset,
     cs_mode mode);
+static void test_entry_rerouting_while_executing (
+    TestArmStalkerFixture * fixture, const guint32 * code, guint code_size,
+    guint replacement_offset, cs_mode mode);
+static gpointer run_reroute_spinner (gpointer data);
+static guint count_entries_followed_by_wide_instruction (
+    const CodeSnapshot * snapshot);
 static void test_callout_writing_scratch_registers (
     TestArmStalkerFixture * fixture, GumAddress code, GumAddress func,
     guint callout_offset, guint regs_offset);
@@ -4451,6 +4473,152 @@ is_link_site_at (const guint8 * code,
 
   return memcmp (code + offset,
       (mode == CS_MODE_THUMB) ? thumb_ldr_pc : arm_ldr_pc, 4) == 0;
+}
+
+#define REROUTE_MIN_SIGHTINGS 1000
+
+TESTCODE (arm_reroute,
+  0x01, 0x00, 0xa0, 0xe3, /* mov r0, 1        */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr            */
+  0x02, 0x00, 0xa0, 0xe3, /* mov r0, 2        */
+  0x1e, 0xff, 0x2f, 0xe1  /* bx lr            */
+);
+
+TESTCODE (thumb_reroute,
+  0x01, 0x20,             /* movs r0, 1       */
+  0x70, 0x47,             /* bx lr            */
+  0x02, 0x20,             /* movs r0, 2       */
+  0x70, 0x47              /* bx lr            */
+);
+
+TESTCASE (arm_entry_should_be_rerouted_while_executing)
+{
+  test_entry_rerouting_while_executing (fixture, CODE_START (arm_reroute),
+      CODE_SIZE (arm_reroute), 8, CS_MODE_ARM);
+}
+
+TESTCASE (thumb_entry_should_be_rerouted_while_executing)
+{
+  test_entry_rerouting_while_executing (fixture, CODE_START (thumb_reroute),
+      CODE_SIZE (thumb_reroute), 4, CS_MODE_THUMB);
+}
+
+static void
+test_entry_rerouting_while_executing (TestArmStalkerFixture * fixture,
+                                      const guint32 * code,
+                                      guint code_size,
+                                      guint replacement_offset,
+                                      cs_mode mode)
+{
+  RerouteSpinner spinner = { 0, };
+  GumAddress func;
+  GThread * thread;
+  CodeSnapshot snapshot;
+  gint64 deadline;
+
+  if (!gum_query_is_rwx_supported ())
+  {
+    g_print ("<skipping, code cannot be written while it runs> ");
+    return;
+  }
+
+  func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
+  if (mode == CS_MODE_THUMB)
+    func |= 1;
+  spinner.stalker = fixture->stalker;
+  spinner.original = GSIZE_TO_POINTER (func);
+  spinner.replacement = GSIZE_TO_POINTER (func + replacement_offset);
+
+  thread = g_thread_new ("stalker-test-reroute-spinner", run_reroute_spinner,
+      &spinner);
+  while (spinner.thread_id == 0)
+    g_usleep (1000);
+
+  code_snapshot_init (&snapshot, fixture, mode);
+  snapshot.thread_id = spinner.thread_id;
+  code_snapshot_take (&snapshot);
+
+  deadline = g_get_monotonic_time () + 10 * G_USEC_PER_SEC;
+  while ((spinner.seen_original < REROUTE_MIN_SIGHTINGS ||
+        spinner.seen_replacement < REROUTE_MIN_SIGHTINGS) &&
+      g_get_monotonic_time () < deadline)
+  {
+    _gum_stalker_route_entry (fixture->stalker, spinner.thread_id,
+        spinner.original, spinner.replacement);
+    _gum_stalker_route_entry (fixture->stalker, spinner.thread_id,
+        spinner.original, spinner.original);
+  }
+
+  g_atomic_int_set (&spinner.stop, TRUE);
+  g_thread_join (thread);
+
+  g_assert_cmpint (spinner.seen_other, ==, 0);
+  g_assert_cmpint (spinner.seen_original, >=, REROUTE_MIN_SIGHTINGS);
+  g_assert_cmpint (spinner.seen_replacement, >=, REROUTE_MIN_SIGHTINGS);
+
+  if (mode == CS_MODE_THUMB)
+  {
+    g_assert_cmpint (
+        count_entries_followed_by_wide_instruction (&snapshot) != 0, ==,
+        _gum_stalker_generated_code_is_thread_agnostic ());
+  }
+
+  code_snapshot_clear (&snapshot);
+}
+
+static gpointer
+run_reroute_spinner (gpointer data)
+{
+  RerouteSpinner * self = data;
+
+  gum_stalker_follow_me (self->stalker, NULL, NULL);
+
+  self->original ();
+  self->replacement ();
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  while (!g_atomic_int_get (&self->stop))
+  {
+    switch (self->original ())
+    {
+      case 1:
+        g_atomic_int_inc (&self->seen_original);
+        break;
+      case 2:
+        g_atomic_int_inc (&self->seen_replacement);
+        break;
+      default:
+        g_atomic_int_inc (&self->seen_other);
+        break;
+    }
+  }
+
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
+static guint
+count_entries_followed_by_wide_instruction (const CodeSnapshot * snapshot)
+{
+  guint n = 0;
+  guint i;
+
+  for (i = 0; i != snapshot->ranges->len; i++)
+  {
+    const GumMemoryRange * range =
+        &g_array_index (snapshot->ranges, GumMemoryRange, i);
+    const guint16 * code = g_ptr_array_index (snapshot->copies, i);
+
+    if (range->size >= 6 &&
+        GUINT16_FROM_LE (code[0]) == 0xbf00 &&
+        (GUINT16_FROM_LE (code[1]) >> 11) >= 0x1d)
+    {
+      n++;
+    }
+  }
+
+  return n;
 }
 
 TESTCODE (arm_callout_scratch_registers,
