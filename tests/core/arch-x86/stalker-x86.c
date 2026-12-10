@@ -151,6 +151,13 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (activation_should_complete_through_link_made_by_sharer)
   TESTENTRY (summons_should_unfollow_thread_spinning_in_linked_code)
   TESTENTRY (unfollow_should_summon_thread_that_only_ran_linked_code)
+  TESTENTRY (summons_should_unfollow_thread_spinning_among_sharers)
+#ifndef HAVE_WINDOWS
+  TESTENTRY (departure_should_not_be_held_for_thread_in_system_call)
+#endif
+#if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN)
+  TESTENTRY (departure_hold_should_expire_while_thread_is_suspended)
+#endif
   TESTENTRY (unfollow_me_with_calls_pending_should_take_effect)
   TESTENTRY (excluded_call_return_should_unfollow_thread_that_escaped_summons)
 #ifdef HAVE_LINUX
@@ -2420,6 +2427,142 @@ TESTCASE (unfollow_should_summon_thread_that_only_ran_linked_code)
   g_object_unref (transformer);
   summon_code_clear (&code);
 }
+
+TESTCASE (summons_should_unfollow_thread_spinning_among_sharers)
+{
+  SummonCode code;
+  GumStalkerTransformer * transformer;
+  guint n, i;
+  SummonSpinner * spinners;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  summon_code_init (&code, fixture->stalker);
+  transformer = make_stalked_counting_transformer (&code);
+
+  n = MAX (4, 2 * g_get_num_processors ());
+  spinners = g_new0 (SummonSpinner, n);
+  for (i = 0; i != n; i++)
+  {
+    summon_hot_spinner_start (&spinners[i], fixture->stalker, transformer,
+        &code);
+  }
+  for (i = 0; i != n; i++)
+    summon_spinner_await_progress (&spinners[i]);
+
+  gum_stalker_unfollow (fixture->stalker, spinners[0].thread_id);
+  g_assert_true (summon_spinner_await_departure (&spinners[0], NULL));
+  g_assert_true (summon_spinner_is_stalked (&spinners[1]));
+
+  for (i = 0; i != n; i++)
+    summon_spinner_finish (&spinners[i]);
+  g_assert_false (spinners[0].followed_at_end);
+  for (i = 1; i != n; i++)
+    g_assert_true (spinners[i].followed_at_end);
+
+  g_free (spinners);
+  g_object_unref (transformer);
+  summon_code_clear (&code);
+}
+
+#ifndef HAVE_WINDOWS
+
+TESTCASE (departure_should_not_be_held_for_thread_in_system_call)
+{
+  SummonCode code;
+  GumStalkerTransformer * transformer;
+  SummonSpinner reader;
+  gint pipe_fds[2];
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  summon_code_init (&code, fixture->stalker);
+  transformer = make_stalked_counting_transformer (&code);
+
+  g_assert_cmpint (pipe (pipe_fds), ==, 0);
+
+  summon_reader_start (&reader, fixture->stalker, transformer, &code,
+      GINT_TO_POINTER (pipe_fds[0]));
+  g_assert_cmpint (write (pipe_fds[1], "", 1), ==, 1);
+  while (g_atomic_int_get (&reader.iterations) < 2)
+    g_thread_yield ();
+  await_thread_blocked (reader.thread_id);
+
+  gum_stalker_unfollow (fixture->stalker, reader.thread_id);
+  g_assert_false (_gum_stalker_is_holding_departures (fixture->stalker));
+
+  close (pipe_fds[1]);
+  g_assert_true (summon_spinner_await_departure (&reader,
+      fixture->stalker));
+
+  summon_spinner_finish (&reader);
+  g_assert_false (reader.followed_at_end);
+
+  close (pipe_fds[0]);
+  g_object_unref (transformer);
+  summon_code_clear (&code);
+}
+
+#endif
+
+#if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN)
+
+TESTCASE (departure_hold_should_expire_while_thread_is_suspended)
+{
+  SummonCode code;
+  GumStalkerTransformer * transformer;
+  SummonSpinner sharer, target;
+  gint64 deadline;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  summon_code_init (&code, fixture->stalker);
+  transformer = make_stalked_counting_transformer (&code);
+
+  summon_hot_spinner_start (&sharer, fixture->stalker, transformer, &code);
+  summon_hot_spinner_start (&target, fixture->stalker, transformer, &code);
+  summon_spinner_await_progress (&sharer);
+  summon_spinner_await_progress (&target);
+
+  g_assert_true (gum_thread_suspend (target.thread_id, NULL));
+  gum_stalker_unfollow (fixture->stalker, target.thread_id);
+  g_assert_true (_gum_stalker_is_holding_departures (fixture->stalker));
+
+  deadline = g_get_monotonic_time () +
+      (SUMMON_DEADLINE_SECONDS * G_USEC_PER_SEC);
+  while (_gum_stalker_is_holding_departures (fixture->stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (1000);
+  }
+  g_assert_false (_gum_stalker_is_holding_departures (fixture->stalker));
+  summon_spinner_await_progress (&sharer);
+  g_assert_true (gum_thread_resume (target.thread_id, NULL));
+
+  g_assert_true (summon_spinner_is_stalked (&target));
+  g_assert_true (summon_spinner_await_departure (&target,
+      fixture->stalker));
+  g_assert_true (summon_spinner_is_stalked (&sharer));
+
+  summon_spinner_finish (&target);
+  summon_spinner_finish (&sharer);
+  g_assert_false (target.followed_at_end);
+  g_assert_true (sharer.followed_at_end);
+
+  g_object_unref (transformer);
+  summon_code_clear (&code);
+}
+
+#endif
 
 TESTCASE (unfollow_me_with_calls_pending_should_take_effect)
 {
