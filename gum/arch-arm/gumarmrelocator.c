@@ -95,6 +95,7 @@ gum_arm_relocator_init (GumArmRelocator * relocator,
   relocator->input_insns = g_new0 (cs_insn *, GUM_MAX_INPUT_INSN_COUNT);
 
   relocator->output = NULL;
+  relocator->n_scratch_regs = 0;
 
   gum_arm_relocator_reset (relocator, input_code, output);
 }
@@ -140,6 +141,26 @@ gum_arm_relocator_reset (GumArmRelocator * relocator,
 
   relocator->eob = FALSE;
   relocator->eoi = FALSE;
+  relocator->clobbered_regs = 0;
+}
+
+void
+gum_arm_relocator_set_scratch_regs (GumArmRelocator * self,
+                                    const arm_reg * regs,
+                                    guint n_regs)
+{
+  guint i;
+
+  for (i = 0; i != n_regs; i++)
+    self->scratch_regs[i] = regs[i];
+  self->n_scratch_regs = n_regs;
+  self->clobbered_regs = 0;
+}
+
+guint16
+gum_arm_relocator_get_clobbered_regs (GumArmRelocator * self)
+{
+  return self->clobbered_regs;
 }
 
 static guint

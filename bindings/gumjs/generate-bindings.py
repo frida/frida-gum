@@ -15,7 +15,8 @@ def generate_and_write_bindings(output_dir: Path, source_dir: Path):
                                 'cur', 'offset', 'flush', 'get_cpu_register_for_nth_argument'] }),
         ("relocator", { 'ignore': ['new', 'ref', 'unref', 'init', 'clear', 'reset',
                                    'read_one', 'is_eob_instruction', 'eob', 'eoi', 'can_relocate',
-                                   'can_relocate_within'] }),
+                                   'can_relocate_within', 'set_scratch_regs',
+                                   'get_clobbered_regs'] }),
     ]
 
     flavor_combos = [
