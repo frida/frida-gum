@@ -50,7 +50,11 @@
 #define GUM_SCRATCH_SLAB_SIZE       16384
 #define GUM_REL32_REACH             ((gsize) G_MAXINT32)
 #define GUM_SHARED_CODE_RANGE_SIZE  (128 * 1024 * 1024)
-#define GUM_PRIVATE_CODE_RANGE_SIZE (32 * 1024 * 1024)
+#if GLIB_SIZEOF_VOID_P == 8
+# define GUM_PRIVATE_CODE_RANGE_SIZE (32 * 1024 * 1024)
+#else
+# define GUM_PRIVATE_CODE_RANGE_SIZE (384 * 1024)
+#endif
 #define GUM_EMBEDDED_CELLS_OFFSET \
     GUM_ALIGN_SIZE (sizeof (GumStoreRange), sizeof (guint64))
 
