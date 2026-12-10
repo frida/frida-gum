@@ -43,7 +43,7 @@ static gboolean gum_arm_writer_put_vector_push_or_pop_range (
 
 static gboolean gum_arm_writer_try_commit_label_refs (GumArmWriter * self);
 static void gum_arm_writer_maybe_commit_literals (GumArmWriter * self);
-static void gum_arm_writer_commit_literals (GumArmWriter * self);
+static void gum_arm_writer_write_literals (GumArmWriter * self);
 
 static guint32 gum_arm_condify (arm_cc cc);
 static guint32 gum_arm_shiftify (arm_shifter shifter);
@@ -190,7 +190,7 @@ gum_arm_writer_flush (GumArmWriter * self)
   if (!gum_arm_writer_try_commit_label_refs (self))
     goto error;
 
-  gum_arm_writer_commit_literals (self);
+  gum_arm_writer_write_literals (self);
 
   return TRUE;
 
@@ -200,6 +200,23 @@ error:
 
     return FALSE;
   }
+}
+
+void
+gum_arm_writer_commit_literals (GumArmWriter * self)
+{
+  guint32 * branch;
+
+  if (self->earliest_literal_insn == NULL)
+    return;
+
+  self->earliest_literal_insn = NULL;
+
+  branch = self->code;
+  gum_arm_writer_put_instruction (self, 0xea000000);
+  gum_arm_writer_write_literals (self);
+  *branch = GUINT32_TO_LE (0xea000000 |
+      ((self->code - branch - 2) & GUM_INT24_MASK));
 }
 
 gboolean
@@ -1172,7 +1189,6 @@ static void
 gum_arm_writer_maybe_commit_literals (GumArmWriter * self)
 {
   gsize space_used;
-  gconstpointer after_literals = self->code;
 
   if (self->earliest_literal_insn == NULL ||
       self->literal_commit_inhibit != 0)
@@ -1183,15 +1199,11 @@ gum_arm_writer_maybe_commit_literals (GumArmWriter * self)
   if (space_used <= 4096)
     return;
 
-  self->earliest_literal_insn = NULL;
-
-  gum_arm_writer_put_b_label (self, after_literals);
   gum_arm_writer_commit_literals (self);
-  gum_arm_writer_put_label (self, after_literals);
 }
 
 static void
-gum_arm_writer_commit_literals (GumArmWriter * self)
+gum_arm_writer_write_literals (GumArmWriter * self)
 {
   guint num_refs, ref_index;
   guint32 * first_slot, * last_slot;
@@ -1202,6 +1214,8 @@ gum_arm_writer_commit_literals (GumArmWriter * self)
   num_refs = self->literal_refs.length;
   if (num_refs == 0)
     return;
+
+  self->earliest_literal_insn = NULL;
 
   first_slot = self->code;
   last_slot = first_slot;
