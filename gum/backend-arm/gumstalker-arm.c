@@ -494,9 +494,11 @@ static void gum_exec_ctx_write_arm_load_ctx (GumArmWriter * cw, arm_reg reg);
 static void gum_exec_ctx_write_thumb_load_ctx (GumThumbWriter * cw,
     arm_reg reg);
 static void gum_exec_ctx_write_arm_sync_shadow_from_live_regs (GumExecCtx * ctx,
-    GumArmWriter * cw);
+    GumArmWriter * cw, GumAddress return_address);
 static void gum_exec_ctx_write_thumb_sync_shadow_from_live_regs (
-    GumExecCtx * ctx, GumThumbWriter * cw);
+    GumExecCtx * ctx, GumThumbWriter * cw, GumAddress return_address);
+static void gum_exec_ctx_write_thumb_arm_sync_shadow (GumExecCtx * ctx,
+    GumThumbWriter * cw, GumAddress return_address);
 #ifdef HAVE_LINUX
 # if __ARM_ARCH >= 7
 static void gum_exec_ctx_write_arm_restore_svc_state (GumExecCtx * ctx,
@@ -4995,11 +4997,11 @@ gum_exec_ctx_write_thumb_load_ctx (GumThumbWriter * cw,
 
 static void
 gum_exec_ctx_write_arm_sync_shadow_from_live_regs (GumExecCtx * ctx,
-                                                   GumArmWriter * cw)
+                                                   GumArmWriter * cw,
+                                                   GumAddress return_address)
 {
   guint i;
 
-  gum_arm_writer_put_push_regs (cw, 1, ARM_REG_LR);
   gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_LR);
   for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
   {
@@ -5008,16 +5010,22 @@ gum_exec_ctx_write_arm_sync_shadow_from_live_regs (GumExecCtx * ctx,
     gum_arm_writer_put_str_reg_reg_offset (cw, reg, ARM_REG_LR,
         gum_scratch_shadow_offset (reg));
   }
-  gum_arm_writer_put_pop_regs (cw, 1, ARM_REG_LR);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_LR, return_address);
 }
 
 static void
 gum_exec_ctx_write_thumb_sync_shadow_from_live_regs (GumExecCtx * ctx,
-                                                     GumThumbWriter * cw)
+                                                     GumThumbWriter * cw,
+                                                     GumAddress return_address)
 {
   guint i;
 
-  gum_thumb_writer_put_push_regs (cw, 1, ARM_REG_LR);
+  if ((cw->cpu_features & GUM_CPU_THUMB2) == 0)
+  {
+    gum_exec_ctx_write_thumb_arm_sync_shadow (ctx, cw, return_address);
+    return;
+  }
+
   gum_exec_ctx_write_thumb_load_frame (ctx, cw, ARM_REG_LR);
   for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
   {
@@ -5026,7 +5034,41 @@ gum_exec_ctx_write_thumb_sync_shadow_from_live_regs (GumExecCtx * ctx,
     gum_thumb_writer_put_str_reg_reg_offset (cw, reg, ARM_REG_LR,
         gum_scratch_shadow_offset (reg));
   }
-  gum_thumb_writer_put_pop_regs (cw, 1, ARM_REG_LR);
+  gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_LR, return_address);
+}
+
+static void
+gum_exec_ctx_write_thumb_arm_sync_shadow (GumExecCtx * ctx,
+                                          GumThumbWriter * cw,
+                                          GumAddress return_address)
+{
+  guint32 literals[3];
+  guint i;
+
+  if ((cw->pc & 3) != 0)
+    gum_thumb_writer_put_nop (cw);
+  gum_thumb_writer_put_instruction (cw, 0x4778); /* bx pc      */
+  gum_thumb_writer_put_instruction (cw, 0x46c0); /* mov r8, r8 */
+
+  gum_thumb_writer_put_arm_instruction (cw,
+      0xe59fe014); /* ldr lr, [pc, #20] */
+  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
+  {
+    arm_reg reg = gum_scratch_regs[i];
+
+    gum_thumb_writer_put_arm_instruction (cw, 0xe58e0000 |
+        ((reg - ARM_REG_R0) << 12) | gum_scratch_shadow_offset (reg));
+  }
+  gum_thumb_writer_put_arm_instruction (cw,
+      0xe59fe004); /* ldr lr, [pc, #4] */
+  gum_thumb_writer_put_arm_instruction (cw,
+      0xe59ff004); /* ldr pc, [pc, #4] */
+
+  literals[0] = GPOINTER_TO_SIZE (ctx->frame);
+  literals[1] = return_address;
+  literals[2] = (cw->pc + sizeof (literals)) | 1;
+  for (i = 0; i != G_N_ELEMENTS (literals); i++)
+    gum_thumb_writer_put_arm_instruction (cw, literals[i]);
 }
 
 #ifdef HAVE_LINUX
@@ -6532,7 +6574,8 @@ gum_exec_block_write_arm_handle_excluded (GumExecBlock * block,
 #endif
 
   if (call)
-    gum_exec_ctx_write_arm_sync_shadow_from_live_regs (gc->ctx, cw);
+    gum_exec_ctx_write_arm_sync_shadow_from_live_regs (gc->ctx, cw,
+        GUM_ADDRESS (gc->instruction->end));
 
   gum_exec_block_arm_open_prolog (block, gc);
 
@@ -6610,7 +6653,8 @@ gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
 #endif
 
   if (call)
-    gum_exec_ctx_write_thumb_sync_shadow_from_live_regs (gc->ctx, cw);
+    gum_exec_ctx_write_thumb_sync_shadow_from_live_regs (gc->ctx, cw,
+        GUM_ADDRESS (gc->instruction->end) + 1);
 
   gum_exec_block_thumb_open_prolog (block, gc);
 
