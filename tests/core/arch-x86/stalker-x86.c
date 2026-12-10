@@ -5083,6 +5083,8 @@ static gboolean collect_range (const GumRangeDetails * details,
     gpointer user_data);
 static gboolean scan_code_range (const GumRangeDetails * details,
     gpointer user_data);
+static void check_literal (ExecCtxReferenceScan * scan, const guint8 * code,
+    gsize remaining);
 static void check_reference (ExecCtxReferenceScan * scan, guint64 location,
     guint64 value);
 
@@ -5331,24 +5333,11 @@ scan_code_range (const GumRangeDetails * details,
   ExecCtxReferenceScan * scan = user_data;
   const guint8 * start = GSIZE_TO_POINTER (details->range->base_address);
   const gsize size = details->range->size;
-  gsize offset;
   csh capstone;
   cs_insn * insn;
   const uint8_t * code;
   size_t remaining;
   uint64_t address;
-
-  for (offset = 0; offset + sizeof (gsize) <= size; offset++)
-  {
-    gsize value;
-
-    memcpy (&value, start + offset, sizeof (value));
-    if (value == scan->embedded_address)
-      scan->n_embedded_address_hits++;
-#if GLIB_SIZEOF_VOID_P == 8
-    check_reference (scan, GPOINTER_TO_SIZE (start + offset), value);
-#endif
-  }
 
   cs_arch_register_x86 ();
   cs_open (CS_ARCH_X86,
@@ -5363,6 +5352,8 @@ scan_code_range (const GumRangeDetails * details,
   {
     const cs_x86 * x86;
     guint i;
+
+    check_literal (scan, code, remaining);
 
     if (!cs_disasm_iter (capstone, &code, &remaining, &address, insn))
     {
@@ -5403,6 +5394,24 @@ scan_code_range (const GumRangeDetails * details,
   scan->n_code_bytes += size;
 
   return TRUE;
+}
+
+static void
+check_literal (ExecCtxReferenceScan * scan,
+               const guint8 * code,
+               gsize remaining)
+{
+  gsize value;
+
+  if (remaining < sizeof (value))
+    return;
+
+  memcpy (&value, code, sizeof (value));
+  if (value == scan->embedded_address)
+    scan->n_embedded_address_hits++;
+#if GLIB_SIZEOF_VOID_P == 8
+  check_reference (scan, GPOINTER_TO_SIZE (code), value);
+#endif
 }
 
 static void
