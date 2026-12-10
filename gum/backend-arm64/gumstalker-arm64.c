@@ -2978,10 +2978,8 @@ _gum_exec_ctx_compile_storage_block (GumExecCtx * ctx,
 {
   GumExecBlock * storage_block;
 
-  storage_block = _gum_exec_block_new (ctx);
-  storage_block->real_start = block->real_start;
-  storage_block->flags =
-      block->flags & GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS;
+  storage_block = _gum_exec_block_new (ctx, block->real_start,
+      block->flags & GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS);
   gum_exec_ctx_compile_block (ctx, storage_block, block, block->real_start,
       _gum_slab_writable (&storage_block->code_slab->slab,
         storage_block->code_start),
