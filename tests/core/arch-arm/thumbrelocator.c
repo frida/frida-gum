@@ -8,6 +8,7 @@
 
 TESTLIST_BEGIN (thumbrelocator)
   TESTENTRY (one_to_one)
+  TESTENTRY (copied_instruction_should_clobber_no_lent_regs)
   TESTENTRY (handle_extended_instructions)
 
   TESTENTRY (ldrpc_t1_should_be_rewritten)
@@ -99,6 +100,26 @@ TESTCASE (one_to_one)
   assert_outbuf_still_zeroed_from_offset (4);
 
   g_assert_false (gum_thumb_relocator_write_one (&fixture->rl));
+}
+
+TESTCASE (copied_instruction_should_clobber_no_lent_regs)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0xaf00), /* add r7, sp, #0 */
+  };
+  const arm_reg lent[] = { ARM_REG_R3, ARM_REG_R6 };
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_thumb_relocator_set_scratch_regs (&fixture->rl, lent,
+      G_N_ELEMENTS (lent));
+
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, NULL), ==,
+      2);
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  g_assert_cmpint (memcmp (fixture->output, input, 2), ==, 0);
+  g_assert_cmphex (gum_thumb_relocator_get_clobbered_regs (&fixture->rl), ==,
+      0);
 }
 
 TESTCASE (handle_extended_instructions)
