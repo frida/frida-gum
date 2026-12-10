@@ -41,7 +41,7 @@
 # define GUM_STALKER_CPU_TYPE                      GUM_CPU_IA32
 #endif
 #define GUM_STALKER_CODE_VERSION                   1
-#define GUM_STALKER_N_HELPERS                      5
+#define GUM_STALKER_N_HELPERS                      7
 #define GUM_STALKER_N_INVALIDATORS                 1
 #define GUM_STALKER_FIRST_INVALIDATOR              GUM_HELPER_INVALIDATOR
 #if GLIB_SIZEOF_VOID_P == 8
@@ -205,6 +205,9 @@ struct _GumExecCtx
   GumExecBlock * current_block;
   gpointer pending_return_location;
   guint pending_calls;
+#ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
+  gpointer pending_continuation;
+#endif
 
   gpointer resume_at;
   gpointer departure_target;
@@ -242,6 +245,8 @@ enum
   GUM_HELPER_PROLOG_FULL,
   GUM_HELPER_EPILOG_FULL,
   GUM_HELPER_INVALIDATOR,
+  GUM_HELPER_EXCLUDED_CALL_CONTINUATION,
+  GUM_HELPER_EXCLUDED_CALL,
 };
 
 G_END_DECLS
