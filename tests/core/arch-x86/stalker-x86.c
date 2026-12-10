@@ -219,6 +219,9 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (jmp_should_not_write_below_stack_pointer)
   TESTENTRY (call_should_not_write_below_stack_pointer)
   TESTENTRY (invalidation_should_not_write_below_stack_pointer)
+  TESTENTRY (excluded_call_should_not_write_below_stack_pointer)
+  TESTENTRY (departure_should_not_write_below_stack_pointer)
+  TESTENTRY (departure_without_thread_cells_should_stay_within_budget)
 #ifdef HAVE_LINUX
   TESTENTRY (syscall_should_not_write_below_stack_pointer)
 # if GLIB_SIZEOF_VOID_P == 4
@@ -11229,6 +11232,9 @@ TESTCASE (ic_var)
 #define STACK_PROBE_OFFSET 0x90
 #define STACK_WINDOW_SIZE 0x80
 #define STACK_WINDOW_SLOTS (STACK_WINDOW_SIZE / sizeof (gsize))
+#define STACK_PROBE_RUNNING_SLOT STACK_WINDOW_SLOTS
+#define STACK_PROBE_GO_SLOT (STACK_WINDOW_SLOTS + 1)
+#define STACK_PROBE_DONE_SLOT (STACK_WINDOW_SLOTS + 2)
 
 #if GLIB_SIZEOF_VOID_P == 8
 # define STACK_CANARY G_GUINT64_CONSTANT (0xdeadbeefcafebabe)
@@ -11244,6 +11250,9 @@ typedef enum
   STACK_PROBE_JMP,
   STACK_PROBE_CALL,
   STACK_PROBE_INVALIDATION,
+  STACK_PROBE_EXCLUDED_CALL,
+  STACK_PROBE_DEPARTURE,
+  STACK_PROBE_EMBEDDED_DEPARTURE,
 #ifdef HAVE_LINUX
   STACK_PROBE_SYSCALL,
 # if GLIB_SIZEOF_VOID_P == 4
@@ -11252,12 +11261,35 @@ typedef enum
 #endif
 } StackProbeKind;
 
+typedef struct _StackProbeThread StackProbeThread;
+
+struct _StackProbeThread
+{
+  StackProbeFunc probe;
+  gsize * slots;
+  GumStalker * stalker;
+  GumStalkerTransformer * transformer;
+  volatile GumThreadId thread_id;
+};
+
+static gboolean skip_if_thread_modification_writes_below_stack_pointer (
+    TestStalkerFixture * fixture);
+static gpointer run_stack_probe_natively (gpointer data);
+static void stack_probe_modify_thread_func (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
 static void run_stack_probe (StackProbeKind kind,
     TestStalkerFixture * fixture);
+static void assert_stack_window_intact (const gsize * slots,
+    guint budget_start, guint budget_end);
+static void run_stack_probe_on_thread (StackProbeFunc probe, gsize * slots,
+    GumStalker * stalker, GumStalkerTransformer * transformer);
+static gpointer stack_probe_thread_main (gpointer data);
 static GByteArray * build_stack_probe (StackProbeKind kind,
-    guint * invalidation_target_offset);
+    guint * target_offset);
 static void append_stack_window_fill (GByteArray * code);
+static void append_stack_spin (GByteArray * code);
 static void append_stack_window_copy (GByteArray * code);
+static void append_stack_probe_done (GByteArray * code);
 static void stack_probe_transform (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void stack_probe_callout (GumCpuContext * cpu_context,
@@ -11283,6 +11315,27 @@ TESTCASE (invalidation_should_not_write_below_stack_pointer)
   run_stack_probe (STACK_PROBE_INVALIDATION, fixture);
 }
 
+TESTCASE (excluded_call_should_not_write_below_stack_pointer)
+{
+  run_stack_probe (STACK_PROBE_EXCLUDED_CALL, fixture);
+}
+
+TESTCASE (departure_should_not_write_below_stack_pointer)
+{
+  if (skip_if_thread_modification_writes_below_stack_pointer (fixture))
+    return;
+
+  run_stack_probe (STACK_PROBE_DEPARTURE, fixture);
+}
+
+TESTCASE (departure_without_thread_cells_should_stay_within_budget)
+{
+  if (skip_if_thread_modification_writes_below_stack_pointer (fixture))
+    return;
+
+  run_stack_probe (STACK_PROBE_EMBEDDED_DEPARTURE, fixture);
+}
+
 #ifdef HAVE_LINUX
 
 TESTCASE (syscall_should_not_write_below_stack_pointer)
@@ -11305,21 +11358,131 @@ TESTCASE (sysenter_should_not_write_below_stack_pointer)
 
 #endif
 
+static gboolean
+skip_if_thread_modification_writes_below_stack_pointer (
+    TestStalkerFixture * fixture)
+{
+  GByteArray * code;
+  guint target_offset = 0;
+  gsize slots[STACK_PROBE_DONE_SLOT + 1] = { 0, };
+  StackProbeThread pt = { 0, };
+  GThread * thread;
+  GString * message;
+  guint i;
+
+  code = build_stack_probe (STACK_PROBE_DEPARTURE, &target_offset);
+  pt.probe = GUM_POINTER_TO_FUNCPTR (StackProbeFunc,
+      test_stalker_fixture_dup_code (fixture, code->data, code->len));
+  pt.slots = slots;
+  g_byte_array_free (code, TRUE);
+
+  thread = g_thread_new ("stalker-test-stack-control", run_stack_probe_natively,
+      &pt);
+  while (g_atomic_pointer_get (&slots[STACK_PROBE_RUNNING_SLOT]) == 0)
+    g_usleep (1000);
+
+  for (i = 0; i != 8; i++)
+  {
+    gum_process_modify_thread (pt.thread_id, stack_probe_modify_thread_func,
+        NULL, GUM_MODIFY_THREAD_FLAGS_NONE);
+  }
+
+  g_atomic_pointer_set (&slots[STACK_PROBE_GO_SLOT], 1);
+  g_thread_join (thread);
+
+  g_assert_cmpuint (slots[STACK_PROBE_DONE_SLOT], ==, 1);
+
+  message = NULL;
+  for (i = 0; i != STACK_WINDOW_SLOTS; i++)
+  {
+    if (slots[i] == STACK_CANARY)
+      continue;
+
+    if (message == NULL)
+    {
+      message = g_string_new ("Modifying a thread from another thread writes "
+          "below its stack pointer on this system:");
+    }
+    g_string_append_printf (message, " SP-0x%x held 0x%" G_GSIZE_MODIFIER "x",
+        (guint) (STACK_PROBE_OFFSET - i * sizeof (gsize)), slots[i]);
+  }
+
+  if (message == NULL)
+    return FALSE;
+
+  g_test_skip (message->str);
+  g_string_free (message, TRUE);
+
+  return TRUE;
+}
+
+static gpointer
+run_stack_probe_natively (gpointer data)
+{
+  StackProbeThread * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+  self->probe (self->slots);
+
+  return NULL;
+}
+
+static void
+stack_probe_modify_thread_func (GumThreadId thread_id,
+                                GumCpuContext * cpu_context,
+                                gpointer user_data)
+{
+}
+
 static void
 run_stack_probe (StackProbeKind kind,
                  TestStalkerFixture * fixture)
 {
   GByteArray * code;
-  guint invalidation_target_offset = 0;
+  guint target_offset = 0;
+  guint8 * probe_code;
   StackProbeFunc probe;
   GumStalkerTransformer * transformer;
-  gsize slots[STACK_WINDOW_SLOTS] = { 0, };
-  guint i;
+  gsize slots[STACK_PROBE_DONE_SLOT + 1] = { 0, };
 
-  code = build_stack_probe (kind, &invalidation_target_offset);
-  probe = GUM_POINTER_TO_FUNCPTR (StackProbeFunc,
-      test_stalker_fixture_dup_code (fixture, code->data, code->len));
+  code = build_stack_probe (kind, &target_offset);
+  probe_code = test_stalker_fixture_dup_code (fixture, code->data, code->len);
+  probe = GUM_POINTER_TO_FUNCPTR (StackProbeFunc, probe_code);
   g_byte_array_free (code, TRUE);
+
+  if (kind == STACK_PROBE_EMBEDDED_DEPARTURE)
+  {
+    const guint budget_start = (STACK_PROBE_OFFSET - GUM_RED_ZONE_SIZE -
+        (2 * sizeof (gsize))) / sizeof (gsize);
+
+    transformer = gum_stalker_transformer_make_from_callback (
+        stack_probe_transform, NULL, NULL);
+    _gum_stalker_force_embedded_cells (fixture->stalker);
+    run_stack_probe_on_thread (probe, slots, fixture->stalker, transformer);
+    g_object_unref (transformer);
+
+    assert_stack_window_intact (slots, budget_start, budget_start + 2);
+
+    return;
+  }
+
+  if (kind == STACK_PROBE_DEPARTURE)
+  {
+    run_stack_probe_on_thread (probe, slots, fixture->stalker, NULL);
+
+    assert_stack_window_intact (slots, 0, 0);
+
+    return;
+  }
+
+  if (kind == STACK_PROBE_EXCLUDED_CALL)
+  {
+    GumMemoryRange excluded;
+
+    excluded.base_address = GUM_ADDRESS (probe_code + target_offset);
+    excluded.size = 1;
+    gum_stalker_exclude (fixture->stalker, &excluded);
+  }
 
   transformer = (kind == STACK_PROBE_CALLOUT)
       ? gum_stalker_transformer_make_from_callback (stack_probe_transform,
@@ -11330,21 +11493,82 @@ run_stack_probe (StackProbeKind kind,
   probe (slots);
   if (kind == STACK_PROBE_INVALIDATION)
   {
-    gum_stalker_invalidate (fixture->stalker,
-        (guint8 *) GUM_FUNCPTR_TO_POINTER (probe) + invalidation_target_offset);
+    gum_stalker_invalidate (fixture->stalker, probe_code + target_offset);
     probe (slots);
   }
   gum_stalker_unfollow_me (fixture->stalker);
 
   g_clear_object (&transformer);
 
-  for (i = 0; i != G_N_ELEMENTS (slots); i++)
-    g_assert_cmphex (slots[i], ==, STACK_CANARY);
+  assert_stack_window_intact (slots, 0, 0);
+}
+
+static void
+assert_stack_window_intact (const gsize * slots,
+                            guint budget_start,
+                            guint budget_end)
+{
+  guint i;
+
+  g_assert_cmpuint (slots[STACK_PROBE_DONE_SLOT], ==, 1);
+
+  for (i = 0; i != STACK_WINDOW_SLOTS; i++)
+  {
+    if (i >= budget_start && i < budget_end)
+      continue;
+
+    if (slots[i] != STACK_CANARY)
+    {
+      g_printerr ("SP-0x%x holds 0x%" G_GSIZE_MODIFIER "x\n",
+          (guint) (STACK_PROBE_OFFSET - i * sizeof (gsize)), slots[i]);
+    }
+    g_assert_true (slots[i] == STACK_CANARY);
+  }
+}
+
+static void
+run_stack_probe_on_thread (StackProbeFunc probe,
+                           gsize * slots,
+                           GumStalker * stalker,
+                           GumStalkerTransformer * transformer)
+{
+  StackProbeThread pt = { 0, };
+  GThread * thread;
+
+  pt.probe = probe;
+  pt.slots = slots;
+  pt.stalker = stalker;
+  pt.transformer = transformer;
+
+  thread = g_thread_new ("stalker-test-stack-probe", stack_probe_thread_main,
+      &pt);
+  while (g_atomic_pointer_get (&slots[STACK_PROBE_RUNNING_SLOT]) == 0)
+    g_usleep (1000);
+
+  gum_stalker_unfollow (stalker, pt.thread_id);
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (1000);
+
+  g_atomic_pointer_set (&slots[STACK_PROBE_GO_SLOT], 1);
+  g_thread_join (thread);
+}
+
+static gpointer
+stack_probe_thread_main (gpointer data)
+{
+  StackProbeThread * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  gum_stalker_follow_me (self->stalker, self->transformer, NULL);
+  self->probe (self->slots);
+
+  return NULL;
 }
 
 static GByteArray *
 build_stack_probe (StackProbeKind kind,
-                   guint * invalidation_target_offset)
+                   guint * target_offset)
 {
   GByteArray * code;
   const guint8 epilogue[] = { 0x5b, 0xc3 };
@@ -11406,15 +11630,20 @@ build_stack_probe (StackProbeKind kind,
       const guint8 ret = 0xc3;
 
 #if GLIB_SIZEOF_VOID_P == 8
-      gint32 target_disp = STACK_WINDOW_SLOTS * 12 + 4;
       const guint8 lea_rax_rip[] = { 0x48, 0x8d, 0x05 };
+      gint32 target_disp = 0;
+      guint lea_end;
 
       g_byte_array_append (code, lea_rax_rip, sizeof (lea_rax_rip));
       g_byte_array_append (code, (const guint8 *) &target_disp,
           sizeof (target_disp));
+      lea_end = code->len;
       g_byte_array_append (code, call_reg, sizeof (call_reg));
       append_stack_window_copy (code);
       g_byte_array_append (code, epilogue, sizeof (epilogue));
+      target_disp = GINT32_TO_LE (code->len - lea_end);
+      memcpy (code->data + lea_end - sizeof (target_disp), &target_disp,
+          sizeof (target_disp));
       g_byte_array_append (code, &ret, 1);
 #else
       const guint8 call_next[] = { 0xe8, 0x00, 0x00, 0x00, 0x00 };
@@ -11446,7 +11675,7 @@ build_stack_probe (StackProbeKind kind,
       g_byte_array_append (code, lea_esp_below, sizeof (lea_esp_below));
 #endif
       g_byte_array_append (code, jmp_next, sizeof (jmp_next));
-      *invalidation_target_offset = code->len;
+      *target_offset = code->len;
 #if GLIB_SIZEOF_VOID_P == 4
       g_byte_array_append (code, lea_esp_above, sizeof (lea_esp_above));
 #endif
@@ -11454,6 +11683,32 @@ build_stack_probe (StackProbeKind kind,
       g_byte_array_append (code, epilogue, sizeof (epilogue));
       break;
     }
+    case STACK_PROBE_EXCLUDED_CALL:
+    {
+      const guint8 call_rel32[] = { 0xe8 };
+      const guint8 ret = 0xc3;
+      guint call_end;
+      gint32 distance = 0;
+
+      g_byte_array_append (code, call_rel32, sizeof (call_rel32));
+      g_byte_array_append (code, (const guint8 *) &distance,
+          sizeof (distance));
+      call_end = code->len;
+      append_stack_window_copy (code);
+      g_byte_array_append (code, epilogue, sizeof (epilogue));
+      *target_offset = code->len;
+      g_byte_array_append (code, &ret, 1);
+      distance = GINT32_TO_LE (*target_offset - call_end);
+      memcpy (code->data + call_end - sizeof (distance), &distance,
+          sizeof (distance));
+      break;
+    }
+    case STACK_PROBE_DEPARTURE:
+    case STACK_PROBE_EMBEDDED_DEPARTURE:
+      append_stack_spin (code);
+      append_stack_window_copy (code);
+      g_byte_array_append (code, epilogue, sizeof (epilogue));
+      break;
 #ifdef HAVE_LINUX
     case STACK_PROBE_SYSCALL:
     {
@@ -11533,6 +11788,40 @@ append_stack_window_fill (GByteArray * code)
 }
 
 static void
+append_stack_spin (GByteArray * code)
+{
+  const gint32 running_disp =
+      GINT32_TO_LE (STACK_PROBE_RUNNING_SLOT * sizeof (gsize));
+  const gint32 go_disp = GINT32_TO_LE (STACK_PROBE_GO_SLOT * sizeof (gsize));
+  const guint32 one = GUINT32_TO_LE (1);
+  const guint8 zero = 0;
+#if GLIB_SIZEOF_VOID_P == 8
+  const guint8 mov_rbx_disp32_imm32[] = { 0x48, 0xc7, 0x83 };
+  const guint8 cmp_rbx_disp32_imm8[] = { 0x48, 0x83, 0xbb };
+#else
+  const guint8 mov_rbx_disp32_imm32[] = { 0xc7, 0x83 };
+  const guint8 cmp_rbx_disp32_imm8[] = { 0x83, 0xbb };
+#endif
+  const guint8 je_rel8[] = { 0x74 };
+  guint8 back;
+
+  g_byte_array_append (code, mov_rbx_disp32_imm32,
+      sizeof (mov_rbx_disp32_imm32));
+  g_byte_array_append (code, (const guint8 *) &running_disp,
+      sizeof (running_disp));
+  g_byte_array_append (code, (const guint8 *) &one, sizeof (one));
+
+  g_byte_array_append (code, cmp_rbx_disp32_imm8,
+      sizeof (cmp_rbx_disp32_imm8));
+  g_byte_array_append (code, (const guint8 *) &go_disp, sizeof (go_disp));
+  g_byte_array_append (code, &zero, 1);
+  g_byte_array_append (code, je_rel8, sizeof (je_rel8));
+  back = (guint8) -(gint8) (sizeof (cmp_rbx_disp32_imm8) + sizeof (go_disp) +
+      1 + sizeof (je_rel8) + 1);
+  g_byte_array_append (code, &back, 1);
+}
+
+static void
 append_stack_window_copy (GByteArray * code)
 {
   guint i;
@@ -11563,6 +11852,26 @@ append_stack_window_copy (GByteArray * code)
 #endif
     g_byte_array_append (code, &slot_offset, 1);
   }
+
+  append_stack_probe_done (code);
+}
+
+static void
+append_stack_probe_done (GByteArray * code)
+{
+  const gint32 done_disp =
+      GINT32_TO_LE (STACK_PROBE_DONE_SLOT * sizeof (gsize));
+  const guint32 one = GUINT32_TO_LE (1);
+#if GLIB_SIZEOF_VOID_P == 8
+  const guint8 mov_rbx_disp32_imm32[] = { 0x48, 0xc7, 0x83 };
+#else
+  const guint8 mov_rbx_disp32_imm32[] = { 0xc7, 0x83 };
+#endif
+
+  g_byte_array_append (code, mov_rbx_disp32_imm32,
+      sizeof (mov_rbx_disp32_imm32));
+  g_byte_array_append (code, (const guint8 *) &done_disp, sizeof (done_disp));
+  g_byte_array_append (code, (const guint8 *) &one, sizeof (one));
 }
 
 static void
