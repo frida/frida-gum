@@ -786,6 +786,32 @@ gum_arm_writer_put_ldr_cond_reg_reg_offset (GumArmWriter * self,
 }
 
 gboolean
+gum_arm_writer_put_ldrh_reg_reg_offset (GumArmWriter * self,
+                                        arm_reg dst_reg,
+                                        arm_reg src_reg,
+                                        gssize src_offset)
+{
+  GumArmRegInfo rd, rs;
+  gboolean is_positive;
+  gsize abs_src_offset;
+
+  gum_arm_reg_describe (dst_reg, &rd);
+  gum_arm_reg_describe (src_reg, &rs);
+
+  is_positive = src_offset >= 0;
+
+  abs_src_offset = ABS (src_offset);
+  if (abs_src_offset > G_MAXUINT8)
+    return FALSE;
+
+  gum_arm_writer_put_instruction (self, 0xe15000b0 | (is_positive << 23) |
+      (rs.index << 16) | (rd.index << 12) | ((abs_src_offset >> 4) << 8) |
+      (abs_src_offset & GUM_INT4_MASK));
+
+  return TRUE;
+}
+
+gboolean
 gum_arm_writer_put_vldr_reg_reg_offset (GumArmWriter * self,
                                         arm_reg dst_reg,
                                         arm_reg src_reg,
