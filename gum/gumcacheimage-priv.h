@@ -11,7 +11,7 @@
 
 #ifdef GUM_HAVE_STALKER_CACHE
 
-# define GUM_CACHED_BLOCK_FORMAT_VERSION 12
+# define GUM_CACHED_BLOCK_FORMAT_VERSION 13
 # define GUM_CACHED_BLOCK_MAX_UNITS      32
 # define GUM_CACHED_BLOCK_MAX_REGIONS    32
 # define GUM_CACHED_BLOCK_NO_CALLOUT     G_MAXUINT32
@@ -71,7 +71,8 @@ struct _GumCacheRecipe
   guint32 branch_target_index_bits;
   gint32 trust_class;
   guint32 code_features;
-  GumExecCtxSlotLayout exec_ctx_slot_layout;
+  guint32 n_exec_ctx_cells;
+  GumThreadCellLayout exec_ctx_cells[GUM_EXEC_CTX_SLOT_MAX_CELLS];
   guint64 recompile_impl_offset;
   guint32 image_span_size;
   guint32 image_data_group_size;

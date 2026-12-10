@@ -246,6 +246,7 @@ gum_code_store_setup_cache (GumCodeStore * store)
   GumStalker * stalker = store->stalker;
   const GumStalkerCacheUnit * libgum;
   GumCacheRecipe recipe;
+  guint i;
   GByteArray * recipe_bytes;
 
   store->cache = NULL;
@@ -268,7 +269,9 @@ gum_code_store_setup_cache (GumCodeStore * store)
   recipe.branch_target_index_bits = store->branch_target_index_bits;
   recipe.trust_class = key->trust_class;
   recipe.code_features = _gum_stalker_query_code_features (stalker);
-  recipe.exec_ctx_slot_layout = store->ctx_slot->layout;
+  recipe.n_exec_ctx_cells = store->ctx_slot->n_cells;
+  for (i = 0; i != store->ctx_slot->n_cells; i++)
+    recipe.exec_ctx_cells[i] = store->ctx_slot->cells[i].layout;
   recipe.recompile_impl_offset =
       gum_strip_code_address (_gum_stalker_get_recompile_impl ()) -
       libgum->base;
