@@ -827,6 +827,20 @@ gum_thumb_relocator_rewrite_add (GumThumbRelocator * self,
   else if (src->type != ARM_OP_REG || src->reg != ARM_REG_PC)
     return FALSE;
 
+  if (dst->reg == ARM_REG_SP)
+  {
+    gum_thumb_writer_put_push_regs (ctx->output, 2, ARM_REG_R0, ARM_REG_R1);
+    gum_thumb_writer_put_ldr_reg_address (ctx->output, ARM_REG_R0,
+        ctx->pc + (2 * sizeof (guint32)));
+    gum_thumb_writer_put_add_reg_reg (ctx->output, ARM_REG_R0, ARM_REG_SP);
+    gum_thumb_writer_put_str_reg_reg_offset (ctx->output, ARM_REG_R0,
+        ARM_REG_SP, 4);
+    gum_thumb_writer_put_pop_regs (ctx->output, 1, ARM_REG_R0);
+    gum_thumb_writer_put_ldr_reg_reg_offset (ctx->output, ARM_REG_SP,
+        ARM_REG_SP, 0);
+    return TRUE;
+  }
+
   temp_reg = (dst->reg != ARM_REG_R0) ? ARM_REG_R0 : ARM_REG_R1;
 
   gum_thumb_writer_put_push_regs (ctx->output, 1, temp_reg);
