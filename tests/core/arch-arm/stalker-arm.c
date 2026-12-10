@@ -14,6 +14,7 @@
 # include <unistd.h>
 #endif
 #ifdef HAVE_LINUX
+# include <elf.h>
 # include <errno.h>
 # include <fcntl.h>
 # include <sched.h>
@@ -23,6 +24,7 @@
 # ifndef __NR_clone3
 #  define __NR_clone3 435
 # endif
+# define ARM_HWCAP_TLS (1 << 15)
 #endif
 
 #if defined (HAVE_WINDOWS)
@@ -4371,7 +4373,7 @@ is_thumb_pop_pc (const guint8 * bytes,
 
 TESTCODE (arm_simple_call,
   0x04, 0xe0, 0x2d, 0xe5, /* push {lr}      */
-  0x0d, 0x00, 0x00, 0xe3, /* mov r0, 13     */
+  0x0d, 0x00, 0xa0, 0xe3, /* mov r0, 13     */
   0x00, 0x00, 0x00, 0xeb, /* bl bump_number */
   0x04, 0xf0, 0x9d, 0xe4, /* pop {pc}       */
   /* bump_number:                           */
@@ -4406,7 +4408,7 @@ replace_call_with_callout (GumStalkerIterator * iterator,
 }
 
 TESTCODE (arm_simple_jumpout,
-  0x0d, 0x00, 0x00, 0xe3, /* mov r0, 13    */
+  0x0d, 0x00, 0xa0, 0xe3, /* mov r0, 13    */
   0xff, 0xff, 0xff, 0xea, /* b bump_number */
   /* bump_number:                          */
   0x25, 0x00, 0x80, 0xe2, /* add r0, 37    */
@@ -6478,6 +6480,8 @@ TESTCASE (thumb_it_block_child_should_see_flags_set_by_sibling)
   g_assert_cmpint (followed, ==, 7);
 }
 
+static gboolean cpu_has_v6k_extensions (void);
+
 TESTCODE (arm_ldrex_strex,
   0x44, 0x00, 0x9f, 0xe5, /* ldr r0, [pointer_to_value] */
   /* retry:                                             */
@@ -6509,6 +6513,12 @@ TESTCASE (arm_exclusive_load_store_should_not_be_disturbed)
   guint32 code[CODE_SIZE (arm_ldrex_strex) / sizeof (guint32)], val;
   gint num_cmp_callouts;
 
+  if (!cpu_has_v6k_extensions ())
+  {
+    g_test_skip ("CPU lacks the ARMv6K extensions (CLREX)");
+    return;
+  }
+
   memcpy (code, arm_ldrex_strex, CODE_SIZE (arm_ldrex_strex));
   code[G_N_ELEMENTS (code) - 1] = GPOINTER_TO_SIZE (&val);
 
@@ -6522,6 +6532,30 @@ TESTCASE (arm_exclusive_load_store_should_not_be_disturbed)
   g_assert_cmpint (num_cmp_callouts, ==, 4);
 
   g_assert_cmpuint (fixture->sink->events->length, ==, 19);
+}
+
+static gboolean
+cpu_has_v6k_extensions (void)
+{
+#ifdef HAVE_LINUX
+  gboolean kernel_exposes_tls_register = FALSE;
+  gchar * auxv;
+  const guint32 * entry;
+
+  g_assert_true (g_file_get_contents ("/proc/self/auxv", &auxv, NULL, NULL));
+
+  for (entry = (const guint32 *) auxv; entry[0] != AT_NULL; entry += 2)
+  {
+    if (entry[0] == AT_HWCAP)
+      kernel_exposes_tls_register = (entry[1] & ARM_HWCAP_TLS) != 0;
+  }
+
+  g_free (auxv);
+
+  return kernel_exposes_tls_register;
+#else
+  return TRUE;
+#endif
 }
 
 TESTCODE (thumb_ldrex_strex,
@@ -7073,8 +7107,8 @@ TESTCODE (arm_clone_spawner,
   0x01, 0x50, 0xa0, 0xe1, /* mov r5, r1              */
   0x00, 0x10, 0xa0, 0xe1, /* mov r1, r0              */
   0x02, 0x40, 0xa0, 0xe1, /* mov r4, r2              */
-  0x00, 0x0f, 0x00, 0xe3, /* movw r0, 0xf00          */
-  0x35, 0x00, 0x40, 0xe3, /* movt r0, 0x35           */
+  0x35, 0x08, 0xa0, 0xe3, /* mov r0, 0x350000        */
+  0x0f, 0x0c, 0x80, 0xe3, /* orr r0, r0, 0xf00       */
   0x78, 0x70, 0xa0, 0xe3, /* mov r7, 120             */
   0x00, 0x00, 0x00, 0xef, /* svc 0                   */
   0x00, 0x00, 0x50, 0xe3, /* cmp r0, 0               */
@@ -7108,7 +7142,8 @@ TESTCODE (arm_clone3_spawner,
   0x80, 0x40, 0x2d, 0xe9, /* push {r7, lr}       */
   0x01, 0x20, 0xa0, 0xe1, /* mov r2, r1          */
   0x40, 0x10, 0xa0, 0xe3, /* mov r1, 64          */
-  0xb3, 0x71, 0x00, 0xe3, /* movw r7, 435        */
+  0x1b, 0x7e, 0xa0, 0xe3, /* mov r7, 0x1b0       */
+  0x03, 0x70, 0x87, 0xe2, /* add r7, r7, 3       */
   0x00, 0x00, 0x00, 0xef, /* svc 0               */
   0x00, 0x00, 0x50, 0xe3, /* cmp r0, 0           */
   0x80, 0x80, 0xbd, 0x18, /* popne {r7, pc}      */
@@ -8191,8 +8226,10 @@ append_stack_window_fill (GByteArray * code)
 {
   guint i;
 
-  append_stack_arm_word (code, 0xe30b1abe);
-  append_stack_arm_word (code, 0xe34c1afe);
+  append_stack_arm_word (code, 0xe3a014ca);
+  append_stack_arm_word (code, 0xe38118fe);
+  append_stack_arm_word (code, 0xe3811cba);
+  append_stack_arm_word (code, 0xe38110be);
 
   for (i = 0; i != STACK_WINDOW_SLOTS; i++)
   {
