@@ -15,10 +15,10 @@ static void gum_exec_block_propagate_exclusive_access_state (
 
 GumExecBlock *
 _gum_exec_block_build (GumExecCtx * ctx,
-                       gpointer real_address)
+                       gpointer real_address,
+                       GumExecBlockFlags flags)
 {
   GumExecBlock * block;
-  GumExecBlockFlags inherited_flags;
 #ifdef GUM_HAVE_STALKER_CACHE
   const GumStalkerCacheUnit * unit;
   GumImageAdoption adoption;
@@ -26,12 +26,12 @@ _gum_exec_block_build (GumExecCtx * ctx,
   GumCachedBlockLookup lookup;
 #endif
 
-  inherited_flags = gum_exec_block_query_inherited_flags (
-      ctx->store->block_list, real_address);
+  flags |= gum_exec_block_query_inherited_flags (ctx->store->block_list,
+      real_address);
 
 #ifdef GUM_HAVE_STALKER_CACHE
   unit = _gum_code_store_find_cache_unit (ctx->store, ctx, real_address,
-      inherited_flags);
+      flags);
   adoption = (unit != NULL)
       ? _gum_code_store_adopt_image_block (ctx->store, ctx, unit, real_address,
           &image_block)
@@ -47,7 +47,7 @@ _gum_exec_block_build (GumExecCtx * ctx,
   }
   else
   {
-    block = _gum_exec_block_new (ctx, real_address, inherited_flags);
+    block = _gum_exec_block_new (ctx, real_address, flags);
 
     lookup = (unit != NULL && adoption != GUM_IMAGE_ADOPTION_REJECTED)
         ? _gum_cached_block_load (ctx, block, unit)
@@ -75,7 +75,7 @@ _gum_exec_block_build (GumExecCtx * ctx,
       _gum_exec_block_forward (image_block, block);
   }
 #else
-  block = _gum_exec_block_new (ctx, real_address, inherited_flags);
+  block = _gum_exec_block_new (ctx, real_address, flags);
   _gum_exec_ctx_compile_new_block (ctx, block);
   _gum_exec_block_commit (block);
 #endif

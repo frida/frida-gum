@@ -2920,7 +2920,7 @@ gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
   }
   else
   {
-    block = _gum_exec_block_build (ctx, real_address);
+    block = _gum_exec_block_build (ctx, real_address, 0);
 
     if (_gum_code_store_is_shareable (store) &&
         (block->flags & GUM_EXEC_BLOCK_FOLLOWS_EXCLUDED_CALL) != 0)

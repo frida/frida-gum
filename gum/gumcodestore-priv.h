@@ -218,6 +218,7 @@ enum _GumExecBlockFlags
   GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS = 1 << 3,
   GUM_EXEC_BLOCK_FOLLOWS_EXCLUDED_CALL = 1 << 4,
   GUM_EXEC_BLOCK_DETACHED              = 1 << 5,
+  GUM_EXEC_BLOCK_THUMB                 = 1 << 6,
 };
 
 enum _GumFieldWriteMode
@@ -499,7 +500,7 @@ G_GNUC_INTERNAL gboolean _gum_exec_block_find_code_part (GumExecBlock * block,
     GumAddress address, GumCodePart * part, gsize * offset);
 #endif
 G_GNUC_INTERNAL GumExecBlock * _gum_exec_block_build (GumExecCtx * ctx,
-    gpointer real_address);
+    gpointer real_address, GumExecBlockFlags flags);
 G_GNUC_INTERNAL GumExecBlock * _gum_exec_block_new (GumExecCtx * ctx,
     gpointer real_address, GumExecBlockFlags flags);
 G_GNUC_INTERNAL gpointer _gum_exec_block_get_trampoline (GumExecBlock * block);
