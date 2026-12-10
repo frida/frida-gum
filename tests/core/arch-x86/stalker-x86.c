@@ -131,6 +131,24 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (follow_syscall)
   TESTENTRY (follow_thread)
   TESTENTRY (follow_thread_at_start_of_mapping)
+  TESTENTRY (shared_store_should_serve_blocks_compiled_by_other_thread)
+  TESTENTRY (keyless_transformer_should_not_share_store)
+  TESTENTRY (equal_cache_keys_should_share_store)
+  TESTENTRY (different_cache_keys_should_not_share_store)
+  TESTENTRY (different_event_masks_should_not_share_store)
+  TESTENTRY (different_exclusions_should_not_share_store)
+  TESTENTRY (different_user_data_should_not_share_store)
+  TESTENTRY (different_user_data_uses_should_not_share_store)
+  TESTENTRY (indirect_user_data_should_share_store)
+  TESTENTRY (indirect_user_data_should_reach_sharer_in_blocks_it_compiles)
+  TESTENTRY (sharer_should_keep_compiling_after_creator_unfollows)
+  TESTENTRY (unfollow_should_be_prompt_while_sharer_keeps_running)
+  TESTENTRY (invalidation_should_reach_all_sharers)
+  TESTENTRY (shared_store_should_be_freed_with_last_thread)
+  TESTENTRY (sharing_should_survive_follow_and_invalidation_churn)
+  TESTENTRY (sharers_should_run_link_fields_being_patched)
+  TESTENTRY (sharers_should_run_inline_caches_being_filled)
+  TESTENTRY (activation_should_complete_through_link_made_by_sharer)
 #ifdef HAVE_LINUX
   TESTENTRY (create_thread)
   TESTENTRY (fork_child_should_be_able_to_follow_after_garbage_collect)
@@ -139,8 +157,11 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (clone_fork_child_should_start_unfollowed)
   TESTENTRY (clone_vfork_child_should_start_unfollowed)
   TESTENTRY (vfork_child_should_leave_parent_intact)
+  TESTENTRY (plt_tail_calls_should_return_to_own_callers)
 # if GLIB_SIZEOF_VOID_P == 4
   TESTENTRY (sysenter_should_pass_arguments_intact)
+  TESTENTRY (sysenter_should_return_to_own_callers)
+  TESTENTRY (plt_tail_calls_and_sysenter_should_alternate)
 # endif
 #endif
   TESTENTRY (unfollow_should_handle_terminated_thread)
@@ -362,6 +383,8 @@ struct _CrossRangeWorkload
 #ifdef HAVE_LINUX
 struct _PltSearch
 {
+  const gchar ** names;
+  guint n_names;
   GArray * sections;
   GArray * slots;
   GumAddress anchor;
@@ -522,6 +545,8 @@ static CrossRangeFunc put_incrementing_caller (GumX86Writer * cw,
     CrossRangeFunc callee);
 #ifdef HAVE_LINUX
 static void find_plt_candidate (CrossRangeWorkload * self);
+static gpointer find_plt_entry (const gchar ** names, guint n_names,
+    gboolean * slots_present);
 static gboolean find_plt_candidate_in_module (GumModule * module,
     gpointer user_data);
 static gboolean collect_plt_section (const GumSectionDetails * details,
@@ -1190,6 +1215,1714 @@ find_sysenter_vsyscall (void)
 #endif
 
 #endif
+
+#ifdef HAVE_LINUX
+
+#define NATIVE_RETURN_ALTERNATIONS 50
+
+typedef glong (* NativeReturnFunc) (gpointer a, gpointer b, gsize n);
+typedef struct _NativeReturnCode NativeReturnCode;
+typedef struct _NativeReturnThread NativeReturnThread;
+
+struct _NativeReturnCode
+{
+  guint8 * code;
+  gsize size;
+  NativeReturnFunc callers[2];
+};
+
+struct _NativeReturnThread
+{
+  GumStalker * stalker;
+  NativeReturnFunc func;
+  gpointer a;
+  gpointer b;
+  gsize n;
+
+  GThread * thread;
+  volatile GumThreadId thread_id;
+  glong result;
+};
+
+#if GLIB_SIZEOF_VOID_P == 4
+static void test_sysenter_returns_of_two_threads (
+    TestStalkerFixture * fixture);
+#endif
+static gpointer find_plt_mutex_lock (TestStalkerFixture * fixture);
+static void native_return_code_init (NativeReturnCode * self,
+    gpointer target);
+static void native_return_code_clear (NativeReturnCode * self);
+static gconstpointer put_native_return_stub (GumX86Writer * cw,
+    gpointer target);
+static NativeReturnFunc put_native_return_caller (GumX86Writer * cw,
+    gconstpointer stub, guint marker);
+static void native_return_thread_start (NativeReturnThread * self,
+    GumStalker * stalker, NativeReturnFunc func, gpointer a, gpointer b,
+    gsize n);
+static void native_return_thread_join (NativeReturnThread * self);
+static gpointer run_native_return_thread (gpointer data);
+static void await_thread_in_syscall (GumThreadId thread_id, glong nr);
+
+static const gchar * plt_mutex_lock_names[] = { "pthread_mutex_lock" };
+
+TESTCASE (plt_tail_calls_should_return_to_own_callers)
+{
+  NativeReturnCode code;
+  pthread_mutex_t first_lock = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_t second_lock = PTHREAD_MUTEX_INITIALIZER;
+  NativeReturnThread first, second;
+
+  native_return_code_init (&code, find_plt_mutex_lock (fixture));
+  pthread_mutex_lock (&first_lock);
+  pthread_mutex_lock (&second_lock);
+
+  native_return_thread_start (&first, fixture->stalker, code.callers[0],
+      &first_lock, NULL, 0);
+  await_thread_in_syscall (first.thread_id, __NR_futex);
+
+  native_return_thread_start (&second, fixture->stalker, code.callers[1],
+      &second_lock, NULL, 0);
+  await_thread_in_syscall (second.thread_id, __NR_futex);
+
+  pthread_mutex_unlock (&first_lock);
+  native_return_thread_join (&first);
+
+  pthread_mutex_unlock (&second_lock);
+  native_return_thread_join (&second);
+
+  g_assert_cmpint (first.result, ==, 1000);
+  g_assert_cmpint (second.result, ==, 2000);
+
+  native_return_code_clear (&code);
+}
+
+#if GLIB_SIZEOF_VOID_P == 4
+
+TESTCASE (sysenter_should_return_to_own_callers)
+{
+  gpointer vsyscall;
+
+  vsyscall = find_sysenter_vsyscall ();
+  if (vsyscall == NULL)
+  {
+    g_print ("<skipping, vDSO does not use sysenter> ");
+    return;
+  }
+
+  test_sysenter_returns_of_two_threads (fixture);
+}
+
+TESTCASE (plt_tail_calls_and_sysenter_should_alternate)
+{
+  gpointer vsyscall;
+  NativeReturnCode plt_code, sysenter_code;
+  pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  gint fds[2];
+  gchar buf[1];
+  guint i;
+  glong via_plt[NATIVE_RETURN_ALTERNATIONS];
+  glong via_sysenter[NATIVE_RETURN_ALTERNATIONS];
+
+  vsyscall = find_sysenter_vsyscall ();
+  if (vsyscall == NULL)
+  {
+    g_print ("<skipping, vDSO does not use sysenter> ");
+    return;
+  }
+
+  native_return_code_init (&plt_code, find_plt_mutex_lock (fixture));
+  native_return_code_init (&sysenter_code, NULL);
+  g_assert_cmpint (pipe (fds), ==, 0);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  for (i = 0; i != NATIVE_RETURN_ALTERNATIONS; i++)
+  {
+    g_assert_cmpint (write (fds[1], "a", 1), ==, 1);
+    via_plt[i] = plt_code.callers[0] (&lock, NULL, 0);
+    pthread_mutex_unlock (&lock);
+    via_sysenter[i] = sysenter_code.callers[1] (GSIZE_TO_POINTER (fds[0]),
+        buf, 1);
+  }
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  for (i = 0; i != NATIVE_RETURN_ALTERNATIONS; i++)
+  {
+    g_assert_cmpint (via_plt[i], ==, 1000);
+    g_assert_cmpint (via_sysenter[i], ==, 2001);
+  }
+
+  close (fds[0]);
+  close (fds[1]);
+  native_return_code_clear (&sysenter_code);
+  native_return_code_clear (&plt_code);
+}
+
+#endif
+
+#if GLIB_SIZEOF_VOID_P == 4
+
+static void
+test_sysenter_returns_of_two_threads (TestStalkerFixture * fixture)
+{
+  NativeReturnCode code;
+  gint first_fds[2], second_fds[2];
+  gchar first_buf[1], second_buf[1];
+  NativeReturnThread first, second;
+
+  native_return_code_init (&code, NULL);
+  g_assert_cmpint (pipe (first_fds), ==, 0);
+  g_assert_cmpint (pipe (second_fds), ==, 0);
+
+  native_return_thread_start (&first, fixture->stalker, code.callers[0],
+      GSIZE_TO_POINTER (first_fds[0]), first_buf, 1);
+  await_thread_in_syscall (first.thread_id, __NR_read);
+
+  native_return_thread_start (&second, fixture->stalker, code.callers[1],
+      GSIZE_TO_POINTER (second_fds[0]), second_buf, 1);
+  await_thread_in_syscall (second.thread_id, __NR_read);
+
+  g_assert_cmpint (write (first_fds[1], "x", 1), ==, 1);
+  native_return_thread_join (&first);
+
+  g_assert_cmpint (write (second_fds[1], "y", 1), ==, 1);
+  native_return_thread_join (&second);
+
+  g_assert_cmpint (first.result, ==, 1001);
+  g_assert_cmpint (second.result, ==, 2001);
+
+  close (second_fds[0]);
+  close (second_fds[1]);
+  close (first_fds[0]);
+  close (first_fds[1]);
+  native_return_code_clear (&code);
+}
+
+#endif
+
+static gpointer
+find_plt_mutex_lock (TestStalkerFixture * fixture)
+{
+  gpointer entry;
+  gboolean slots_present;
+  GumMemoryRange excluded;
+
+  entry = find_plt_entry (plt_mutex_lock_names,
+      G_N_ELEMENTS (plt_mutex_lock_names), &slots_present);
+  g_assert_nonnull (entry);
+
+  excluded.base_address = GUM_ADDRESS (entry);
+  excluded.size = 16;
+  gum_stalker_exclude (fixture->stalker, &excluded);
+
+  return entry;
+}
+
+static void
+native_return_code_init (NativeReturnCode * self,
+                         gpointer target)
+{
+  GumAddressSpec spec;
+  GumX86Writer cw;
+  gconstpointer stub;
+  guint i;
+
+  self->size = gum_query_page_size ();
+  spec.near_address = GUM_FUNCPTR_TO_POINTER (native_return_code_init);
+  spec.max_distance = G_MAXINT32 / 2;
+  self->code = gum_memory_allocate_near (&spec, self->size, self->size,
+      GUM_PAGE_RW);
+
+  gum_x86_writer_init (&cw, self->code);
+
+  stub = NULL;
+  for (i = 0; i != G_N_ELEMENTS (self->callers); i++)
+  {
+    if (stub == NULL || target == NULL)
+      stub = put_native_return_stub (&cw, target);
+    self->callers[i] = put_native_return_caller (&cw, stub, (i + 1) * 1000);
+  }
+
+  gum_x86_writer_flush (&cw);
+  gum_x86_writer_clear (&cw);
+
+  gum_memory_mark_code (self->code, self->size);
+}
+
+static void
+native_return_code_clear (NativeReturnCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static gconstpointer
+put_native_return_stub (GumX86Writer * cw,
+                        gpointer target)
+{
+  gconstpointer stub = gum_x86_writer_cur (cw);
+
+#if GLIB_SIZEOF_VOID_P == 4
+  if (target == NULL)
+  {
+    gum_x86_writer_put_push_reg (cw, GUM_X86_EBX);
+    gum_x86_writer_put_mov_reg_u32 (cw, GUM_X86_EAX, __NR_read);
+    gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_EBX, GUM_X86_ESP,
+        8);
+    gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_ECX, GUM_X86_ESP,
+        12);
+    gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_EDX, GUM_X86_ESP,
+        16);
+    gum_x86_writer_put_call_address (cw,
+        GUM_ADDRESS (find_sysenter_vsyscall ()));
+    gum_x86_writer_put_pop_reg (cw, GUM_X86_EBX);
+    gum_x86_writer_put_ret (cw);
+
+    return stub;
+  }
+#endif
+
+  gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (target));
+
+  return stub;
+}
+
+static NativeReturnFunc
+put_native_return_caller (GumX86Writer * cw,
+                          gconstpointer stub,
+                          guint marker)
+{
+  NativeReturnFunc func;
+#if GLIB_SIZEOF_VOID_P == 4
+  guint i;
+#endif
+
+  func = GUM_POINTER_TO_FUNCPTR (NativeReturnFunc, gum_x86_writer_cur (cw));
+
+#if GLIB_SIZEOF_VOID_P == 8
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP, GUM_X86_RSP, -8);
+  gum_x86_writer_put_call_address (cw, GUM_ADDRESS (stub));
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP, GUM_X86_RSP, 8);
+#else
+  for (i = 0; i != 3; i++)
+  {
+    gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_EAX, GUM_X86_ESP,
+        12);
+    gum_x86_writer_put_push_reg (cw, GUM_X86_EAX);
+  }
+  gum_x86_writer_put_call_address (cw, GUM_ADDRESS (stub));
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_ESP, GUM_X86_ESP, 12);
+#endif
+  gum_x86_writer_put_add_reg_imm (cw, GUM_X86_EAX, marker);
+  gum_x86_writer_put_ret (cw);
+
+  return func;
+}
+
+static void
+native_return_thread_start (NativeReturnThread * self,
+                            GumStalker * stalker,
+                            NativeReturnFunc func,
+                            gpointer a,
+                            gpointer b,
+                            gsize n)
+{
+  self->stalker = stalker;
+  self->func = func;
+  self->a = a;
+  self->b = b;
+  self->n = n;
+
+  self->thread_id = 0;
+  self->result = -1;
+  self->thread = g_thread_new ("stalker-test-native", run_native_return_thread,
+      self);
+  while (self->thread_id == 0)
+    g_thread_yield ();
+}
+
+static void
+native_return_thread_join (NativeReturnThread * self)
+{
+  g_thread_join (self->thread);
+}
+
+static gpointer
+run_native_return_thread (gpointer data)
+{
+  NativeReturnThread * self = data;
+
+  gum_stalker_follow_me (self->stalker, NULL, NULL);
+  self->thread_id = gum_process_get_current_thread_id ();
+  self->result = self->func (self->a, self->b, self->n);
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
+static void
+await_thread_in_syscall (GumThreadId thread_id,
+                         glong nr)
+{
+  gchar * path;
+  gint64 deadline;
+  gboolean in_syscall = FALSE;
+
+  path = g_strdup_printf ("/proc/self/task/%" G_GSIZE_FORMAT "/syscall",
+      (gsize) thread_id);
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (!in_syscall && g_get_monotonic_time () < deadline)
+  {
+    gchar * contents;
+
+    if (g_file_get_contents (path, &contents, NULL, NULL))
+    {
+      in_syscall = g_ascii_isdigit (contents[0]) &&
+          g_ascii_strtoll (contents, NULL, 10) == nr;
+      g_free (contents);
+    }
+
+    if (!in_syscall)
+      g_usleep (1000);
+  }
+  g_assert_true (in_syscall);
+
+  g_free (path);
+}
+
+#endif
+
+#define SHARING_WORKLOAD_ITERATIONS 1000
+#define SHARING_CHURN_THREAD_COUNT 6
+#define SHARING_CHURN_ROUNDS 120
+#define SPINNER_LEAF_COUNT 64
+#define SPINNER_ROUNDS 200
+#define SPINNER_IC_TARGET_COUNT 8
+#define SPINNER_BODY_LENGTH 64
+
+typedef guint (* SharingWorkloadFunc) (guint n);
+typedef guint (* SpinnerFunc) (guint n);
+
+typedef struct _UserDataSession UserDataSession;
+typedef struct _SharingThread SharingThread;
+typedef struct _SharingLoop SharingLoop;
+typedef struct _VersioningState VersioningState;
+typedef struct _VersionedCallout VersionedCallout;
+typedef struct _SpinnerCode SpinnerCode;
+typedef struct _SpinnerThread SpinnerThread;
+typedef struct _ActivationState ActivationState;
+
+struct _UserDataSession
+{
+  gconstpointer target;
+  guint n_transforms;
+  guint n_target_transforms;
+  guint64 n_reg_hits;
+  guint64 n_callouts;
+  guint n_releases;
+};
+
+struct _SharingThread
+{
+  GumStalker * stalker;
+  GumStalkerTransformer * transformer;
+  GumFakeEventSink * sink;
+  SharingWorkloadFunc workload;
+  SharingWorkloadFunc late_workload;
+
+  GThread * thread;
+  GumThreadId thread_id;
+  StalkerDummyChannel channel;
+  guint result;
+  guint late_result;
+  guint events_before;
+  guint events_after;
+};
+
+struct _SharingLoop
+{
+  GumStalker * stalker;
+  GumFakeEventSink * sink;
+
+  GThread * thread;
+  volatile GumThreadId thread_id;
+  volatile gboolean stop;
+  volatile gboolean followed;
+  volatile guint iterations;
+  volatile guint seen_version;
+};
+
+struct _VersionedCallout
+{
+  VersioningState * state;
+  guint version;
+};
+
+struct _VersioningState
+{
+  gconstpointer target;
+  volatile guint n_target_transforms;
+  volatile guint n_destroyed;
+  VersionedCallout versions[4];
+};
+
+struct _SpinnerCode
+{
+  guint8 * code;
+  gsize size;
+  SpinnerFunc run_calls;
+  SpinnerFunc run_indirect_calls;
+  guint8 * leaves[SPINNER_LEAF_COUNT];
+  gpointer ic_targets[SPINNER_IC_TARGET_COUNT];
+};
+
+struct _SpinnerThread
+{
+  GumStalker * stalker;
+  GumStalkerTransformer * transformer;
+  SpinnerFunc func;
+  guint expected;
+
+  GThread * thread;
+  volatile gboolean started;
+  volatile gboolean stop;
+  volatile guint iterations;
+  volatile guint mismatches;
+};
+
+struct _ActivationState
+{
+  GumMemoryRange excluded;
+  volatile guint n_excluded_transforms;
+};
+
+static gboolean skip_if_stores_are_private (void);
+static void test_store_sharing (TestStalkerFixture * fixture,
+    GumStalkerTransformer * transformer_a, GumEventType mask_a,
+    GumStalkerTransformer * transformer_b, GumEventType mask_b,
+    gboolean expect_shared);
+static void sharing_thread_start (SharingThread * self, GumStalker * stalker,
+    GumStalkerTransformer * transformer, GumEventType mask,
+    SharingWorkloadFunc workload, SharingWorkloadFunc late_workload);
+static void sharing_thread_finish (SharingThread * self);
+static void sharing_thread_run_late (SharingThread * self);
+static guint sharing_thread_count_compilations (SharingThread * self);
+static gpointer run_sharing_thread (gpointer data);
+static GumStalkerTransformer * make_keyed_transformer (const gchar * key);
+static void sharing_loop_start (SharingLoop * self, GumStalker * stalker,
+    GumStalkerTransformer * transformer);
+static void sharing_loop_unfollow (SharingLoop * self);
+static void sharing_loop_stop (SharingLoop * self);
+static void sharing_loop_await_progress (SharingLoop * self);
+static gpointer run_sharing_loop (gpointer data);
+static void sharing_target (SharingLoop * loop);
+static void collect_garbage_of_unfollowed_threads (GumStalker * stalker);
+static GumStalkerTransformer * make_versioning_transformer (
+    VersioningState * state);
+static void add_versioned_callout (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void record_version (GumCpuContext * cpu_context, gpointer user_data);
+static void count_versioned_callout_release (gpointer data);
+static guint sharing_workload (guint n);
+static guint sharing_workload_leaf (guint x);
+static guint sharing_workload_mix (guint x);
+static guint sharing_workload_bump (guint x);
+static GumStalkerTransformer * make_counting_transformer (
+    guint * n_transforms);
+static void count_and_keep (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void user_data_session_init (UserDataSession * self);
+static GumStalkerTransformer * make_user_data_transformer (
+    UserDataSession * session, GumStalkerUserDataUse user_data_use);
+static void add_user_data_probes (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void put_user_data_reg_hit (GumStalkerIterator * iterator,
+    GumX86Writer * cw);
+static void count_user_data_callout (GumCpuContext * cpu_context,
+    gpointer user_data);
+static void count_user_data_session_release (gpointer data);
+static guint user_data_workload (guint n);
+static guint user_data_target (guint x);
+static void test_spinner (TestStalkerFixture * fixture, gboolean indirect);
+static GumStalkerTransformer * make_shifting_transformer (
+    volatile guint * generation);
+static void shift_by_generation (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void spinner_code_init (SpinnerCode * self);
+static void spinner_code_clear (SpinnerCode * self);
+static void spinner_thread_start (SpinnerThread * self, GumStalker * stalker,
+    GumStalkerTransformer * transformer, SpinnerFunc func, guint expected);
+static void spinner_thread_stop (SpinnerThread * self);
+static gpointer run_spinner_thread (gpointer data);
+static void count_excluded_transforms (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static guint activation_caller (guint x);
+static guint activation_target (guint x);
+static guint activation_epilogue (guint x);
+static guint activation_excluded (guint x);
+
+static GPrivate sharing_loop_key;
+
+TESTCASE (shared_store_should_serve_blocks_compiled_by_other_thread)
+{
+  if (skip_if_stores_are_private ())
+    return;
+
+  test_store_sharing (fixture, NULL, GUM_COMPILE, NULL, GUM_COMPILE, TRUE);
+}
+
+TESTCASE (keyless_transformer_should_not_share_store)
+{
+  guint n_transforms = 0;
+  GumStalkerTransformer * transformer;
+
+  transformer = make_counting_transformer (&n_transforms);
+  test_store_sharing (fixture, transformer, GUM_COMPILE, transformer,
+      GUM_COMPILE, FALSE);
+  g_object_unref (transformer);
+}
+
+TESTCASE (equal_cache_keys_should_share_store)
+{
+  GumStalkerTransformer * a, * b;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  a = make_keyed_transformer ("sharing");
+  b = make_keyed_transformer ("sharing");
+  test_store_sharing (fixture, a, GUM_COMPILE, b, GUM_COMPILE, TRUE);
+  g_object_unref (b);
+  g_object_unref (a);
+}
+
+TESTCASE (different_cache_keys_should_not_share_store)
+{
+  GumStalkerTransformer * a, * b;
+
+  a = make_keyed_transformer ("sharing-a");
+  b = make_keyed_transformer ("sharing-b");
+  test_store_sharing (fixture, a, GUM_COMPILE, b, GUM_COMPILE, FALSE);
+  g_object_unref (b);
+  g_object_unref (a);
+}
+
+TESTCASE (different_event_masks_should_not_share_store)
+{
+  GumStalkerTransformer * transformer;
+
+  transformer = make_keyed_transformer ("sharing");
+  test_store_sharing (fixture, transformer, GUM_COMPILE, transformer,
+      GUM_COMPILE | GUM_BLOCK, FALSE);
+  g_object_unref (transformer);
+}
+
+TESTCASE (different_exclusions_should_not_share_store)
+{
+  GumStalkerTransformer * a, * b;
+  GumMemoryRange leaf;
+
+  a = make_keyed_transformer ("sharing");
+  leaf.base_address = GUM_ADDRESS (
+      GUM_FUNCPTR_TO_POINTER (sharing_workload_leaf));
+  leaf.size = 1;
+  b = gum_stalker_transformer_make_excluding (a, &leaf, 1);
+  test_store_sharing (fixture, a, GUM_COMPILE, b, GUM_COMPILE, FALSE);
+  g_object_unref (b);
+  g_object_unref (a);
+}
+
+TESTCASE (different_user_data_should_not_share_store)
+{
+  UserDataSession x, y;
+  GumStalkerTransformer * a, * b;
+
+  user_data_session_init (&x);
+  user_data_session_init (&y);
+  a = make_user_data_transformer (&x, GUM_STALKER_USER_DATA_EMBEDDED);
+  b = make_user_data_transformer (&y, GUM_STALKER_USER_DATA_EMBEDDED);
+  test_store_sharing (fixture, a, GUM_COMPILE, b, GUM_COMPILE, FALSE);
+  g_object_unref (b);
+  g_object_unref (a);
+}
+
+TESTCASE (different_user_data_uses_should_not_share_store)
+{
+  UserDataSession session;
+  GumStalkerTransformer * a, * b;
+
+  user_data_session_init (&session);
+  a = make_user_data_transformer (&session, GUM_STALKER_USER_DATA_INDIRECT);
+  b = make_user_data_transformer (&session, GUM_STALKER_USER_DATA_EMBEDDED);
+  test_store_sharing (fixture, a, GUM_COMPILE, b, GUM_COMPILE, FALSE);
+  g_object_unref (b);
+  g_object_unref (a);
+}
+
+TESTCASE (indirect_user_data_should_share_store)
+{
+  UserDataSession creator_session, sharer_session;
+  GumStalkerTransformer * creator_transformer, * sharer_transformer;
+  guint expected_result;
+  SharingThread creator, sharer;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  user_data_session_init (&creator_session);
+  user_data_session_init (&sharer_session);
+  creator_transformer = make_user_data_transformer (&creator_session,
+      GUM_STALKER_USER_DATA_INDIRECT);
+  sharer_transformer = make_user_data_transformer (&sharer_session,
+      GUM_STALKER_USER_DATA_INDIRECT);
+  expected_result = user_data_workload (SHARING_WORKLOAD_ITERATIONS);
+
+  sharing_thread_start (&creator, fixture->stalker, creator_transformer,
+      GUM_COMPILE, user_data_workload, NULL);
+  sdc_await_run_confirmation (&creator.channel);
+
+  sharing_thread_start (&sharer, fixture->stalker, sharer_transformer,
+      GUM_COMPILE, user_data_workload, NULL);
+  sdc_await_run_confirmation (&sharer.channel);
+
+  g_assert_cmpuint (creator.result, ==, expected_result);
+  g_assert_cmpuint (sharer.result, ==, expected_result);
+  g_assert_cmpuint (sharing_thread_count_compilations (&creator), >, 0);
+  g_assert_cmpuint (sharing_thread_count_compilations (&sharer), ==, 0);
+  g_assert_cmpuint (creator_session.n_target_transforms, ==, 1);
+  g_assert_cmpuint (sharer_session.n_transforms, ==, 0);
+  g_assert_cmpuint (creator_session.n_reg_hits, ==,
+      SHARING_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (creator_session.n_callouts, ==,
+      SHARING_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (sharer_session.n_reg_hits, ==,
+      SHARING_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (sharer_session.n_callouts, ==,
+      SHARING_WORKLOAD_ITERATIONS);
+
+  sharing_thread_finish (&sharer);
+  sharing_thread_finish (&creator);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
+  g_object_unref (sharer_transformer);
+  g_object_unref (creator_transformer);
+}
+
+TESTCASE (indirect_user_data_should_reach_sharer_in_blocks_it_compiles)
+{
+  UserDataSession creator_session, sharer_session;
+  GumStalkerTransformer * creator_transformer, * sharer_transformer;
+  SharingThread creator, sharer;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  user_data_session_init (&creator_session);
+  user_data_session_init (&sharer_session);
+  creator_transformer = make_user_data_transformer (&creator_session,
+      GUM_STALKER_USER_DATA_INDIRECT);
+  sharer_transformer = make_user_data_transformer (&sharer_session,
+      GUM_STALKER_USER_DATA_INDIRECT);
+
+  sharing_thread_start (&creator, fixture->stalker, creator_transformer,
+      GUM_COMPILE, sharing_workload, NULL);
+  sdc_await_run_confirmation (&creator.channel);
+
+  sharing_thread_start (&sharer, fixture->stalker, sharer_transformer,
+      GUM_COMPILE, user_data_workload, NULL);
+  sdc_await_run_confirmation (&sharer.channel);
+
+  g_assert_cmpuint (creator.result, ==,
+      sharing_workload (SHARING_WORKLOAD_ITERATIONS));
+  g_assert_cmpuint (sharer.result, ==,
+      user_data_workload (SHARING_WORKLOAD_ITERATIONS));
+  g_assert_cmpuint (sharing_thread_count_compilations (&sharer), >, 0);
+  g_assert_cmpuint (creator_session.n_target_transforms, ==, 1);
+  g_assert_cmpuint (sharer_session.n_transforms, ==, 0);
+  g_assert_cmpuint (creator_session.n_reg_hits, ==, 0);
+  g_assert_cmpuint (creator_session.n_callouts, ==, 0);
+  g_assert_cmpuint (sharer_session.n_reg_hits, ==,
+      SHARING_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (sharer_session.n_callouts, ==,
+      SHARING_WORKLOAD_ITERATIONS);
+
+  sharing_thread_finish (&sharer);
+  sharing_thread_finish (&creator);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
+  g_object_unref (sharer_transformer);
+  g_object_unref (creator_transformer);
+}
+
+TESTCASE (sharer_should_keep_compiling_after_creator_unfollows)
+{
+  UserDataSession creator_session, sharer_session;
+  GumStalkerTransformer * creator_transformer, * sharer_transformer;
+  SharingThread creator, sharer;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  user_data_session_init (&creator_session);
+  user_data_session_init (&sharer_session);
+  creator_transformer = make_user_data_transformer (&creator_session,
+      GUM_STALKER_USER_DATA_INDIRECT);
+  sharer_transformer = make_user_data_transformer (&sharer_session,
+      GUM_STALKER_USER_DATA_INDIRECT);
+
+  sharing_thread_start (&creator, fixture->stalker, creator_transformer,
+      GUM_COMPILE, sharing_workload, NULL);
+  sdc_await_run_confirmation (&creator.channel);
+
+  sharing_thread_start (&sharer, fixture->stalker, sharer_transformer,
+      GUM_COMPILE, sharing_workload, user_data_workload);
+  sdc_await_run_confirmation (&sharer.channel);
+  g_assert_cmpuint (sharing_thread_count_compilations (&sharer), ==, 0);
+
+  g_object_unref (sharer_transformer);
+  g_object_unref (creator_transformer);
+
+  sharing_thread_finish (&creator);
+  collect_garbage_of_unfollowed_threads (fixture->stalker);
+
+  sharing_thread_run_late (&sharer);
+
+  g_assert_cmpuint (sharer.late_result, ==,
+      user_data_workload (SHARING_WORKLOAD_ITERATIONS));
+  g_assert_cmpuint (creator_session.n_target_transforms, ==, 1);
+  g_assert_cmpuint (creator_session.n_releases, ==, 0);
+  g_assert_cmpuint (sharer_session.n_transforms, ==, 0);
+  g_assert_cmpuint (sharer_session.n_releases, ==, 0);
+  g_assert_cmpuint (sharer_session.n_reg_hits, ==,
+      SHARING_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (sharer_session.n_callouts, ==,
+      SHARING_WORKLOAD_ITERATIONS);
+
+  sharing_thread_finish (&sharer);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
+  g_assert_cmpuint (creator_session.n_releases, ==, 1);
+  g_assert_cmpuint (sharer_session.n_releases, ==, 1);
+}
+
+TESTCASE (unfollow_should_be_prompt_while_sharer_keeps_running)
+{
+  SharingLoop x, y;
+  guint n_events_of_y;
+
+  sharing_loop_start (&x, fixture->stalker, NULL);
+  sharing_loop_start (&y, fixture->stalker, NULL);
+  sharing_loop_await_progress (&y);
+  n_events_of_y = y.sink->events->length;
+
+  sharing_loop_unfollow (&x);
+
+  sharing_loop_await_progress (&x);
+  sharing_loop_await_progress (&y);
+  g_assert_true (y.followed);
+  g_assert_cmpuint (y.sink->events->length, ==, n_events_of_y);
+
+  sharing_loop_unfollow (&y);
+
+  sharing_loop_stop (&y);
+  sharing_loop_stop (&x);
+}
+
+TESTCASE (invalidation_should_reach_all_sharers)
+{
+  VersioningState state;
+  GumStalkerTransformer * transformer;
+  SharingLoop x, y;
+  gint64 deadline;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  transformer = make_versioning_transformer (&state);
+
+  sharing_loop_start (&x, fixture->stalker, transformer);
+  sharing_loop_start (&y, fixture->stalker, transformer);
+  g_assert_cmpuint (x.seen_version, ==, 1);
+  g_assert_cmpuint (y.seen_version, ==, 1);
+
+  gum_stalker_invalidate_for_thread (fixture->stalker, x.thread_id,
+      state.target);
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while ((x.seen_version != 2 || y.seen_version != 2) &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (1000);
+  }
+  g_assert_cmpuint (x.seen_version, ==, 2);
+  g_assert_cmpuint (y.seen_version, ==, 2);
+  g_assert_cmpuint (state.n_target_transforms, ==, 2);
+  g_assert_cmpuint (state.n_destroyed, ==, 0);
+
+  sharing_loop_unfollow (&x);
+  sharing_loop_unfollow (&y);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
+  g_assert_cmpuint (state.n_destroyed, ==, 2);
+
+  sharing_loop_stop (&y);
+  sharing_loop_stop (&x);
+  g_object_unref (transformer);
+}
+
+TESTCASE (shared_store_should_be_freed_with_last_thread)
+{
+  VersioningState state;
+  GumStalkerTransformer * transformer;
+  SharingLoop x, y;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  transformer = make_versioning_transformer (&state);
+
+  sharing_loop_start (&x, fixture->stalker, transformer);
+  sharing_loop_start (&y, fixture->stalker, transformer);
+  g_assert_cmpuint (state.n_target_transforms, ==, 1);
+
+  sharing_loop_unfollow (&x);
+  collect_garbage_of_unfollowed_threads (fixture->stalker);
+  g_assert_cmpuint (state.n_destroyed, ==, 0);
+
+  sharing_loop_unfollow (&y);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
+  g_assert_cmpuint (state.n_destroyed, ==, 1);
+
+  sharing_loop_stop (&y);
+  sharing_loop_stop (&x);
+  g_object_unref (transformer);
+}
+
+TESTCASE (sharing_should_survive_follow_and_invalidation_churn)
+{
+  SharingLoop loops[SHARING_CHURN_THREAD_COUNT];
+  gconstpointer target;
+  guint round, i;
+
+  target = GUM_FUNCPTR_TO_POINTER (sharing_target);
+
+  for (i = 0; i != SHARING_CHURN_THREAD_COUNT; i++)
+    sharing_loop_start (&loops[i], fixture->stalker, NULL);
+
+  for (round = 0; round != SHARING_CHURN_ROUNDS; round++)
+  {
+    SharingLoop * loop = &loops[round % SHARING_CHURN_THREAD_COUNT];
+
+    if (loop->followed)
+    {
+      sharing_loop_unfollow (loop);
+    }
+    else
+    {
+      gum_stalker_follow (fixture->stalker, loop->thread_id, NULL,
+          GUM_EVENT_SINK (loop->sink));
+      sharing_loop_await_progress (loop);
+      g_assert_true (loop->followed);
+    }
+
+    if (loop->followed && round % 3 == 0)
+    {
+      gum_stalker_invalidate_for_thread (fixture->stalker, loop->thread_id,
+          target);
+    }
+
+    gum_stalker_garbage_collect (fixture->stalker);
+  }
+
+  for (i = 0; i != SHARING_CHURN_THREAD_COUNT; i++)
+  {
+    SharingLoop * loop = &loops[i];
+
+    if (loop->followed)
+      sharing_loop_unfollow (loop);
+    sharing_loop_await_progress (loop);
+  }
+
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
+
+  for (i = 0; i != SHARING_CHURN_THREAD_COUNT; i++)
+    sharing_loop_stop (&loops[i]);
+}
+
+TESTCASE (sharers_should_run_link_fields_being_patched)
+{
+  if (skip_if_stores_are_private ())
+    return;
+
+  test_spinner (fixture, FALSE);
+}
+
+TESTCASE (sharers_should_run_inline_caches_being_filled)
+{
+  if (skip_if_stores_are_private ())
+    return;
+
+  test_spinner (fixture, TRUE);
+}
+
+TESTCASE (activation_should_complete_through_link_made_by_sharer)
+{
+  ActivationState state;
+  GumStalkerTransformer * inner, * transformer;
+  SharingThread linker;
+  guint result;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  state.excluded.base_address =
+      GUM_ADDRESS (GUM_FUNCPTR_TO_POINTER (activation_excluded));
+  state.excluded.size = 1;
+  state.n_excluded_transforms = 0;
+  gum_stalker_exclude (fixture->stalker, &state.excluded);
+
+  inner = gum_stalker_transformer_make_from_callback (
+      count_excluded_transforms, &state, NULL);
+  transformer = gum_stalker_transformer_make_cacheable (inner, "activation",
+      NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL, NULL);
+  g_object_unref (inner);
+
+  sharing_thread_start (&linker, fixture->stalker, transformer, GUM_NOTHING,
+      activation_caller, NULL);
+  sdc_await_run_confirmation (&linker.channel);
+
+  gum_stalker_follow_me (fixture->stalker, transformer, NULL);
+  gum_stalker_deactivate (fixture->stalker);
+  gum_stalker_activate (fixture->stalker,
+      GUM_FUNCPTR_TO_POINTER (activation_target));
+  result = activation_caller (1);
+  result = activation_epilogue (result);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  sharing_thread_finish (&linker);
+
+  g_assert_cmpuint (linker.result, ==,
+      activation_caller (SHARING_WORKLOAD_ITERATIONS));
+  g_assert_cmpuint (result, ==, activation_epilogue (activation_caller (1)));
+  g_assert_cmpuint (state.n_excluded_transforms, ==, 0);
+
+  g_object_unref (transformer);
+}
+
+static gboolean
+skip_if_stores_are_private (void)
+{
+  if (_gum_stalker_generated_code_is_thread_agnostic ())
+    return FALSE;
+
+  g_test_skip ("Code stores are private: no ExecCtx slot readable by "
+      "generated code");
+
+  return TRUE;
+}
+
+static void
+test_store_sharing (TestStalkerFixture * fixture,
+                    GumStalkerTransformer * transformer_a,
+                    GumEventType mask_a,
+                    GumStalkerTransformer * transformer_b,
+                    GumEventType mask_b,
+                    gboolean expect_shared)
+{
+  guint expected_result;
+  SharingThread a, b;
+
+  expected_result = sharing_workload (SHARING_WORKLOAD_ITERATIONS);
+
+  sharing_thread_start (&a, fixture->stalker, transformer_a, mask_a,
+      sharing_workload, NULL);
+  sdc_await_run_confirmation (&a.channel);
+
+  sharing_thread_start (&b, fixture->stalker, transformer_b, mask_b,
+      sharing_workload, NULL);
+  sdc_await_run_confirmation (&b.channel);
+
+  g_assert_cmpuint (a.result, ==, expected_result);
+  g_assert_cmpuint (b.result, ==, expected_result);
+  g_assert_cmpuint (sharing_thread_count_compilations (&a), >, 0);
+  if (expect_shared)
+    g_assert_cmpuint (sharing_thread_count_compilations (&b), ==, 0);
+  else
+    g_assert_cmpuint (sharing_thread_count_compilations (&b), >, 0);
+
+  sharing_thread_finish (&b);
+  sharing_thread_finish (&a);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
+}
+
+static void
+sharing_thread_start (SharingThread * self,
+                      GumStalker * stalker,
+                      GumStalkerTransformer * transformer,
+                      GumEventType mask,
+                      SharingWorkloadFunc workload,
+                      SharingWorkloadFunc late_workload)
+{
+  self->stalker = stalker;
+  self->transformer = transformer;
+  self->sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  self->sink->mask = mask;
+  self->workload = workload;
+  self->late_workload = late_workload;
+
+  sdc_init (&self->channel);
+  self->thread_id = 0;
+  self->result = 0;
+  self->late_result = 0;
+  self->events_before = 0;
+  self->events_after = 0;
+  self->thread = g_thread_new ("stalker-test-sharer", run_sharing_thread, self);
+}
+
+static void
+sharing_thread_finish (SharingThread * self)
+{
+  sdc_put_unfollow_confirmation (&self->channel);
+  g_thread_join (self->thread);
+
+  sdc_finalize (&self->channel);
+  g_object_unref (self->sink);
+}
+
+static void
+sharing_thread_run_late (SharingThread * self)
+{
+  sdc_put_flush_confirmation (&self->channel);
+  sdc_await_finish_confirmation (&self->channel);
+}
+
+static guint
+sharing_thread_count_compilations (SharingThread * self)
+{
+  guint n, i;
+
+  n = 0;
+  for (i = self->events_before; i != self->events_after; i++)
+  {
+    const GumEvent * ev = gum_metal_array_element_at (self->sink->events, i);
+
+    if (ev->type == GUM_COMPILE)
+      n++;
+  }
+
+  return n;
+}
+
+static gpointer
+run_sharing_thread (gpointer data)
+{
+  SharingThread * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  gum_stalker_follow_me (self->stalker, self->transformer,
+      GUM_EVENT_SINK (self->sink));
+  self->events_before = self->sink->events->length;
+  self->result = self->workload (SHARING_WORKLOAD_ITERATIONS);
+  self->events_after = self->sink->events->length;
+
+  sdc_put_run_confirmation (&self->channel);
+
+  if (self->late_workload != NULL)
+  {
+    sdc_await_flush_confirmation (&self->channel);
+    self->late_result = self->late_workload (SHARING_WORKLOAD_ITERATIONS);
+    sdc_put_finish_confirmation (&self->channel);
+  }
+
+  sdc_await_unfollow_confirmation (&self->channel);
+
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
+static GumStalkerTransformer *
+make_keyed_transformer (const gchar * key)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  inner = gum_stalker_transformer_make_default ();
+  transformer = gum_stalker_transformer_make_cacheable (inner, key, NULL, 0,
+      GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL, NULL);
+  g_object_unref (inner);
+
+  return transformer;
+}
+
+static void
+sharing_loop_start (SharingLoop * self,
+                    GumStalker * stalker,
+                    GumStalkerTransformer * transformer)
+{
+  self->stalker = stalker;
+  self->sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  self->sink->mask = GUM_COMPILE;
+
+  self->thread_id = 0;
+  self->stop = FALSE;
+  self->followed = FALSE;
+  self->iterations = 0;
+  self->seen_version = 0;
+  self->thread = g_thread_new ("stalker-test-sharer", run_sharing_loop, self);
+  while (self->thread_id == 0)
+    g_thread_yield ();
+
+  gum_stalker_follow (stalker, self->thread_id, transformer,
+      GUM_EVENT_SINK (self->sink));
+  sharing_loop_await_progress (self);
+  g_assert_true (self->followed);
+}
+
+static void
+sharing_loop_unfollow (SharingLoop * self)
+{
+  gint64 deadline;
+
+  gum_stalker_unfollow (self->stalker, self->thread_id);
+
+  deadline = g_get_monotonic_time () + (2 * G_USEC_PER_SEC);
+  while (self->followed && g_get_monotonic_time () < deadline)
+  {
+    gum_stalker_garbage_collect (self->stalker);
+    g_usleep (1000);
+  }
+  g_assert_false (self->followed);
+}
+
+static void
+sharing_loop_stop (SharingLoop * self)
+{
+  self->stop = TRUE;
+  g_thread_join (self->thread);
+
+  g_object_unref (self->sink);
+}
+
+static void
+sharing_loop_await_progress (SharingLoop * self)
+{
+  guint target;
+  gint64 deadline;
+
+  target = self->iterations + 1000;
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (self->iterations < target && g_get_monotonic_time () < deadline)
+    g_usleep (1000);
+  g_assert_cmpuint (self->iterations, >=, target);
+}
+
+static gpointer
+run_sharing_loop (gpointer data)
+{
+  SharingLoop * self = data;
+
+  g_private_set (&sharing_loop_key, self);
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  while (!self->stop)
+  {
+    sharing_target (self);
+    self->followed = gum_stalker_is_following_me (self->stalker);
+  }
+
+  return NULL;
+}
+
+STALKED_CODE static void
+sharing_target (SharingLoop * loop)
+{
+  loop->iterations++;
+}
+
+static void
+collect_garbage_of_unfollowed_threads (GumStalker * stalker)
+{
+  g_usleep (50000);
+  gum_stalker_garbage_collect (stalker);
+}
+
+static GumStalkerTransformer *
+make_versioning_transformer (VersioningState * state)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  state->target = GUM_FUNCPTR_TO_POINTER (sharing_target);
+  state->n_target_transforms = 0;
+  state->n_destroyed = 0;
+
+  inner = gum_stalker_transformer_make_from_callback (add_versioned_callout,
+      state, NULL);
+  transformer = gum_stalker_transformer_make_cacheable (inner, "versioning",
+      NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL, NULL);
+  g_object_unref (inner);
+
+  return transformer;
+}
+
+static void
+add_versioned_callout (GumStalkerIterator * iterator,
+                       GumStalkerOutput * output,
+                       gpointer user_data)
+{
+  VersioningState * state = user_data;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (GSIZE_TO_POINTER (insn->address) == state->target)
+    {
+      guint index;
+      VersionedCallout * callout;
+
+      index = MIN (state->n_target_transforms,
+          G_N_ELEMENTS (state->versions) - 1);
+      callout = &state->versions[index];
+      callout->state = state;
+      callout->version = ++state->n_target_transforms;
+
+      gum_stalker_iterator_put_callout (iterator, record_version, callout,
+          count_versioned_callout_release);
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+record_version (GumCpuContext * cpu_context,
+                gpointer user_data)
+{
+  VersionedCallout * callout = user_data;
+  SharingLoop * loop = g_private_get (&sharing_loop_key);
+
+  loop->seen_version = callout->version;
+}
+
+static void
+count_versioned_callout_release (gpointer data)
+{
+  VersionedCallout * callout = data;
+
+  callout->state->n_destroyed++;
+}
+
+STALKED_CODE static guint
+sharing_workload (guint n)
+{
+  volatile guint acc = 0;
+  guint i;
+
+  for (i = 0; i != n; i++)
+  {
+    acc = sharing_workload_leaf (acc + i);
+    acc = sharing_workload_mix (acc);
+    acc = sharing_workload_bump (acc);
+  }
+
+  return acc;
+}
+
+STALKED_CODE static guint
+sharing_workload_leaf (guint x)
+{
+  return (x * 3) + 1;
+}
+
+STALKED_CODE static guint
+sharing_workload_mix (guint x)
+{
+  return x ^ 0x5a5a;
+}
+
+STALKED_CODE static guint
+sharing_workload_bump (guint x)
+{
+  return x + 7;
+}
+
+static GumStalkerTransformer *
+make_counting_transformer (guint * n_transforms)
+{
+  return gum_stalker_transformer_make_from_callback (count_and_keep,
+      n_transforms, NULL);
+}
+
+static void
+count_and_keep (GumStalkerIterator * iterator,
+                GumStalkerOutput * output,
+                gpointer user_data)
+{
+  guint * n_transforms = user_data;
+
+  (*n_transforms)++;
+
+  while (gum_stalker_iterator_next (iterator, NULL))
+    gum_stalker_iterator_keep (iterator);
+}
+
+static void
+user_data_session_init (UserDataSession * self)
+{
+  self->target = GUM_FUNCPTR_TO_POINTER (user_data_target);
+  self->n_transforms = 0;
+  self->n_target_transforms = 0;
+  self->n_reg_hits = 0;
+  self->n_callouts = 0;
+  self->n_releases = 0;
+}
+
+static GumStalkerTransformer *
+make_user_data_transformer (UserDataSession * session,
+                            GumStalkerUserDataUse user_data_use)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  inner = gum_stalker_transformer_make_from_callback (add_user_data_probes,
+      session, count_user_data_session_release);
+  transformer = gum_stalker_transformer_make_cacheable (inner, "user-data",
+      NULL, 0, user_data_use, NULL, NULL, NULL);
+  g_object_unref (inner);
+
+  return transformer;
+}
+
+static void
+add_user_data_probes (GumStalkerIterator * iterator,
+                      GumStalkerOutput * output,
+                      gpointer user_data)
+{
+  UserDataSession * session = user_data;
+  const cs_insn * insn;
+  gboolean is_first = TRUE;
+
+  session->n_transforms++;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (is_first && GSIZE_TO_POINTER (insn->address) == session->target)
+    {
+      session->n_target_transforms++;
+
+      put_user_data_reg_hit (iterator, output->writer.x86);
+      gum_stalker_iterator_put_callout (iterator, count_user_data_callout,
+          session, NULL);
+    }
+
+    gum_stalker_iterator_keep (iterator);
+    is_first = FALSE;
+  }
+}
+
+static void
+put_user_data_reg_hit (GumStalkerIterator * iterator,
+                       GumX86Writer * cw)
+{
+  GumX86Reg reg;
+
+  reg = gum_x86_reg_from_capstone (
+      gum_stalker_iterator_get_user_data_reg (iterator));
+
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
+      -GUM_RED_ZONE_SIZE);
+  gum_x86_writer_put_pushfx (cw);
+  gum_x86_writer_put_push_reg (cw, GUM_X86_XAX);
+  gum_x86_writer_put_mov_reg_reg (cw, GUM_X86_XAX, reg);
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XAX, GUM_X86_XAX,
+      G_STRUCT_OFFSET (UserDataSession, n_reg_hits));
+  gum_x86_writer_put_inc_reg_ptr (cw, GUM_X86_PTR_DWORD, GUM_X86_XAX);
+  gum_x86_writer_put_pop_reg (cw, GUM_X86_XAX);
+  gum_x86_writer_put_popfx (cw);
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
+      GUM_RED_ZONE_SIZE);
+}
+
+static void
+count_user_data_callout (GumCpuContext * cpu_context,
+                         gpointer user_data)
+{
+  UserDataSession * session = user_data;
+
+  session->n_callouts++;
+}
+
+static void
+count_user_data_session_release (gpointer data)
+{
+  UserDataSession * session = data;
+
+  session->n_releases++;
+}
+
+STALKED_CODE static guint
+user_data_workload (guint n)
+{
+  guint acc = 0;
+  guint i;
+
+  for (i = 0; i != n; i++)
+    acc = user_data_target (acc + i);
+
+  return acc;
+}
+
+STALKED_CODE static guint
+user_data_target (guint x)
+{
+  return (x * 5) + 3;
+}
+
+static void
+test_spinner (TestStalkerFixture * fixture,
+              gboolean indirect)
+{
+  SpinnerCode code;
+  volatile guint generation = 0;
+  GumStalkerTransformer * transformer;
+  SpinnerFunc func;
+  guint expected, round, i;
+  SpinnerThread spinner;
+
+  spinner_code_init (&code);
+  func = indirect ? code.run_indirect_calls : code.run_calls;
+  expected = func (1);
+  transformer = make_shifting_transformer (&generation);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  spinner_thread_start (&spinner, fixture->stalker, transformer, func,
+      expected);
+
+  gum_stalker_follow_me (fixture->stalker, transformer, NULL);
+  for (round = 0; round != SPINNER_ROUNDS; round++)
+  {
+    g_assert_cmpuint (func (1), ==, expected);
+
+    if (indirect)
+    {
+      gum_stalker_invalidate (fixture->stalker, code.run_indirect_calls);
+    }
+    else
+    {
+      for (i = 0; i != SPINNER_LEAF_COUNT; i++)
+        gum_stalker_invalidate (fixture->stalker, code.leaves[i]);
+    }
+  }
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  spinner_thread_stop (&spinner);
+
+  g_assert_cmpuint (spinner.iterations, >, SPINNER_ROUNDS);
+  g_assert_cmpuint (spinner.mismatches, ==, 0);
+  g_assert_cmpuint (generation, >, SPINNER_ROUNDS);
+
+  g_object_unref (transformer);
+  spinner_code_clear (&code);
+}
+
+static GumStalkerTransformer *
+make_shifting_transformer (volatile guint * generation)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  inner = gum_stalker_transformer_make_from_callback (shift_by_generation,
+      (gpointer) generation, NULL);
+  transformer = gum_stalker_transformer_make_cacheable (inner, "spinner", NULL,
+      0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL, NULL);
+  g_object_unref (inner);
+
+  return transformer;
+}
+
+static void
+shift_by_generation (GumStalkerIterator * iterator,
+                     GumStalkerOutput * output,
+                     gpointer user_data)
+{
+  volatile guint * generation = user_data;
+
+  gum_x86_writer_put_nop_padding (output->writer.x86, ++(*generation) % 7);
+
+  while (gum_stalker_iterator_next (iterator, NULL))
+    gum_stalker_iterator_keep (iterator);
+}
+
+static void
+spinner_code_init (SpinnerCode * self)
+{
+  GumAddressSpec spec;
+  GumX86Writer cw;
+  gpointer * table;
+  guint i, j;
+
+  self->size = gum_query_page_size () * 16;
+  spec.near_address = GUM_FUNCPTR_TO_POINTER (spinner_code_init);
+  spec.max_distance = G_MAXINT32 / 2;
+  self->code = gum_memory_allocate_near (&spec, self->size,
+      gum_query_page_size (), GUM_PAGE_RW);
+  table = (gpointer *) self->code;
+
+  gum_x86_writer_init (&cw, self->code + gum_query_page_size ());
+
+  for (i = 0; i != SPINNER_LEAF_COUNT; i++)
+  {
+    self->leaves[i] = gum_x86_writer_cur (&cw);
+    for (j = 0; j != SPINNER_BODY_LENGTH; j++)
+      gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX, i + 1);
+    gum_x86_writer_put_ret (&cw);
+  }
+
+  for (i = 0; i != SPINNER_IC_TARGET_COUNT; i++)
+  {
+    self->ic_targets[i] = gum_x86_writer_cur (&cw);
+    gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX, (i + 1) * 100);
+    gum_x86_writer_put_ret (&cw);
+    table[i] = self->ic_targets[i];
+  }
+
+  self->run_calls = GUM_POINTER_TO_FUNCPTR (SpinnerFunc,
+      gum_x86_writer_cur (&cw));
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_xor_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
+  for (i = 0; i != SPINNER_LEAF_COUNT; i++)
+    gum_x86_writer_put_call_address (&cw, GUM_ADDRESS (self->leaves[i]));
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+
+  self->run_indirect_calls = GUM_POINTER_TO_FUNCPTR (SpinnerFunc,
+      gum_x86_writer_cur (&cw));
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XSI);
+  gum_x86_writer_put_xor_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XSI, GUM_ADDRESS (table));
+  gum_x86_writer_put_xor_reg_reg (&cw, GUM_X86_EBX, GUM_X86_EBX);
+  gum_x86_writer_put_label (&cw, "next");
+  for (j = 0; j != SPINNER_BODY_LENGTH; j++)
+    gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX, 1);
+  gum_x86_writer_put_call_reg_offset_ptr (&cw, GUM_X86_XSI, 0);
+  gum_x86_writer_put_lea_reg_reg_offset (&cw, GUM_X86_XSI, GUM_X86_XSI,
+      sizeof (gpointer));
+  gum_x86_writer_put_inc_reg (&cw, GUM_X86_EBX);
+  gum_x86_writer_put_cmp_reg_i32 (&cw, GUM_X86_EBX, SPINNER_IC_TARGET_COUNT);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JNE, "next", GUM_NO_HINT);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XSI);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+
+  gum_x86_writer_flush (&cw);
+  gum_x86_writer_clear (&cw);
+
+  gum_memory_mark_code (self->code + gum_query_page_size (),
+      self->size - gum_query_page_size ());
+}
+
+static void
+spinner_code_clear (SpinnerCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static void
+spinner_thread_start (SpinnerThread * self,
+                      GumStalker * stalker,
+                      GumStalkerTransformer * transformer,
+                      SpinnerFunc func,
+                      guint expected)
+{
+  self->stalker = stalker;
+  self->transformer = transformer;
+  self->func = func;
+  self->expected = expected;
+
+  self->started = FALSE;
+  self->stop = FALSE;
+  self->iterations = 0;
+  self->mismatches = 0;
+  self->thread = g_thread_new ("stalker-test-spinner", run_spinner_thread,
+      self);
+  while (!self->started)
+    g_thread_yield ();
+}
+
+static void
+spinner_thread_stop (SpinnerThread * self)
+{
+  self->stop = TRUE;
+  g_thread_join (self->thread);
+}
+
+static gpointer
+run_spinner_thread (gpointer data)
+{
+  SpinnerThread * self = data;
+
+  gum_stalker_follow_me (self->stalker, self->transformer, NULL);
+  self->started = TRUE;
+  while (!self->stop)
+  {
+    if (self->func (1) != self->expected)
+      self->mismatches++;
+    self->iterations++;
+  }
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
+static void
+count_excluded_transforms (GumStalkerIterator * iterator,
+                           GumStalkerOutput * output,
+                           gpointer user_data)
+{
+  ActivationState * state = user_data;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->address == state->excluded.base_address)
+    {
+      state->n_excluded_transforms++;
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+STALKED_CODE static guint
+activation_caller (guint x)
+{
+  volatile guint acc = x;
+  guint i;
+
+  for (i = 0; i != x; i++)
+    acc = activation_target (acc);
+
+  return acc;
+}
+
+STALKED_CODE static guint
+activation_target (guint x)
+{
+  return (x * 7) + 1;
+}
+
+STALKED_CODE static guint
+activation_epilogue (guint x)
+{
+  return activation_excluded (x) + 2;
+}
+
+STALKED_CODE static guint
+activation_excluded (guint x)
+{
+  return x ^ 0x1234;
+}
 
 TESTCASE (unfollow_should_handle_terminated_thread)
 {
@@ -2200,6 +3933,7 @@ store_xax (GumCpuContext * cpu_context,
 
 typedef struct _CalloutStats CalloutStats;
 typedef struct _ExecCtxReferenceScan ExecCtxReferenceScan;
+typedef struct _ExerciseThread ExerciseThread;
 
 struct _CalloutStats
 {
@@ -2210,12 +3944,24 @@ struct _CalloutStats
 struct _ExecCtxReferenceScan
 {
   GumStalker * stalker;
-  GumThreadId thread_id;
+  GumThreadId thread_ids[2];
   GArray * exec_ctx_memory;
+  GArray * code_ranges[2];
   gsize n_code_bytes;
   guint n_references;
   guint64 embedded_address;
   guint n_embedded_address_hits;
+};
+
+struct _ExerciseThread
+{
+  GumStalker * stalker;
+  GumStalkerTransformer * transformer;
+  GumFakeEventSink * sink;
+
+  GThread * thread;
+  GumThreadId thread_id;
+  StalkerDummyChannel channel;
 };
 
 static void assert_generated_code_does_not_reference_exec_ctx (
@@ -2224,8 +3970,16 @@ static void instrument_first_blocks (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void count_callout (GumCpuContext * cpu_context, gpointer user_data);
 static void embed_address (GumX86Writer * cw, gconstpointer address);
+static void exercise_thread_start (ExerciseThread * self,
+    GumStalker * stalker, GumStalkerTransformer * transformer,
+    GumEventType mask);
+static void exercise_thread_finish (ExerciseThread * self);
+static gpointer run_exercise_thread (gpointer data);
+static void park_exercise_thread (ExerciseThread * self);
 static void exercise_generated_code (void);
 static gint compare_ints (gconstpointer a, gconstpointer b);
+static void scan_generated_code_from_other_thread (
+    ExecCtxReferenceScan * scan);
 static gpointer scan_generated_code (gpointer data);
 static gboolean collect_range (const GumRangeDetails * details,
     gpointer user_data);
@@ -2250,15 +4004,31 @@ assert_generated_code_does_not_reference_exec_ctx (
     TestStalkerFixture * fixture)
 {
   CalloutStats stats = { 0, };
+  GumStalkerTransformer * inner;
+  ExerciseThread sharer;
   ExecCtxReferenceScan scan;
+  guint i;
 
-  fixture->transformer = gum_stalker_transformer_make_from_callback (
-      instrument_first_blocks, &stats, NULL);
+  inner = gum_stalker_transformer_make_from_callback (instrument_first_blocks,
+      &stats, NULL);
+  fixture->transformer = gum_stalker_transformer_make_cacheable (inner,
+      "exec-ctx-scan", NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL,
+      NULL);
+  g_object_unref (inner);
   fixture->sink->mask = GUM_CALL | GUM_RET | GUM_BLOCK;
 
+  exercise_thread_start (&sharer, fixture->stalker, fixture->transformer,
+      fixture->sink->mask);
+
   scan.stalker = fixture->stalker;
-  scan.thread_id = gum_process_get_current_thread_id ();
+  scan.thread_ids[0] = gum_process_get_current_thread_id ();
+  scan.thread_ids[1] = sharer.thread_id;
   scan.exec_ctx_memory = g_array_new (FALSE, FALSE, sizeof (GumMemoryRange));
+  for (i = 0; i != G_N_ELEMENTS (scan.code_ranges); i++)
+  {
+    scan.code_ranges[i] =
+        g_array_new (FALSE, FALSE, sizeof (GumMemoryRange));
+  }
   scan.n_code_bytes = 0;
   scan.n_references = 0;
   scan.embedded_address = GPOINTER_TO_SIZE (
@@ -2270,15 +4040,25 @@ assert_generated_code_does_not_reference_exec_ctx (
   exercise_generated_code ();
   gum_stalker_invalidate (fixture->stalker, compare_ints);
   exercise_generated_code ();
-  g_thread_join (g_thread_new ("stalker-scan", scan_generated_code, &scan));
+  scan_generated_code_from_other_thread (&scan);
   gum_stalker_unfollow_me (fixture->stalker);
 
+  exercise_thread_finish (&sharer);
+
   g_assert_cmpuint (stats.n_callouts, !=, 0);
-  g_assert_cmpuint (scan.exec_ctx_memory->len, ==, 3);
+  g_assert_cmpuint (scan.exec_ctx_memory->len, ==, 6);
+  g_assert_cmpuint (scan.code_ranges[0]->len, !=, 0);
+  g_assert_cmpuint (scan.code_ranges[1]->len, ==, scan.code_ranges[0]->len);
+  g_assert_cmpmem (scan.code_ranges[1]->data,
+      scan.code_ranges[1]->len * sizeof (GumMemoryRange),
+      scan.code_ranges[0]->data,
+      scan.code_ranges[0]->len * sizeof (GumMemoryRange));
   g_assert_cmpuint (scan.n_code_bytes, !=, 0);
   g_assert_cmpuint (scan.n_embedded_address_hits, !=, 0);
   g_assert_cmpuint (scan.n_references, ==, 0);
 
+  for (i = 0; i != G_N_ELEMENTS (scan.code_ranges); i++)
+    g_array_free (scan.code_ranges[i], TRUE);
   g_array_free (scan.exec_ctx_memory, TRUE);
 }
 
@@ -2329,6 +4109,56 @@ embed_address (GumX86Writer * cw,
   gum_x86_writer_put_label (cw, after_address);
 }
 
+static void
+exercise_thread_start (ExerciseThread * self,
+                       GumStalker * stalker,
+                       GumStalkerTransformer * transformer,
+                       GumEventType mask)
+{
+  self->stalker = stalker;
+  self->transformer = transformer;
+  self->sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  self->sink->mask = mask;
+
+  sdc_init (&self->channel);
+  self->thread = g_thread_new ("stalker-test-exerciser", run_exercise_thread,
+      self);
+  sdc_await_run_confirmation (&self->channel);
+}
+
+static void
+exercise_thread_finish (ExerciseThread * self)
+{
+  sdc_put_unfollow_confirmation (&self->channel);
+  g_thread_join (self->thread);
+
+  sdc_finalize (&self->channel);
+  g_object_unref (self->sink);
+}
+
+static gpointer
+run_exercise_thread (gpointer data)
+{
+  ExerciseThread * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  gum_stalker_follow_me (self->stalker, self->transformer,
+      GUM_EVENT_SINK (self->sink));
+  exercise_generated_code ();
+  park_exercise_thread (self);
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
+static GUM_NOINLINE void
+park_exercise_thread (ExerciseThread * self)
+{
+  sdc_put_run_confirmation (&self->channel);
+  sdc_await_unfollow_confirmation (&self->channel);
+}
+
 STALKED_CODE static void
 exercise_generated_code (void)
 {
@@ -2356,15 +4186,31 @@ compare_ints (gconstpointer a,
   return *((const gint *) a) - *((const gint *) b);
 }
 
+static GUM_NOINLINE void
+scan_generated_code_from_other_thread (ExecCtxReferenceScan * scan)
+{
+  g_thread_join (g_thread_new ("stalker-scan", scan_generated_code, scan));
+}
+
 static gpointer
 scan_generated_code (gpointer data)
 {
   ExecCtxReferenceScan * scan = data;
+  guint i;
 
-  _gum_stalker_enumerate_exec_ctx_memory (scan->stalker, scan->thread_id,
-      collect_range, scan->exec_ctx_memory);
-  _gum_stalker_enumerate_code (scan->stalker, scan->thread_id,
-      scan_code_range, scan);
+  for (i = 0; i != G_N_ELEMENTS (scan->thread_ids); i++)
+  {
+    _gum_stalker_enumerate_exec_ctx_memory (scan->stalker,
+        scan->thread_ids[i], collect_range, scan->exec_ctx_memory);
+  }
+
+  for (i = 0; i != G_N_ELEMENTS (scan->thread_ids); i++)
+  {
+    _gum_stalker_enumerate_code (scan->stalker, scan->thread_ids[i],
+        collect_range, scan->code_ranges[i]);
+    _gum_stalker_enumerate_code (scan->stalker, scan->thread_ids[i],
+        scan_code_range, scan);
+  }
 
   return NULL;
 }
@@ -4174,8 +6020,28 @@ typedef gsize (* PltCandidateFunc) (gpointer a, gpointer b, gsize n);
 static void
 find_plt_candidate (CrossRangeWorkload * self)
 {
+  self->plt_entry = find_plt_entry (plt_candidate_names,
+      G_N_ELEMENTS (plt_candidate_names), &self->plt_slots_present);
+  if (self->plt_entry != NULL)
+  {
+    PltCandidateFunc func =
+        GUM_POINTER_TO_FUNCPTR (PltCandidateFunc, self->plt_entry);
+
+    self->plt_expected = (gint) func (self->plt_buffer, self->plt_buffer, 0);
+    self->plt_target =
+        gum_x86_reader_try_get_indirect_jump_target (self->plt_entry);
+  }
+}
+
+static gpointer
+find_plt_entry (const gchar ** names,
+                guint n_names,
+                gboolean * slots_present)
+{
   PltSearch search;
 
+  search.names = names;
+  search.n_names = n_names;
   search.sections = g_array_new (FALSE, FALSE, sizeof (GumMemoryRange));
   search.slots = g_array_new (FALSE, FALSE, sizeof (gpointer *));
   search.slots_present = FALSE;
@@ -4183,20 +6049,12 @@ find_plt_candidate (CrossRangeWorkload * self)
 
   gum_process_enumerate_modules (find_plt_candidate_in_module, &search);
 
-  self->plt_slots_present = search.slots_present;
-  self->plt_entry = search.entry;
-  if (search.entry != NULL)
-  {
-    PltCandidateFunc func =
-        GUM_POINTER_TO_FUNCPTR (PltCandidateFunc, search.entry);
-
-    self->plt_expected = (gint) func (self->plt_buffer, self->plt_buffer, 0);
-    self->plt_target =
-        gum_x86_reader_try_get_indirect_jump_target (search.entry);
-  }
-
   g_array_free (search.slots, TRUE);
   g_array_free (search.sections, TRUE);
+
+  *slots_present = search.slots_present;
+
+  return search.entry;
 }
 
 static gboolean
@@ -4280,9 +6138,9 @@ collect_plt_candidate_slot (const GumElfRelocationDetails * details,
   if (details->symbol == NULL || details->symbol->name == NULL)
     return TRUE;
 
-  for (i = 0; i != G_N_ELEMENTS (plt_candidate_names); i++)
+  for (i = 0; i != search->n_names; i++)
   {
-    if (strcmp (details->symbol->name, plt_candidate_names[i]) == 0)
+    if (strcmp (details->symbol->name, search->names[i]) == 0)
     {
       gpointer * slot =
           GSIZE_TO_POINTER (details->address + search->bias);

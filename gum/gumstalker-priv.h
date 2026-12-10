@@ -37,6 +37,7 @@
 # if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_GLIBC)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
+# define GUM_HAVE_SHARED_CODE_STORES 1
 #endif
 
 G_BEGIN_DECLS
