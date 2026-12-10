@@ -163,6 +163,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_many_callouts_should_not_overflow_literal_pool)
   TESTENTRY (arm_backpatch_should_not_clobber_literals)
   TESTENTRY (thumb_backpatch_should_not_clobber_literals)
+  TESTENTRY (arm_backpatch_should_only_rewrite_a_link_literal)
+  TESTENTRY (thumb_backpatch_should_only_rewrite_a_link_literal)
   TESTENTRY (arm_callout_should_be_able_to_write_scratch_registers)
   TESTENTRY (thumb_callout_should_be_able_to_write_scratch_registers)
   TESTENTRY (arm_call_probe_should_be_able_to_write_scratch_registers)
@@ -229,6 +231,7 @@ typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef struct _BlockingCallLoop BlockingCallLoop;
 typedef enum _TestWaitKind TestWaitKind;
 typedef struct _WaitLoop WaitLoop;
+typedef struct _CodeSnapshot CodeSnapshot;
 typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
     guint32 preset, guint32 * checksum);
 
@@ -298,6 +301,15 @@ struct _WaitLoop
   guint wakeups;
 };
 
+struct _CodeSnapshot
+{
+  GumStalker * stalker;
+  GumThreadId thread_id;
+  cs_mode mode;
+  GArray * ranges;
+  GPtrArray * copies;
+};
+
 static void store_plt_slot (gpointer mem, gpointer user_data);
 static void test_excluded_callee_registers (TestArmStalkerFixture * fixture,
     GumAddress code, GumAddress func, guint callee_offset, guint callee_size,
@@ -360,6 +372,20 @@ static void test_backpatch_with_padding (TestArmStalkerFixture * fixture,
     const guint32 * code, guint code_size, gboolean thumb, guint max_nops);
 static void pad_conditional_branch (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static void test_backpatch_rewriting_link_literals (
+    TestArmStalkerFixture * fixture, const guint32 * code, guint code_size,
+    cs_mode mode);
+static void code_snapshot_init (CodeSnapshot * self,
+    TestArmStalkerFixture * fixture, cs_mode mode);
+static void code_snapshot_clear (CodeSnapshot * self);
+static void code_snapshot_take (CodeSnapshot * self);
+static gpointer code_snapshot_collect (gpointer data);
+static gboolean code_snapshot_add_range (const GumRangeDetails * details,
+    gpointer user_data);
+static guint count_rewritten_link_literals (const CodeSnapshot * before,
+    const CodeSnapshot * after);
+static gboolean is_link_site_at (const guint8 * code, gsize offset,
+    cs_mode mode);
 static void test_callout_writing_scratch_registers (
     TestArmStalkerFixture * fixture, GumAddress code, GumAddress func,
     guint callout_offset, guint regs_offset);
@@ -4269,6 +4295,162 @@ pad_conditional_branch (GumStalkerIterator * iterator,
 
     gum_stalker_iterator_keep (iterator);
   }
+}
+
+TESTCASE (arm_backpatch_should_only_rewrite_a_link_literal)
+{
+  test_backpatch_rewriting_link_literals (fixture,
+      CODE_START (arm_backpatched_loop), CODE_SIZE (arm_backpatched_loop),
+      CS_MODE_ARM);
+}
+
+TESTCASE (thumb_backpatch_should_only_rewrite_a_link_literal)
+{
+  test_backpatch_rewriting_link_literals (fixture,
+      CODE_START (thumb_backpatched_loop), CODE_SIZE (thumb_backpatched_loop),
+      CS_MODE_THUMB);
+}
+
+static void
+test_backpatch_rewriting_link_literals (TestArmStalkerFixture * fixture,
+                                        const guint32 * code,
+                                        guint code_size,
+                                        cs_mode mode)
+{
+  GumAddress func;
+  gint (* loop) (void);
+  CodeSnapshot before, after;
+  guint i;
+
+  func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
+  loop = GSIZE_TO_POINTER ((mode == CS_MODE_THUMB) ? func + 1 : func);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 10);
+  code_snapshot_init (&before, fixture, mode);
+  code_snapshot_init (&after, fixture, mode);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  g_assert_cmpint (loop (), ==, 3);
+  code_snapshot_take (&before);
+  for (i = 0; i != 20; i++)
+    g_assert_cmpint (loop (), ==, 3);
+  code_snapshot_take (&after);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (count_rewritten_link_literals (&before, &after), !=, 0);
+
+  code_snapshot_clear (&after);
+  code_snapshot_clear (&before);
+}
+
+static void
+code_snapshot_init (CodeSnapshot * self,
+                    TestArmStalkerFixture * fixture,
+                    cs_mode mode)
+{
+  self->stalker = fixture->stalker;
+  self->thread_id = gum_process_get_current_thread_id ();
+  self->mode = mode;
+  self->ranges = g_array_new (FALSE, FALSE, sizeof (GumMemoryRange));
+  self->copies = g_ptr_array_new_with_free_func (g_free);
+}
+
+static void
+code_snapshot_clear (CodeSnapshot * self)
+{
+  g_ptr_array_unref (self->copies);
+  g_array_free (self->ranges, TRUE);
+}
+
+static void
+code_snapshot_take (CodeSnapshot * self)
+{
+  g_thread_join (g_thread_new ("code-snapshot", code_snapshot_collect, self));
+}
+
+static gpointer
+code_snapshot_collect (gpointer data)
+{
+  CodeSnapshot * self = data;
+
+  _gum_stalker_enumerate_code (self->stalker, self->thread_id, self->mode,
+      code_snapshot_add_range, self);
+
+  return NULL;
+}
+
+static gboolean
+code_snapshot_add_range (const GumRangeDetails * details,
+                         gpointer user_data)
+{
+  CodeSnapshot * self = user_data;
+  const GumMemoryRange * range = details->range;
+
+  g_array_append_val (self->ranges, *range);
+  g_ptr_array_add (self->copies,
+      g_memdup2 (GSIZE_TO_POINTER (range->base_address), range->size));
+
+  return TRUE;
+}
+
+static guint
+count_rewritten_link_literals (const CodeSnapshot * before,
+                               const CodeSnapshot * after)
+{
+  guint n_literals = 0;
+  guint i, j;
+
+  for (i = 0; i != after->ranges->len; i++)
+  {
+    const GumMemoryRange * range =
+        &g_array_index (after->ranges, GumMemoryRange, i);
+    const guint8 * now = g_ptr_array_index (after->copies, i);
+
+    for (j = 0; j != before->ranges->len; j++)
+    {
+      const GumMemoryRange * old_range =
+          &g_array_index (before->ranges, GumMemoryRange, j);
+      const guint8 * then = g_ptr_array_index (before->copies, j);
+      gsize offset;
+
+      if (old_range->base_address != range->base_address ||
+          old_range->size != range->size)
+      {
+        continue;
+      }
+
+      for (offset = 0; offset != range->size; offset++)
+      {
+        gsize word_offset;
+
+        if (now[offset] == then[offset])
+          continue;
+
+        word_offset = offset - ((range->base_address + offset) % 4);
+        g_assert_cmpuint (word_offset, >=, 4);
+        g_assert_true (is_link_site_at (then, word_offset - 4, after->mode));
+        g_assert_true (is_link_site_at (now, word_offset - 4, after->mode));
+
+        n_literals++;
+        offset = word_offset + 3;
+      }
+    }
+  }
+
+  return n_literals;
+}
+
+static gboolean
+is_link_site_at (const guint8 * code,
+                 gsize offset,
+                 cs_mode mode)
+{
+  static const guint8 arm_ldr_pc[] = { 0x04, 0xf0, 0x1f, 0xe5 };
+  static const guint8 thumb_ldr_pc[] = { 0xdf, 0xf8, 0x00, 0xf0 };
+
+  return memcmp (code + offset,
+      (mode == CS_MODE_THUMB) ? thumb_ldr_pc : arm_ldr_pc, 4) == 0;
 }
 
 TESTCODE (arm_callout_scratch_registers,
