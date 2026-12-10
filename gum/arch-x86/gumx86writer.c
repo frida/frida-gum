@@ -1469,7 +1469,7 @@ gum_x86_writer_put_add_reg_near_ptr (GumX86Writer * self,
 
   gum_x86_writer_describe_cpu_reg (self, dst_reg, &dst);
 
-  if (!gum_x86_writer_put_prefix_for_registers (self, &dst, 32, &dst, NULL))
+  if (!gum_x86_writer_put_prefix_for_reg_info (self, &dst, 1))
     return FALSE;
 
   self->code[0] = 0x03;
@@ -1535,7 +1535,7 @@ gum_x86_writer_put_sub_reg_near_ptr (GumX86Writer * self,
 
   gum_x86_writer_describe_cpu_reg (self, dst_reg, &dst);
 
-  if (!gum_x86_writer_put_prefix_for_registers (self, &dst, 32, &dst, NULL))
+  if (!gum_x86_writer_put_prefix_for_reg_info (self, &dst, 1))
     return FALSE;
 
   self->code[0] = 0x2b;

@@ -36,6 +36,10 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (add_eax_ecx)
   TESTENTRY (add_rax_rcx)
   TESTENTRY (add_r8_rcx)
+  TESTENTRY (add_reg_near_ptr_for_ia32)
+  TESTENTRY (add_reg_near_ptr_for_amd64)
+  TESTENTRY (sub_reg_near_ptr_for_ia32)
+  TESTENTRY (sub_reg_near_ptr_for_amd64)
   TESTENTRY (inc_ecx)
   TESTENTRY (inc_rcx)
   TESTENTRY (dec_ecx)
@@ -859,6 +863,88 @@ TESTCASE (xchg_rax_r13_ptr)
   gum_x86_writer_put_xchg_reg_reg_ptr (&fixture->cw, GUM_X86_RAX,
       GUM_X86_R13);
   assert_output_equals (expected_code);
+}
+
+TESTCASE (add_reg_near_ptr_for_ia32)
+{
+  const guint8 expected_code[] = { 0x03, 0x0d, 0x78, 0x56, 0x34, 0x12 };
+
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_IA32);
+  gum_x86_writer_put_add_reg_near_ptr (&fixture->cw, GUM_X86_ECX, 0x12345678);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (add_reg_near_ptr_for_amd64)
+{
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x48, 0x03, 0x05, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_add_reg_near_ptr (&fixture->cw, GUM_X86_RAX,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
+
+  gum_x86_writer_reset (&fixture->cw, fixture->output);
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x4c, 0x03, 0x05, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_add_reg_near_ptr (&fixture->cw, GUM_X86_R8,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
+
+  gum_x86_writer_reset (&fixture->cw, fixture->output);
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x44, 0x03, 0x15, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_add_reg_near_ptr (&fixture->cw, GUM_X86_R10D,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
+}
+
+TESTCASE (sub_reg_near_ptr_for_ia32)
+{
+  const guint8 expected_code[] = { 0x2b, 0x0d, 0x78, 0x56, 0x34, 0x12 };
+
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_IA32);
+  gum_x86_writer_put_sub_reg_near_ptr (&fixture->cw, GUM_X86_ECX, 0x12345678);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (sub_reg_near_ptr_for_amd64)
+{
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x48, 0x2b, 0x05, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_sub_reg_near_ptr (&fixture->cw, GUM_X86_RAX,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
+
+  gum_x86_writer_reset (&fixture->cw, fixture->output);
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x4c, 0x2b, 0x05, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_sub_reg_near_ptr (&fixture->cw, GUM_X86_R8,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
+
+  gum_x86_writer_reset (&fixture->cw, fixture->output);
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
+
+  {
+    const guint8 expected_code[] = { 0x44, 0x2b, 0x15, 0x15, 0x00, 0x00, 0x00 };
+    gum_x86_writer_put_sub_reg_near_ptr (&fixture->cw, GUM_X86_R10D,
+        GUM_ADDRESS (fixture->output + 28));
+    assert_output_equals (expected_code);
+  }
 }
 
 TESTCASE (mov_reg_near_ptr_for_ia32)
