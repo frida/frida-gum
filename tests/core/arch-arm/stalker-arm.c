@@ -95,6 +95,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_bx_should_not_write_below_stack_pointer)
 #ifdef HAVE_LINUX
   TESTENTRY (arm_svc_should_not_write_below_stack_pointer)
+  TESTENTRY (thumb_svc_should_not_write_below_stack_pointer)
 #endif
   TESTENTRY (arm_ldr_pc)
   TESTENTRY (arm_ldr_pc_pre_index_imm)
@@ -6030,12 +6031,17 @@ typedef enum
   STACK_PROBE_BX,
 #ifdef HAVE_LINUX
   STACK_PROBE_SVC,
+  STACK_PROBE_THUMB_SVC,
 #endif
 } StackProbeKind;
 
 static void run_stack_probe (StackProbeKind kind,
     TestArmStalkerFixture * fixture);
 static GByteArray * build_stack_probe (StackProbeKind kind);
+#ifdef HAVE_LINUX
+static GByteArray * build_thumb_svc_stack_probe (void);
+static void append_stack_thumb_halfword (GByteArray * code, guint16 insn);
+#endif
 static void append_stack_arm_word (GByteArray * code, guint32 insn);
 static void append_stack_window_fill (GByteArray * code);
 static void append_stack_window_copy (GByteArray * code);
@@ -6064,6 +6070,11 @@ TESTCASE (arm_svc_should_not_write_below_stack_pointer)
 {
   run_stack_probe (STACK_PROBE_SVC, fixture);
 }
+
+TESTCASE (thumb_svc_should_not_write_below_stack_pointer)
+{
+  run_stack_probe (STACK_PROBE_THUMB_SVC, fixture);
+}
 #endif
 
 static void
@@ -6074,12 +6085,18 @@ run_stack_probe (StackProbeKind kind,
   StackProbeFunc probe;
   GumStalkerTransformer * transformer;
   gsize slots[STACK_WINDOW_SLOTS] = { 0, };
+  guint thumb_bit = 0;
   guint i;
+
+#ifdef HAVE_LINUX
+  if (kind == STACK_PROBE_THUMB_SVC)
+    thumb_bit = 1;
+#endif
 
   code = build_stack_probe (kind);
   probe = GUM_POINTER_TO_FUNCPTR (StackProbeFunc,
       test_arm_stalker_fixture_dup_code (fixture,
-          (const guint32 *) code->data, code->len));
+          (const guint32 *) code->data, code->len) + thumb_bit);
   g_byte_array_free (code, TRUE);
 
   transformer = (kind == STACK_PROBE_CALLOUT)
@@ -6102,6 +6119,11 @@ build_stack_probe (StackProbeKind kind)
 {
   GByteArray * code;
   guint bl_index = 0, func_index = 0, i;
+
+#ifdef HAVE_LINUX
+  if (kind == STACK_PROBE_THUMB_SVC)
+    return build_thumb_svc_stack_probe ();
+#endif
 
   code = g_byte_array_new ();
 
@@ -6141,11 +6163,67 @@ build_stack_probe (StackProbeKind kind)
       append_stack_window_copy (code);
       append_stack_arm_word (code, 0xe8bd8010);
       break;
+    case STACK_PROBE_THUMB_SVC:
+      g_assert_not_reached ();
 #endif
   }
 
   return code;
 }
+
+#ifdef HAVE_LINUX
+
+static GByteArray *
+build_thumb_svc_stack_probe (void)
+{
+  GByteArray * code;
+  guint i;
+
+  code = g_byte_array_new ();
+
+  append_stack_thumb_halfword (code, 0xb5b0);
+  append_stack_thumb_halfword (code, 0x4604);
+  append_stack_thumb_halfword (code, 0xf64b);
+  append_stack_thumb_halfword (code, 0x21be);
+  append_stack_thumb_halfword (code, 0xf6cc);
+  append_stack_thumb_halfword (code, 0x21fe);
+
+  for (i = 0; i != STACK_WINDOW_SLOTS; i++)
+  {
+    append_stack_thumb_halfword (code, 0xf84d);
+    append_stack_thumb_halfword (code, 0x1c00 | (STACK_PROBE_OFFSET - i * 4));
+  }
+
+  append_stack_thumb_halfword (code, 0x2714);
+  append_stack_thumb_halfword (code, 0xdf00);
+
+  for (i = 0; i != STACK_WINDOW_SLOTS; i++)
+  {
+    append_stack_thumb_halfword (code, 0xf85d);
+    append_stack_thumb_halfword (code, 0x1c00 | (STACK_PROBE_OFFSET - i * 4));
+    append_stack_thumb_halfword (code, 0xf8c4);
+    append_stack_thumb_halfword (code, 0x1000 | (i * 4));
+  }
+
+  append_stack_thumb_halfword (code, 0xbdb0);
+  append_stack_thumb_halfword (code, 0xbf00);
+
+  return code;
+}
+
+static void
+append_stack_thumb_halfword (GByteArray * code,
+                             guint16 insn)
+{
+  guint8 bytes[2];
+
+  bytes[0] = insn & 0xff;
+  bytes[1] = insn >> 8;
+
+  g_byte_array_append (code, bytes, sizeof (bytes));
+}
+
+#endif
 
 static void
 append_stack_arm_word (GByteArray * code,
