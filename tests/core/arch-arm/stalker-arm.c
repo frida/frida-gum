@@ -101,6 +101,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_itttt_eq_blx_reg)
   TESTENTRY (thumb_it_flags)
   TESTENTRY (thumb_it_flags2)
+  TESTENTRY (thumb_it_scratch_regs)
   TESTENTRY (thumb_tbb)
   TESTENTRY (thumb_tbh)
 
@@ -2383,6 +2384,27 @@ TESTCASE (thumb_it_flags2)
   INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_it_flags2, 2);
 
   g_assert_cmpuint (fixture->sink->events->length, ==, 0);
+}
+
+TESTCODE (thumb_it_scratch_regs,
+  0x40, 0xb5,             /* push {r6, lr}        */
+  0x00, 0x23,             /* movs r3, 0           */
+  0x00, 0x26,             /* movs r6, 0           */
+  0x02, 0x20,             /* movs r0, 2           */
+  0x01, 0x28,             /* cmp r0, 1            */
+  0x0c, 0xbf,             /* ite eq               */
+  0x43, 0xf0, 0x04, 0x03, /* orreq r3, r3, 4      */
+  0x46, 0xf0, 0x02, 0x06, /* orrne r6, r6, 2      */
+  0x1c, 0xbf,             /* itt ne               */
+  0x43, 0xf0, 0x01, 0x03, /* orrne r3, r3, 1      */
+  0x46, 0xf0, 0x04, 0x06, /* orrne r6, r6, 4      */
+  0x98, 0x19,             /* adds r0, r3, r6      */
+  0x40, 0xbd,             /* pop {r6, pc}         */
+);
+
+TESTCASE (thumb_it_scratch_regs)
+{
+  INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_it_scratch_regs, 7);
 }
 
 TESTCODE (thumb_tbb,
