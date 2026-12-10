@@ -2155,7 +2155,7 @@ gum_x86_writer_put_mov_reg_reg_offset_ptr (GumX86Writer * self,
       | (dst.index << 3) | src.index;
   gum_x86_writer_commit (self, 2);
 
-  if (src.meta == GUM_X86_META_XSP)
+  if (src.index == 4)
     gum_x86_writer_put_u8 (self, 0x24);
 
   if (offset_fits_in_i8)
