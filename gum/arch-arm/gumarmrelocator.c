@@ -47,8 +47,6 @@ static void gum_arm_relocator_put_original_value (GumCodeGenCtx * ctx,
     guint32 pushed_size);
 static gboolean gum_arm_relocator_rewrite_b (GumArmRelocator * self,
     cs_mode target_mode, GumCodeGenCtx * ctx);
-static gboolean gum_arm_relocator_rewrite_b_cond (GumArmRelocator * self,
-    GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_bl (GumArmRelocator * self,
     cs_mode target_mode, GumCodeGenCtx * ctx);
 
@@ -303,10 +301,7 @@ gum_arm_relocator_write_one (GumArmRelocator * self)
       rewritten = gum_arm_relocator_rewrite_sub (self, &ctx);
       break;
     case ARM_INS_B:
-      if (gum_arm_branch_is_unconditional (insn))
-        rewritten = gum_arm_relocator_rewrite_b (self, CS_MODE_ARM, &ctx);
-      else
-        rewritten = gum_arm_relocator_rewrite_b_cond (self, &ctx);
+      rewritten = gum_arm_relocator_rewrite_b (self, CS_MODE_ARM, &ctx);
       break;
     case ARM_INS_BX:
       rewritten = gum_arm_relocator_rewrite_b (self, CS_MODE_THUMB, &ctx);
@@ -441,6 +436,9 @@ gum_arm_insn_is_conditional_and_pc_relative (const cs_insn * insn)
 
   switch (insn->id)
   {
+    case ARM_INS_B:
+    case ARM_INS_BL:
+      return !gum_arm_branch_is_unconditional (insn);
     case ARM_INS_LDR:
     case ARM_INS_LDRH:
     case ARM_INS_VLDR:
@@ -970,35 +968,6 @@ gum_arm_relocator_rewrite_b (GumArmRelocator * self,
 
   gum_arm_writer_put_ldr_reg_address (ctx->output, ARM_REG_PC,
       (target_mode == CS_MODE_THUMB) ? target->imm | 1 : target->imm);
-  return TRUE;
-}
-
-static gboolean
-gum_arm_relocator_rewrite_b_cond (GumArmRelocator * self,
-                                  GumCodeGenCtx * ctx)
-{
-  const cs_arm_op * target = &ctx->detail->operands[0];
-  gsize unique_id = GPOINTER_TO_SIZE (ctx->output->code) << 1;
-  gconstpointer is_true = GSIZE_TO_POINTER (unique_id | 1);
-  gconstpointer is_false = GSIZE_TO_POINTER (unique_id | 0);
-
-  if (target->type != ARM_OP_IMM)
-    return FALSE;
-
-  gum_arm_writer_put_b_cond_label (ctx->output, ctx->detail->cc, is_true);
-  gum_arm_writer_put_b_label (ctx->output, is_false);
-
-  gum_arm_writer_put_label (ctx->output, is_true);
-  gum_arm_writer_put_push_regs (ctx->output, 1, ARM_REG_R0);
-  gum_arm_writer_put_push_regs (ctx->output, 1, ARM_REG_R0);
-  gum_arm_writer_put_ldr_reg_address (ctx->output, ARM_REG_R0,
-      target->imm);
-  gum_arm_writer_put_str_reg_reg_offset (ctx->output, ARM_REG_R0,
-      ARM_REG_SP, 4);
-  gum_arm_writer_put_pop_regs (ctx->output, 2, ARM_REG_R0, ARM_REG_PC);
-
-  gum_arm_writer_put_label (ctx->output, is_false);
-
   return TRUE;
 }
 

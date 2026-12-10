@@ -69,6 +69,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (b_cond_imm_a1_negative_should_be_rewritten)
   TESTENTRY (bl_imm_a1_positive_should_be_rewritten)
   TESTENTRY (bl_imm_a1_negative_should_be_rewritten)
+  TESTENTRY (bl_cond_imm_a1_should_be_rewritten)
   TESTENTRY (blx_imm_a2_positive_should_be_rewritten)
   TESTENTRY (blx_imm_a2_negative_should_be_rewritten)
 #ifdef HAVE_ARM
@@ -1243,16 +1244,12 @@ TESTCASE (b_cond_imm_a1_positive_should_be_rewritten)
     { 0x1a000001 }, 1,          /* bne pc + 4           */
     {
       0x1a000000,               /* bne is_true          */
-      0xea000004,               /* b   is_false         */
-      0xe92d0001,               /* push {r0}            */
-      0xe92d0001,               /* push {r0}            */
-      0xe59f0004,               /* ldr r0, [pc, #4]     */
-      0xe58d0004,               /* str r0, [sp, #4]     */
-      0xe8bd8001,               /* pop {r0, pc}         */
+      0xea000000,               /* b   is_false         */
+      0xe51ff004,               /* ldr pc, [pc, #-4]    */
       0xffffffff                /* <calculated PC       */
                                 /*  goes here>          */
-    }, 8,
-    7, 4,
+    }, 4,
+    3, 4,
     -1, -1
   };
   branch_scenario_execute (&bs, fixture);
@@ -1265,16 +1262,12 @@ TESTCASE (b_cond_imm_a1_negative_should_be_rewritten)
     { 0x1affffff }, 1,          /* bne pc - 4           */
     {
       0x1a000000,               /* bne is_true          */
-      0xea000004,               /* b   is_false         */
-      0xe92d0001,               /* push {r0}            */
-      0xe92d0001,               /* push {r0}            */
-      0xe59f0004,               /* ldr r0, [pc, #4]     */
-      0xe58d0004,               /* str r0, [sp, #4]     */
-      0xe8bd8001,               /* pop {r0, pc}         */
+      0xea000000,               /* b   is_false         */
+      0xe51ff004,               /* ldr pc, [pc, #-4]    */
       0xffffffff                /* <calculated PC       */
                                 /*  goes here>          */
-    }, 8,
-    7, -4,
+    }, 4,
+    3, -4,
     -1, -1
   };
   branch_scenario_execute (&bs, fixture);
@@ -1314,6 +1307,27 @@ TESTCASE (bl_imm_a1_negative_should_be_rewritten)
     }, 4,
     3, -4,
     2, 2
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (bl_cond_imm_a1_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_BL,
+    { 0x1b000001 }, 1,          /* blne pc + 4       */
+    {
+      0x1a000000,               /* bne is_true       */
+      0xea000001,               /* b   is_false      */
+      0xe59fe000,               /* ldr lr, [pc, #0]  */
+      0xe59ff000,               /* ldr pc, [pc, #0]  */
+      0xffffffff,               /* <calculated LR    */
+                                /*  goes here>       */
+      0xffffffff                /* <calculated PC    */
+                                /*  goes here>       */
+    }, 6,
+    5, 4,
+    4, 4
   };
   branch_scenario_execute (&bs, fixture);
 }
