@@ -1,0 +1,174 @@
+/*
+ * Copyright (C) 2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ *
+ * Licence: wxWindows Library Licence, Version 3.1
+ */
+
+#ifndef __GUM_STALKER_ARM_PRIV_H__
+#define __GUM_STALKER_ARM_PRIV_H__
+
+#include "gumarmrelocator.h"
+#include "gumarmwriter.h"
+#include "gumspinlock.h"
+#include "gumthumbrelocator.h"
+#include "gumthumbwriter.h"
+#include "gumunwindbroker.h"
+
+#if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+# define GUM_HAVE_UNWIND_PC_TRANSLATION 1
+#endif
+
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (HAVE_ANDROID)
+# define GUM_INVALIDATE_STUB_SIZE 28
+#elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE)
+# define GUM_INVALIDATE_STUB_SIZE 24
+#else
+# define GUM_INVALIDATE_STUB_SIZE 20
+#endif
+#define GUM_ENTRY_VENEER_SIZE 8
+
+#define GUM_STALKER_CODE_SLAB_SIZE_DYNAMIC         (4 * 1024 * 1024)
+#define GUM_STALKER_POOL_SLAB_SIZE_DYNAMIC         4096
+#define GUM_STALKER_SLOW_SLAB_SIZE_DYNAMIC         (4 * 1024 * 1024)
+#define GUM_STALKER_BLOCK_WORST_CASE_CAPACITY      4096
+#define GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY 0
+#define GUM_STALKER_BRANCH_TARGET_SHIFT            0
+#define GUM_STALKER_TAG_EXCLUDED_CALL(t)           ((guint8 *) (t) + 1)
+#define GUM_STALKER_CPU_TYPE                       GUM_CPU_ARM
+#define GUM_STALKER_CODE_VERSION                   1
+#define GUM_STALKER_N_HELPERS                      2
+#define GUM_STALKER_N_INVALIDATORS                 2
+#define GUM_STALKER_FIRST_INVALIDATOR              GUM_HELPER_ARM_INVALIDATOR
+#define GUM_STALKER_TRAMPOLINE_SIZE \
+    (GUM_INVALIDATE_STUB_SIZE + GUM_ENTRY_VENEER_SIZE)
+#define GUM_STALKER_FAR_LINK_STUB_MAX_SIZE         8
+#define GUM_STALKER_BODY_OFFSET                    0
+#define GUM_STALKER_ENTRY_FIELD_OFFSET             0
+
+G_BEGIN_DECLS
+
+typedef struct _GumExecCtxFrame GumExecCtxFrame;
+typedef struct _GumExecFrame GumExecFrame;
+
+struct _GumStalker
+{
+  GObject parent;
+
+  guint ic_entries;
+
+  gsize ctx_size;
+  gsize ctx_header_size;
+
+  goffset frames_offset;
+  gsize frames_size;
+
+  goffset thunks_offset;
+  gsize thunks_size;
+
+  gsize shared_code_range_size;
+  gsize private_code_range_size;
+  gsize entry_reach;
+  gsize range_header_size;
+
+  gsize store_size;
+  gsize store_header_size;
+
+  goffset code_slab_offset;
+  gsize code_slab_size_initial;
+  gsize code_slab_size_dynamic;
+
+  goffset pool_slab_offset;
+  gsize pool_slab_size_initial;
+  gsize pool_slab_size_dynamic;
+
+  goffset slow_slab_offset;
+  gsize slow_slab_size_initial;
+  gsize slow_slab_size_dynamic;
+
+  gsize data_slab_size_initial;
+  gsize data_slab_size_dynamic;
+
+  goffset scratch_slab_offset;
+  gsize scratch_slab_size;
+
+  gsize unit_size;
+
+  gsize page_size;
+  GumCpuFeatures cpu_features;
+  GumCodeWriteMode code_write_mode;
+
+  GMutex mutex;
+  GSList * contexts;
+  GSList * shared_stores;
+
+  GArray * exclusions;
+  gint trust_threshold;
+  volatile gboolean any_probes_attached;
+  volatile gint last_probe_id;
+  GumSpinlock probe_lock;
+  GHashTable * probe_target_by_id;
+  GHashTable * probe_array_by_address;
+
+  GumUnwindBroker * unwind_broker;
+};
+
+struct _GumExecCtx
+{
+  volatile gint state;
+  GumExecBlock * current_block;
+  GumExecCtxFrame * frame;
+  gpointer stack_base;
+  gpointer stack_top;
+  gint64 destroy_pending_since;
+
+  GumStalker * stalker;
+  GumThreadId thread_id;
+
+  GumStalkerTransformer * transformer;
+  GumCodeStore * store;
+
+  GumEventSink * sink;
+  gboolean sink_started;
+  GumEventType sink_mask;
+  gpointer last_exec_location;
+  void (* sink_process_impl) (GumEventSink * self, const GumEvent * event,
+      GumCpuContext * cpu_context);
+  GumStalkerObserver * observer;
+
+  gboolean unfollow_called_while_still_following;
+  gpointer pending_return_location;
+  guint pending_calls;
+  GumExecFrame * current_frame;
+  GumExecFrame * first_frame;
+  GumExecFrame * frames;
+
+  gconstpointer activation_target;
+  guint32 cpsr;
+
+  gpointer departure_target;
+
+  gpointer thunks;
+  gpointer departure_thunk;
+  gpointer infect_thunk;
+};
+
+struct _GumCodeStoreWriters
+{
+  GumArmWriter arm_writer;
+  GumArmWriter arm_slow_writer;
+  GumArmRelocator arm_relocator;
+
+  GumThumbWriter thumb_writer;
+  GumThumbWriter thumb_slow_writer;
+  GumThumbRelocator thumb_relocator;
+};
+
+enum
+{
+  GUM_HELPER_ARM_INVALIDATOR,
+  GUM_HELPER_THUMB_INVALIDATOR,
+};
+
+G_END_DECLS
+
+#endif

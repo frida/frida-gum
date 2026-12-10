@@ -91,6 +91,9 @@ G_END_DECLS
 #ifdef HAVE_I386
 # include "backend-x86/gumstalker-x86-priv.h"
 #endif
+#ifdef HAVE_ARM
+# include "backend-arm/gumstalker-arm-priv.h"
+#endif
 #ifdef HAVE_ARM64
 # include "backend-arm64/gumstalker-arm64-priv.h"
 #endif
