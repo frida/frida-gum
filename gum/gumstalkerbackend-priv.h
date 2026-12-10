@@ -8,6 +8,7 @@
 #define __GUM_STALKER_BACKEND_PRIV_H__
 
 #include "gumstalker-priv.h"
+#include "gumtls.h"
 #ifdef GUM_HAVE_STALKER_CACHE
 # include "gumstalkercache-priv.h"
 #endif
@@ -61,6 +62,16 @@ struct _GumExecCtxSlotLayout
   guint64 cookie;
   guint32 base_offset;
   guint32 value_offset;
+};
+
+struct _GumExecCtxSlot
+{
+  GumTlsKey key;
+  gboolean has_layout;
+  GumExecCtxSlotLayout layout;
+#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
+  gsize key_sequence;
+#endif
 };
 
 G_END_DECLS
