@@ -186,6 +186,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_invalidation_should_allow_block_to_grow)
   TESTENTRY (arm_invalidation_should_release_callouts_of_grown_block)
   TESTENTRY (thumb_invalidation_should_release_callouts_of_grown_block)
+  TESTENTRY (arm_invalidation_should_apply_to_linked_block_repeatedly)
+  TESTENTRY (thumb_invalidation_should_apply_to_linked_block_repeatedly)
   TESTENTRY (arm_invalidation_should_leave_next_block_intact)
   TESTENTRY (thumb_invalidation_should_leave_next_block_intact)
   TESTENTRY (invalidation_should_leave_pending_return_intact)
@@ -444,6 +446,10 @@ static void add_n_return_value_increments (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void test_invalidation_callout_release_with_target (GumAddress target,
     TestArmStalkerFixture * fixture);
+static void test_linked_block_invalidation (TestArmStalkerFixture * fixture,
+    const guint32 * code, guint code_size, guint target_offset, cs_mode mode);
+static void add_n_increments_before_branch (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static void put_n_callouts (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void count_callout_invocation (GumCpuContext * cpu_context,
@@ -5345,6 +5351,126 @@ put_n_callouts (GumStalkerIterator * iterator,
         gum_stalker_iterator_put_callout (iterator, count_callout_invocation,
             ctx, count_callout_release);
         ctx->num_callouts_put++;
+      }
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+#define SUM_MAGIC_NUMBERS_COUNT 10
+
+TESTCODE (arm_sum_magic_numbers,
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, 0            */
+  0x0a, 0x10, 0xa0, 0xe3, /* mov r1, 10           */
+  0x02, 0x00, 0x00, 0xea, /* loop: b get_magic    */
+  0x01, 0x10, 0x51, 0xe2, /* back: subs r1, r1, 1 */
+  0xfc, 0xff, 0xff, 0x1a, /* bne loop             */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr                */
+  0x2a, 0x00, 0x80, 0xe2, /* get_magic: add r0, r0, 42 */
+  0xfa, 0xff, 0xff, 0xea  /* b back               */
+);
+
+TESTCODE (thumb_sum_magic_numbers,
+  0x00, 0x20,             /* movs r0, 0           */
+  0x0a, 0x21,             /* movs r1, 10          */
+  0x03, 0xe0,             /* loop: b get_magic    */
+  0x01, 0x39,             /* back: subs r1, 1     */
+  0xfc, 0xd1,             /* bne loop             */
+  0x70, 0x47,             /* bx lr                */
+  0x00, 0xbf,             /* nop                  */
+  0x2a, 0x30,             /* get_magic: adds r0, 42 */
+  0xf9, 0xe7              /* b back               */
+);
+
+TESTCASE (arm_invalidation_should_apply_to_linked_block_repeatedly)
+{
+  test_linked_block_invalidation (fixture, CODE_START (arm_sum_magic_numbers),
+      CODE_SIZE (arm_sum_magic_numbers), 24, CS_MODE_ARM);
+}
+
+TESTCASE (thumb_invalidation_should_apply_to_linked_block_repeatedly)
+{
+  test_linked_block_invalidation (fixture,
+      CODE_START (thumb_sum_magic_numbers),
+      CODE_SIZE (thumb_sum_magic_numbers), 14, CS_MODE_THUMB);
+}
+
+static void
+test_linked_block_invalidation (TestArmStalkerFixture * fixture,
+                                const guint32 * code,
+                                guint code_size,
+                                guint target_offset,
+                                cs_mode mode)
+{
+  GumAddress func;
+  gint (* sum_magic_numbers) (void);
+  InvalidationTransformContext ctx;
+  guint n;
+
+  func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
+  if (mode == CS_MODE_THUMB)
+    func |= 1;
+  sum_magic_numbers = GSIZE_TO_POINTER (func);
+
+  ctx.stalker = fixture->stalker;
+  ctx.target_function = GSIZE_TO_POINTER (func + target_offset);
+  ctx.n = 0;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      add_n_increments_before_branch, &ctx, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+
+  g_assert_cmpint (sum_magic_numbers (), ==, SUM_MAGIC_NUMBERS_COUNT * 42);
+
+  for (n = 1; n != 20; n++)
+  {
+    ctx.n = n;
+    gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+    g_assert_cmpint (sum_magic_numbers (), ==,
+        SUM_MAGIC_NUMBERS_COUNT * (42 + n));
+    g_assert_cmpint (sum_magic_numbers (), ==,
+        SUM_MAGIC_NUMBERS_COUNT * (42 + n));
+  }
+
+  gum_stalker_unfollow_me (fixture->stalker);
+}
+
+static void
+add_n_increments_before_branch (GumStalkerIterator * iterator,
+                                GumStalkerOutput * output,
+                                gpointer user_data)
+{
+  InvalidationTransformContext * ctx = user_data;
+  guint i;
+  const cs_insn * insn;
+  gboolean in_target_function = FALSE;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0)
+    {
+      in_target_function =
+          insn->address == (GPOINTER_TO_SIZE (ctx->target_function) & ~1);
+    }
+
+    if (insn->id == ARM_INS_B && in_target_function)
+    {
+      guint increment_index;
+
+      for (increment_index = 0; increment_index != ctx->n; increment_index++)
+      {
+        if (output->encoding == GUM_INSTRUCTION_SPECIAL)
+        {
+          gum_thumb_writer_put_add_reg_imm (output->writer.thumb, ARM_REG_R0,
+              1);
+        }
+        else
+        {
+          gum_arm_writer_put_add_reg_u16 (output->writer.arm, ARM_REG_R0, 1);
+        }
       }
     }
 

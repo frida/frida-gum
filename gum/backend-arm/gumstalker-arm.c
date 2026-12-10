@@ -355,6 +355,7 @@ struct _GumExecBlock
 
   GumExecBlockFlags flags;
   gint recycle_count;
+  gboolean invalidated;
 };
 
 enum _GumExecBlockFlags
@@ -642,6 +643,12 @@ static GumExecBlock * gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
     gpointer real_address, gpointer * code_address);
 static void gum_exec_ctx_recompile_block (GumExecCtx * ctx,
     GumExecBlock * block);
+static void gum_exec_ctx_do_recompile_block (GumExecCtx * ctx,
+    GumExecBlock * block);
+static GumExecBlock * gum_exec_ctx_compile_storage_block (GumExecCtx * ctx,
+    GumExecBlock * block);
+static void gum_exec_ctx_rewrite_block (GumExecCtx * ctx,
+    GumExecBlock * block);
 static void gum_exec_ctx_compile_block (GumExecCtx * ctx, GumExecBlock * block,
     gconstpointer input_code, gpointer output_code, GumAddress output_pc,
     guint * input_size, guint * output_size);
@@ -755,7 +762,12 @@ static void gum_exec_block_commit_slow_code (GumExecBlock * block);
 static void gum_exec_block_clear (GumExecBlock * block);
 static void gum_exec_block_release_callouts (GumExecBlock * block);
 static void gum_exec_block_commit (GumExecBlock * block);
+static gboolean gum_exec_block_matches_real_code (GumExecBlock * block);
 static void gum_exec_block_invalidate (GumExecBlock * block);
+static void gum_exec_block_replace (GumExecBlock * block, GumExecCtx * ctx);
+static void gum_exec_block_update_patch_point (GumExecBlock * block);
+static gconstpointer gum_exec_block_compute_entry_target (
+    GumExecBlock * block);
 static void gum_exec_block_route_entry (GumExecBlock * block,
     gconstpointer target);
 static guint8 * gum_exec_block_get_trampoline (GumExecBlock * block);
@@ -3317,6 +3329,7 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
 {
   GumExecBlock ** block_ptr, * block;
   gpointer start_address;
+  gboolean compiled;
 
   block_ptr = gum_strip_thumb_bit (trampoline_return_address);
   block = *block_ptr;
@@ -3327,17 +3340,35 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
   if (gum_exec_ctx_maybe_unfollow (ctx, start_address))
     return;
 
-  gum_exec_ctx_recompile_block (ctx, block);
+  gum_spinlock_acquire (&ctx->code_lock);
+
+  if (block->invalidated)
+  {
+    gum_exec_ctx_do_recompile_block (ctx, block);
+    compiled = TRUE;
+  }
+  else
+  {
+    gum_exec_block_update_patch_point (block);
+    compiled = FALSE;
+  }
 
   ctx->current_block = block;
-  ctx->frame->resume_at =
-      gum_exec_block_encode_instruction_pointer (block, block->code_start);
+  ctx->frame->resume_at = gum_exec_block_encode_instruction_pointer (block,
+      (block->storage_block != NULL)
+          ? block->storage_block->code_start
+          : block->code_start);
 
   if (start_address == ctx->activation_target)
   {
     ctx->activation_target = NULL;
     ctx->current_block->flags |= GUM_EXEC_BLOCK_ACTIVATION_TARGET;
   }
+
+  gum_exec_ctx_release_code_lock (ctx);
+
+  if (compiled)
+    gum_exec_ctx_maybe_emit_compile_event (ctx, block);
 
   gum_exec_ctx_maybe_unfollow (ctx, start_address);
 }
@@ -3373,8 +3404,7 @@ gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
 
     still_up_to_date =
         (trust_threshold >= 0 && block->recycle_count >= trust_threshold) ||
-        memcmp (block->real_start, gum_exec_block_get_snapshot_start (block),
-            block->real_size) == 0;
+        gum_exec_block_matches_real_code (block);
 
     gum_exec_ctx_release_code_lock (ctx);
 
@@ -3415,16 +3445,51 @@ static void
 gum_exec_ctx_recompile_block (GumExecCtx * ctx,
                               GumExecBlock * block)
 {
+  gum_spinlock_acquire (&ctx->code_lock);
+  gum_exec_ctx_do_recompile_block (ctx, block);
+  gum_exec_ctx_release_code_lock (ctx);
+
+  gum_exec_ctx_maybe_emit_compile_event (ctx, block);
+}
+
+static void
+gum_exec_ctx_do_recompile_block (GumExecCtx * ctx,
+                                 GumExecBlock * block)
+{
+  if (_gum_stalker_generated_code_is_thread_agnostic ())
+    gum_exec_block_replace (block, ctx);
+  else
+    gum_exec_ctx_rewrite_block (ctx, block);
+}
+
+static GumExecBlock *
+gum_exec_ctx_compile_storage_block (GumExecCtx * ctx,
+                                    GumExecBlock * block)
+{
+  GumExecBlock * storage_block;
+
+  storage_block = gum_exec_block_new (ctx,
+      gum_exec_block_encode_instruction_pointer (block, block->real_start));
+  storage_block->flags |=
+      block->flags & GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS;
+  gum_exec_ctx_compile_block (ctx, storage_block, block->real_start,
+      storage_block->code_start, GUM_ADDRESS (storage_block->code_start),
+      &storage_block->real_size, &storage_block->code_size);
+  gum_exec_block_commit (storage_block);
+
+  return storage_block;
+}
+
+static void
+gum_exec_ctx_rewrite_block (GumExecCtx * ctx,
+                            GumExecBlock * block)
+{
   GumStalker * stalker = ctx->stalker;
   guint8 * internal_code = block->code_start;
   GumCodeSlab * slab;
   guint8 * scratch_base;
   guint input_size, output_size;
   gsize new_snapshot_size, new_block_size;
-
-  gum_spinlock_acquire (&ctx->code_lock);
-
-  gum_stalker_thaw (stalker, internal_code, block->capacity);
 
   if (block->storage_block != NULL)
     gum_exec_block_clear (block->storage_block);
@@ -3442,6 +3507,7 @@ gum_exec_ctx_recompile_block (GumExecCtx * ctx,
       GUM_ADDRESS (internal_code), &input_size, &output_size);
 
   block->code_slab = slab;
+  block->invalidated = FALSE;
 
   new_snapshot_size =
       gum_stalker_snapshot_space_needed_for (stalker, input_size);
@@ -3453,37 +3519,20 @@ gum_exec_ctx_recompile_block (GumExecCtx * ctx,
     block->real_size = input_size;
     block->code_size = output_size;
 
+    gum_stalker_thaw (stalker, internal_code, block->capacity);
     memcpy (internal_code, scratch_base, output_size);
     memcpy (gum_exec_block_get_snapshot_start (block), block->real_start,
         new_snapshot_size);
-
     gum_stalker_freeze (stalker, internal_code, new_block_size);
   }
   else
   {
-    GumExecBlock * storage_block;
-
     gum_exec_block_release_callouts (block);
 
-    storage_block = gum_exec_block_new (ctx,
-        gum_exec_block_encode_instruction_pointer (block, block->real_start));
-    gum_exec_ctx_compile_block (ctx, block, block->real_start,
-        storage_block->code_start, GUM_ADDRESS (storage_block->code_start),
-        &storage_block->real_size, &storage_block->code_size);
-    gum_exec_block_commit (storage_block);
-
-    block->storage_block = storage_block;
-
-    gum_stalker_freeze (stalker, internal_code, block->capacity);
-
-    gum_exec_block_route_entry (block, storage_block->code_start);
+    gum_exec_block_replace (block, ctx);
   }
 
   gum_exec_block_commit_slow_code (block);
-
-  gum_exec_ctx_release_code_lock (ctx);
-
-  gum_exec_ctx_maybe_emit_compile_event (ctx, block);
 }
 
 static void
@@ -6017,10 +6066,50 @@ gum_exec_block_commit (GumExecBlock * block)
   gum_exec_block_commit_slow_code (block);
 }
 
+static gboolean
+gum_exec_block_matches_real_code (GumExecBlock * block)
+{
+  GumExecBlock * version = (block->storage_block != NULL)
+      ? block->storage_block
+      : block;
+
+  return memcmp (version->real_start,
+      gum_exec_block_get_snapshot_start (version), version->real_size) == 0;
+}
+
 static void
 gum_exec_block_invalidate (GumExecBlock * block)
 {
-  gum_exec_block_route_entry (block, gum_exec_block_get_trampoline (block));
+  block->invalidated = TRUE;
+  gum_exec_block_update_patch_point (block);
+}
+
+static void
+gum_exec_block_replace (GumExecBlock * block,
+                        GumExecCtx * ctx)
+{
+  block->storage_block = gum_exec_ctx_compile_storage_block (ctx, block);
+  block->invalidated = FALSE;
+  gum_exec_block_update_patch_point (block);
+}
+
+static void
+gum_exec_block_update_patch_point (GumExecBlock * block)
+{
+  gum_exec_block_route_entry (block,
+      gum_exec_block_compute_entry_target (block));
+}
+
+static gconstpointer
+gum_exec_block_compute_entry_target (GumExecBlock * block)
+{
+  if (block->invalidated)
+    return gum_exec_block_get_trampoline (block);
+
+  if (block->storage_block == NULL)
+    return NULL;
+
+  return block->storage_block->code_start;
 }
 
 static void
