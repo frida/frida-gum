@@ -9,6 +9,7 @@
 #include "gumlibc.h"
 #include "gummemory.h"
 #include "gumx86reader.h"
+#include "gumx86relocator-priv.h"
 
 #include <string.h>
 
@@ -22,10 +23,13 @@ struct _GumCodeGenCtx
   GumAddress pc;
 
   GumX86Writer * code_writer;
+
+  x86_reg spill_segment;
+  gpointer spill_slot;
 };
 
 static gboolean gum_x86_relocator_write_one_instruction (
-    GumX86Relocator * self);
+    GumX86Relocator * self, x86_reg spill_segment, gpointer spill_slot);
 static void gum_x86_relocator_put_label_for (GumX86Relocator * self,
     cs_insn * insn);
 
@@ -35,6 +39,8 @@ static gboolean gum_x86_relocator_rewrite_conditional_branch (
     GumX86Relocator * self, GumCodeGenCtx * ctx);
 static gboolean gum_x86_relocator_rewrite_if_rip_relative (
     GumX86Relocator * self, GumCodeGenCtx * ctx);
+static void gum_code_gen_ctx_put_spill (GumCodeGenCtx * ctx, GumX86Reg reg);
+static void gum_code_gen_ctx_put_unspill (GumCodeGenCtx * ctx, GumX86Reg reg);
 
 static gboolean gum_x86_branch_is_to_next_instruction (cs_insn * insn);
 static gboolean gum_x86_call_try_parse_get_pc_thunk (cs_insn * insn,
@@ -290,17 +296,30 @@ gum_x86_relocator_write_one (GumX86Relocator * self)
 
   gum_x86_relocator_put_label_for (self, cur);
 
-  return gum_x86_relocator_write_one_instruction (self);
+  return gum_x86_relocator_write_one_instruction (self, X86_REG_INVALID,
+      self->scratch_spill_slot);
 }
 
 gboolean
 gum_x86_relocator_write_one_no_label (GumX86Relocator * self)
 {
-  return gum_x86_relocator_write_one_instruction (self);
+  return gum_x86_relocator_write_one_instruction (self, X86_REG_INVALID,
+      self->scratch_spill_slot);
+}
+
+gboolean
+_gum_x86_relocator_write_one_no_label_spilling_to (GumX86Relocator * self,
+                                                   x86_reg segment,
+                                                   guint32 offset)
+{
+  return gum_x86_relocator_write_one_instruction (self, segment,
+      GSIZE_TO_POINTER (offset));
 }
 
 static gboolean
-gum_x86_relocator_write_one_instruction (GumX86Relocator * self)
+gum_x86_relocator_write_one_instruction (GumX86Relocator * self,
+                                         x86_reg spill_segment,
+                                         gpointer spill_slot)
 {
   cs_insn * insn;
   GumCodeGenCtx ctx;
@@ -314,6 +333,9 @@ gum_x86_relocator_write_one_instruction (GumX86Relocator * self)
   ctx.pc = insn->address + insn->size;
 
   ctx.code_writer = self->output;
+
+  ctx.spill_segment = spill_segment;
+  ctx.spill_slot = spill_slot;
 
   switch (insn->id)
   {
@@ -738,16 +760,12 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   mod = 2;
   rm = rip_reg - GUM_X86_RAX;
 
-  if (self->scratch_spill_slot != NULL)
+  if (ctx->spill_slot != NULL)
   {
     if (insn->id == X86_INS_PUSH)
       gum_x86_writer_put_push_reg (cw, GUM_X86_RAX);
 
-    if (!gum_x86_writer_put_mov_near_ptr_reg (cw,
-        GUM_ADDRESS (self->scratch_spill_slot), rip_reg))
-    {
-      g_assert_not_reached ();
-    }
+    gum_code_gen_ctx_put_spill (ctx, rip_reg);
     gum_x86_writer_put_mov_reg_address (cw, rip_reg, ctx->pc);
 
     if (insn->id == X86_INS_PUSH)
@@ -763,11 +781,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
       gum_x86_writer_put_bytes (cw, code, insn->size);
     }
 
-    if (!gum_x86_writer_put_mov_reg_near_ptr (cw, rip_reg,
-        GUM_ADDRESS (self->scratch_spill_slot)))
-    {
-      g_assert_not_reached ();
-    }
+    gum_code_gen_ctx_put_unspill (ctx, rip_reg);
 
     return TRUE;
   }
@@ -808,6 +822,56 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   }
 
   return TRUE;
+}
+
+static void
+gum_code_gen_ctx_put_spill (GumCodeGenCtx * ctx,
+                            GumX86Reg reg)
+{
+  GumX86Writer * cw = ctx->code_writer;
+  const guint32 offset = GPOINTER_TO_SIZE (ctx->spill_slot);
+
+  switch (ctx->spill_segment)
+  {
+    case X86_REG_FS:
+      gum_x86_writer_put_mov_fs_u32_ptr_reg (cw, offset, reg);
+      break;
+    case X86_REG_GS:
+      gum_x86_writer_put_mov_gs_u32_ptr_reg (cw, offset, reg);
+      break;
+    default:
+      if (!gum_x86_writer_put_mov_near_ptr_reg (cw,
+          GUM_ADDRESS (ctx->spill_slot), reg))
+      {
+        g_assert_not_reached ();
+      }
+      break;
+  }
+}
+
+static void
+gum_code_gen_ctx_put_unspill (GumCodeGenCtx * ctx,
+                              GumX86Reg reg)
+{
+  GumX86Writer * cw = ctx->code_writer;
+  const guint32 offset = GPOINTER_TO_SIZE (ctx->spill_slot);
+
+  switch (ctx->spill_segment)
+  {
+    case X86_REG_FS:
+      gum_x86_writer_put_mov_reg_fs_u32_ptr (cw, reg, offset);
+      break;
+    case X86_REG_GS:
+      gum_x86_writer_put_mov_reg_gs_u32_ptr (cw, reg, offset);
+      break;
+    default:
+      if (!gum_x86_writer_put_mov_reg_near_ptr (cw, reg,
+          GUM_ADDRESS (ctx->spill_slot)))
+      {
+        g_assert_not_reached ();
+      }
+      break;
+  }
 }
 
 static gboolean
