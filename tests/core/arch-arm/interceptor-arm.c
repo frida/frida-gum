@@ -87,24 +87,18 @@ struct _GumEmitLrFuncContext
   gsize caller_lr;
 };
 
+static gpointer allocate_code_near_module_header (gsize size);
 static void gum_emit_lr_thunk (gpointer mem, gpointer user_data);
 static void gum_emit_lr_func (gpointer mem, gpointer user_data);
 
 TESTCASE (attach_to_thumb_thunk_reading_lr)
 {
-  GumAddressSpec spec;
-  gsize page_size, code_size;
+  gsize code_size;
   GumEmitLrThunkContext ctx;
 
-  spec.near_address = GSIZE_TO_POINTER (
-      gum_module_get_range (gum_process_get_main_module ())->base_address);
-  spec.max_distance = GUM_THUMB_B_MAX_DISTANCE - 4096;
+  code_size = gum_query_page_size ();
 
-  page_size = gum_query_page_size ();
-  code_size = page_size;
-
-  ctx.code = gum_memory_allocate_near (&spec, code_size, page_size,
-      GUM_PAGE_RW);
+  ctx.code = allocate_code_near_module_header (code_size);
   ctx.run = NULL;
   ctx.thunk = NULL;
   ctx.expected_lr = 0;
@@ -119,6 +113,23 @@ TESTCASE (attach_to_thumb_thunk_reading_lr)
 
   interceptor_fixture_detach (fixture, 0);
   gum_memory_free (ctx.code, code_size);
+}
+
+static gpointer
+allocate_code_near_module_header (gsize size)
+{
+  GumAddressSpec spec;
+  gpointer code;
+
+  spec.near_address = GSIZE_TO_POINTER (
+      gum_module_get_range (gum_process_get_libc_module ())->base_address);
+  spec.max_distance = GUM_THUMB_B_MAX_DISTANCE - 4096;
+
+  code = gum_memory_allocate_near (&spec, size, gum_query_page_size (),
+      GUM_PAGE_RW);
+  g_assert_nonnull (code);
+
+  return code;
 }
 
 static void
@@ -153,19 +164,12 @@ gum_emit_lr_thunk (gpointer mem,
 
 TESTCASE (attach_to_thumb_function_reading_lr)
 {
-  GumAddressSpec spec;
-  gsize page_size, code_size;
+  gsize code_size;
   GumEmitLrFuncContext ctx;
 
-  spec.near_address = GSIZE_TO_POINTER (
-      gum_module_get_range (gum_process_get_main_module ())->base_address);
-  spec.max_distance = GUM_THUMB_B_MAX_DISTANCE - 4096;
+  code_size = gum_query_page_size ();
 
-  page_size = gum_query_page_size ();
-  code_size = page_size;
-
-  ctx.code = gum_memory_allocate_near (&spec, code_size, page_size,
-      GUM_PAGE_RW);
+  ctx.code = allocate_code_near_module_header (code_size);
   ctx.run = NULL;
   ctx.func = NULL;
   ctx.caller_lr = 0;
