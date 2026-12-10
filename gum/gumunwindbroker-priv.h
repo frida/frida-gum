@@ -22,6 +22,10 @@ G_GNUC_INTERNAL gboolean _gum_unwind_broker_dispatch_install_resume_context (
 
 G_GNUC_INTERNAL void _gum_unwind_broker_set_ip (gpointer unwind_context,
     GumAddress ip);
+#ifdef HAVE_ARM
+G_GNUC_INTERNAL guint32 _gum_unwind_broker_get_gr (gpointer unwind_context,
+    guint regno);
+#endif
 
 G_GNUC_INTERNAL void _gum_unwind_broker_backend_activate (
     GumInterceptor * interceptor);

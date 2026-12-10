@@ -699,6 +699,10 @@ static void gum_exec_block_write_arm_handle_excluded (GumExecBlock * block,
     const GumBranchTarget * target, gboolean call, GumGeneratorContext * gc);
 static void gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
     const GumBranchTarget * target, gboolean call, GumGeneratorContext * gc);
+static void gum_arm_writer_put_sync_shadow_from_live_regs (GumArmWriter * cw,
+    GumExecCtx * ctx);
+static void gum_thumb_writer_put_sync_shadow_from_live_regs (
+    GumThumbWriter * cw, GumExecCtx * ctx);
 static void gum_exec_block_write_arm_handle_not_taken (GumExecBlock * block,
     const GumBranchTarget * target, arm_cc cc, GumGeneratorContext * gc);
 static void gum_exec_block_write_thumb_handle_not_taken (GumExecBlock * block,
@@ -2497,6 +2501,7 @@ gum_stalker_install_unwind_resume_context (GumUnwindPcTranslator * translator,
 #ifdef HAVE_LINUX
   GumExecCtx * ctx;
   gpointer resume_ip;
+  guint i;
 
   ctx = gum_stalker_get_exec_ctx ();
   if (ctx == NULL)
@@ -2505,6 +2510,12 @@ gum_stalker_install_unwind_resume_context (GumUnwindPcTranslator * translator,
   resume_ip = gum_exec_ctx_switch_block (ctx, NULL,
       GSIZE_TO_POINTER (real_resume_ip), NULL);
   _gum_unwind_broker_set_ip (unwind_context, GPOINTER_TO_SIZE (resume_ip));
+
+  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
+  {
+    ctx->scratch_shadow[i] = _gum_unwind_broker_get_gr (unwind_context,
+        gum_scratch_regs[i] - ARM_REG_R0);
+  }
 
   ctx->pending_calls--;
 
@@ -4126,6 +4137,8 @@ gum_exec_ctx_emit_call_event (GumExecCtx * ctx,
   cpu_context->pc = GPOINTER_TO_SIZE (location);
 
   ctx->sink_process_impl (ctx->sink, &ev, cpu_context);
+
+  gum_exec_ctx_seed_scratch_shadow_from_cpu_context (ctx, cpu_context);
 }
 
 static void
@@ -4146,6 +4159,8 @@ gum_exec_ctx_emit_ret_event (GumExecCtx * ctx,
   cpu_context->pc = GPOINTER_TO_SIZE (location);
 
   ctx->sink_process_impl (ctx->sink, &ev, cpu_context);
+
+  gum_exec_ctx_seed_scratch_shadow_from_cpu_context (ctx, cpu_context);
 }
 
 static void
@@ -4175,6 +4190,8 @@ gum_exec_ctx_emit_exec_event (GumExecCtx * ctx,
   cpu_context->pc = GPOINTER_TO_SIZE (location);
 
   ctx->sink_process_impl (ctx->sink, &ev, cpu_context);
+
+  gum_exec_ctx_seed_scratch_shadow_from_cpu_context (ctx, cpu_context);
 }
 
 static void
@@ -4195,6 +4212,8 @@ gum_exec_ctx_emit_block_event (GumExecCtx * ctx,
   cpu_context->pc = GPOINTER_TO_SIZE (block->real_start);
 
   ctx->sink_process_impl (ctx->sink, &ev, cpu_context);
+
+  gum_exec_ctx_seed_scratch_shadow_from_cpu_context (ctx, cpu_context);
 }
 
 void
@@ -4260,6 +4279,8 @@ gum_stalker_invoke_callout (GumCalloutEntry * entry,
   ec->pending_calls++;
   entry->callout (cpu_context, entry->data);
   ec->pending_calls--;
+
+  gum_exec_ctx_seed_scratch_shadow_from_cpu_context (ec, cpu_context);
 }
 
 void
@@ -6269,6 +6290,9 @@ gum_exec_block_write_arm_handle_excluded (GumExecBlock * block,
   }
 #endif
 
+  if (call)
+    gum_arm_writer_put_sync_shadow_from_live_regs (cw, block->ctx);
+
   gum_exec_block_arm_open_prolog (block, gc);
 
   if (call)
@@ -6340,6 +6364,9 @@ gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
   }
 #endif
 
+  if (call)
+    gum_thumb_writer_put_sync_shadow_from_live_regs (cw, block->ctx);
+
   gum_exec_block_thumb_open_prolog (block, gc);
 
   if (call)
@@ -6353,6 +6380,42 @@ gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
 
   if (target->type != GUM_TARGET_DIRECT_ADDRESS)
     gum_thumb_writer_put_label (cw, not_excluded);
+}
+
+static void
+gum_arm_writer_put_sync_shadow_from_live_regs (GumArmWriter * cw,
+                                               GumExecCtx * ctx)
+{
+  guint i;
+
+  gum_arm_writer_put_push_regs (cw, 1, ARM_REG_LR);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_LR, GUM_ADDRESS (ctx));
+  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
+  {
+    arm_reg reg = gum_scratch_regs[i];
+
+    gum_arm_writer_put_str_reg_reg_offset (cw, reg, ARM_REG_LR,
+        gum_scratch_shadow_offset (reg));
+  }
+  gum_arm_writer_put_pop_regs (cw, 1, ARM_REG_LR);
+}
+
+static void
+gum_thumb_writer_put_sync_shadow_from_live_regs (GumThumbWriter * cw,
+                                                 GumExecCtx * ctx)
+{
+  guint i;
+
+  gum_thumb_writer_put_push_regs (cw, 1, ARM_REG_LR);
+  gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_LR, GUM_ADDRESS (ctx));
+  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
+  {
+    arm_reg reg = gum_scratch_regs[i];
+
+    gum_thumb_writer_put_str_reg_reg_offset (cw, reg, ARM_REG_LR,
+        gum_scratch_shadow_offset (reg));
+  }
+  gum_thumb_writer_put_pop_regs (cw, 1, ARM_REG_LR);
 }
 
 static void
@@ -6921,6 +6984,8 @@ gum_exec_block_invoke_call_probes (GumExecBlock * block,
 
     gum_call_probe_unref (probe);
   }
+
+  gum_exec_ctx_seed_scratch_shadow_from_cpu_context (block->ctx, cpu_context);
 }
 
 static gpointer

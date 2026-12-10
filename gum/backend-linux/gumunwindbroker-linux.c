@@ -151,6 +151,18 @@ _gum_unwind_broker_set_ip (gpointer unwind_context,
       GUM_UVRSD_UINT32, &value);
 }
 
+guint32
+_gum_unwind_broker_get_gr (gpointer unwind_context,
+                           guint regno)
+{
+  guint32 value = 0;
+
+  _Unwind_VRS_Get (unwind_context, GUM_UVRSC_CORE, regno, GUM_UVRSD_UINT32,
+      &value);
+
+  return value;
+}
+
 #else
 
 #include <unwind.h>
