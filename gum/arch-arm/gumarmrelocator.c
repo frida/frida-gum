@@ -28,6 +28,12 @@ static gboolean gum_reg_dest_is_pc (const cs_insn * insn);
 static gboolean gum_reg_list_contains_pc (const cs_insn * insn,
     guint8 start_index);
 
+static gboolean gum_arm_relocator_borrow_scratch_regs (GumArmRelocator * self,
+    GumCodeGenCtx * ctx, arm_reg * regs, guint n_regs);
+static gboolean gum_arm_insn_references_reg (GumArmRelocator * self,
+    const cs_insn * insn, arm_reg reg);
+static void gum_arm_relocator_put_scratch_into_dst (GumCodeGenCtx * ctx,
+    arm_reg scratch_reg);
 static gconstpointer gum_arm_relocator_put_skip_unless_condition (
     GumArmRelocator * self, GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
@@ -513,6 +519,71 @@ gum_reg_list_contains_pc (const cs_insn * insn,
   return FALSE;
 }
 
+static gboolean
+gum_arm_relocator_borrow_scratch_regs (GumArmRelocator * self,
+                                       GumCodeGenCtx * ctx,
+                                       arm_reg * regs,
+                                       guint n_regs)
+{
+  guint n_found = 0;
+  guint i;
+
+  for (i = 0; i != self->n_scratch_regs && n_found != n_regs; i++)
+  {
+    arm_reg reg = self->scratch_regs[i];
+
+    if (!gum_arm_insn_references_reg (self, ctx->insn, reg))
+      regs[n_found++] = reg;
+  }
+
+  if (n_found != n_regs)
+    return FALSE;
+
+  for (i = 0; i != n_regs; i++)
+    self->clobbered_regs |= 1 << (regs[i] - ARM_REG_R0);
+
+  return TRUE;
+}
+
+static gboolean
+gum_arm_insn_references_reg (GumArmRelocator * self,
+                             const cs_insn * insn,
+                             arm_reg reg)
+{
+  cs_regs regs_read, regs_written;
+  uint8_t num_regs_read, num_regs_written;
+  guint i;
+
+  cs_regs_access (self->capstone, insn, regs_read, &num_regs_read,
+      regs_written, &num_regs_written);
+
+  for (i = 0; i != num_regs_read; i++)
+  {
+    if (regs_read[i] == reg)
+      return TRUE;
+  }
+
+  for (i = 0; i != num_regs_written; i++)
+  {
+    if (regs_written[i] == reg)
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+static void
+gum_arm_relocator_put_scratch_into_dst (GumCodeGenCtx * ctx,
+                                        arm_reg scratch_reg)
+{
+  arm_reg dst_reg = ctx->detail->operands[0].reg;
+
+  if (dst_reg == ARM_REG_PC && ctx->insn->id == ARM_INS_LDR)
+    gum_arm_writer_put_bx_reg (ctx->output, scratch_reg);
+  else
+    gum_arm_writer_put_mov_reg_reg (ctx->output, dst_reg, scratch_reg);
+}
+
 static gconstpointer
 gum_arm_relocator_put_skip_unless_condition (GumArmRelocator * self,
                                              GumCodeGenCtx * ctx)
@@ -547,7 +618,16 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
     return FALSE;
   }
 
-  if (dst->reg == ARM_REG_PC || dst->reg == ARM_REG_SP)
+  if (dst->reg != ARM_REG_PC && dst->reg != ARM_REG_SP)
+  {
+    target = dst->reg;
+    pushed_size = 0;
+  }
+  else if (gum_arm_relocator_borrow_scratch_regs (self, ctx, &target, 1))
+  {
+    pushed_size = 0;
+  }
+  else
   {
     /*
      * When choosing a scratch register, we favor Rm since it is often this
@@ -561,11 +641,6 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
 
     gum_arm_writer_put_push_regs (ctx->output, 2, target, ARM_REG_PC);
     pushed_size = 2 * sizeof (guint32);
-  }
-  else
-  {
-    target = dst->reg;
-    pushed_size = 0;
   }
 
   /* Handle 'LDR Rt, [Rn, #x]' or 'LDR Rt, [Rn, #-x]' */
@@ -595,7 +670,11 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
   else
     gum_arm_writer_put_ldr_reg_reg_offset (ctx->output, target, target, 0);
 
-  if (dst->reg == ARM_REG_PC)
+  if (target != dst->reg && pushed_size == 0)
+  {
+    gum_arm_relocator_put_scratch_into_dst (ctx, target);
+  }
+  else if (dst->reg == ARM_REG_PC)
   {
     gum_arm_writer_put_str_reg_reg_offset (ctx->output, target, ARM_REG_SP, 4);
     gum_arm_writer_put_pop_regs (ctx->output, 2, target, ARM_REG_PC);
@@ -617,9 +696,19 @@ gum_arm_relocator_rewrite_vldr (GumArmRelocator * self,
 {
   const cs_arm_op * dst = &ctx->detail->operands[0];
   const cs_arm_op * src = &ctx->detail->operands[1];
+  arm_reg address_reg;
 
   if (src->type != ARM_OP_MEM || src->mem.base != ARM_REG_PC)
     return FALSE;
+
+  if (gum_arm_relocator_borrow_scratch_regs (self, ctx, &address_reg, 1))
+  {
+    gum_arm_writer_put_ldr_reg_address (ctx->output, address_reg,
+        ctx->pc + src->mem.disp);
+    gum_arm_writer_put_vldr_reg_reg_offset (ctx->output, dst->reg,
+        address_reg, 0);
+    return TRUE;
+  }
 
   gum_arm_writer_put_push_regs (ctx->output, 1, ARM_REG_R0);
   gum_arm_writer_put_ldr_reg_address (ctx->output, ARM_REG_R0,
@@ -637,7 +726,8 @@ gum_arm_relocator_rewrite_str (GumArmRelocator * self,
 {
   const cs_arm_op * src = &ctx->detail->operands[0];
   const cs_arm_op * dst = &ctx->detail->operands[1];
-  arm_reg address_reg, value_reg;
+  arm_reg scratch_regs[2], address_reg, value_reg;
+  gboolean value_is_original;
   guint32 pushed_size;
 
   if (dst->type != ARM_OP_MEM || dst->mem.base != ARM_REG_PC ||
@@ -646,25 +736,35 @@ gum_arm_relocator_rewrite_str (GumArmRelocator * self,
     return FALSE;
   }
 
-  address_reg = ARM_REG_R0;
-  while (address_reg == src->reg || address_reg == dst->mem.index)
-    address_reg++;
-
-  if (src->reg == ARM_REG_SP || src->reg == ARM_REG_PC)
+  value_is_original = src->reg != ARM_REG_SP && src->reg != ARM_REG_PC;
+  if (gum_arm_relocator_borrow_scratch_regs (self, ctx, scratch_regs,
+      value_is_original ? 1 : 2))
   {
+    address_reg = scratch_regs[0];
+    value_reg = value_is_original ? src->reg : scratch_regs[1];
+    pushed_size = 0;
+  }
+  else if (value_is_original)
+  {
+    address_reg = ARM_REG_R0;
+    while (address_reg == src->reg || address_reg == dst->mem.index)
+      address_reg++;
+    value_reg = src->reg;
+
+    gum_arm_writer_put_push_regs (ctx->output, 1, address_reg);
+    pushed_size = sizeof (guint32);
+  }
+  else
+  {
+    address_reg = ARM_REG_R0;
+    while (address_reg == src->reg || address_reg == dst->mem.index)
+      address_reg++;
     value_reg = address_reg + 1;
     while (value_reg == dst->mem.index)
       value_reg++;
 
     gum_arm_writer_put_push_regs (ctx->output, 2, address_reg, value_reg);
     pushed_size = 2 * sizeof (guint32);
-  }
-  else
-  {
-    value_reg = src->reg;
-
-    gum_arm_writer_put_push_regs (ctx->output, 1, address_reg);
-    pushed_size = sizeof (guint32);
   }
 
   if (dst->mem.index == ARM_REG_INVALID)
@@ -692,6 +792,9 @@ gum_arm_relocator_rewrite_str (GumArmRelocator * self,
 
   gum_arm_writer_put_str_reg_reg_offset (ctx->output, value_reg, address_reg,
       0);
+
+  if (pushed_size == 0)
+    return TRUE;
 
   if (value_reg != src->reg)
     gum_arm_writer_put_pop_regs (ctx->output, 2, address_reg, value_reg);
@@ -736,7 +839,16 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
   if (left->reg != ARM_REG_PC)
     return FALSE;
 
-  if (dst->reg == ARM_REG_PC || dst->reg == ARM_REG_SP)
+  if (dst->reg != ARM_REG_PC && dst->reg != ARM_REG_SP)
+  {
+    target = dst->reg;
+    pushed_size = 0;
+  }
+  else if (gum_arm_relocator_borrow_scratch_regs (self, ctx, &target, 1))
+  {
+    pushed_size = 0;
+  }
+  else
   {
     /*
      * When choosing a scratch register, we favor Rm since it is often this
@@ -750,11 +862,6 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
 
     gum_arm_writer_put_push_regs (ctx->output, 2, target, ARM_REG_PC);
     pushed_size = 2 * sizeof (guint32);
-  }
-  else
-  {
-    target = dst->reg;
-    pushed_size = 0;
   }
 
   right_reg = right->reg;
@@ -838,7 +945,11 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
     gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
   }
 
-  if (dst->reg == ARM_REG_PC)
+  if (target != dst->reg && pushed_size == 0)
+  {
+    gum_arm_relocator_put_scratch_into_dst (ctx, target);
+  }
+  else if (dst->reg == ARM_REG_PC)
   {
     gum_arm_writer_put_str_reg_reg_offset (ctx->output, target, ARM_REG_SP, 4);
     gum_arm_writer_put_pop_regs (ctx->output, 2, target, ARM_REG_PC);
@@ -871,7 +982,16 @@ gum_arm_relocator_rewrite_sub (GumArmRelocator * self,
   if (!pc_is_involved)
     return FALSE;
 
-  if (dst->reg == ARM_REG_PC || dst->reg == ARM_REG_SP)
+  if (dst->reg != ARM_REG_PC && dst->reg != ARM_REG_SP)
+  {
+    target = dst->reg;
+    pushed_size = 0;
+  }
+  else if (gum_arm_relocator_borrow_scratch_regs (self, ctx, &target, 1))
+  {
+    pushed_size = 0;
+  }
+  else
   {
     /*
      * When choosing a scratch register, we favor Rm since it is often this
@@ -885,11 +1005,6 @@ gum_arm_relocator_rewrite_sub (GumArmRelocator * self,
 
     gum_arm_writer_put_push_regs (ctx->output, 2, target, ARM_REG_PC);
     pushed_size = 2 * sizeof (guint32);
-  }
-  else
-  {
-    target = dst->reg;
-    pushed_size = 0;
   }
 
   if (right->type == ARM_OP_IMM)
@@ -937,7 +1052,11 @@ gum_arm_relocator_rewrite_sub (GumArmRelocator * self,
     gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
   }
 
-  if (dst->reg == ARM_REG_PC)
+  if (target != dst->reg && pushed_size == 0)
+  {
+    gum_arm_relocator_put_scratch_into_dst (ctx, target);
+  }
+  else if (dst->reg == ARM_REG_PC)
   {
     gum_arm_writer_put_str_reg_reg_offset (ctx->output, target, ARM_REG_SP, 4);
     gum_arm_writer_put_pop_regs (ctx->output, 2, target, ARM_REG_PC);

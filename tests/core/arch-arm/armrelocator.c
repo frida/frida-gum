@@ -9,6 +9,8 @@
 TESTLIST_BEGIN (armrelocator)
   TESTENTRY (one_to_one)
   TESTENTRY (copied_instruction_should_clobber_no_lent_regs)
+  TESTENTRY (ldr_into_sp_should_use_lent_scratch_reg)
+  TESTENTRY (str_pc_relative_should_use_lent_scratch_regs)
   TESTENTRY (pc_relative_ldr_positive_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_negative_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_reg_should_be_rewritten)
@@ -141,6 +143,57 @@ TESTCASE (copied_instruction_should_clobber_no_lent_regs)
   g_assert_cmpint (memcmp (fixture->output, input, 4), ==, 0);
   g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
       0);
+}
+
+TESTCASE (ldr_into_sp_should_use_lent_scratch_reg)
+{
+  const guint32 input[] = {
+    GUINT32_TO_LE (0xe51fd004), /* ldr sp, [pc, #-4] */
+  };
+  const arm_reg lent[] = { ARM_REG_R3, ARM_REG_R6 };
+  const guint32 * output = (const guint32 *) fixture->output;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_arm_relocator_set_scratch_regs (&fixture->rl, lent,
+      G_N_ELEMENTS (lent));
+
+  gum_arm_relocator_read_one (&fixture->rl, NULL);
+  g_assert_true (gum_arm_relocator_write_one (&fixture->rl));
+  gum_arm_writer_flush (&fixture->aw);
+
+  g_assert_cmphex (GUINT32_FROM_LE (output[0]) & 0xfffff000, ==, 0xe59f3000);
+  g_assert_cmphex (GUINT32_FROM_LE (output[1]), ==, 0xe5933000);
+  g_assert_cmphex (GUINT32_FROM_LE (output[2]), ==, 0xe283d000);
+  g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
+      1 << 3);
+}
+
+TESTCASE (str_pc_relative_should_use_lent_scratch_regs)
+{
+  const guint32 input[] = {
+    GUINT32_TO_LE (0xe78fd003), /* str sp, [pc, r3] */
+  };
+  const arm_reg lent[] = { ARM_REG_R3, ARM_REG_R6, ARM_REG_R9 };
+  guint i;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_arm_relocator_set_scratch_regs (&fixture->rl, lent,
+      G_N_ELEMENTS (lent));
+
+  gum_arm_relocator_read_one (&fixture->rl, NULL);
+  g_assert_true (gum_arm_relocator_write_one (&fixture->rl));
+  gum_arm_writer_flush (&fixture->aw);
+
+  for (i = 0; i != gum_arm_writer_offset (&fixture->aw) / 4; i++)
+  {
+    guint32 insn = GUINT32_FROM_LE (((guint32 *) fixture->output)[i]);
+
+    g_assert_cmphex (insn & 0x0fff0000, !=, 0x092d0000);
+  }
+  g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
+      (1 << 6) | (1 << 9));
 }
 
 typedef struct _BranchScenario BranchScenario;
