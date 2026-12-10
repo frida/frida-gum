@@ -9,6 +9,8 @@
 TESTLIST_BEGIN (thumbrelocator)
   TESTENTRY (one_to_one)
   TESTENTRY (copied_instruction_should_clobber_no_lent_regs)
+  TESTENTRY (add_pc_should_use_lent_scratch_reg)
+  TESTENTRY (add_pc_should_use_lent_low_reg_without_thumb2)
   TESTENTRY (handle_extended_instructions)
 
   TESTENTRY (ldrpc_t1_should_be_rewritten)
@@ -120,6 +122,52 @@ TESTCASE (copied_instruction_should_clobber_no_lent_regs)
   g_assert_cmpint (memcmp (fixture->output, input, 2), ==, 0);
   g_assert_cmphex (gum_thumb_relocator_get_clobbered_regs (&fixture->rl), ==,
       0);
+}
+
+TESTCASE (add_pc_should_use_lent_scratch_reg)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0x447a), /* add r2, pc */
+  };
+  const arm_reg lent[] = { ARM_REG_R9, ARM_REG_R3 };
+  const guint16 * output = (const guint16 *) fixture->output;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_thumb_relocator_set_scratch_regs (&fixture->rl, lent,
+      G_N_ELEMENTS (lent));
+
+  gum_thumb_relocator_read_one (&fixture->rl, NULL);
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+
+  g_assert_cmphex (GUINT16_FROM_LE (output[0]), ==, 0xf8df);
+  g_assert_cmphex (GUINT16_FROM_LE (output[1]) & 0xf000, ==, 0x9000);
+  g_assert_cmphex (GUINT16_FROM_LE (output[2]), ==, 0x444a);
+  g_assert_cmphex (gum_thumb_relocator_get_clobbered_regs (&fixture->rl), ==,
+      1 << 9);
+}
+
+TESTCASE (add_pc_should_use_lent_low_reg_without_thumb2)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0x447a), /* add r2, pc */
+  };
+  const arm_reg lent[] = { ARM_REG_R9, ARM_REG_R3 };
+  const guint16 * output = (const guint16 *) fixture->output;
+
+  SETUP_RELOCATOR_WITH (input);
+  fixture->tw.cpu_features = 0;
+
+  gum_thumb_relocator_set_scratch_regs (&fixture->rl, lent,
+      G_N_ELEMENTS (lent));
+
+  gum_thumb_relocator_read_one (&fixture->rl, NULL);
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+
+  g_assert_cmphex (GUINT16_FROM_LE (output[0]) & 0xff00, ==, 0x4b00);
+  g_assert_cmphex (GUINT16_FROM_LE (output[1]), ==, 0x441a);
+  g_assert_cmphex (gum_thumb_relocator_get_clobbered_regs (&fixture->rl), ==,
+      1 << 3);
 }
 
 TESTCASE (handle_extended_instructions)
@@ -358,33 +406,21 @@ TESTCASE (adr_should_be_rewritten)
     GUINT16_TO_LE (0xa107),   /* adr r1, #0x1c    */
   };
   const guint16 expected_output_instructions[] = {
-    GUINT16_TO_LE (0xb401),   /* push {r0}        */
-    GUINT16_TO_LE (0x4902),   /* ldr r1, [pc, #8] */
-    GUINT16_TO_LE (0x4802),   /* ldr r0, [pc, #8] */
-    GUINT16_TO_LE (0x4401),   /* add r1, r0       */
-    GUINT16_TO_LE (0xbc01),   /* pop {r0}         */
+    GUINT16_TO_LE (0x4900),   /* ldr r1, [pc, #0] */
     GUINT16_TO_LE (0xbf00),   /* nop              */
-    GUINT16_TO_LE (0xffff),   /* <calculated PC   */
-    GUINT16_TO_LE (0xffff),   /*  goes here>      */
-#if G_BYTE_ORDER == G_LITTLE_ENDIAN
-    GUINT16_TO_LE (0x001c),   /* <immediate       */
-    GUINT16_TO_LE (0x0000),   /*  goes here>      */
-#else
-    GUINT16_TO_BE (0x0000),   /* <immediate       */
-    GUINT16_TO_BE (0x001c),   /*  goes here>      */
-#endif
+    GUINT16_TO_LE (0xffff),   /* <calculated      */
+    GUINT16_TO_LE (0xffff),   /*  address>        */
   };
-  gchar expected_output[10 * sizeof (guint16)];
-
-  guint32 calculated_pc;
+  gchar expected_output[4 * sizeof (guint16)];
+  guint32 calculated_address;
   const cs_insn * insn = NULL;
 
   SETUP_RELOCATOR_WITH (input);
 
   memcpy (expected_output, expected_output_instructions,
       sizeof (expected_output_instructions));
-  calculated_pc = fixture->rl.input_pc + 4;
-  *((guint32 *) (expected_output + 12)) = calculated_pc;
+  calculated_address = fixture->rl.input_pc + 4 + 0x1c;
+  *((guint32 *) (expected_output + 4)) = calculated_address;
 
   g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
   g_assert_cmpint (insn->id, ==, ARM_INS_ADR);
@@ -402,32 +438,20 @@ TESTCASE (adr_unaligned_should_be_rewritten)
   };
   const guint16 expected_output_instructions[] = {
     GUINT16_TO_LE (0x4600),   /* mov r0, r0       */
-    GUINT16_TO_LE (0xb401),   /* push {r0}        */
-    GUINT16_TO_LE (0x4901),   /* ldr r1, [pc, #4] */
-    GUINT16_TO_LE (0x4802),   /* ldr r0, [pc, #8] */
-    GUINT16_TO_LE (0x4401),   /* add r1, r0       */
-    GUINT16_TO_LE (0xbc01),   /* pop {r0}         */
-    GUINT16_TO_LE (0xffff),   /* <calculated PC   */
-    GUINT16_TO_LE (0xffff),   /*  goes here>      */
-#if G_BYTE_ORDER == G_LITTLE_ENDIAN
-    GUINT16_TO_LE (0x001c),   /* <immediate       */
-    GUINT16_TO_LE (0x0000),   /*  goes here>      */
-#else
-    GUINT16_TO_BE (0x0000),   /* <immediate       */
-    GUINT16_TO_BE (0x001c),   /*  goes here>      */
-#endif
+    GUINT16_TO_LE (0x4900),   /* ldr r1, [pc, #0] */
+    GUINT16_TO_LE (0xffff),   /* <calculated      */
+    GUINT16_TO_LE (0xffff),   /*  address>        */
   };
-  gchar expected_output[10 * sizeof (guint16)];
-
-  guint32 calculated_pc;
+  gchar expected_output[4 * sizeof (guint16)];
+  guint32 calculated_address;
   const cs_insn * insn = NULL;
 
   SETUP_RELOCATOR_WITH (input);
 
   memcpy (expected_output, expected_output_instructions,
       sizeof (expected_output_instructions));
-  calculated_pc = fixture->rl.input_pc + 4;
-  *((guint32 *) (expected_output + 12)) = calculated_pc;
+  calculated_address = fixture->rl.input_pc + 4 + 0x1c;
+  *((guint32 *) (expected_output + 4)) = calculated_address;
 
   g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
   g_assert_cmpint (insn->id, ==, ARM_INS_MOV);
