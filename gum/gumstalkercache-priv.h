@@ -96,7 +96,7 @@ struct _GumStalkerCacheContainer
 struct _GumStalkerCacheCodePatch
 {
   guint32 * location;
-  guint32 insn;
+  guint32 value;
 };
 
 G_GNUC_INTERNAL GumStalkerCacheModuleTracker *
