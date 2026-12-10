@@ -7,6 +7,8 @@
 
 #include "stalker-x86-fixture.c"
 
+#include "gumstalker-priv.h"
+
 #ifndef HAVE_WINDOWS
 # include <lzma.h>
 # include <unistd.h>
@@ -34,6 +36,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (call_probe)
   TESTENTRY (call_probe_should_support_unfollow_from_excluded_code)
   TESTENTRY (custom_transformer)
+  TESTENTRY (generated_code_should_not_reference_exec_ctx)
+#ifdef HAVE_GLIBC
+  TESTENTRY (generated_code_should_only_rely_on_cells_outliving_follow)
+#endif
   TESTENTRY (user_data_reg_should_hold_user_data_across_instructions)
   TESTENTRY (user_data_reg_should_not_clobber_target_registers)
   TESTENTRY (user_data_reg_should_yield_to_insn_touching_both_regs)
@@ -49,6 +55,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (unfollow_should_be_allowed_mid_second_transform)
   TESTENTRY (unfollow_should_be_allowed_after_second_transform)
   TESTENTRY (follow_me_should_support_nullable_event_sink)
+  TESTENTRY (follow_me_should_take_effect_again_after_unfollow_me)
   TESTENTRY (invalidation_for_current_thread_should_be_supported)
   TESTENTRY (invalidation_for_specific_thread_should_be_supported)
   TESTENTRY (invalidation_should_allow_block_to_grow)
@@ -104,6 +111,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (follow_thread_at_start_of_mapping)
 #ifdef HAVE_LINUX
   TESTENTRY (create_thread)
+  TESTENTRY (fork_child_should_be_able_to_follow_after_garbage_collect)
 #endif
   TESTENTRY (unfollow_should_handle_terminated_thread)
   TESTENTRY (unfollow_should_take_effect_in_chained_code)
@@ -287,6 +295,7 @@ static gpointer run_stalked_briefly (gpointer data);
 static gpointer run_stalked_loop (gpointer data);
 #ifdef HAVE_LINUX
 static gpointer run_spawned_thread (gpointer data);
+static gint run_forked_child (GumStalker * stalker);
 #endif
 static gpointer run_stalked_into_termination (gpointer data);
 static void test_unfollow_of_looping_thread (TestStalkerFixture * fixture,
@@ -590,6 +599,45 @@ static gpointer
 run_spawned_thread (gpointer data)
 {
   return GSIZE_TO_POINTER (0xdeadface);
+}
+
+TESTCASE (fork_child_should_be_able_to_follow_after_garbage_collect)
+{
+  pid_t pid;
+  int status;
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  pid = fork ();
+  if (pid == 0)
+    _exit (run_forked_child (fixture->stalker));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (pid, >, 0);
+  g_assert_cmpint (waitpid (pid, &status, 0), ==, pid);
+  g_assert_true (WIFEXITED (status));
+  g_assert_cmpint (WEXITSTATUS (status), ==, 0);
+}
+
+static gint
+run_forked_child (GumStalker * stalker)
+{
+  gpointer p;
+
+  gum_stalker_garbage_collect (stalker);
+  if (gum_stalker_is_following_me (stalker))
+    return 1;
+
+  gum_stalker_follow_me (stalker, NULL, NULL);
+  p = malloc (1);
+  free (p);
+  if (!gum_stalker_is_following_me (stalker))
+    return 2;
+  gum_stalker_unfollow_me (stalker);
+
+  if (gum_stalker_is_following_me (stalker))
+    return 3;
+
+  return 0;
 }
 
 #endif
@@ -1601,6 +1649,291 @@ store_xax (GumCpuContext * cpu_context,
   *last_xax = GUM_CPU_CONTEXT_XAX (cpu_context);
 }
 
+typedef struct _CalloutStats CalloutStats;
+typedef struct _ExecCtxReferenceScan ExecCtxReferenceScan;
+
+struct _CalloutStats
+{
+  guint n_instrumented;
+  guint n_callouts;
+};
+
+struct _ExecCtxReferenceScan
+{
+  GumStalker * stalker;
+  GumThreadId thread_id;
+  GArray * exec_ctx_memory;
+  gsize n_code_bytes;
+  guint n_references;
+  guint64 embedded_address;
+  guint n_embedded_address_hits;
+};
+
+static void assert_generated_code_does_not_reference_exec_ctx (
+    TestStalkerFixture * fixture);
+static void instrument_first_blocks (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void count_callout (GumCpuContext * cpu_context, gpointer user_data);
+static void exercise_generated_code (void);
+static gint compare_ints (gconstpointer a, gconstpointer b);
+static gpointer scan_generated_code (gpointer data);
+static gboolean collect_range (const GumRangeDetails * details,
+    gpointer user_data);
+static gboolean scan_code_range (const GumRangeDetails * details,
+    gpointer user_data);
+static void check_reference (ExecCtxReferenceScan * scan, guint64 location,
+    guint64 value);
+
+TESTCASE (generated_code_should_not_reference_exec_ctx)
+{
+  if (!_gum_stalker_generated_code_is_thread_agnostic ())
+  {
+    g_test_skip ("Generated code embeds its ExecCtx on this system");
+    return;
+  }
+
+  assert_generated_code_does_not_reference_exec_ctx (fixture);
+}
+
+static void
+assert_generated_code_does_not_reference_exec_ctx (
+    TestStalkerFixture * fixture)
+{
+  CalloutStats stats = { 0, };
+  ExecCtxReferenceScan scan;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      instrument_first_blocks, &stats, NULL);
+  fixture->sink->mask = GUM_CALL | GUM_RET | GUM_BLOCK;
+
+  scan.stalker = fixture->stalker;
+  scan.thread_id = gum_process_get_current_thread_id ();
+  scan.exec_ctx_memory = g_array_new (FALSE, FALSE, sizeof (GumMemoryRange));
+  scan.n_code_bytes = 0;
+  scan.n_references = 0;
+  scan.embedded_address = GPOINTER_TO_SIZE (
+      GUM_FUNCPTR_TO_POINTER (count_callout));
+  scan.n_embedded_address_hits = 0;
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  exercise_generated_code ();
+  gum_stalker_invalidate (fixture->stalker, compare_ints);
+  exercise_generated_code ();
+  g_thread_join (g_thread_new ("stalker-scan", scan_generated_code, &scan));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (stats.n_callouts, !=, 0);
+  g_assert_cmpuint (scan.exec_ctx_memory->len, ==, 3);
+  g_assert_cmpuint (scan.n_code_bytes, !=, 0);
+  g_assert_cmpuint (scan.n_embedded_address_hits, !=, 0);
+  g_assert_cmpuint (scan.n_references, ==, 0);
+
+  g_array_free (scan.exec_ctx_memory, TRUE);
+}
+
+static void
+instrument_first_blocks (GumStalkerIterator * iterator,
+                         GumStalkerOutput * output,
+                         gpointer user_data)
+{
+  CalloutStats * stats = user_data;
+  const cs_insn * insn;
+  gboolean is_first_instruction = TRUE;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (is_first_instruction && stats->n_instrumented < 64)
+    {
+      gum_stalker_iterator_put_callout (iterator, count_callout, stats, NULL);
+      gum_stalker_iterator_get_user_data_reg (iterator);
+      gum_stalker_iterator_release_user_data_reg (iterator);
+      stats->n_instrumented++;
+    }
+
+    gum_stalker_iterator_keep (iterator);
+
+    is_first_instruction = FALSE;
+  }
+}
+
+static void
+count_callout (GumCpuContext * cpu_context,
+               gpointer user_data)
+{
+  CalloutStats * stats = user_data;
+
+  stats->n_callouts++;
+}
+
+STALKED_CODE static void
+exercise_generated_code (void)
+{
+  gint values[64];
+  guint i;
+  gchar * str;
+
+  for (i = 0; i != G_N_ELEMENTS (values); i++)
+    values[i] = (i * 7919) % G_N_ELEMENTS (values);
+
+  qsort (values, G_N_ELEMENTS (values), sizeof (gint), compare_ints);
+
+  str = g_strdup_printf ("%d", values[0]);
+  g_free (str);
+
+#ifdef HAVE_LINUX
+  getppid ();
+#endif
+}
+
+STALKED_CODE static gint
+compare_ints (gconstpointer a,
+              gconstpointer b)
+{
+  return *((const gint *) a) - *((const gint *) b);
+}
+
+static gpointer
+scan_generated_code (gpointer data)
+{
+  ExecCtxReferenceScan * scan = data;
+
+  _gum_stalker_enumerate_exec_ctx_memory (scan->stalker, scan->thread_id,
+      collect_range, scan->exec_ctx_memory);
+  _gum_stalker_enumerate_code (scan->stalker, scan->thread_id,
+      scan_code_range, scan);
+
+  return NULL;
+}
+
+static gboolean
+collect_range (const GumRangeDetails * details,
+               gpointer user_data)
+{
+  GArray * ranges = user_data;
+
+  g_array_append_val (ranges, *details->range);
+
+  return TRUE;
+}
+
+static gboolean
+scan_code_range (const GumRangeDetails * details,
+                 gpointer user_data)
+{
+  ExecCtxReferenceScan * scan = user_data;
+  const guint8 * start = GSIZE_TO_POINTER (details->range->base_address);
+  const gsize size = details->range->size;
+  gsize offset;
+  csh capstone;
+  cs_insn * insn;
+  const uint8_t * code;
+  size_t remaining;
+  uint64_t address;
+
+  for (offset = 0; offset + sizeof (gsize) <= size; offset++)
+  {
+    gsize value;
+
+    memcpy (&value, start + offset, sizeof (value));
+    if (value == scan->embedded_address)
+      scan->n_embedded_address_hits++;
+#if GLIB_SIZEOF_VOID_P == 8
+    check_reference (scan, GPOINTER_TO_SIZE (start + offset), value);
+#endif
+  }
+
+  cs_arch_register_x86 ();
+  cs_open (CS_ARCH_X86,
+      (GLIB_SIZEOF_VOID_P == 8) ? CS_MODE_64 : CS_MODE_32, &capstone);
+  cs_option (capstone, CS_OPT_DETAIL, CS_OPT_ON);
+  insn = cs_malloc (capstone);
+
+  code = start;
+  remaining = size;
+  address = details->range->base_address;
+  while (remaining != 0)
+  {
+    const cs_x86 * x86;
+    guint i;
+
+    if (!cs_disasm_iter (capstone, &code, &remaining, &address, insn))
+    {
+      code++;
+      remaining--;
+      address++;
+      continue;
+    }
+
+    x86 = &insn->detail->x86;
+    for (i = 0; i != x86->op_count; i++)
+    {
+      const cs_x86_op * op = &x86->operands[i];
+
+      if (op->type == X86_OP_IMM)
+      {
+        check_reference (scan, insn->address, op->imm);
+      }
+      else if (op->type == X86_OP_MEM && op->mem.segment == X86_REG_INVALID)
+      {
+        if (op->mem.base == X86_REG_RIP)
+        {
+          check_reference (scan, insn->address,
+              insn->address + insn->size + op->mem.disp);
+        }
+        else if (op->mem.base == X86_REG_INVALID &&
+            op->mem.index == X86_REG_INVALID)
+        {
+          check_reference (scan, insn->address, (guint64) op->mem.disp);
+        }
+      }
+    }
+  }
+
+  cs_free (insn, 1);
+  cs_close (&capstone);
+
+  scan->n_code_bytes += size;
+
+  return TRUE;
+}
+
+static void
+check_reference (ExecCtxReferenceScan * scan,
+                 guint64 location,
+                 guint64 value)
+{
+  guint i;
+
+  for (i = 0; i != scan->exec_ctx_memory->len; i++)
+  {
+    const GumMemoryRange * r =
+        &g_array_index (scan->exec_ctx_memory, GumMemoryRange, i);
+
+    if (value >= r->base_address && value < r->base_address + r->size)
+    {
+      g_printerr ("Code at 0x%" G_GINT64_MODIFIER "x references ExecCtx "
+          "memory at 0x%" G_GINT64_MODIFIER "x\n", location, value);
+      scan->n_references++;
+    }
+  }
+}
+
+#ifdef HAVE_GLIBC
+
+TESTCASE (generated_code_should_only_rely_on_cells_outliving_follow)
+{
+  gboolean can_unfollow_before_tls_teardown;
+
+  can_unfollow_before_tls_teardown = gum_module_find_export_by_name (
+      gum_process_get_libc_module (), "__call_tls_dtors") != 0;
+
+  g_assert_cmpint (_gum_stalker_generated_code_is_thread_agnostic (), ==,
+      can_unfollow_before_tls_teardown);
+}
+
+#endif
+
 static void store_user_data_reg (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void read_released_user_data_reg (GumStalkerIterator * iterator,
@@ -2138,6 +2471,33 @@ TESTCASE (follow_me_should_support_nullable_event_sink)
   p = malloc (1);
   free (p);
   gum_stalker_unfollow_me (fixture->stalker);
+}
+
+TESTCASE (follow_me_should_take_effect_again_after_unfollow_me)
+{
+  guint calls = 0;
+  gboolean saw_call_to_probe_target = FALSE;
+  guint i;
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+  g_assert_false (gum_stalker_is_following_me (fixture->stalker));
+
+  fixture->sink->mask = GUM_CALL;
+  gum_stalker_follow_me (fixture->stalker, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  probe_target (&calls);
+  g_assert_true (gum_stalker_is_following_me (fixture->stalker));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_false (gum_stalker_is_following_me (fixture->stalker));
+  g_assert_cmpuint (calls, ==, 1);
+  for (i = 0; i != fixture->sink->events->length; i++)
+  {
+    if (NTH_EVENT_AS_CALL (i)->target == GUM_FUNCPTR_TO_POINTER (probe_target))
+      saw_call_to_probe_target = TRUE;
+  }
+  g_assert_true (saw_call_to_probe_target);
 }
 
 static const guint8 test_is_finished_code[] = {
