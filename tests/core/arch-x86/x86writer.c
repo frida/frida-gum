@@ -50,6 +50,8 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (and_r13_u32)
   TESTENTRY (shl_eax_u8)
   TESTENTRY (shl_rax_u8)
+  TESTENTRY (mov_r10_gs_u32_ptr)
+  TESTENTRY (mov_fs_u32_ptr_r13)
 
   TESTENTRY (mov_ecx_rsi_offset_ptr)
   TESTENTRY (mov_r12_r12_offset_ptr)
@@ -588,6 +590,24 @@ TESTCASE (shl_rax_u8)
 {
   const guint8 expected_code[] = { 0x48, 0xc1, 0xe0, 0x07 };
   gum_x86_writer_put_shl_reg_u8 (&fixture->cw, GUM_X86_RAX, 7);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r10_gs_u32_ptr)
+{
+  const guint8 expected_code[] = {
+    0x65, 0x4c, 0x8b, 0x14, 0x25, 0x18, 0x00, 0x00, 0x00
+  };
+  gum_x86_writer_put_mov_reg_gs_u32_ptr (&fixture->cw, GUM_X86_R10, 0x18);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_fs_u32_ptr_r13)
+{
+  const guint8 expected_code[] = {
+    0x64, 0x4c, 0x89, 0x2c, 0x25, 0x18, 0x00, 0x00, 0x00
+  };
+  gum_x86_writer_put_mov_fs_u32_ptr_reg (&fixture->cw, 0x18, GUM_X86_R13);
   assert_output_equals (expected_code);
 }
 

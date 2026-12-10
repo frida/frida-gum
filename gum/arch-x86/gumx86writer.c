@@ -87,6 +87,8 @@ static gboolean gum_x86_writer_put_kmov_base_offset (GumX86Writer * self,
     guint8 opcode, guint mask_reg, GumX86Reg base_reg, gssize offset);
 static void gum_x86_writer_describe_cpu_reg (GumX86Writer * self,
     GumX86Reg reg, GumX86RegInfo * ri);
+static void gum_x86_writer_describe_sib_without_base (
+    const GumX86RegInfo * operand, GumX86RegInfo * ri);
 
 static GumX86MetaReg gum_meta_reg_from_cpu_reg (GumX86Reg reg);
 
@@ -2325,11 +2327,13 @@ gum_x86_writer_put_mov_reg_imm_ptr (GumX86Writer * self,
                                     GumX86Reg dst_reg,
                                     guint32 address)
 {
-  GumX86RegInfo dst;
+  GumX86RegInfo dst, sib;
 
   gum_x86_writer_describe_cpu_reg (self, dst_reg, &dst);
+  gum_x86_writer_describe_sib_without_base (&dst, &sib);
 
-  if (!gum_x86_writer_put_prefix_for_registers (self, &dst, 32, &dst, NULL))
+  if (!gum_x86_writer_put_prefix_for_registers (self, &dst, 32, &sib, &dst,
+      NULL))
     return FALSE;
 
   self->code[0] = 0x8b;
@@ -2346,11 +2350,13 @@ gum_x86_writer_put_mov_imm_ptr_reg (GumX86Writer * self,
                                     guint32 address,
                                     GumX86Reg src_reg)
 {
-  GumX86RegInfo src;
+  GumX86RegInfo src, sib;
 
   gum_x86_writer_describe_cpu_reg (self, src_reg, &src);
+  gum_x86_writer_describe_sib_without_base (&src, &sib);
 
-  if (!gum_x86_writer_put_prefix_for_registers (self, &src, 32, &src, NULL))
+  if (!gum_x86_writer_put_prefix_for_registers (self, &src, 32, &sib, &src,
+      NULL))
     return FALSE;
 
   self->code[0] = 0x89;
@@ -3342,6 +3348,16 @@ gum_x86_writer_describe_cpu_reg (GumX86Writer * self,
       ri->index_is_extended = TRUE;
     }
   }
+}
+
+static void
+gum_x86_writer_describe_sib_without_base (const GumX86RegInfo * operand,
+                                          GumX86RegInfo * ri)
+{
+  ri->meta = GUM_X86_META_XAX;
+  ri->width = operand->width;
+  ri->index = 0;
+  ri->index_is_extended = FALSE;
 }
 
 static GumX86MetaReg
