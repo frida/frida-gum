@@ -653,6 +653,10 @@ static void gum_exec_ctx_write_thumb_load_frame (GumExecCtx * ctx,
 static void gum_exec_ctx_write_arm_load_ctx (GumArmWriter * cw, arm_reg reg);
 static void gum_exec_ctx_write_thumb_load_ctx (GumThumbWriter * cw,
     arm_reg reg);
+static void gum_exec_ctx_write_arm_sync_shadow_from_live_regs (GumExecCtx * ctx,
+    GumArmWriter * cw);
+static void gum_exec_ctx_write_thumb_sync_shadow_from_live_regs (
+    GumExecCtx * ctx, GumThumbWriter * cw);
 #ifdef HAVE_LINUX
 # if __ARM_ARCH >= 7
 static void gum_exec_ctx_write_arm_restore_svc_state (GumExecCtx * ctx,
@@ -744,10 +748,6 @@ static void gum_exec_block_write_arm_handle_excluded (GumExecBlock * block,
     const GumBranchTarget * target, gboolean call, GumGeneratorContext * gc);
 static void gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
     const GumBranchTarget * target, gboolean call, GumGeneratorContext * gc);
-static void gum_arm_writer_put_sync_shadow_from_live_regs (GumArmWriter * cw,
-    GumExecCtx * ctx);
-static void gum_thumb_writer_put_sync_shadow_from_live_regs (
-    GumThumbWriter * cw, GumExecCtx * ctx);
 static void gum_exec_block_write_arm_handle_not_taken (GumExecBlock * block,
     const GumBranchTarget * target, arm_cc cc, GumGeneratorContext * gc);
 static void gum_exec_block_write_thumb_handle_not_taken (GumExecBlock * block,
@@ -4901,6 +4901,42 @@ gum_exec_ctx_write_thumb_load_ctx (GumThumbWriter * cw,
       G_STRUCT_OFFSET (GumExecCtxFrame, ctx));
 }
 
+static void
+gum_exec_ctx_write_arm_sync_shadow_from_live_regs (GumExecCtx * ctx,
+                                                   GumArmWriter * cw)
+{
+  guint i;
+
+  gum_arm_writer_put_push_regs (cw, 1, ARM_REG_LR);
+  gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_LR);
+  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
+  {
+    arm_reg reg = gum_scratch_regs[i];
+
+    gum_arm_writer_put_str_reg_reg_offset (cw, reg, ARM_REG_LR,
+        gum_scratch_shadow_offset (reg));
+  }
+  gum_arm_writer_put_pop_regs (cw, 1, ARM_REG_LR);
+}
+
+static void
+gum_exec_ctx_write_thumb_sync_shadow_from_live_regs (GumExecCtx * ctx,
+                                                     GumThumbWriter * cw)
+{
+  guint i;
+
+  gum_thumb_writer_put_push_regs (cw, 1, ARM_REG_LR);
+  gum_exec_ctx_write_thumb_load_frame (ctx, cw, ARM_REG_LR);
+  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
+  {
+    arm_reg reg = gum_scratch_regs[i];
+
+    gum_thumb_writer_put_str_reg_reg_offset (cw, reg, ARM_REG_LR,
+        gum_scratch_shadow_offset (reg));
+  }
+  gum_thumb_writer_put_pop_regs (cw, 1, ARM_REG_LR);
+}
+
 #ifdef HAVE_LINUX
 
 # if __ARM_ARCH >= 7
@@ -6532,7 +6568,7 @@ gum_exec_block_write_arm_handle_excluded (GumExecBlock * block,
 #endif
 
   if (call)
-    gum_arm_writer_put_sync_shadow_from_live_regs (cw, block->ctx);
+    gum_exec_ctx_write_arm_sync_shadow_from_live_regs (block->ctx, cw);
 
   gum_exec_block_arm_open_prolog (block, gc);
 
@@ -6609,7 +6645,7 @@ gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
 #endif
 
   if (call)
-    gum_thumb_writer_put_sync_shadow_from_live_regs (cw, block->ctx);
+    gum_exec_ctx_write_thumb_sync_shadow_from_live_regs (block->ctx, cw);
 
   gum_exec_block_thumb_open_prolog (block, gc);
 
@@ -6625,42 +6661,6 @@ gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
 
   if (target->type != GUM_TARGET_DIRECT_ADDRESS)
     gum_thumb_writer_put_label (cw, not_excluded);
-}
-
-static void
-gum_arm_writer_put_sync_shadow_from_live_regs (GumArmWriter * cw,
-                                               GumExecCtx * ctx)
-{
-  guint i;
-
-  gum_arm_writer_put_push_regs (cw, 1, ARM_REG_LR);
-  gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_LR);
-  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
-  {
-    arm_reg reg = gum_scratch_regs[i];
-
-    gum_arm_writer_put_str_reg_reg_offset (cw, reg, ARM_REG_LR,
-        gum_scratch_shadow_offset (reg));
-  }
-  gum_arm_writer_put_pop_regs (cw, 1, ARM_REG_LR);
-}
-
-static void
-gum_thumb_writer_put_sync_shadow_from_live_regs (GumThumbWriter * cw,
-                                                 GumExecCtx * ctx)
-{
-  guint i;
-
-  gum_thumb_writer_put_push_regs (cw, 1, ARM_REG_LR);
-  gum_exec_ctx_write_thumb_load_frame (ctx, cw, ARM_REG_LR);
-  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
-  {
-    arm_reg reg = gum_scratch_regs[i];
-
-    gum_thumb_writer_put_str_reg_reg_offset (cw, reg, ARM_REG_LR,
-        gum_scratch_shadow_offset (reg));
-  }
-  gum_thumb_writer_put_pop_regs (cw, 1, ARM_REG_LR);
 }
 
 static void
