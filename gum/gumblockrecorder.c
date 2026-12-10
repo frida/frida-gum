@@ -135,6 +135,31 @@ _gum_block_recorder_note_ic_table (GumBlockRecorder * self,
 }
 
 void
+_gum_block_recorder_set_cache_data (GumBlockRecorder * self,
+                                    gconstpointer data,
+                                    gsize size)
+{
+  if (!self->active)
+    return;
+
+  if (size > G_MAXUINT32)
+  {
+    self->cacheable = FALSE;
+    return;
+  }
+
+  gum_metal_array_ensure_capacity (&self->cache_data, size);
+  memcpy (self->cache_data.data, data, size);
+  self->cache_data.length = size;
+}
+
+void
+_gum_block_recorder_mark_uncacheable (GumBlockRecorder * self)
+{
+  self->cacheable = FALSE;
+}
+
+void
 _gum_block_recorder_finish (GumBlockRecorder * self,
                             GumExecBlock * block)
 {

@@ -8,6 +8,108 @@
 
 #include <string.h>
 
+static GumExecBlockFlags gum_exec_block_query_inherited_flags (
+    GumExecBlock * reference, gconstpointer real_address);
+static void gum_exec_block_propagate_exclusive_access_state (
+    GumExecBlock * block);
+
+GumExecBlock *
+_gum_exec_block_build (GumExecCtx * ctx,
+                       gpointer real_address)
+{
+  GumExecBlock * block;
+  GumExecBlockFlags inherited_flags;
+#ifdef GUM_HAVE_STALKER_CACHE
+  const GumStalkerCacheUnit * unit;
+  GumImageAdoption adoption;
+  GumExecBlock * image_block;
+  GumCachedBlockLookup lookup;
+#endif
+
+  inherited_flags = gum_exec_block_query_inherited_flags (
+      ctx->store->block_list, real_address);
+
+#ifdef GUM_HAVE_STALKER_CACHE
+  unit = _gum_code_store_find_cache_unit (ctx->store, ctx, real_address,
+      inherited_flags);
+  adoption = (unit != NULL)
+      ? _gum_code_store_adopt_image_block (ctx->store, ctx, unit, real_address,
+          &image_block)
+      : GUM_IMAGE_ADOPTION_UNAVAILABLE;
+  if (adoption == GUM_IMAGE_ADOPTION_DONE)
+  {
+    block = image_block;
+    g_atomic_int_inc (&ctx->stalker->cached_block_loads);
+  }
+  else if (adoption == GUM_IMAGE_ADOPTION_DEFERRED)
+  {
+    block = image_block;
+  }
+  else
+  {
+    block = _gum_exec_block_new (ctx);
+    block->real_start = real_address;
+    block->flags |= inherited_flags;
+
+    lookup = (unit != NULL && adoption != GUM_IMAGE_ADOPTION_REJECTED)
+        ? _gum_cached_block_load (ctx, block, unit)
+        : GUM_CACHED_BLOCK_MISSING;
+    if (unit == NULL ||
+        lookup == GUM_CACHED_BLOCK_WITHHOLDING ||
+        lookup == GUM_CACHED_BLOCK_DEFERRED)
+    {
+      _gum_exec_ctx_compile_new_block (ctx, block);
+    }
+    else if (lookup == GUM_CACHED_BLOCK_MISSING)
+    {
+      _gum_block_recorder_start (&ctx->store->recorder, unit);
+      _gum_exec_ctx_compile_new_block (ctx, block);
+      _gum_block_recorder_finish (&ctx->store->recorder, block);
+    }
+    else
+    {
+      g_atomic_int_inc (&ctx->stalker->cached_block_loads);
+    }
+
+    _gum_exec_block_commit (block);
+
+    if (adoption != GUM_IMAGE_ADOPTION_UNAVAILABLE)
+      _gum_exec_block_forward (image_block, block);
+  }
+#else
+  block = _gum_exec_block_new (ctx);
+  block->real_start = real_address;
+  block->flags |= inherited_flags;
+  _gum_exec_ctx_compile_new_block (ctx, block);
+  _gum_exec_block_commit (block);
+#endif
+
+  gum_exec_block_propagate_exclusive_access_state (block);
+
+  return block;
+}
+
+static GumExecBlockFlags
+gum_exec_block_query_inherited_flags (GumExecBlock * reference,
+                                      gconstpointer real_address)
+{
+  GumExecBlock * cur;
+
+  for (cur = reference; cur != NULL; cur = cur->next)
+  {
+    if ((cur->flags & GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS) == 0)
+      return 0;
+
+    if ((const guint8 *) real_address >= cur->real_start &&
+        (const guint8 *) real_address < cur->real_start + cur->real_size)
+    {
+      return GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS;
+    }
+  }
+
+  return 0;
+}
+
 GumExecBlock *
 _gum_exec_block_new (GumExecCtx * ctx)
 {
@@ -88,33 +190,16 @@ _gum_exec_block_get_trampoline (GumExecBlock * block)
   return block->code_start - GUM_STALKER_TRAMPOLINE_SIZE;
 }
 
+#ifdef GUM_HAVE_STALKER_CACHE
 void
-_gum_exec_block_clear (GumExecBlock * block)
+_gum_exec_block_forward (GumExecBlock * block,
+                         GumExecBlock * target)
 {
-  _gum_exec_block_release_callouts (block);
-
-  block->storage_block = NULL;
-}
-
-void
-_gum_exec_block_release_callouts (GumExecBlock * block)
-{
-  const GumCalloutEntry * entry;
-
-  for (entry = block->last_callout; entry != NULL; entry = entry->next)
-  {
-    if (entry->data_destroy != NULL)
-      entry->data_destroy (entry->data);
-  }
-  block->last_callout = NULL;
-}
-
-void
-_gum_exec_block_invalidate (GumExecBlock * block)
-{
-  block->invalidated = TRUE;
+  block->storage_block = target;
+  block->invalidated = FALSE;
   _gum_exec_block_update_patch_point (block);
 }
+#endif
 
 void
 _gum_exec_block_update_patch_point (GumExecBlock * block)
@@ -145,6 +230,81 @@ _gum_exec_block_get_body (GumExecBlock * block)
   return block->code_start + GUM_STALKER_BODY_OFFSET;
 }
 
+static void
+gum_exec_block_propagate_exclusive_access_state (GumExecBlock * block)
+{
+  GumExecBlock * block_containing_load, * cur;
+  guint i;
+
+  if ((block->flags & GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS) != 0)
+    return;
+
+  if ((block->flags & GUM_EXEC_BLOCK_HAS_EXCLUSIVE_STORE) == 0)
+    return;
+
+  block_containing_load = NULL;
+  for (cur = block, i = 0;
+      cur != NULL && i != GUM_EXCLUSIVE_ACCESS_MAX_DEPTH;
+      cur = cur->next, i++)
+  {
+    if ((cur->flags & GUM_EXEC_BLOCK_HAS_EXCLUSIVE_LOAD) != 0)
+    {
+      block_containing_load = cur;
+      break;
+    }
+  }
+  if (block_containing_load == NULL)
+    return;
+
+  for (cur = block; TRUE; cur = cur->next)
+  {
+    _gum_exec_block_add_flags (cur, GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS);
+    _gum_exec_block_invalidate (cur);
+#ifdef GUM_HAVE_STALKER_CACHE
+    _gum_code_store_withhold_block (cur->store, cur);
+    _gum_code_store_spread_exclusive_access (cur->store, cur);
+#endif
+
+    if (cur == block_containing_load)
+      break;
+  }
+}
+
+void
+_gum_exec_block_add_flags (GumExecBlock * block,
+                           GumExecBlockFlags flags)
+{
+  g_atomic_int_or (&block->flags, flags);
+}
+
+void
+_gum_exec_block_invalidate (GumExecBlock * block)
+{
+  block->invalidated = TRUE;
+  _gum_exec_block_update_patch_point (block);
+}
+
+void
+_gum_exec_block_clear (GumExecBlock * block)
+{
+  _gum_exec_block_release_callouts (block);
+
+  block->storage_block = NULL;
+}
+
+void
+_gum_exec_block_release_callouts (GumExecBlock * block)
+{
+  const GumCalloutEntry * entry;
+
+  for (entry = block->last_callout; entry != NULL; entry = entry->next)
+  {
+    if (entry->data_destroy != NULL)
+      entry->data_destroy (entry->data);
+  }
+  block->last_callout = NULL;
+}
+
 void
 _gum_exec_block_replace (GumExecBlock * block,
                          GumExecCtx * ctx)
@@ -153,17 +313,6 @@ _gum_exec_block_replace (GumExecBlock * block,
   block->invalidated = FALSE;
   _gum_exec_block_update_patch_point (block);
 }
-
-#ifdef GUM_HAVE_STALKER_CACHE
-void
-_gum_exec_block_forward (GumExecBlock * block,
-                         GumExecBlock * target)
-{
-  block->storage_block = target;
-  block->invalidated = FALSE;
-  _gum_exec_block_update_patch_point (block);
-}
-#endif
 
 gconstpointer
 _gum_exec_block_resolve_entry (GumExecBlock * block,
@@ -211,13 +360,6 @@ _gum_exec_block_get_ic_entry (GumExecBlock * block)
       G_STRUCT_OFFSET (GumIcEntry, code_start));
 
   return (GumIcEntry *) &block->real_start;
-}
-
-void
-_gum_exec_block_add_flags (GumExecBlock * block,
-                           GumExecBlockFlags flags)
-{
-  g_atomic_int_or (&block->flags, flags);
 }
 
 #ifdef GUM_HAVE_UNWIND_PC_TRANSLATION

@@ -394,10 +394,6 @@ G_STATIC_ASSERT (GUM_STALKER_POOL_SLAB_SIZE_DYNAMIC +
 G_STATIC_ASSERT (GUM_SHARED_CODE_RANGE_SIZE <= GUM_DIRECT_BRANCH_REACH);
 G_STATIC_ASSERT (GUM_PRIVATE_CODE_RANGE_SIZE <= GUM_DIRECT_BRANCH_REACH);
 
-#ifdef GUM_HAVE_STALKER_CACHE
-static gboolean gum_stalker_identify_own_cache_unit (GumStalker * self,
-    GumStalkerCacheUnit * unit, GError ** error);
-#endif
 G_GNUC_INTERNAL GumFollowResult _gum_stalker_do_follow_me (GumStalker * self,
     GumStalkerTransformer * transformer, GumEventSink * sink,
     gpointer ret_addr);
@@ -502,17 +498,11 @@ static void gum_exec_ctx_rewrite_block (GumExecCtx * ctx,
 static void gum_exec_ctx_write_scratch_slab (GumExecCtx * ctx,
     GumExecBlock * block, guint * input_size, guint * output_size,
     guint * slow_size);
-static GumExecBlock * gum_exec_ctx_build_block (GumExecCtx * ctx,
-    gpointer real_address);
 #ifdef GUM_HAVE_STALKER_CACHE
-static gboolean gum_code_store_is_foreign_libgum (GumCodeStore * store,
-    const GumStalkerCacheUnit * unit);
 static gboolean gum_encode_pc_relative (guint32 * location, GumAddress pc,
     GumAddress target);
 static void gum_encode_page_offset (guint32 * location, GumAddress target);
 #endif
-static void gum_exec_ctx_compile_new_block (GumExecCtx * ctx,
-    GumExecBlock * block);
 static void gum_exec_ctx_compile_block (GumExecCtx * ctx, GumExecBlock * block,
     GumExecBlock * replaced, gconstpointer input_code, gpointer output_code,
     GumAddress output_pc, guint * input_size, guint * output_size,
@@ -674,10 +664,6 @@ static void gum_exec_block_write_slab_transfer_code (GumArm64Writer * from,
     GumArm64Writer * to);
 static void gum_exec_block_backpatch_slab (GumExecBlock * block,
     GumExecCtx * ctx, gpointer target);
-static GumExecBlockFlags gum_exec_block_query_inherited_flags (
-    GumExecBlock * reference, gconstpointer real_address);
-static void gum_exec_block_propagate_exclusive_access_state (
-    GumExecBlock * block);
 static void gum_exec_ctx_write_adjust_depth (GumExecCtx * ctx,
     GumArm64Writer * cw, gssize adj);
 static arm64_reg gum_exec_block_write_inline_cache_code (GumExecBlock * block,
@@ -899,13 +885,8 @@ gum_stalker_finalize (GObject * object)
   g_array_free (self->exclusions, TRUE);
 
 #ifdef GUM_HAVE_STALKER_CACHE
-  if (self->cache != NULL)
-  {
-    _gum_stalker_cache_flush (self->cache);
-    _gum_stalker_cache_unref (self->cache);
-  }
+  _gum_stalker_finalize_cache (self);
 #endif
-  g_free (self->cache_dir);
 
   g_assert (self->contexts == NULL);
   g_assert (self->shared_stores == NULL);
@@ -994,106 +975,6 @@ gum_stalker_set_trust_threshold (GumStalker * self,
   self->trust_threshold = trust_threshold;
 }
 
-const gchar *
-gum_stalker_get_cache_dir (GumStalker * self)
-{
-  return self->cache_dir;
-}
-
-gboolean
-gum_stalker_set_cache_dir (GumStalker * self,
-                           const gchar * path,
-                           GError ** error)
-{
-#ifdef GUM_HAVE_STALKER_CACHE
-  GumStalkerCache * cache = NULL;
-
-  if (path != NULL)
-  {
-    GumStalkerCacheUnit own_unit;
-
-    if (!gum_stalker_identify_own_cache_unit (self, &own_unit, error))
-      return FALSE;
-
-    cache = _gum_stalker_cache_new (path, &own_unit, error);
-    if (cache == NULL)
-      return FALSE;
-  }
-
-  GUM_STALKER_LOCK (self);
-
-  g_free (self->cache_dir);
-  self->cache_dir = g_strdup (path);
-
-  if (self->cache != NULL)
-  {
-    _gum_stalker_cache_flush (self->cache);
-    _gum_stalker_cache_unref (self->cache);
-  }
-  self->cache = cache;
-  if (cache != NULL)
-  {
-    _gum_stalker_cache_set_journal_threshold (cache,
-        self->cache_journal_threshold);
-  }
-
-  GUM_STALKER_UNLOCK (self);
-
-  return TRUE;
-#else
-  if (path != NULL)
-    return gum_stalker_check_cache_support (self, error);
-
-  g_clear_pointer (&self->cache_dir, g_free);
-
-  return TRUE;
-#endif
-}
-
-gboolean
-gum_stalker_check_cache_support (GumStalker * self,
-                                 GError ** error)
-{
-#ifdef GUM_HAVE_STALKER_CACHE
-  GumStalkerCacheUnit own_unit;
-
-  return gum_stalker_identify_own_cache_unit (self, &own_unit, error);
-#else
-  g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
-      "Stalker's code cache is not supported on this platform");
-  return FALSE;
-#endif
-}
-
-#ifdef GUM_HAVE_STALKER_CACHE
-static gboolean
-gum_stalker_identify_own_cache_unit (GumStalker * self,
-                                     GumStalkerCacheUnit * unit,
-                                     GError ** error)
-{
-  if (!_gum_stalker_exec_ctx_slot.has_layout ||
-      self->cache_obstacle == GUM_STALKER_CACHE_OBSTACLE_EXEC_CTX_SLOT_LAYOUT)
-  {
-    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
-        "Stalker's code cache is unavailable in this process: unable to "
-        "discover the thread-local storage layout");
-    return FALSE;
-  }
-
-  if (!_gum_stalker_cache_identify_own_unit (unit) ||
-      self->cache_obstacle == GUM_STALKER_CACHE_OBSTACLE_OWN_UNIT)
-  {
-    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
-        "Stalker's code cache is unavailable in this process: unable to "
-        "identify the image containing Gum, as it has no unique ID and is "
-        "not mapped from a file");
-    return FALSE;
-  }
-
-  return TRUE;
-}
-#endif
-
 void
 gum_stalker_flush (GumStalker * self)
 {
@@ -1102,8 +983,7 @@ gum_stalker_flush (GumStalker * self)
   GUM_STALKER_LOCK (self);
 
 #ifdef GUM_HAVE_STALKER_CACHE
-  if (self->cache != NULL)
-    _gum_stalker_cache_flush (self->cache);
+  _gum_stalker_flush_caches (self);
 #endif
 
   sinks = NULL;
@@ -1112,11 +992,6 @@ gum_stalker_flush (GumStalker * self)
     GumExecCtx * ctx = cur->data;
 
     sinks = g_slist_prepend (sinks, g_object_ref (ctx->sink));
-
-#ifdef GUM_HAVE_STALKER_CACHE
-    if (ctx->store->cache != NULL && ctx->store->cache != self->cache)
-      _gum_stalker_cache_flush (ctx->store->cache);
-#endif
   }
 
   GUM_STALKER_UNLOCK (self);
@@ -1775,11 +1650,7 @@ gum_stalker_recompile (GumStalker * self,
   store = ctx->store;
 
   gum_spinlock_acquire (&store->code_lock);
-  block = _gum_address_map_lookup (&store->mappings, address);
-#ifdef GUM_HAVE_STALKER_CACHE
-  if (block == NULL)
-    block = _gum_code_store_lookup_image_block (store, address);
-#endif
+  block = _gum_code_store_lookup_block (store, address);
   _gum_code_store_unlock (store);
 
   if (block == NULL)
@@ -2342,135 +2213,11 @@ _gum_stalker_get_entry_gate_visits (GumStalker * self)
 
 #ifdef GUM_HAVE_STALKER_CACHE
 void
-_gum_stalker_set_cache_image_span_size (GumStalker * self,
-                                        gsize size)
-{
-  self->cache_image_span_size = size;
-}
-
-void
-_gum_stalker_set_cache_journal_threshold (GumStalker * self,
-                                          gsize size)
-{
-  GUM_STALKER_LOCK (self);
-
-  self->cache_journal_threshold = size;
-  if (self->cache != NULL)
-    _gum_stalker_cache_set_journal_threshold (self->cache, size);
-
-  GUM_STALKER_UNLOCK (self);
-}
-
-void
-_gum_stalker_set_cache_load_mode (GumStalker * self,
-                                  GumStalkerCacheLoadMode mode)
-{
-  self->cache_load_mode = mode;
-}
-
-void
-_gum_stalker_set_cache_obstacle (GumStalker * self,
-                                 GumStalkerCacheObstacle obstacle)
-{
-  self->cache_obstacle = obstacle;
-}
-
-guint
-_gum_stalker_get_cached_block_loads (GumStalker * self)
-{
-  return g_atomic_int_get (&self->cached_block_loads);
-}
-
-guint
-_gum_stalker_count_summoned_image_blocks (GumStalker * self,
-                                          GumThreadId thread_id,
-                                          guint * n_blocks)
-{
-  guint n_summoned = 0;
-  GSList * cur;
-
-  *n_blocks = 0;
-
-  GUM_STALKER_LOCK (self);
-
-  for (cur = self->contexts; cur != NULL; cur = cur->next)
-  {
-    GumExecCtx * ctx = cur->data;
-    GumCodeStore * store = ctx->store;
-    GumMetalHashTableIter iter;
-    GumStoreImage * image;
-
-    if (ctx->thread_id != thread_id)
-      continue;
-
-    gum_spinlock_acquire (&store->code_lock);
-
-    gum_metal_hash_table_iter_init (&iter, store->images);
-    while (gum_metal_hash_table_iter_next (&iter, NULL, (gpointer *) &image))
-    {
-      guint i;
-
-      if (image->spans == NULL)
-        continue;
-
-      for (i = 0; i != image->n_blocks; i++)
-      {
-        GumExecBlock * block = _gum_store_image_get_block (image, i);
-
-        if (_gum_exec_block_enters_through (block,
-              _gum_exec_block_get_trampoline (block)))
-        {
-          n_summoned++;
-        }
-      }
-
-      *n_blocks += image->n_blocks;
-    }
-
-    gum_spinlock_release (&store->code_lock);
-  }
-
-  GUM_STALKER_UNLOCK (self);
-
-  return n_summoned;
-}
-
-void
 _gum_stalker_enumerate_current_cache_spans (GumFoundStalkerCacheSpanFunc func,
                                             gpointer user_data)
 {
-  GumCodeStore * store = gum_stalker_get_exec_ctx ()->store;
-  GumMetalHashTableIter iter;
-  GumStoreImage * image;
-  gboolean carry_on = TRUE;
-
-  gum_spinlock_acquire (&store->code_lock);
-
-  gum_metal_hash_table_iter_init (&iter, store->images);
-  while (carry_on &&
-      gum_metal_hash_table_iter_next (&iter, NULL, (gpointer *) &image))
-  {
-    guint i;
-
-    if (image->spans == NULL)
-      continue;
-
-    for (i = 0; carry_on && i != image->n_spans; i++)
-    {
-      const GumStoreImageSpan * span = &image->spans[i];
-      GumStalkerCacheSpanDetails details;
-
-      details.unit_base = image->unit_base;
-      details.code = span->code;
-      details.code_offset = span->code - span->origin;
-      details.size = span->size;
-      details.mapped = span->code_slab.slab.is_mapped;
-
-      carry_on = func (&details, user_data);
-    }
-  }
-
-  _gum_code_store_unlock (store);
+  _gum_code_store_enumerate_image_spans (gum_stalker_get_exec_ctx ()->store,
+      func, user_data);
 }
 #endif
 
@@ -3227,16 +2974,12 @@ gum_exec_ctx_revive_block (GumExecCtx * ctx,
                            GumExecBlock * block)
 {
 #ifdef GUM_HAVE_STALKER_CACHE
-  GumStoreImage * image;
-  guint index;
+  gboolean compiled;
 
-  image = _gum_code_store_find_image_block (block->store, block->real_start,
-      &index);
-  if (image != NULL &&
-      _gum_store_image_get_block (image, index) == block &&
-      (image->block_flags[index] & GUM_IMAGE_BLOCK_DEFERRED) != 0)
+  if (_gum_code_store_reconsider_image_block (block->store, block, ctx,
+        &compiled))
   {
-    return _gum_store_image_reconsider_block (image, index, ctx);
+    return compiled;
   }
 #endif
 
@@ -3274,7 +3017,7 @@ gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
   }
   else
   {
-    block = gum_exec_ctx_build_block (ctx, real_address);
+    block = _gum_exec_block_build (ctx, real_address);
 
     if (_gum_code_store_is_shareable (store) &&
         (block->flags & GUM_EXEC_BLOCK_FOLLOWS_EXCLUDED_CALL) != 0)
@@ -3454,122 +3197,7 @@ gum_exec_ctx_write_scratch_slab (GumExecCtx * ctx,
   block->slow_slab = prev_slow_slab;
 }
 
-static GumExecBlock *
-gum_exec_ctx_build_block (GumExecCtx * ctx,
-                          gpointer real_address)
-{
-  GumExecBlock * block;
-  GumExecBlockFlags inherited_flags;
 #ifdef GUM_HAVE_STALKER_CACHE
-  const GumStalkerCacheUnit * unit;
-  GumImageAdoption adoption;
-  GumExecBlock * image_block;
-  GumCachedBlockLookup lookup;
-#endif
-
-  inherited_flags = gum_exec_block_query_inherited_flags (
-      ctx->store->block_list, real_address);
-
-#ifdef GUM_HAVE_STALKER_CACHE
-  unit = _gum_code_store_find_cache_unit (ctx->store, ctx, real_address,
-      inherited_flags);
-  adoption = (unit != NULL)
-      ? _gum_code_store_adopt_image_block (ctx->store, ctx, unit, real_address,
-          &image_block)
-      : GUM_IMAGE_ADOPTION_UNAVAILABLE;
-  if (adoption == GUM_IMAGE_ADOPTION_DONE)
-  {
-    block = image_block;
-    g_atomic_int_inc (&ctx->stalker->cached_block_loads);
-  }
-  else if (adoption == GUM_IMAGE_ADOPTION_DEFERRED)
-  {
-    block = image_block;
-  }
-  else
-  {
-    block = _gum_exec_block_new (ctx);
-    block->real_start = real_address;
-    block->flags |= inherited_flags;
-
-    lookup = (unit != NULL && adoption != GUM_IMAGE_ADOPTION_REJECTED)
-        ? _gum_cached_block_load (ctx, block, unit)
-        : GUM_CACHED_BLOCK_MISSING;
-    if (unit == NULL ||
-        lookup == GUM_CACHED_BLOCK_WITHHOLDING ||
-        lookup == GUM_CACHED_BLOCK_DEFERRED)
-    {
-      gum_exec_ctx_compile_new_block (ctx, block);
-    }
-    else if (lookup == GUM_CACHED_BLOCK_MISSING)
-    {
-      _gum_block_recorder_start (&ctx->store->recorder, unit);
-      gum_exec_ctx_compile_new_block (ctx, block);
-      _gum_block_recorder_finish (&ctx->store->recorder, block);
-    }
-    else
-    {
-      g_atomic_int_inc (&ctx->stalker->cached_block_loads);
-    }
-
-    _gum_exec_block_commit (block);
-
-    if (adoption != GUM_IMAGE_ADOPTION_UNAVAILABLE)
-      _gum_exec_block_forward (image_block, block);
-  }
-#else
-  block = _gum_exec_block_new (ctx);
-  block->real_start = real_address;
-  block->flags |= inherited_flags;
-  gum_exec_ctx_compile_new_block (ctx, block);
-  _gum_exec_block_commit (block);
-#endif
-
-  gum_exec_block_propagate_exclusive_access_state (block);
-
-  return block;
-}
-
-#ifdef GUM_HAVE_STALKER_CACHE
-const GumStalkerCacheUnit *
-_gum_code_store_find_cache_unit (GumCodeStore * store,
-                                 GumExecCtx * ctx,
-                                 gconstpointer real_start,
-                                 GumExecBlockFlags flags)
-{
-  GumStalker * stalker = store->stalker;
-  const GumStalkerCacheUnit * unit;
-
-  if (store->cache == NULL ||
-      ctx->activation_target != NULL ||
-      flags != 0 ||
-      gum_code_store_key_classify_trust (stalker->trust_threshold) !=
-          store->key.trust_class)
-  {
-    return NULL;
-  }
-
-  if (_gum_stalker_has_call_probes_at (stalker, real_start))
-    return NULL;
-
-  unit = _gum_stalker_cache_find_unit (store->cache, GUM_ADDRESS (real_start));
-  if (unit == NULL || gum_code_store_is_foreign_libgum (store, unit))
-    return NULL;
-
-  return unit;
-}
-
-static gboolean
-gum_code_store_is_foreign_libgum (GumCodeStore * store,
-                                  const GumStalkerCacheUnit * unit)
-{
-  const GumStalkerCacheUnit * libgum =
-      _gum_stalker_cache_get_own_unit (store->cache);
-
-  return unit != libgum &&
-      memcmp (unit->id, libgum->id, sizeof (unit->id)) == 0;
-}
-
 gboolean
 _gum_stalker_has_call_probes_at (GumStalker * self,
                                  gconstpointer address)
@@ -3584,51 +3212,6 @@ _gum_stalker_has_call_probes_at (GumStalker * self,
   gum_spinlock_release (&self->probe_lock);
 
   return has_probes;
-}
-
-GumImageAdoption
-_gum_code_store_adopt_image_block (GumCodeStore * store,
-                                   GumExecCtx * ctx,
-                                   const GumStalkerCacheUnit * unit,
-                                   gpointer real_address,
-                                   GumExecBlock ** block)
-{
-  GumStoreImage * image;
-  guint index;
-  GumExecBlock * candidate;
-  guint8 flags;
-
-  image = gum_code_store_obtain_image (store, ctx, unit, real_address);
-  if (image == NULL || unit->base != image->unit_base)
-    return GUM_IMAGE_ADOPTION_UNAVAILABLE;
-
-  _gum_store_image_verify_units (image, store->cache);
-
-  if (!_gum_store_image_find_block (image,
-      GUM_ADDRESS (real_address) - unit->base, &index))
-  {
-    return GUM_IMAGE_ADOPTION_UNAVAILABLE;
-  }
-
-  candidate = _gum_store_image_get_block (image, index);
-  flags = image->block_flags[index];
-
-  *block = candidate;
-
-  if ((flags & (GUM_IMAGE_BLOCK_FAILED | GUM_IMAGE_BLOCK_DEFERRED)) ==
-      GUM_IMAGE_BLOCK_FAILED &&
-      candidate->storage_block == NULL)
-  {
-    return ((flags & GUM_IMAGE_BLOCK_REJECTED) != 0)
-        ? GUM_IMAGE_ADOPTION_REJECTED
-        : GUM_IMAGE_ADOPTION_FAILED;
-  }
-
-  _gum_store_image_list_block (image, index, store);
-
-  return ((flags & GUM_IMAGE_BLOCK_DEFERRED) != 0)
-      ? GUM_IMAGE_ADOPTION_DEFERRED
-      : GUM_IMAGE_ADOPTION_DONE;
 }
 
 guint
@@ -3751,9 +3334,9 @@ _gum_exec_ctx_restore_blocks (GumExecCtx * ctx,
 }
 #endif
 
-static void
-gum_exec_ctx_compile_new_block (GumExecCtx * ctx,
-                                GumExecBlock * block)
+void
+_gum_exec_ctx_compile_new_block (GumExecCtx * ctx,
+                                 GumExecBlock * block)
 {
   gum_exec_ctx_compile_block (ctx, block, NULL, block->real_start,
       _gum_slab_writable (&block->code_slab->slab, block->code_start),
@@ -3873,13 +3456,7 @@ gum_exec_ctx_query_activation_target (GumExecCtx * ctx,
     return NULL;
 
   compiling_replacement =
-      _gum_address_map_lookup (&store->mappings, block->real_start) != NULL;
-#ifdef GUM_HAVE_STALKER_CACHE
-  compiling_replacement = compiling_replacement ||
-      (replaced != NULL &&
-       _gum_code_store_lookup_image_block (store, block->real_start) ==
-          replaced);
-#endif
+      _gum_code_store_is_replacing_block (store, block, replaced);
   if (compiling_replacement && _gum_code_store_is_shareable (store))
     return NULL;
 
@@ -4135,20 +3712,8 @@ gum_stalker_iterator_set_cache_data (GumStalkerIterator * self,
                                      gsize size)
 {
 #ifdef GUM_HAVE_STALKER_CACHE
-  GumBlockRecorder * recorder = &self->exec_block->store->recorder;
-
-  if (!recorder->active)
-    return;
-
-  if (size > G_MAXUINT32)
-  {
-    recorder->cacheable = FALSE;
-    return;
-  }
-
-  gum_metal_array_ensure_capacity (&recorder->cache_data, size);
-  memcpy (recorder->cache_data.data, data, size);
-  recorder->cache_data.length = size;
+  _gum_block_recorder_set_cache_data (&self->exec_block->store->recorder,
+      data, size);
 #endif
 }
 
@@ -4156,7 +3721,7 @@ void
 gum_stalker_iterator_mark_uncacheable (GumStalkerIterator * self)
 {
 #ifdef GUM_HAVE_STALKER_CACHE
-  self->exec_block->store->recorder.cacheable = FALSE;
+  _gum_block_recorder_mark_uncacheable (&self->exec_block->store->recorder);
 #endif
 }
 
@@ -6792,67 +6357,6 @@ gum_exec_block_backpatch_slab (GumExecBlock * block,
 
   _gum_code_store_publish_new_ic_entry (ctx->store, block->ic_entries, target,
       target);
-}
-
-static GumExecBlockFlags
-gum_exec_block_query_inherited_flags (GumExecBlock * reference,
-                                      gconstpointer real_address)
-{
-  GumExecBlock * cur;
-
-  for (cur = reference; cur != NULL; cur = cur->next)
-  {
-    if ((cur->flags & GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS) == 0)
-      return 0;
-
-    if ((const guint8 *) real_address >= cur->real_start &&
-        (const guint8 *) real_address < cur->real_start + cur->real_size)
-    {
-      return GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS;
-    }
-  }
-
-  return 0;
-}
-
-static void
-gum_exec_block_propagate_exclusive_access_state (GumExecBlock * block)
-{
-  GumExecBlock * block_containing_load, * cur;
-  guint i;
-
-  if ((block->flags & GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS) != 0)
-    return;
-
-  if ((block->flags & GUM_EXEC_BLOCK_HAS_EXCLUSIVE_STORE) == 0)
-    return;
-
-  block_containing_load = NULL;
-  for (cur = block, i = 0;
-      cur != NULL && i != GUM_EXCLUSIVE_ACCESS_MAX_DEPTH;
-      cur = cur->next, i++)
-  {
-    if ((cur->flags & GUM_EXEC_BLOCK_HAS_EXCLUSIVE_LOAD) != 0)
-    {
-      block_containing_load = cur;
-      break;
-    }
-  }
-  if (block_containing_load == NULL)
-    return;
-
-  for (cur = block; TRUE; cur = cur->next)
-  {
-    _gum_exec_block_add_flags (cur, GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS);
-    _gum_exec_block_invalidate (cur);
-#ifdef GUM_HAVE_STALKER_CACHE
-    _gum_code_store_withhold_block (cur->store, cur);
-    _gum_code_store_spread_exclusive_access (cur->store, cur);
-#endif
-
-    if (cur == block_containing_load)
-      break;
-  }
 }
 
 static void

@@ -7,6 +7,9 @@
 #include "gumstalker.h"
 
 #include "gumstalker-priv.h"
+#ifdef GUM_HAVE_STALKER_CACHE
+# include "gumcodestore-priv.h"
+#endif
 
 typedef struct _GumRunOnThreadCtx GumRunOnThreadCtx;
 typedef struct _GumRunOnThreadSyncCtx GumRunOnThreadSyncCtx;
@@ -83,6 +86,11 @@ static void gum_do_run_on_thread (const GumCpuContext * cpu_context,
     gpointer user_data);
 static void gum_do_run_on_thread_sync (const GumCpuContext * cpu_context,
     gpointer user_data);
+
+#ifdef GUM_HAVE_STALKER_CACHE
+static gboolean gum_stalker_identify_own_cache_unit (GumStalker * self,
+    GumStalkerCacheUnit * unit, GError ** error);
+#endif
 
 static void gum_default_stalker_transformer_iface_init (gpointer g_iface,
     gpointer iface_data);
@@ -816,6 +824,243 @@ gum_do_run_on_thread_sync (const GumCpuContext * cpu_context,
   g_cond_signal (&rc->cond);
   g_mutex_unlock (&rc->mutex);
 }
+
+#ifdef GUM_HAVE_STALKER_CACHE
+
+const gchar *
+gum_stalker_get_cache_dir (GumStalker * self)
+{
+  return self->cache_dir;
+}
+
+gboolean
+gum_stalker_set_cache_dir (GumStalker * self,
+                           const gchar * path,
+                           GError ** error)
+{
+  GumStalkerCache * cache = NULL;
+
+  if (path != NULL)
+  {
+    GumStalkerCacheUnit own_unit;
+
+    if (!gum_stalker_identify_own_cache_unit (self, &own_unit, error))
+      return FALSE;
+
+    cache = _gum_stalker_cache_new (path, &own_unit, error);
+    if (cache == NULL)
+      return FALSE;
+  }
+
+  GUM_STALKER_LOCK (self);
+
+  g_free (self->cache_dir);
+  self->cache_dir = g_strdup (path);
+
+  if (self->cache != NULL)
+  {
+    _gum_stalker_cache_flush (self->cache);
+    _gum_stalker_cache_unref (self->cache);
+  }
+  self->cache = cache;
+  if (cache != NULL)
+  {
+    _gum_stalker_cache_set_journal_threshold (cache,
+        self->cache_journal_threshold);
+  }
+
+  GUM_STALKER_UNLOCK (self);
+
+  return TRUE;
+}
+
+gboolean
+gum_stalker_check_cache_support (GumStalker * self,
+                                 GError ** error)
+{
+  GumStalkerCacheUnit own_unit;
+
+  return gum_stalker_identify_own_cache_unit (self, &own_unit, error);
+}
+
+static gboolean
+gum_stalker_identify_own_cache_unit (GumStalker * self,
+                                     GumStalkerCacheUnit * unit,
+                                     GError ** error)
+{
+  if (!_gum_stalker_generated_code_is_thread_agnostic () ||
+      self->cache_obstacle == GUM_STALKER_CACHE_OBSTACLE_EXEC_CTX_SLOT_LAYOUT)
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+        "Stalker's code cache is unavailable in this process: unable to "
+        "discover the thread-local storage layout");
+    return FALSE;
+  }
+
+  if (!_gum_stalker_cache_identify_own_unit (unit) ||
+      self->cache_obstacle == GUM_STALKER_CACHE_OBSTACLE_OWN_UNIT)
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+        "Stalker's code cache is unavailable in this process: unable to "
+        "identify the image containing Gum, as it has no unique ID and is "
+        "not mapped from a file");
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+void
+_gum_stalker_finalize_cache (GumStalker * self)
+{
+  if (self->cache != NULL)
+  {
+    _gum_stalker_cache_flush (self->cache);
+    _gum_stalker_cache_unref (self->cache);
+  }
+  g_free (self->cache_dir);
+}
+
+void
+_gum_stalker_flush_caches (GumStalker * self)
+{
+  GSList * cur;
+
+  if (self->cache != NULL)
+    _gum_stalker_cache_flush (self->cache);
+
+  for (cur = self->contexts; cur != NULL; cur = cur->next)
+  {
+    GumExecCtx * ctx = cur->data;
+
+    if (ctx->store->cache != NULL && ctx->store->cache != self->cache)
+      _gum_stalker_cache_flush (ctx->store->cache);
+  }
+}
+
+void
+_gum_stalker_set_cache_image_span_size (GumStalker * self,
+                                        gsize size)
+{
+  self->cache_image_span_size = size;
+}
+
+void
+_gum_stalker_set_cache_journal_threshold (GumStalker * self,
+                                          gsize size)
+{
+  GUM_STALKER_LOCK (self);
+
+  self->cache_journal_threshold = size;
+  if (self->cache != NULL)
+    _gum_stalker_cache_set_journal_threshold (self->cache, size);
+
+  GUM_STALKER_UNLOCK (self);
+}
+
+void
+_gum_stalker_set_cache_load_mode (GumStalker * self,
+                                  GumStalkerCacheLoadMode mode)
+{
+  self->cache_load_mode = mode;
+}
+
+void
+_gum_stalker_set_cache_obstacle (GumStalker * self,
+                                 GumStalkerCacheObstacle obstacle)
+{
+  self->cache_obstacle = obstacle;
+}
+
+guint
+_gum_stalker_get_cached_block_loads (GumStalker * self)
+{
+  return g_atomic_int_get (&self->cached_block_loads);
+}
+
+guint
+_gum_stalker_count_summoned_image_blocks (GumStalker * self,
+                                          GumThreadId thread_id,
+                                          guint * n_blocks)
+{
+  guint n_summoned = 0;
+  GSList * cur;
+
+  *n_blocks = 0;
+
+  GUM_STALKER_LOCK (self);
+
+  for (cur = self->contexts; cur != NULL; cur = cur->next)
+  {
+    GumExecCtx * ctx = cur->data;
+    GumCodeStore * store = ctx->store;
+    GumMetalHashTableIter iter;
+    GumStoreImage * image;
+
+    if (ctx->thread_id != thread_id)
+      continue;
+
+    gum_spinlock_acquire (&store->code_lock);
+
+    gum_metal_hash_table_iter_init (&iter, store->images);
+    while (gum_metal_hash_table_iter_next (&iter, NULL, (gpointer *) &image))
+    {
+      guint i;
+
+      if (image->spans == NULL)
+        continue;
+
+      for (i = 0; i != image->n_blocks; i++)
+      {
+        GumExecBlock * block = _gum_store_image_get_block (image, i);
+
+        if (_gum_exec_block_enters_through (block,
+              _gum_exec_block_get_trampoline (block)))
+        {
+          n_summoned++;
+        }
+      }
+
+      *n_blocks += image->n_blocks;
+    }
+
+    gum_spinlock_release (&store->code_lock);
+  }
+
+  GUM_STALKER_UNLOCK (self);
+
+  return n_summoned;
+}
+
+#else
+
+const gchar *
+gum_stalker_get_cache_dir (GumStalker * self)
+{
+  return NULL;
+}
+
+gboolean
+gum_stalker_set_cache_dir (GumStalker * self,
+                           const gchar * path,
+                           GError ** error)
+{
+  if (path != NULL)
+    return gum_stalker_check_cache_support (self, error);
+
+  return TRUE;
+}
+
+gboolean
+gum_stalker_check_cache_support (GumStalker * self,
+                                 GError ** error)
+{
+  g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+      "Stalker's code cache is not supported on this platform");
+  return FALSE;
+}
+
+#endif
 
 static void
 gum_stalker_transformer_default_init (GumStalkerTransformerInterface * iface)

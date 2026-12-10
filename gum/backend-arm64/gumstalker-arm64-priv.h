@@ -139,8 +139,8 @@ struct _GumStalker
 
   GArray * exclusions;
   gint trust_threshold;
-  gchar * cache_dir;
 #ifdef GUM_HAVE_STALKER_CACHE
+  gchar * cache_dir;
   GumStalkerCache * cache;
   gsize cache_image_span_size;
   gsize cache_journal_threshold;

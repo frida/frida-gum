@@ -84,11 +84,6 @@ G_BEGIN_DECLS
 
 G_GNUC_INTERNAL extern GumExecCtxSlot _gum_stalker_exec_ctx_slot;
 
-G_GNUC_INTERNAL gboolean _gum_stalker_is_excluding (GumStalker * self,
-    gconstpointer address);
-G_GNUC_INTERNAL gsize _gum_stalker_snapshot_space_needed_for (GumStalker * self,
-    gsize real_size);
-G_GNUC_INTERNAL gsize _gum_stalker_get_ic_entry_size (GumStalker * self);
 G_GNUC_INTERNAL void _gum_stalker_thaw (GumStalker * self, gpointer code,
     gsize size);
 G_GNUC_INTERNAL void _gum_stalker_freeze (GumStalker * self, gpointer code,
@@ -99,34 +94,75 @@ G_GNUC_INTERNAL gssize _gum_stalker_alias_code (GumStalker * self,
     gpointer code, gsize size);
 G_GNUC_INTERNAL void _gum_stalker_unalias_code (gpointer code, gsize size,
     gssize writable_delta);
+
+G_GNUC_INTERNAL gsize _gum_stalker_snapshot_space_needed_for (GumStalker * self,
+    gsize real_size);
+G_GNUC_INTERNAL gsize _gum_stalker_get_ic_entry_size (GumStalker * self);
+G_GNUC_INTERNAL void _gum_code_store_writers_init (GumCodeStoreWriters * self);
+G_GNUC_INTERNAL void _gum_code_store_writers_clear (GumCodeStoreWriters * self);
+
+G_GNUC_INTERNAL void _gum_exec_ctx_compile_new_block (GumExecCtx * ctx,
+    GumExecBlock * block);
 G_GNUC_INTERNAL GumExecBlock * _gum_exec_ctx_compile_storage_block (
     GumExecCtx * ctx, GumExecBlock * block);
-#ifdef GUM_HAVE_STALKER_CACHE
-G_GNUC_INTERNAL gboolean _gum_stalker_has_call_probes_at (GumStalker * self,
-    gconstpointer address);
-G_GNUC_INTERNAL guint _gum_stalker_measure_fixup_form (GumCachedFixupForm form);
-G_GNUC_INTERNAL gboolean _gum_stalker_apply_fixup_form (GumCachedFixupForm form,
-    guint8 * field, GumAddress field_address, GumAddress target);
-G_GNUC_INTERNAL void _gum_exec_ctx_restore_blocks (GumExecCtx * ctx,
-    const GumStalkerCachedBlock * available_blocks, guint n_blocks,
-    const GumStalkerCachedBlock * requested_block,
-    GumStalkerRestoreResult * results);
-#endif
+G_GNUC_INTERNAL void _gum_exec_block_write_trampoline (GumExecBlock * block);
+G_GNUC_INTERNAL void _gum_exec_block_route_entry (GumExecBlock * block,
+    gconstpointer target, GumFieldWriteMode mode, GumCodeWriteBatch * batch);
+
+G_GNUC_INTERNAL guint32 _gum_stalker_encode_jump (GumAddress field,
+    GumAddress target);
+G_GNUC_INTERNAL gboolean _gum_stalker_can_jump (GumAddress field,
+    GumAddress target);
 G_GNUC_INTERNAL gsize _gum_exec_ctx_put_helper (GumExecCtx * ctx, guint helper,
     GumCodeSlab * code_slab, gpointer code);
 G_GNUC_INTERNAL gsize _gum_exec_ctx_put_far_link_stub (GumExecCtx * ctx,
     GumCodeSlab * code_slab, gpointer code, gpointer target);
-G_GNUC_INTERNAL void _gum_code_store_writers_init (GumCodeStoreWriters * self);
-G_GNUC_INTERNAL void _gum_code_store_writers_clear (GumCodeStoreWriters * self);
+
+G_GNUC_INTERNAL gboolean _gum_stalker_is_excluding (GumStalker * self,
+    gconstpointer address);
+G_GNUC_INTERNAL gpointer _gum_stalker_resolve_indirect_jump (
+    gconstpointer code);
+
 #ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL GumCpuFeatures _gum_stalker_query_code_features (
     GumStalker * self);
 G_GNUC_INTERNAL GumAddress _gum_stalker_get_recompile_impl (void);
+G_GNUC_INTERNAL gboolean _gum_stalker_has_call_probes_at (GumStalker * self,
+    gconstpointer address);
+#endif
+
+#ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL void _gum_code_store_writers_init_logs (
     GumCodeStoreWriters * self);
 G_GNUC_INTERNAL void _gum_code_store_writers_clear_logs (
     GumCodeStoreWriters * self);
+G_GNUC_INTERNAL void _gum_code_store_start_logging_references (
+    GumCodeStore * self);
+G_GNUC_INTERNAL void _gum_code_store_stop_logging_references (
+    GumCodeStore * self, GumMetalArray * references);
+G_GNUC_INTERNAL void _gum_code_store_log_address (GumCodeStore * self,
+    GumAddress field, GumAddress target);
+#endif
+
+#ifdef GUM_HAVE_STALKER_CACHE
+G_GNUC_INTERNAL guint _gum_stalker_measure_fixup_form (GumCachedFixupForm form);
+G_GNUC_INTERNAL gboolean _gum_stalker_apply_fixup_form (GumCachedFixupForm form,
+    guint8 * field, GumAddress field_address, GumAddress target);
+G_GNUC_INTERNAL GumAddress _gum_stalker_decode_jump (guint32 value,
+    GumAddress field);
+#endif
+
+#ifdef GUM_HAVE_STALKER_CACHE
+G_GNUC_INTERNAL void _gum_exec_ctx_restore_blocks (GumExecCtx * ctx,
+    const GumStalkerCachedBlock * available_blocks, guint n_blocks,
+    const GumStalkerCachedBlock * requested_block,
+    GumStalkerRestoreResult * results);
 G_GNUC_INTERNAL gboolean _gum_exec_ctx_may_link_image (GumExecCtx * ctx);
+G_GNUC_INTERNAL gboolean _gum_exec_block_enters_through (GumExecBlock * block,
+    gconstpointer target);
+#endif
+
+#ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL void _gum_cache_image_write_templates (
     const GumCacheRecipe * recipe, GumCacheImageTemplates * templates);
 G_GNUC_INTERNAL void _gum_cache_image_put_late_link_stub (
@@ -138,31 +174,6 @@ G_GNUC_INTERNAL void _gum_cache_image_put_far_link_stub (
 G_GNUC_INTERNAL gboolean _gum_cache_image_put_trampoline (
     const GumCacheImageTemplates * self, guint8 * code, GumAddress pc,
     GumAddress literal, GumAddress helpers);
-#endif
-G_GNUC_INTERNAL gpointer _gum_stalker_resolve_indirect_jump (
-    gconstpointer code);
-#ifdef GUM_HAVE_STALKER_CACHE
-G_GNUC_INTERNAL void _gum_code_store_start_logging_references (
-    GumCodeStore * self);
-G_GNUC_INTERNAL void _gum_code_store_stop_logging_references (
-    GumCodeStore * self, GumMetalArray * references);
-G_GNUC_INTERNAL void _gum_code_store_log_address (GumCodeStore * self,
-    GumAddress field, GumAddress target);
-#endif
-G_GNUC_INTERNAL guint32 _gum_stalker_encode_jump (GumAddress field,
-    GumAddress target);
-G_GNUC_INTERNAL gboolean _gum_stalker_can_jump (GumAddress field,
-    GumAddress target);
-#ifdef GUM_HAVE_STALKER_CACHE
-G_GNUC_INTERNAL GumAddress _gum_stalker_decode_jump (guint32 value,
-    GumAddress field);
-#endif
-G_GNUC_INTERNAL void _gum_exec_block_write_trampoline (GumExecBlock * block);
-G_GNUC_INTERNAL void _gum_exec_block_route_entry (GumExecBlock * block,
-    gconstpointer target, GumFieldWriteMode mode, GumCodeWriteBatch * batch);
-#ifdef GUM_HAVE_STALKER_CACHE
-G_GNUC_INTERNAL gboolean _gum_exec_block_enters_through (GumExecBlock * block,
-    gconstpointer target);
 #endif
 
 G_END_DECLS

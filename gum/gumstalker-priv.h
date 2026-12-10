@@ -67,7 +67,13 @@ G_GNUC_INTERNAL void _gum_stalker_set_code_range_size (GumStalker * self,
 G_GNUC_INTERNAL void _gum_stalker_set_entry_reach (GumStalker * self,
     gsize reach);
 G_GNUC_INTERNAL guint _gum_stalker_get_entry_gate_visits (GumStalker * self);
-# ifdef GUM_HAVE_STALKER_CACHE
+G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
+    void);
+#endif
+
+#ifdef GUM_HAVE_STALKER_CACHE
+G_GNUC_INTERNAL void _gum_stalker_finalize_cache (GumStalker * self);
+G_GNUC_INTERNAL void _gum_stalker_flush_caches (GumStalker * self);
 G_GNUC_INTERNAL void _gum_stalker_set_cache_image_span_size (
     GumStalker * self, gsize size);
 G_GNUC_INTERNAL void _gum_stalker_set_cache_journal_threshold (
@@ -81,9 +87,6 @@ G_GNUC_INTERNAL guint _gum_stalker_count_summoned_image_blocks (
     GumStalker * self, GumThreadId thread_id, guint * n_blocks);
 G_GNUC_INTERNAL void _gum_stalker_enumerate_current_cache_spans (
     GumFoundStalkerCacheSpanFunc func, gpointer user_data);
-# endif
-G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
-    void);
 #endif
 
 G_END_DECLS
