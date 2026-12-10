@@ -316,7 +316,7 @@ struct _GumExecCtx
   GumStalkerObserver * observer;
 
   gboolean unfollow_called_while_still_following;
-  gboolean unfollow_invalidated;
+  volatile gint summon_requested;
   GumExecBlock * current_block;
   gpointer pending_return_location;
   guint pending_calls;
@@ -619,10 +619,12 @@ static void gum_stalker_infect (GumThreadId thread_id,
 static void gum_stalker_disinfect (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 static void gum_exec_ctx_release_code_lock (GumExecCtx * ctx);
-static void gum_exec_ctx_invalidate_for_unfollow (GumExecCtx * ctx);
-static void gum_stalker_invalidate_blocks_owned_by_thread (
-    GumThreadId thread_id, GumCpuContext * cpu_context, gpointer user_data);
-static void gum_exec_ctx_invalidate_all_blocks (GumExecCtx * ctx);
+static void gum_exec_ctx_try_summon (GumExecCtx * ctx);
+static void gum_exec_ctx_summon_blocks (GumExecCtx * ctx);
+static void gum_stalker_summon_blocks_on_thread (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
+static void gum_exec_ctx_patch_summons (GumExecCtx * ctx);
+static void gum_exec_ctx_request_summon (GumExecCtx * ctx);
 G_GNUC_INTERNAL void _gum_stalker_do_activate (GumStalker * self,
     gconstpointer target, gpointer * ret_addr_ptr);
 G_GNUC_INTERNAL void _gum_stalker_do_deactivate (GumStalker * self,
@@ -1470,7 +1472,10 @@ gum_stalker_unfollow_me (GumStalker * self)
   g_atomic_int_set (&ctx->state, GUM_EXEC_CTX_UNFOLLOW_PENDING);
 
   if (!gum_exec_ctx_maybe_unfollow (ctx, NULL))
+  {
+    gum_exec_ctx_request_summon (ctx);
     return;
+  }
 
   g_assert (ctx->unfollow_called_while_still_following);
 
@@ -1541,7 +1546,7 @@ gum_stalker_unfollow (GumStalker * self,
     }
     else
     {
-      gum_exec_ctx_invalidate_for_unfollow (ctx);
+      gum_exec_ctx_request_summon (ctx);
     }
   }
 }
@@ -1727,53 +1732,62 @@ gum_exec_ctx_release_code_lock (GumExecCtx * ctx)
 {
   gum_spinlock_release (&ctx->code_lock);
 
-  if (g_atomic_int_get (&ctx->state) == GUM_EXEC_CTX_UNFOLLOW_PENDING)
-    gum_exec_ctx_invalidate_for_unfollow (ctx);
+  if (g_atomic_int_get (&ctx->summon_requested))
+    gum_exec_ctx_try_summon (ctx);
 }
 
 static void
-gum_exec_ctx_invalidate_for_unfollow (GumExecCtx * ctx)
+gum_exec_ctx_try_summon (GumExecCtx * ctx)
 {
   if (!gum_spinlock_try_acquire (&ctx->code_lock))
     return;
 
-  if (!ctx->unfollow_invalidated)
-  {
-    if (ctx->thread_id == gum_process_get_current_thread_id ())
-    {
-      gum_exec_ctx_invalidate_all_blocks (ctx);
-      ctx->unfollow_invalidated = TRUE;
-    }
-    else
-    {
-      ctx->unfollow_invalidated = gum_process_modify_thread (ctx->thread_id,
-          gum_stalker_invalidate_blocks_owned_by_thread, ctx,
-          GUM_MODIFY_THREAD_FLAGS_NONE);
-    }
-  }
+  if (g_atomic_int_compare_and_exchange (&ctx->summon_requested, TRUE, FALSE))
+    gum_exec_ctx_summon_blocks (ctx);
 
   gum_spinlock_release (&ctx->code_lock);
 }
 
 static void
-gum_stalker_invalidate_blocks_owned_by_thread (GumThreadId thread_id,
-                                               GumCpuContext * cpu_context,
-                                               gpointer user_data)
+gum_exec_ctx_summon_blocks (GumExecCtx * ctx)
 {
-  GumExecCtx * ctx = user_data;
-
-  gum_exec_ctx_invalidate_all_blocks (ctx);
+  if (ctx->thread_id != gum_process_get_current_thread_id ())
+  {
+    gum_process_modify_thread (ctx->thread_id,
+        gum_stalker_summon_blocks_on_thread, ctx,
+        GUM_MODIFY_THREAD_FLAGS_NONE);
+  }
+  else
+  {
+    gum_exec_ctx_patch_summons (ctx);
+  }
 }
 
 static void
-gum_exec_ctx_invalidate_all_blocks (GumExecCtx * ctx)
+gum_stalker_summon_blocks_on_thread (GumThreadId thread_id,
+                                     GumCpuContext * cpu_context,
+                                     gpointer user_data)
 {
-  GumMetalHashTableIter iter;
+  GumExecCtx * ctx = user_data;
+
+  gum_exec_ctx_patch_summons (ctx);
+}
+
+static void
+gum_exec_ctx_patch_summons (GumExecCtx * ctx)
+{
   GumExecBlock * block;
 
-  gum_metal_hash_table_iter_init (&iter, ctx->mappings);
-  while (gum_metal_hash_table_iter_next (&iter, NULL, (gpointer *) &block))
-    gum_exec_block_invalidate (block);
+  for (block = ctx->block_list; block != NULL; block = block->next)
+    gum_exec_block_route_entry (block, gum_exec_block_get_trampoline (block));
+}
+
+static void
+gum_exec_ctx_request_summon (GumExecCtx * ctx)
+{
+  g_atomic_int_set (&ctx->summon_requested, TRUE);
+
+  gum_exec_ctx_try_summon (ctx);
 }
 
 #ifdef _MSC_VER
