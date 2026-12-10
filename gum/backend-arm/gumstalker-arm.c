@@ -6100,12 +6100,15 @@ gum_exec_block_write_thumb_handle_kuser_helper (GumExecBlock * block,
   gum_exec_block_thumb_close_prolog (block, gc);
 
   gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_R12,
+      GUM_ADDRESS (&ctx->spill_lr));
+  gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_R12, 0);
+  gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_R12,
       GUM_ADDRESS (&ctx->kuh_target));
   gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R12, ARM_REG_R12, 0);
-
-  gum_thumb_writer_put_push_regs (cw, 1, ARM_REG_LR);
-  gum_thumb_writer_put_bx_reg (cw, ARM_REG_R12);
-  gum_thumb_writer_put_pop_regs (cw, 1, ARM_REG_LR);
+  gum_thumb_writer_put_blx_reg (cw, ARM_REG_R12);
+  gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_LR,
+      GUM_ADDRESS (&ctx->spill_lr));
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_LR, 0);
 
   gum_exec_block_thumb_open_prolog (block, gc);
 
