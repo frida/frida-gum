@@ -27,6 +27,9 @@
 #ifdef HAVE_LINUX
 # include <unwind.h>
 # include <sys/syscall.h>
+# ifndef __NR_clone3
+#  define __NR_clone3 435
+# endif
 #endif
 
 #if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
@@ -5800,6 +5803,7 @@ gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
     GumArmWriter * cw = gc->arm_writer;
     GumExecCtx * ctx = block->ctx;
     gconstpointer not_cloned_child = cw->code + 1;
+    gconstpointer check_tid = cw->code + 2;
 
     gum_generator_context_release_user_data_reg (block, gc);
 
@@ -5811,9 +5815,14 @@ gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
 
     /* Check the SVC number */
     gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R7, __NR_clone);
+    gum_arm_writer_put_b_cond_label (cw, ARM_CC_EQ, check_tid);
+    gum_arm_writer_put_ldr_reg_u32 (cw, ARM_REG_R3, __NR_clone3);
+    gum_arm_writer_put_sub_reg_reg_reg (cw, ARM_REG_R3, ARM_REG_R7, ARM_REG_R3);
+    gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R3, 0);
     gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, not_cloned_child);
 
     /* Check the returned TID */
+    gum_arm_writer_put_label (cw, check_tid);
     gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R0, 0);
     gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, not_cloned_child);
 
@@ -5852,15 +5861,21 @@ gum_exec_block_virtualize_thumb_svc_insn (GumExecBlock * block,
     gconstpointer goto_not_cloned_child = cw->code + 1;
     gconstpointer cloned_child = cw->code + 2;
     gconstpointer not_cloned_child = cw->code + 3;
+    gconstpointer check_tid = cw->code + 4;
 
     /* Save the SVC number */
-    gum_thumb_writer_put_push_regs (cw, 1, ARM_REG_R7);
+    gum_thumb_writer_put_push_regs (cw, 2, ARM_REG_R6, ARM_REG_R7);
 
     /* Check the SVC number */
     gum_thumb_writer_put_sub_reg_imm (cw, ARM_REG_R7, __NR_clone);
+    gum_thumb_writer_put_cbz_reg_label (cw, ARM_REG_R7, check_tid);
+    gum_thumb_writer_put_ldr_reg_u32 (cw, ARM_REG_R6, __NR_clone3 - __NR_clone);
+    gum_thumb_writer_put_sub_reg_reg_reg (cw, ARM_REG_R7, ARM_REG_R7,
+        ARM_REG_R6);
     gum_thumb_writer_put_cbnz_reg_label (cw, ARM_REG_R7, goto_not_cloned_child);
 
     /* Check the returned TID */
+    gum_thumb_writer_put_label (cw, check_tid);
     gum_thumb_writer_put_cbnz_reg_label (cw, ARM_REG_R0, goto_not_cloned_child);
     gum_thumb_writer_put_b_label (cw, cloned_child);
 
@@ -5869,7 +5884,7 @@ gum_exec_block_virtualize_thumb_svc_insn (GumExecBlock * block,
 
     gum_thumb_writer_put_label (cw, cloned_child);
     /* Restore the SVC number */
-    gum_thumb_writer_put_pop_regs (cw, 1, ARM_REG_R7);
+    gum_thumb_writer_put_pop_regs (cw, 2, ARM_REG_R6, ARM_REG_R7);
 
     /* Vector to the original next instruction */
 
@@ -5886,7 +5901,7 @@ gum_exec_block_virtualize_thumb_svc_insn (GumExecBlock * block,
     gum_thumb_writer_put_label (cw, not_cloned_child);
 
     /* Restore the SVC number */
-    gum_thumb_writer_put_pop_regs (cw, 1, ARM_REG_R7);
+    gum_thumb_writer_put_pop_regs (cw, 2, ARM_REG_R6, ARM_REG_R7);
   }
 #endif
 }

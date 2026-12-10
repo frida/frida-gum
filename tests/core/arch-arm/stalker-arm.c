@@ -14,7 +14,13 @@
 #ifdef HAVE_LINUX
 # include <errno.h>
 # include <fcntl.h>
+# include <sched.h>
+# include <linux/futex.h>
+# include <sys/syscall.h>
 # include <sys/wait.h>
+# ifndef __NR_clone3
+#  define __NR_clone3 435
+# endif
 #endif
 
 TESTLIST_BEGIN (stalker)
@@ -157,6 +163,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (unfollow_should_take_effect_after_condition_wait)
   TESTENTRY (unfollow_should_take_effect_after_call_from_transform)
   TESTENTRY (pthread_create)
+#ifdef HAVE_LINUX
+  TESTENTRY (arm_clone3_child_should_start_unfollowed)
+  TESTENTRY (thumb_clone3_child_should_start_unfollowed)
+#endif
   TESTENTRY (heap_api)
 
 #ifdef HAVE_LINUX
@@ -4763,6 +4773,117 @@ increment_integer (gpointer data)
   *number += 1;
   return NULL;
 }
+
+#ifdef HAVE_LINUX
+
+typedef struct _Clone3Args Clone3Args;
+typedef glong (* Clone3SpawnFunc) (Clone3Args * args, guint * child_ran);
+
+struct _Clone3Args
+{
+  guint64 flags;
+  guint64 pidfd;
+  guint64 child_tid;
+  guint64 parent_tid;
+  guint64 exit_signal;
+  guint64 stack;
+  guint64 stack_size;
+  guint64 tls;
+};
+
+static void test_clone3_child (TestArmStalkerFixture * fixture,
+    GumAddress spawner);
+static gboolean clone3_is_supported (void);
+
+TESTCODE (arm_clone3_spawner,
+  0x80, 0x40, 0x2d, 0xe9, /* push {r7, lr}       */
+  0x01, 0x20, 0xa0, 0xe1, /* mov r2, r1          */
+  0x40, 0x10, 0xa0, 0xe3, /* mov r1, 64          */
+  0xb3, 0x71, 0x00, 0xe3, /* movw r7, 435        */
+  0x00, 0x00, 0x00, 0xef, /* svc 0               */
+  0x00, 0x00, 0x50, 0xe3, /* cmp r0, 0           */
+  0x80, 0x80, 0xbd, 0x18, /* popne {r7, pc}      */
+  0x01, 0x30, 0xa0, 0xe3, /* mov r3, 1           */
+  0x00, 0x30, 0x82, 0xe5, /* str r3, [r2]        */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, 0           */
+  0x01, 0x70, 0xa0, 0xe3, /* mov r7, 1           */
+  0x00, 0x00, 0x00, 0xef, /* svc 0               */
+);
+
+TESTCODE (thumb_clone3_spawner,
+  0x80, 0xb5,             /* push {r7, lr}       */
+  0x0a, 0x46,             /* mov r2, r1          */
+  0x40, 0x21,             /* movs r1, 64         */
+  0x40, 0xf2, 0xb3, 0x17, /* movw r7, 435        */
+  0x00, 0xdf,             /* svc 0               */
+  0x20, 0xb9,             /* cbnz r0, parent     */
+  0x01, 0x23,             /* movs r3, 1          */
+  0x13, 0x60,             /* str r3, [r2]        */
+  0x00, 0x20,             /* movs r0, 0          */
+  0x01, 0x27,             /* movs r7, 1          */
+  0x00, 0xdf,             /* svc 0               */
+  0x80, 0xbd,             /* parent: pop {r7, pc} */
+);
+
+TESTCASE (arm_clone3_child_should_start_unfollowed)
+{
+  test_clone3_child (fixture, DUP_TESTCODE (arm_clone3_spawner));
+}
+
+TESTCASE (thumb_clone3_child_should_start_unfollowed)
+{
+  test_clone3_child (fixture, DUP_TESTCODE (thumb_clone3_spawner) + 1);
+}
+
+static void
+test_clone3_child (TestArmStalkerFixture * fixture,
+                   GumAddress spawner)
+{
+  Clone3SpawnFunc spawn;
+  const gsize stack_size = 64 * 1024;
+  gpointer stack;
+  volatile gint child_tid = 0;
+  volatile guint child_ran = 0;
+  Clone3Args args = { 0, };
+  glong ret;
+  gint tid;
+
+  if (!clone3_is_supported ())
+  {
+    g_print ("<skipping, clone3 not supported by kernel> ");
+    return;
+  }
+
+  spawn = GUM_POINTER_TO_FUNCPTR (Clone3SpawnFunc, spawner);
+  stack = g_malloc (stack_size);
+
+  args.flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+      CLONE_THREAD | CLONE_SYSVSEM | CLONE_PARENT_SETTID |
+      CLONE_CHILD_CLEARTID;
+  args.child_tid = GPOINTER_TO_SIZE (&child_tid);
+  args.parent_tid = GPOINTER_TO_SIZE (&child_tid);
+  args.stack = GPOINTER_TO_SIZE (stack);
+  args.stack_size = stack_size;
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  ret = spawn (&args, (guint *) &child_ran);
+  gum_stalker_unfollow_me (fixture->stalker);
+  g_assert_cmpint (ret, >, 0);
+
+  while ((tid = child_tid) != 0)
+    syscall (SYS_futex, &child_tid, FUTEX_WAIT, tid, NULL);
+  g_assert_cmpuint (child_ran, ==, 1);
+
+  g_free (stack);
+}
+
+static gboolean
+clone3_is_supported (void)
+{
+  return syscall (__NR_clone3, NULL, 0) == -1 && errno != ENOSYS;
+}
+
+#endif
 
 TESTCASE (heap_api)
 {
