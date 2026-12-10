@@ -129,6 +129,8 @@ _gum_exec_block_new (GumExecCtx * ctx)
   slow_slab = store->slow_slab;
   data_slab = store->data_slab;
 
+  _gum_slab_reserve (&code_slab->slab,
+      _gum_code_slab_compute_entry_padding (code_slab));
   trampoline =
       _gum_slab_reserve (&code_slab->slab, GUM_STALKER_TRAMPOLINE_SIZE);
 

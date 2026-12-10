@@ -453,6 +453,8 @@ G_GNUC_INTERNAL void _gum_code_store_maybe_create_new_data_slab (
     GumCodeStore * store);
 G_GNUC_INTERNAL void _gum_code_slab_init_scratch (GumCodeSlab * scratch_slab,
     gsize slab_size);
+G_GNUC_INTERNAL gsize _gum_code_slab_compute_entry_padding (
+    GumCodeSlab * self);
 G_GNUC_INTERNAL gsize _gum_slab_available (GumSlab * self);
 G_GNUC_INTERNAL gpointer _gum_slab_end (GumSlab * self);
 G_GNUC_INTERNAL gpointer _gum_slab_cursor (GumSlab * self);
