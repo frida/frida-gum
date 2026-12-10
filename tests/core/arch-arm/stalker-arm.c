@@ -191,6 +191,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (unfollow_should_take_effect_after_call_from_transform)
   TESTENTRY (pthread_create)
 #ifdef HAVE_LINUX
+  TESTENTRY (fork_child_should_be_able_to_follow_after_garbage_collect)
   TESTENTRY (arm_clone_child_should_start_unfollowed)
   TESTENTRY (thumb_clone_child_should_start_unfollowed)
   TESTENTRY (arm_clone3_child_should_start_unfollowed)
@@ -298,6 +299,7 @@ static void test_unfollow_in_excluded_callee (TestArmStalkerFixture * fixture,
 #ifdef HAVE_LINUX
 static void test_kuser_helper_tail_call (TestArmStalkerFixture * fixture,
     GumAddress func, GumAddress pop);
+static gint run_forked_child (GumStalker * stalker);
 #endif
 static void code_patcher_start (CodePatcher * self);
 static void code_patcher_stop (CodePatcher * self);
@@ -5459,6 +5461,45 @@ increment_integer (gpointer data)
 }
 
 #ifdef HAVE_LINUX
+
+TESTCASE (fork_child_should_be_able_to_follow_after_garbage_collect)
+{
+  pid_t pid;
+  int status;
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  pid = fork ();
+  if (pid == 0)
+    _exit (run_forked_child (fixture->stalker));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (pid, >, 0);
+  g_assert_cmpint (waitpid (pid, &status, 0), ==, pid);
+  g_assert_true (WIFEXITED (status));
+  g_assert_cmpint (WEXITSTATUS (status), ==, 0);
+}
+
+static gint
+run_forked_child (GumStalker * stalker)
+{
+  gpointer p;
+
+  gum_stalker_garbage_collect (stalker);
+  if (gum_stalker_is_following_me (stalker))
+    return 1;
+
+  gum_stalker_follow_me (stalker, NULL, NULL);
+  p = malloc (1);
+  free (p);
+  if (!gum_stalker_is_following_me (stalker))
+    return 2;
+  gum_stalker_unfollow_me (stalker);
+
+  if (gum_stalker_is_following_me (stalker))
+    return 3;
+
+  return 0;
+}
 
 typedef glong (* CloneSpawnFunc) (gpointer child_stack, guint * child_ran,
     volatile gint * child_tid);
