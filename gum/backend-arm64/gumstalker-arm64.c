@@ -74,7 +74,6 @@
 #define GUM_SHARED_CODE_RANGE_SIZE  GUM_DIRECT_BRANCH_REACH
 #define GUM_PRIVATE_CODE_RANGE_SIZE (32 * 1024 * 1024)
 #define GUM_EXEC_BLOCK_MIN_CAPACITY 2048
-#define GUM_DATA_BLOCK_MIN_CAPACITY (sizeof (GumExecBlock) + 1024)
 
 #ifdef HAVE_ANDROID
 # define GUM_TLS_KEY_INDEX(k)              ((guint) ((k) & 0x7fffffff))
@@ -190,16 +189,6 @@ struct _GumCallProbe
   GumCallProbeCallback callback;
   gpointer user_data;
   GDestroyNotify user_notify;
-};
-
-struct _GumExecCtxSlot
-{
-  GumTlsKey key;
-  gboolean has_layout;
-  GumExecCtxSlotLayout layout;
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-  gsize key_sequence;
-#endif
 };
 
 #if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
@@ -584,8 +573,6 @@ static GumExecCtx * gum_stalker_create_exec_ctx (GumStalker * self,
     GumThreadId thread_id, GumStalkerTransformer * transformer,
     GumEventSink * sink);
 static void gum_stalker_destroy_exec_ctx (GumStalker * self, GumExecCtx * ctx);
-static GumCodeStore * gum_code_store_find_shared (GumStalker * stalker,
-    const GumCodeStoreKey * key);
 static void gum_stalker_attach_exec_ctx (GumExecCtx * ctx);
 static void gum_stalker_detach_exec_ctx (GumExecCtx * ctx);
 static GumExecCtx * gum_stalker_get_exec_ctx (void);
@@ -741,8 +728,6 @@ static void gum_exec_ctx_write_thunk_jmp_to_block (GumExecCtx * ctx,
 static void gum_exec_ctx_write_prolog (GumExecCtx * ctx, GumPrologType type,
     GumArm64Writer * cw);
 
-static void gum_code_store_write_helpers (GumCodeStore * store,
-    GumExecCtx * ctx);
 static void gum_write_minimal_prolog_helper (GumExecCtx * ctx,
     GumArm64Writer * cw);
 static void gum_write_minimal_epilog_helper (GumExecCtx * ctx,
@@ -757,25 +742,12 @@ static void gum_exec_ctx_write_invalidator (GumExecCtx * ctx,
     GumArm64Writer * cw);
 static void gum_write_far_entry (GumArm64Writer * cw);
 
-static gpointer gum_code_store_write_far_link_stub (GumCodeStore * store,
-    GumExecCtx * ctx, gconstpointer link_site, gpointer target);
 static void gum_exec_ctx_write_jmp_to_block_start (GumExecCtx * ctx,
     gpointer block_start);
 static gboolean gum_exec_ctx_publish_excluded_call_target (GumExecCtx * ctx,
     gpointer target);
 
-static GumCodeStore * gum_code_store_new (GumStalker * stalker,
-    GumCodeStoreKey * key, GumExecCtx * owner);
-static void gum_code_store_dispose (GumCodeStore * store);
-static void gum_code_store_free (GumCodeStore * store);
-static void gum_code_store_try_summon (GumCodeStore * store);
-static void gum_code_store_summon_blocks (GumCodeStore * store);
-static void gum_code_store_summon_blocks_on_thread (GumThreadId thread_id,
-    GumCpuContext * cpu_context, gpointer user_data);
-static void gum_code_store_patch_summons (GumCodeStore * store);
 #ifdef GUM_HAVE_STALKER_CACHE
-static void gum_code_store_setup_cache (GumCodeStore * store);
-static void gum_code_store_teardown_cache (GumCodeStore * store);
 static GumStoreImage * gum_code_store_obtain_image (GumCodeStore * store,
     GumExecCtx * ctx, const GumStalkerCacheUnit * unit,
     gconstpointer requested_address);
@@ -808,8 +780,6 @@ static void gum_store_image_span_init (GumStoreImageSpan * self,
     gboolean is_mapped);
 static void gum_store_image_apply_slots (GumStoreImage * self,
     GumCodeStore * store, const GumCacheImageHeader * header);
-static void gum_code_store_summon_image_blocks (GumCodeStore * store);
-static void gum_code_store_clear_image_blocks (GumCodeStore * store);
 
 static void gum_store_image_resolve_units (GumStoreImage * self,
     GumStalkerCache * cache, const GumCacheImageHeader * header);
@@ -1025,16 +995,6 @@ static guint gum_cache_image_plan_map_arg (const GumCacheImagePlan * self,
 static const guint8 * gum_cache_image_plan_get_source (
     const GumCacheImagePlan * self, GumCodePart part);
 #endif
-static GumCodeSlab * gum_code_store_add_code_slab (GumCodeStore * store,
-    GumCodeSlab * code_slab);
-static GumSlowSlab * gum_code_store_add_slow_slab (GumCodeStore * store,
-    GumSlowSlab * slow_slab);
-static GumDataSlab * gum_code_store_add_data_slab (GumCodeStore * store,
-    GumDataSlab * data_slab);
-static void gum_code_store_add_range (GumCodeStore * store);
-static gboolean gum_code_store_is_excluding (GumCodeStore * store,
-    gconstpointer address);
-static gboolean gum_code_store_has_exclusions (GumCodeStore * store);
 #ifdef GUM_HAVE_STALKER_CACHE
 static void gum_append_code_references (GumMetalArray * references,
     GumMetalArray * log);
@@ -1073,28 +1033,6 @@ static void gum_code_store_write_epilog_loading_resume_at (GumCodeStore * store,
 static void gum_write_pop_prolog_frame (gpointer epilog_helper,
     GumArm64Writer * cw);
 static void gum_write_restore_prolog_scratch_regs (GumArm64Writer * cw);
-static void gum_code_store_patch_field (GumCodeStore * store, GumSlab * slab,
-    gpointer location, guint32 value);
-static void gum_code_store_write_field (GumCodeStore * store, GumSlab * slab,
-    gpointer location, guint32 value);
-static gboolean gum_code_store_ic_table_contains (GumCodeStore * store,
-    GumIcEntry ** table, gconstpointer real_start);
-static void gum_code_store_insert_ic_entry (GumCodeStore * store,
-    GumIcEntry ** table, GumIcEntry * entry);
-static void gum_code_store_update_entries_at (GumCodeStore * store,
-    gconstpointer address);
-
-static void gum_code_store_key_clear (GumCodeStoreKey * self);
-static gboolean gum_code_store_key_is_shareable (const GumCodeStoreKey * self,
-    GumStalker * stalker);
-static gboolean gum_code_store_key_equals (const GumCodeStoreKey * self,
-    const GumCodeStoreKey * other);
-static gboolean gum_code_store_key_cache_regions_equal (
-    const GumStalkerCacheRegion * a, guint n_a, const GumStalkerCacheRegion * b,
-    guint n_b);
-static gboolean gum_code_store_key_exclusions_equal (const GumMemoryRange * a,
-    guint n_a, const GumMemoryRange * b, guint n_b);
-static gint gum_code_store_key_classify_trust (gint trust_threshold);
 
 static gconstpointer gum_exec_ctx_check_address_for_exclusion (
     GumExecCtx * ctx, gconstpointer address);
@@ -2648,79 +2586,6 @@ gum_stalker_destroy_exec_ctx (GumStalker * self,
   gum_exec_ctx_free (ctx);
 }
 
-void
-_gum_code_store_join (GumStalker * stalker,
-                      GumExecCtx * ctx,
-                      GumCodeStoreKey * key)
-{
-  GumCodeStore * store;
-  gboolean shareable;
-
-  shareable = gum_code_store_key_is_shareable (key, stalker);
-
-  GUM_STALKER_LOCK (stalker);
-
-  store = shareable ? gum_code_store_find_shared (stalker, key) : NULL;
-  if (store != NULL)
-  {
-    store->ref_count++;
-    ctx->store = store;
-
-    gum_code_store_key_clear (key);
-  }
-  else
-  {
-    store = gum_code_store_new (stalker, key, shareable ? NULL : ctx);
-    ctx->store = store;
-
-    gum_code_store_write_helpers (store, ctx);
-
-    if (shareable)
-      stalker->shared_stores = g_slist_prepend (stalker->shared_stores, store);
-  }
-
-  GUM_STALKER_UNLOCK (stalker);
-}
-
-static GumCodeStore *
-gum_code_store_find_shared (GumStalker * stalker,
-                            const GumCodeStoreKey * key)
-{
-  GSList * cur;
-
-  for (cur = stalker->shared_stores; cur != NULL; cur = cur->next)
-  {
-    GumCodeStore * store = cur->data;
-
-    if (gum_code_store_key_equals (&store->key, key))
-      return store;
-  }
-
-  return NULL;
-}
-
-void
-_gum_code_store_leave (GumStalker * stalker,
-                       GumExecCtx * ctx)
-{
-  GumCodeStore * store = ctx->store;
-  gboolean was_last_user;
-
-  GUM_STALKER_LOCK (stalker);
-
-  was_last_user = --store->ref_count == 0;
-  if (was_last_user && store->owner == NULL)
-    stalker->shared_stores = g_slist_remove (stalker->shared_stores, store);
-
-  GUM_STALKER_UNLOCK (stalker);
-
-  if (!was_last_user)
-    return;
-
-  gum_code_store_dispose (store);
-  gum_code_store_free (store);
-}
-
 static void
 gum_stalker_attach_exec_ctx (GumExecCtx * ctx)
 {
@@ -3884,15 +3749,6 @@ gum_exec_ctx_do_recompile_block (GumExecCtx * ctx,
     gum_exec_ctx_rewrite_block (ctx, block);
 }
 
-void
-_gum_exec_block_replace (GumExecBlock * block,
-                         GumExecCtx * ctx)
-{
-  block->storage_block = _gum_exec_ctx_compile_storage_block (ctx, block);
-  block->invalidated = FALSE;
-  _gum_exec_block_update_patch_point (block);
-}
-
 GumExecBlock *
 _gum_exec_ctx_compile_storage_block (GumExecCtx * ctx,
                                      GumExecBlock * block)
@@ -4196,15 +4052,6 @@ _gum_code_store_adopt_image_block (GumCodeStore * store,
   return ((flags & GUM_IMAGE_BLOCK_DEFERRED) != 0)
       ? GUM_IMAGE_ADOPTION_DEFERRED
       : GUM_IMAGE_ADOPTION_DONE;
-}
-
-void
-_gum_exec_block_forward (GumExecBlock * block,
-                         GumExecBlock * target)
-{
-  block->storage_block = target;
-  block->invalidated = FALSE;
-  _gum_exec_block_update_patch_point (block);
 }
 
 gboolean
@@ -4898,38 +4745,6 @@ gum_encode_page_offset (guint32 * location,
   *location = GUINT32_TO_LE (insn);
 }
 
-GumStalkerRestoreResult
-_gum_exec_block_restore (GumExecBlock * block,
-                         GumExecCtx * ctx,
-                         gconstpointer cache_data,
-                         gsize cache_data_size)
-{
-  GumStalkerRestoreResult result;
-  GumStalkerCachedBlock details;
-
-  _gum_exec_block_describe_cached (block, cache_data, cache_data_size,
-      &details);
-  result = GUM_STALKER_RESTORE_ACCEPTED;
-
-  _gum_exec_ctx_restore_blocks (ctx, &details, 1, &details, &result);
-
-  return result;
-}
-
-void
-_gum_exec_block_describe_cached (GumExecBlock * block,
-                                 gconstpointer cache_data,
-                                 gsize cache_data_size,
-                                 GumStalkerCachedBlock * details)
-{
-  details->real_start = block->real_start;
-  details->real_size = block->real_size;
-  details->code_start = block->code_start;
-  details->code_size = block->code_size;
-  details->cache_data = (cache_data_size != 0) ? cache_data : NULL;
-  details->cache_data_size = cache_data_size;
-}
-
 void
 _gum_exec_ctx_restore_blocks (GumExecCtx * ctx,
                               const GumStalkerCachedBlock * available_blocks,
@@ -4948,25 +4763,6 @@ _gum_exec_ctx_restore_blocks (GumExecCtx * ctx,
   iface->restore_blocks (transformer, available_blocks, n_blocks,
       requested_block, results);
   ctx->pending_calls--;
-}
-
-void
-_gum_exec_block_restore_excluded_calls (GumExecBlock * block,
-                                        const GumCachedExcludedCall * calls,
-                                        guint n_calls)
-{
-#ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
-  guint i;
-
-  for (i = 0; i != n_calls; i++)
-  {
-    const GumCachedExcludedCall * call = &calls[i];
-
-    _gum_address_map_insert (&block->store->excluded_calls,
-        block->code_start + call->code_offset,
-        block->real_start + call->real_offset);
-  }
-#endif
 }
 #endif
 
@@ -5284,41 +5080,6 @@ gum_block_recorder_classify_address (GumBlockRecorder * self,
 
   return !is_signed &&
       !gum_memory_query_protection (GSIZE_TO_POINTER (address), &prot);
-}
-
-gboolean
-_gum_exec_block_find_code_part (GumExecBlock * block,
-                                GumAddress address,
-                                GumCodePart * part,
-                                gsize * offset)
-{
-  const GumBlockRecorder * recorder = &block->store->recorder;
-  const GumAddress code_start = GUM_ADDRESS (block->code_start);
-  const GumAddress slow_start = GUM_ADDRESS (block->slow_start);
-  const GumAddress pool_start = GUM_ADDRESS (recorder->pool_start);
-
-  if (address >= code_start && address - code_start <= block->code_size)
-  {
-    *part = GUM_CODE_PART_FAST;
-    *offset = address - code_start;
-    return TRUE;
-  }
-
-  if (address >= slow_start && address - slow_start <= block->slow_size)
-  {
-    *part = GUM_CODE_PART_SLOW;
-    *offset = address - slow_start;
-    return TRUE;
-  }
-
-  if (address >= pool_start && address - pool_start <= recorder->pool_size)
-  {
-    *part = GUM_CODE_PART_POOL;
-    *offset = address - pool_start;
-    return TRUE;
-  }
-
-  return FALSE;
 }
 #endif
 
@@ -6069,37 +5830,6 @@ gum_exec_ctx_write_prolog (GumExecCtx * ctx,
   gum_code_store_write_prolog_with_loaded_ctx (ctx->store, type, cw);
 }
 
-static void
-gum_code_store_write_helpers (GumCodeStore * store,
-                              GumExecCtx * ctx)
-{
-  GumCodeSlab * code_slab = store->code_slab;
-  GumSlab * slab = &code_slab->slab;
-  guint i;
-
-  for (i = 0; i != GUM_STALKER_N_HELPERS; i++)
-  {
-    gpointer start = _gum_slab_cursor (slab);
-    gsize size;
-
-    _gum_stalker_thaw (store->stalker, start, _gum_slab_available (slab));
-    store->helpers[i] = start;
-
-    size = _gum_exec_ctx_put_helper (ctx, i, code_slab, start);
-
-    _gum_stalker_freeze (store->stalker, start, size);
-    _gum_slab_reserve (slab, size);
-  }
-
-  for (i = 0; i != GUM_STALKER_N_INVALIDATORS; i++)
-  {
-    gpointer invalidator = store->helpers[GUM_STALKER_FIRST_INVALIDATOR + i];
-
-    code_slab->invalidators[i] = invalidator;
-    store->slow_slab->invalidators[i] = invalidator;
-  }
-}
-
 gsize
 _gum_exec_ctx_put_helper (GumExecCtx * ctx,
                           guint helper,
@@ -6337,60 +6067,6 @@ gum_write_far_entry (GumArm64Writer * cw)
   gum_arm64_writer_put_label (cw, gate);
 }
 
-gboolean
-_gum_code_store_link (GumCodeStore * store,
-                      GumExecCtx * ctx,
-                      GumExecBlock * from,
-                      gsize code_offset,
-                      gpointer target)
-{
-  guint8 * link_site = from->code_start + code_offset;
-  const GumAddress body = GUM_ADDRESS (target) + GUM_STALKER_BODY_OFFSET;
-  gboolean linked;
-  gpointer destination;
-#ifdef GUM_HAVE_STALKER_CACHE
-  GumStoreImage * image;
-  guint index;
-#endif
-
-  gum_spinlock_acquire (&store->code_lock);
-
-#ifdef GUM_HAVE_STALKER_CACHE
-  image = _gum_code_store_find_image_block (store, from->real_start, &index);
-  if (image != NULL && !image->writable_code &&
-      _gum_store_image_get_block (image, index) == from)
-  {
-    linked = _gum_store_image_link_late (image, index, code_offset, target,
-        store);
-    _gum_code_store_unlock (store);
-
-    return linked;
-  }
-#endif
-
-  if (_gum_stalker_can_jump (GUM_ADDRESS (link_site), body))
-  {
-    destination = GSIZE_TO_POINTER (body);
-  }
-  else
-  {
-    destination = gum_code_store_write_far_link_stub (store, ctx, link_site,
-        target);
-  }
-
-  linked = destination != NULL;
-  if (linked)
-  {
-    gum_code_store_patch_field (store, &from->code_slab->slab, link_site,
-        _gum_stalker_encode_jump (GUM_ADDRESS (link_site),
-          GUM_ADDRESS (destination)));
-  }
-
-  _gum_code_store_unlock (store);
-
-  return linked;
-}
-
 #ifdef GUM_HAVE_STALKER_CACHE
 gboolean
 _gum_store_image_link_late (GumStoreImage * self,
@@ -6432,41 +6108,6 @@ _gum_store_image_link_late (GumStoreImage * self,
 }
 #endif
 
-static gpointer
-gum_code_store_write_far_link_stub (GumCodeStore * store,
-                                    GumExecCtx * ctx,
-                                    gconstpointer link_site,
-                                    gpointer target)
-{
-  GumStalker * stalker = store->stalker;
-  GumSlab * slab;
-
-  for (slab = &store->code_slab->slab; slab != NULL; slab = slab->next)
-  {
-    gpointer stub = _gum_slab_cursor (slab);
-    GumCodeSlab * code_slab = (GumCodeSlab *) slab;
-    gsize size;
-
-    if (_gum_slab_available (slab) < GUM_STALKER_FAR_LINK_STUB_MAX_SIZE ||
-        _gum_slab_available (&code_slab->pool->slab) <
-          GUM_STALKER_FAR_LINK_STUB_MAX_SIZE ||
-        !_gum_stalker_can_jump (GUM_ADDRESS (link_site), GUM_ADDRESS (stub)))
-    {
-      continue;
-    }
-
-    _gum_stalker_thaw (stalker, stub, GUM_STALKER_FAR_LINK_STUB_MAX_SIZE);
-    size = _gum_exec_ctx_put_far_link_stub (ctx, code_slab, stub, target);
-    _gum_stalker_freeze (stalker, stub, size);
-
-    _gum_slab_reserve (slab, size);
-
-    return stub;
-  }
-
-  return NULL;
-}
-
 gsize
 _gum_exec_ctx_put_far_link_stub (GumExecCtx * ctx,
                                  GumCodeSlab * code_slab,
@@ -6504,55 +6145,6 @@ gum_exec_ctx_write_jmp_to_block_start (GumExecCtx * ctx,
   }
 }
 
-gboolean
-_gum_code_store_publish_ic_entry (GumCodeStore * store,
-                                  GumIcEntry ** table,
-                                  GumIcEntry * entry)
-{
-  gboolean published;
-
-  gum_spinlock_acquire (&store->code_lock);
-
-  published =
-      !gum_code_store_ic_table_contains (store, table, entry->real_start);
-  if (published)
-    gum_code_store_insert_ic_entry (store, table, entry);
-
-  _gum_code_store_unlock (store);
-
-  return published;
-}
-
-gboolean
-_gum_code_store_publish_new_ic_entry (GumCodeStore * store,
-                                      GumIcEntry ** table,
-                                      gpointer real_start,
-                                      gpointer code_start)
-{
-  GumIcEntry * entry = NULL;
-  gboolean table_has_room;
-
-  gum_spinlock_acquire (&store->code_lock);
-
-  table_has_room = table[store->stalker->ic_entries - 1] == NULL;
-  if (table_has_room &&
-      !gum_code_store_ic_table_contains (store, table, real_start))
-  {
-    entry = gum_slab_try_reserve (&store->data_slab->slab,
-        sizeof (GumIcEntry));
-    if (entry != NULL)
-    {
-      entry->real_start = real_start;
-      entry->code_start = code_start;
-      gum_code_store_insert_ic_entry (store, table, entry);
-    }
-  }
-
-  _gum_code_store_unlock (store);
-
-  return entry != NULL;
-}
-
 static gboolean
 gum_exec_ctx_publish_excluded_call_target (GumExecCtx * ctx,
                                            gpointer target)
@@ -6568,139 +6160,6 @@ gum_exec_ctx_publish_excluded_call_target (GumExecCtx * ctx,
 
   return _gum_code_store_publish_branch_target (ctx->store, ctx->call_targets,
       entry);
-}
-
-static GumCodeStore *
-gum_code_store_new (GumStalker * stalker,
-                    GumCodeStoreKey * key,
-                    GumExecCtx * owner)
-{
-  GumCodeStore * store;
-  GumStoreRange * range;
-  guint8 * base;
-  GumDataSlab * pool_slab;
-  GumCodeSlab * code_slab;
-  GumSlowSlab * slow_slab;
-
-  range = _gum_store_range_new (stalker, (owner == NULL)
-      ? stalker->shared_code_range_size
-      : stalker->private_code_range_size);
-  base = _gum_store_range_take_code (range, stalker->store_size);
-
-  store = (GumCodeStore *) base;
-
-  store->stalker = g_object_ref (stalker);
-  store->key = *key;
-  store->owner = owner;
-  store->ref_count = 1;
-  store->ctx_slot = &_gum_stalker_exec_ctx_slot;
-
-  _gum_code_store_writers_init (&store->writers);
-
-  store->transform_block_impl =
-      GUM_STALKER_TRANSFORMER_GET_IFACE (key->transformer)->transform_block;
-  store->branch_target_index_bits = (owner == NULL)
-      ? GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS
-      : GUM_STALKER_PRIVATE_BRANCH_TARGET_INDEX_BITS;
-  store->range = range;
-#ifdef GUM_HAVE_STALKER_CACHE
-  gum_code_store_setup_cache (store);
-#endif
-
-  gum_spinlock_init (&store->code_lock);
-
-  pool_slab = (GumDataSlab *) (base + stalker->pool_slab_offset);
-  gum_data_slab_init (pool_slab, stalker->pool_slab_size_initial);
-
-  code_slab = (GumCodeSlab *) (base + stalker->code_slab_offset);
-  gum_code_slab_init (code_slab, stalker->code_slab_size_initial,
-      range->writable_delta, pool_slab, stalker);
-  gum_code_store_add_code_slab (store, code_slab);
-
-  slow_slab = (GumSlowSlab *) (base + stalker->slow_slab_offset);
-  gum_slow_slab_init (slow_slab, stalker->slow_slab_size_initial,
-      range->writable_delta, pool_slab, stalker);
-  gum_code_store_add_slow_slab (store, slow_slab);
-
-  gum_code_store_add_data_slab (store,
-      gum_data_slab_new (store, stalker->data_slab_size_initial));
-
-  store->scratch_slab = (GumCodeSlab *) (base + stalker->scratch_slab_offset);
-  _gum_code_slab_init_scratch (store->scratch_slab, stalker->scratch_slab_size);
-
-  gum_address_map_init (&store->mappings, store);
-  store->branch_targets = gum_memory_allocate (NULL,
-      _gum_code_store_compute_branch_targets_size (
-        store->branch_target_index_bits),
-      stalker->page_size, GUM_PAGE_RW);
-  gum_address_map_init (&store->excluded_call_targets, store);
-
-  gum_metal_array_init (&store->pending_activations,
-      sizeof (GumPendingActivation));
-
-#ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
-  gum_address_map_init (&store->excluded_calls, store);
-#endif
-
-  return store;
-}
-
-static void
-gum_code_store_dispose (GumCodeStore * store)
-{
-  GumStalker * stalker = store->stalker;
-  GumSlab * slab;
-  GumExecBlock * block;
-
-  for (slab = &store->code_slab->slab; slab != NULL; slab = slab->next)
-  {
-    _gum_stalker_thaw (stalker, gum_slab_start (slab), slab->offset);
-  }
-
-  for (slab = &store->slow_slab->slab; slab != NULL; slab = slab->next)
-  {
-    _gum_stalker_thaw (stalker, gum_slab_start (slab), slab->offset);
-  }
-
-  for (block = store->block_list; block != NULL; block = block->next)
-  {
-    _gum_exec_block_clear (block);
-  }
-
-#ifdef GUM_HAVE_STALKER_CACHE
-  gum_code_store_clear_image_blocks (store);
-#endif
-}
-
-static void
-gum_code_store_free (GumCodeStore * store)
-{
-  GumStalker * stalker = store->stalker;
-  GumStoreRange * range;
-
-#ifdef GUM_HAVE_STALKER_CACHE
-  gum_code_store_teardown_cache (store);
-#endif
-
-  gum_code_store_key_clear (&store->key);
-
-  gum_metal_array_free (&store->pending_activations);
-
-  _gum_code_store_writers_clear (&store->writers);
-
-  gum_memory_free (store->branch_targets,
-      _gum_code_store_compute_branch_targets_size (
-        store->branch_target_index_bits));
-
-  range = store->range;
-  while (range != NULL)
-  {
-    GumStoreRange * next = range->next;
-    gum_store_range_free (range);
-    range = next;
-  }
-
-  g_object_unref (stalker);
 }
 
 void
@@ -6721,198 +6180,7 @@ _gum_code_store_writers_clear (GumCodeStoreWriters * self)
   gum_arm64_writer_clear (&self->code_writer);
 }
 
-gboolean
-_gum_code_store_is_shareable (GumCodeStore * store)
-{
-  return store->owner == NULL;
-}
-
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-gboolean
-_gum_code_store_is_thread_agnostic (GumCodeStore * store)
-{
 #ifdef GUM_HAVE_STALKER_CACHE
-  if (store->cache != NULL)
-    return TRUE;
-#endif
-
-  return _gum_code_store_is_shareable (store);
-}
-#endif
-
-void
-_gum_code_store_unlock (GumCodeStore * store)
-{
-  gum_spinlock_release (&store->code_lock);
-
-  if (g_atomic_int_get (&store->summon_requested))
-    gum_code_store_try_summon (store);
-}
-
-void
-_gum_code_store_request_summon (GumCodeStore * store)
-{
-  g_atomic_int_set (&store->summon_requested, TRUE);
-
-  gum_code_store_try_summon (store);
-}
-
-static void
-gum_code_store_try_summon (GumCodeStore * store)
-{
-  if (!gum_spinlock_try_acquire (&store->code_lock))
-    return;
-
-  if (g_atomic_int_compare_and_exchange (&store->summon_requested, TRUE,
-        FALSE))
-  {
-    gum_code_store_summon_blocks (store);
-  }
-
-  gum_spinlock_release (&store->code_lock);
-}
-
-static void
-gum_code_store_summon_blocks (GumCodeStore * store)
-{
-  GumExecCtx * owner = store->owner;
-
-  if (owner != NULL &&
-      owner->thread_id != gum_process_get_current_thread_id ())
-  {
-    gum_process_modify_thread (owner->thread_id,
-        gum_code_store_summon_blocks_on_thread, store,
-        GUM_MODIFY_THREAD_FLAGS_NONE);
-  }
-  else
-  {
-    gum_code_store_patch_summons (store);
-  }
-}
-
-static void
-gum_code_store_summon_blocks_on_thread (GumThreadId thread_id,
-                                        GumCpuContext * cpu_context,
-                                        gpointer user_data)
-{
-  GumCodeStore * store = user_data;
-
-  gum_code_store_patch_summons (store);
-}
-
-static void
-gum_code_store_patch_summons (GumCodeStore * store)
-{
-  GumExecBlock * block;
-  GumSlab * slab;
-
-#ifdef GUM_HAVE_STALKER_CACHE
-  gum_code_store_summon_image_blocks (store);
-#endif
-
-  for (block = store->block_list; block != NULL; block = block->next)
-  {
-    _gum_exec_block_route_entry (block, _gum_exec_block_get_trampoline (block),
-        GUM_FIELD_WRITE_THAW, NULL);
-  }
-
-  for (slab = &store->code_slab->slab; slab != NULL; slab = slab->next)
-    _gum_stalker_freeze (store->stalker, gum_slab_start (slab), slab->offset);
-}
-
-#ifdef GUM_HAVE_STALKER_CACHE
-static void
-gum_code_store_setup_cache (GumCodeStore * store)
-{
-  GumCodeStoreKey * key = &store->key;
-  GumBlockRecorder * recorder = &store->recorder;
-  GumStalker * stalker = store->stalker;
-  const GumStalkerCacheUnit * libgum;
-  GumCacheRecipe recipe;
-  GByteArray * recipe_bytes;
-
-  store->cache = NULL;
-  recorder->store = store;
-  recorder->active = FALSE;
-
-  if (key->cache == NULL || key->cache_key == NULL)
-    return;
-
-  libgum = _gum_stalker_cache_get_own_unit (key->cache);
-
-  memset (&recipe, 0, sizeof (recipe));
-  recipe.format_version = GUM_CACHED_BLOCK_FORMAT_VERSION;
-  recipe.cpu_type = GUM_STALKER_CPU_TYPE;
-  recipe.code_version = GUM_STALKER_CODE_VERSION;
-  memcpy (recipe.libgum_id, libgum->id, sizeof (recipe.libgum_id));
-  recipe.sink_mask = key->sink_mask & ~GUM_COMPILE;
-  recipe.user_data_use = key->user_data_use;
-  recipe.ic_entries = stalker->ic_entries;
-  recipe.branch_target_index_bits = store->branch_target_index_bits;
-  recipe.trust_class = key->trust_class;
-  recipe.code_features = _gum_stalker_query_code_features (stalker);
-  recipe.exec_ctx_slot_layout = store->ctx_slot->layout;
-  recipe.recompile_impl_offset =
-      gum_strip_code_address (_gum_stalker_get_recompile_impl ()) -
-      libgum->base;
-  recipe.image_span_size =
-      MIN (stalker->cache_image_span_size, store->range->code_size);
-  recipe.image_data_group_size =
-      (recipe.image_span_size / 2) - stalker->range_header_size;
-
-  recipe_bytes = g_byte_array_new ();
-  g_byte_array_append (recipe_bytes, (const guint8 *) &recipe,
-      sizeof (recipe));
-  g_byte_array_append (recipe_bytes, (const guint8 *) key->cache_key,
-      strlen (key->cache_key));
-
-  store->cache = key->cache;
-  store->cache_recipe = _gum_stalker_cache_obtain_recipe (key->cache,
-      recipe_bytes->data, recipe_bytes->len,
-      _gum_cache_image_builder_build_image);
-  store->images = gum_metal_hash_table_new_full (NULL, NULL, NULL,
-      (GDestroyNotify) _gum_store_image_free);
-
-  g_byte_array_unref (recipe_bytes);
-
-  _gum_code_store_writers_init_logs (&store->writers);
-  gum_metal_array_init (&recorder->references, sizeof (GumCodeReference));
-  gum_metal_array_init (&recorder->ic_tables, sizeof (GumIcEntry **));
-  gum_metal_array_init (&recorder->excluded_calls,
-      sizeof (GumCachedExcludedCall));
-  gum_metal_array_init (&recorder->links, sizeof (GumCachedLink));
-  gum_metal_array_init (&recorder->cache_data, sizeof (guint8));
-  gum_metal_array_init (&recorder->fixups, sizeof (GumCachedFixup));
-  gum_metal_array_init (&recorder->units, sizeof (GumStalkerCacheUnit *));
-  gum_metal_array_init (&recorder->regions, sizeof (guint));
-  gum_metal_array_init (&recorder->record, sizeof (guint8));
-}
-
-static void
-gum_code_store_teardown_cache (GumCodeStore * store)
-{
-  GumBlockRecorder * recorder = &store->recorder;
-
-  if (store->cache == NULL)
-    return;
-
-  gum_metal_array_free (&recorder->record);
-  gum_metal_array_free (&recorder->regions);
-  gum_metal_array_free (&recorder->units);
-  gum_metal_array_free (&recorder->fixups);
-  gum_metal_array_free (&recorder->cache_data);
-  gum_metal_array_free (&recorder->links);
-  gum_metal_array_free (&recorder->excluded_calls);
-  gum_metal_array_free (&recorder->ic_tables);
-  gum_metal_array_free (&recorder->references);
-  _gum_code_store_writers_clear_logs (&store->writers);
-
-  gum_metal_hash_table_unref (store->images);
-
-  _gum_stalker_cache_flush (store->cache);
-  store->cache = NULL;
-}
-
 GumCpuFeatures
 _gum_stalker_query_code_features (GumStalker * self)
 {
@@ -7495,7 +6763,7 @@ _gum_code_store_find_image_block (GumCodeStore * store,
   return image;
 }
 
-static void
+void
 gum_code_store_summon_image_blocks (GumCodeStore * store)
 {
   GumCodeWriteBatch batch;
@@ -7528,7 +6796,7 @@ gum_code_store_summon_image_blocks (GumCodeStore * store)
   _gum_code_write_batch_finish (&batch);
 }
 
-static void
+void
 gum_code_store_clear_image_blocks (GumCodeStore * store)
 {
   GumMetalHashTableIter iter;
@@ -11358,167 +10626,10 @@ gum_cache_image_plan_get_source (const GumCacheImagePlan * self,
 }
 #endif
 
-static GumCodeSlab *
-gum_code_store_add_code_slab (GumCodeStore * store,
-                              GumCodeSlab * code_slab)
-{
-  code_slab->slab.next = &store->code_slab->slab;
-  g_atomic_pointer_set (&store->code_slab, code_slab);
-  return code_slab;
-}
-
-static GumSlowSlab *
-gum_code_store_add_slow_slab (GumCodeStore * store,
-                              GumSlowSlab * slow_slab)
-{
-  slow_slab->slab.next = &store->slow_slab->slab;
-  g_atomic_pointer_set (&store->slow_slab, slow_slab);
-  return slow_slab;
-}
-
-static GumDataSlab *
-gum_code_store_add_data_slab (GumCodeStore * store,
-                              GumDataSlab * data_slab)
-{
-  data_slab->slab.next = &store->data_slab->slab;
-  g_atomic_pointer_set (&store->data_slab, data_slab);
-  return data_slab;
-}
-
-gpointer
-gum_code_store_take_code (GumCodeStore * store,
-                          gsize size)
-{
-  gpointer code;
-
-  code = _gum_store_range_take_code (store->range, size);
-  if (code == NULL)
-  {
-    gum_code_store_add_range (store);
-    code = _gum_store_range_take_code (store->range, size);
-  }
-
-  return code;
-}
-
-gpointer
-gum_code_store_take_data (GumCodeStore * store,
-                          gsize size)
-{
-  gpointer data;
-
-  data = _gum_store_range_take_data (store->range, size);
-  if (data == NULL)
-  {
-    gum_code_store_add_range (store);
-    data = _gum_store_range_take_data (store->range, size);
-  }
-
-  return data;
-}
-
-static void
-gum_code_store_add_range (GumCodeStore * store)
-{
-  GumStoreRange * range;
-
-  range = _gum_store_range_new (store->stalker, store->range->code_size);
-  range->next = store->range;
-  g_atomic_pointer_set (&store->range, range);
-}
-
-gboolean
-_gum_code_store_contains (GumCodeStore * store,
-                          gconstpointer address)
-{
-  GumStoreRange * range;
-
-  for (range = g_atomic_pointer_get (&store->range);
-      range != NULL;
-      range = range->next)
-  {
-    if (_gum_store_range_contains_code (range, address))
-      return TRUE;
-  }
-
-  return FALSE;
-}
-
-gboolean
-_gum_code_store_is_excluding_call (GumCodeStore * store,
-                                   gconstpointer target)
-{
-  gpointer stub_target;
-
-  if (gum_code_store_is_excluding (store, target))
-    return TRUE;
-
-  if (!gum_code_store_has_exclusions (store))
-    return FALSE;
-
-  stub_target = gum_strip_code_pointer (
-      _gum_stalker_resolve_indirect_jump (target));
-
-  return stub_target != NULL &&
-      gum_code_store_is_excluding (store, stub_target);
-}
-
-static gboolean
-gum_code_store_is_excluding (GumCodeStore * store,
-                             gconstpointer address)
-{
-  guint i;
-
-  if (_gum_stalker_is_excluding (store->stalker, address))
-    return TRUE;
-
-  for (i = 0; i != store->key.n_exclusions; i++)
-  {
-    if (GUM_MEMORY_RANGE_INCLUDES (&store->key.exclusions[i],
-        GUM_ADDRESS (address)))
-    {
-      return TRUE;
-    }
-  }
-
-  return FALSE;
-}
-
-static gboolean
-gum_code_store_has_exclusions (GumCodeStore * store)
-{
-  return store->stalker->exclusions->len != 0 || store->key.n_exclusions != 0;
-}
-
 gpointer
 _gum_stalker_resolve_indirect_jump (gconstpointer code)
 {
   return gum_arm64_reader_try_get_indirect_jump_target (code);
-}
-
-GumIcEntry *
-_gum_code_store_obtain_excluded_call_target (GumCodeStore * store,
-                                             gpointer target)
-{
-  GumIcEntry * entry;
-
-  gum_spinlock_acquire (&store->code_lock);
-
-  entry = _gum_address_map_lookup (&store->excluded_call_targets, target);
-  if (entry == NULL)
-  {
-    entry = gum_slab_try_reserve (&store->data_slab->slab, sizeof (GumIcEntry));
-    if (entry != NULL)
-    {
-      entry->real_start = target;
-      entry->code_start = GUM_STALKER_TAG_EXCLUDED_CALL (target);
-      _gum_address_map_insert (&store->excluded_call_targets, target, entry);
-    }
-  }
-
-  _gum_code_store_unlock (store);
-
-  return entry;
 }
 
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -11988,31 +11099,6 @@ _gum_block_recorder_maybe_store (GumBlockRecorder * self,
 }
 
 void
-_gum_code_store_withhold_block (GumCodeStore * store,
-                                GumExecBlock * block)
-{
-  const GumStalkerCacheUnit * unit;
-  GumCachedBlockHeader header;
-
-  if (store->cache == NULL)
-    return;
-
-  unit = _gum_stalker_cache_find_unit (store->cache,
-      GUM_ADDRESS (block->real_start));
-  if (unit == NULL)
-    return;
-
-  memset (&header, 0, sizeof (header));
-  header.flags = GUM_CACHED_BLOCK_WITHHELD;
-
-  _gum_stalker_cache_store (store->cache, store->cache_recipe, unit,
-      GUM_ADDRESS (block->real_start) - unit->base, &header, sizeof (header));
-
-  if (_gum_code_store_lookup_image_block (store, block->real_start) != NULL)
-    _gum_stalker_cache_outdate_image (store->cache, store->cache_recipe, unit);
-}
-
-void
 _gum_code_store_spread_exclusive_access (GumCodeStore * store,
                                          GumExecBlock * block)
 {
@@ -12312,209 +11398,6 @@ _gum_stalker_decode_jump (guint32 value,
 }
 #endif
 
-gboolean
-_gum_code_store_can_enter_directly (GumCodeStore * store,
-                                    gconstpointer field,
-                                    gconstpointer target)
-{
-  const gint64 distance = (gint64) GPOINTER_TO_SIZE (target) -
-      (gint64) GPOINTER_TO_SIZE (field);
-
-  return _gum_stalker_can_jump (GUM_ADDRESS (field), GUM_ADDRESS (target)) &&
-      (guint64) ABS (distance) < store->stalker->entry_reach;
-}
-
-void
-_gum_code_store_update_field (GumCodeStore * store,
-                              GumSlab * slab,
-                              gpointer location,
-                              guint32 value,
-                              GumFieldWriteMode mode,
-                              GumCodeWriteBatch * batch)
-{
-#ifdef GUM_HAVE_STALKER_CACHE
-  if (batch != NULL && slab->is_mapped)
-  {
-    gum_code_write_batch_queue (batch, location, value);
-    return;
-  }
-#endif
-
-  switch (mode)
-  {
-    case GUM_FIELD_WRITE_PATCH:
-      gum_code_store_patch_field (store, slab, location, value);
-      break;
-    case GUM_FIELD_WRITE_THAW:
-      gum_code_store_write_field (store, slab, location, value);
-      break;
-    case GUM_FIELD_WRITE_DIRECT:
-      gum_code_store_write_code (slab, location, value);
-      break;
-  }
-}
-
-static void
-gum_code_store_patch_field (GumCodeStore * store,
-                            GumSlab * slab,
-                            gpointer location,
-                            guint32 value)
-{
-  gum_code_store_write_field (store, slab, location, value);
-  _gum_stalker_freeze (store->stalker, location, sizeof (value));
-}
-
-static void
-gum_code_store_write_field (GumCodeStore * store,
-                            GumSlab * slab,
-                            gpointer location,
-                            guint32 value)
-{
-#ifdef GUM_HAVE_STALKER_CACHE
-  if (!slab->is_mapped)
-#endif
-    _gum_stalker_thaw (store->stalker, location, sizeof (value));
-  gum_code_store_write_code (slab, location, value);
-}
-
-void
-gum_code_store_write_code (GumSlab * slab,
-                           gconstpointer location,
-                           guint32 value)
-{
-#ifdef GUM_HAVE_STALKER_CACHE
-  if (slab->is_mapped)
-  {
-    const gsize page_size = gum_query_page_size ();
-    GumStalkerCacheCodePatch patch;
-
-    if (*((const guint32 *) location) == value)
-      return;
-
-    patch.location = (guint32 *) location;
-    patch.value = value;
-
-    _gum_stalker_cache_fs_patch_code (
-        GSIZE_TO_POINTER (GPOINTER_TO_SIZE (location) & ~(page_size - 1)),
-        page_size, &patch, 1);
-    return;
-  }
-#endif
-
-  g_atomic_int_set ((gint *) _gum_slab_writable (slab, (gpointer) location),
-      value);
-}
-
-static gboolean
-gum_code_store_ic_table_contains (GumCodeStore * store,
-                                  GumIcEntry ** table,
-                                  gconstpointer real_start)
-{
-  const guint n = store->stalker->ic_entries;
-  guint i;
-
-  for (i = 0; i != n && table[i] != NULL; i++)
-  {
-    if (table[i]->real_start == real_start)
-      return TRUE;
-  }
-
-  return FALSE;
-}
-
-static void
-gum_code_store_insert_ic_entry (GumCodeStore * store,
-                                GumIcEntry ** table,
-                                GumIcEntry * entry)
-{
-  guint i;
-
-  for (i = store->stalker->ic_entries - 1; i != 0; i--)
-  {
-    if (table[i - 1] != NULL)
-      g_atomic_pointer_set (&table[i], table[i - 1]);
-  }
-
-  g_atomic_pointer_set (&table[0], entry);
-}
-
-void
-_gum_code_store_await_activation (GumCodeStore * store,
-                                  GumExecCtx * ctx,
-                                  gconstpointer target)
-{
-  GumPendingActivation * activation;
-
-  _gum_code_store_forget_activation (store, ctx);
-
-  activation = gum_metal_array_append (&store->pending_activations);
-  activation->ctx = ctx;
-  activation->target = target;
-
-  gum_code_store_update_entries_at (store, target);
-}
-
-void
-_gum_code_store_forget_activation (GumCodeStore * store,
-                                   GumExecCtx * ctx)
-{
-  GumMetalArray * activations = &store->pending_activations;
-  guint i;
-
-  for (i = 0; i != activations->length; i++)
-  {
-    const GumPendingActivation * activation =
-        gum_metal_array_element_at (activations, i);
-    gconstpointer target = activation->target;
-
-    if (activation->ctx != ctx)
-      continue;
-
-    gum_metal_array_remove_at (activations, i);
-    gum_code_store_update_entries_at (store, target);
-    return;
-  }
-}
-
-gboolean
-_gum_code_store_awaits_activation_at (GumCodeStore * store,
-                                      gconstpointer address)
-{
-  GumMetalArray * activations = &store->pending_activations;
-  guint i;
-
-  for (i = 0; i != activations->length; i++)
-  {
-    const GumPendingActivation * activation =
-        gum_metal_array_element_at (activations, i);
-
-    if (activation->target == address)
-      return TRUE;
-  }
-
-  return FALSE;
-}
-
-static void
-gum_code_store_update_entries_at (GumCodeStore * store,
-                                  gconstpointer address)
-{
-  GumExecBlock * block;
-#ifdef GUM_HAVE_STALKER_CACHE
-  GumExecBlock * image_block;
-#endif
-
-  block = _gum_address_map_lookup (&store->mappings, address);
-  if (block != NULL)
-    _gum_exec_block_update_patch_point (block);
-
-#ifdef GUM_HAVE_STALKER_CACHE
-  image_block = _gum_code_store_lookup_image_block (store, address);
-  if (image_block != NULL && image_block != block)
-    _gum_exec_block_update_patch_point (image_block);
-#endif
-}
-
 #ifdef GUM_HAVE_STALKER_CACHE
 void
 _gum_block_recorder_note_call_check (GumBlockRecorder * self,
@@ -12555,22 +11438,6 @@ _gum_block_recorder_note_link (GumBlockRecorder * self,
 }
 #endif
 
-GumIcEntry **
-_gum_code_store_new_ic_table (GumCodeStore * store)
-{
-  GumStalker * stalker = store->stalker;
-  GumIcEntry ** table;
-  guint i;
-
-  table = _gum_slab_reserve (&store->data_slab->slab,
-      _gum_stalker_get_ic_entry_size (stalker));
-
-  for (i = 0; i != stalker->ic_entries; i++)
-    table[i] = NULL;
-
-  return table;
-}
-
 #ifdef GUM_HAVE_STALKER_CACHE
 void
 _gum_block_recorder_note_ic_table (GumBlockRecorder * self,
@@ -12585,244 +11452,6 @@ _gum_block_recorder_note_ic_table (GumBlockRecorder * self,
 #endif
 
 void
-_gum_code_store_key_init (GumCodeStoreKey * self,
-                          GumStalker * stalker,
-                          GumStalkerTransformer * transformer,
-                          GumEventType sink_mask,
-                          GumThreadId thread_id)
-{
-  GumStalkerTransformerInterface * iface;
-
-  self->transformer = (transformer != NULL)
-      ? g_object_ref (transformer)
-      : gum_stalker_transformer_make_default ();
-  iface = GUM_STALKER_TRANSFORMER_GET_IFACE (self->transformer);
-
-  self->cache_key = gum_stalker_transformer_get_cache_key (self->transformer);
-
-  self->cache_regions = NULL;
-  self->n_cache_regions = 0;
-  if (iface->get_cache_regions != NULL)
-  {
-    self->cache_regions = iface->get_cache_regions (self->transformer,
-        &self->n_cache_regions);
-  }
-
-  self->exclusions = NULL;
-  self->n_exclusions = 0;
-  if (iface->get_exclusions != NULL)
-  {
-    self->exclusions = iface->get_exclusions (self->transformer, thread_id,
-        &self->n_exclusions);
-  }
-
-  self->sink_mask = sink_mask &
-      (GUM_EXEC | GUM_CALL | GUM_RET | GUM_BLOCK | GUM_COMPILE);
-
-  self->user_data_use = (iface->get_user_data_use != NULL)
-      ? iface->get_user_data_use (self->transformer)
-      : GUM_STALKER_USER_DATA_EMBEDDED;
-  self->user_data = (iface->get_user_data != NULL)
-      ? iface->get_user_data (self->transformer, thread_id)
-      : NULL;
-
-  self->trust_class =
-      gum_code_store_key_classify_trust (stalker->trust_threshold);
-
-#ifdef GUM_HAVE_STALKER_CACHE
-  GUM_STALKER_LOCK (stalker);
-  self->cache = (stalker->cache != NULL)
-      ? _gum_stalker_cache_ref (stalker->cache)
-      : NULL;
-  GUM_STALKER_UNLOCK (stalker);
-#endif
-}
-
-static void
-gum_code_store_key_clear (GumCodeStoreKey * self)
-{
-#ifdef GUM_HAVE_STALKER_CACHE
-  if (self->cache != NULL)
-    _gum_stalker_cache_unref (self->cache);
-#endif
-
-  g_object_unref (self->transformer);
-}
-
-static gboolean
-gum_code_store_key_is_shareable (const GumCodeStoreKey * self,
-                                 GumStalker * stalker)
-{
-  return self->cache_key != NULL &&
-      _gum_stalker_generated_code_is_thread_agnostic () &&
-      stalker->code_write_mode != GUM_CODE_WRITE_WHILE_THAWED;
-}
-
-static gboolean
-gum_code_store_key_equals (const GumCodeStoreKey * self,
-                           const GumCodeStoreKey * other)
-{
-  if (self->transformer != other->transformer &&
-      (strcmp (self->cache_key, other->cache_key) != 0 ||
-       !gum_code_store_key_cache_regions_equal (self->cache_regions,
-          self->n_cache_regions, other->cache_regions,
-          other->n_cache_regions)))
-  {
-    return FALSE;
-  }
-
-  return gum_code_store_key_exclusions_equal (self->exclusions,
-          self->n_exclusions, other->exclusions, other->n_exclusions) &&
-      self->sink_mask == other->sink_mask &&
-      self->user_data_use == other->user_data_use &&
-      (self->user_data_use == GUM_STALKER_USER_DATA_INDIRECT ||
-       self->user_data == other->user_data) &&
-      self->trust_class == other->trust_class
-#ifdef GUM_HAVE_STALKER_CACHE
-      && self->cache == other->cache
-#endif
-      ;
-}
-
-static gboolean
-gum_code_store_key_cache_regions_equal (const GumStalkerCacheRegion * a,
-                                        guint n_a,
-                                        const GumStalkerCacheRegion * b,
-                                        guint n_b)
-{
-  guint i;
-
-  if (n_a != n_b)
-    return FALSE;
-
-  for (i = 0; i != n_a; i++)
-  {
-    if (strcmp (a[i].name, b[i].name) != 0 ||
-        a[i].range.base_address != b[i].range.base_address ||
-        a[i].range.size != b[i].range.size)
-    {
-      return FALSE;
-    }
-  }
-
-  return TRUE;
-}
-
-static gboolean
-gum_code_store_key_exclusions_equal (const GumMemoryRange * a,
-                                     guint n_a,
-                                     const GumMemoryRange * b,
-                                     guint n_b)
-{
-  if (n_a != n_b)
-    return FALSE;
-
-  return n_a == 0 || memcmp (a, b, n_a * sizeof (GumMemoryRange)) == 0;
-}
-
-static gint
-gum_code_store_key_classify_trust (gint trust_threshold)
-{
-  if (trust_threshold < 0)
-    return -1;
-
-  return (trust_threshold == 0) ? 0 : 1;
-}
-
-GumExecBlock *
-_gum_exec_block_new (GumExecCtx * ctx)
-{
-  GumCodeStore * store = ctx->store;
-  GumStalker * stalker = store->stalker;
-  GumExecBlock * block;
-  GumCodeSlab * code_slab;
-  GumSlowSlab * slow_slab;
-  GumDataSlab * data_slab;
-  gpointer trampoline;
-  gsize code_available, slow_available;
-
-  _gum_code_store_maybe_create_new_code_slabs (store, ctx);
-  _gum_code_store_maybe_create_new_data_slab (store);
-
-  code_slab = store->code_slab;
-  slow_slab = store->slow_slab;
-  data_slab = store->data_slab;
-
-  trampoline =
-      _gum_slab_reserve (&code_slab->slab, GUM_STALKER_TRAMPOLINE_SIZE);
-
-  code_available = _gum_slab_available (&code_slab->slab);
-  slow_available = _gum_slab_available (&slow_slab->slab);
-
-  block = _gum_slab_reserve (&data_slab->slab, sizeof (GumExecBlock));
-
-  block->next = store->block_list;
-  store->block_list = block;
-
-  block->store = store;
-  block->code_slab = code_slab;
-  block->slow_slab = slow_slab;
-
-  block->code_start = _gum_slab_cursor (&code_slab->slab);
-  block->slow_start = _gum_slab_cursor (&slow_slab->slab);
-
-  _gum_stalker_thaw (stalker, trampoline,
-      GUM_STALKER_TRAMPOLINE_SIZE + code_available);
-  _gum_stalker_thaw (stalker, block->slow_start, slow_available);
-
-  _gum_exec_block_write_trampoline (block);
-
-  return block;
-}
-
-void
-_gum_code_store_maybe_create_new_code_slabs (GumCodeStore * store,
-                                             GumExecCtx * ctx)
-{
-  gsize code_available, pool_available, slow_available;
-  gboolean enough_code, enough_pool, enough_slow;
-
-  code_available = _gum_slab_available (&store->code_slab->slab);
-  pool_available = _gum_slab_available (&store->code_slab->pool->slab);
-  slow_available = _gum_slab_available (&store->slow_slab->slab);
-
-  /*
-   * Whilst we don't write the inline cache entry into the code slab any more,
-   * we do write an unrolled loop which walks the table looking for the right
-   * entry, so we need to ensure we have some extra space for that anyway.
-   */
-  enough_code = code_available >= GUM_STALKER_TRAMPOLINE_SIZE +
-      GUM_STALKER_BLOCK_WORST_CASE_CAPACITY +
-      _gum_stalker_get_ic_entry_size (store->stalker);
-  enough_pool = pool_available >= GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY;
-  enough_slow = slow_available >= GUM_STALKER_BLOCK_WORST_CASE_CAPACITY;
-  if (enough_code && enough_pool && enough_slow)
-    return;
-
-  gum_code_store_add_code_slab (store, gum_code_slab_new (store));
-  gum_code_store_add_slow_slab (store,
-      _gum_slab_end (&store->code_slab->pool->slab));
-
-  gum_code_store_write_helpers (store, ctx);
-}
-
-void
-_gum_code_store_maybe_create_new_data_slab (GumCodeStore * store)
-{
-  GumDataSlab * data_slab = store->data_slab;
-  gsize data_available;
-
-  data_available = _gum_slab_available (&data_slab->slab);
-
-  if (data_available >= GUM_DATA_BLOCK_MIN_CAPACITY +
-      _gum_stalker_get_ic_entry_size (store->stalker))
-    return;
-
-  gum_code_store_add_data_slab (store,
-      gum_data_slab_new (store, store->stalker->data_slab_size_dynamic));
-}
-
-void
 _gum_exec_block_write_trampoline (GumExecBlock * block)
 {
   GumArm64Writer * cw = &block->store->writers.code_writer;
@@ -12834,33 +11463,6 @@ _gum_exec_block_write_trampoline (GumExecBlock * block)
       GUM_ADDRESS (block->code_slab->invalidators[0]));
   gum_arm64_writer_flush (cw);
   gum_sync_literal_pool (cw, block->code_slab->pool);
-}
-
-gpointer
-_gum_exec_block_get_trampoline (GumExecBlock * block)
-{
-  return block->code_start - GUM_STALKER_TRAMPOLINE_SIZE;
-}
-
-void
-_gum_exec_block_clear (GumExecBlock * block)
-{
-  _gum_exec_block_release_callouts (block);
-
-  block->storage_block = NULL;
-}
-
-void
-_gum_exec_block_release_callouts (GumExecBlock * block)
-{
-  const GumCalloutEntry * entry;
-
-  for (entry = block->last_callout; entry != NULL; entry = entry->next)
-  {
-    if (entry->data_destroy != NULL)
-      entry->data_destroy (entry->data);
-  }
-  block->last_callout = NULL;
 }
 
 static gconstpointer
@@ -12877,58 +11479,6 @@ gum_exec_ctx_check_address_for_exclusion (GumExecCtx * ctx,
 }
 
 void
-_gum_exec_block_commit (GumExecBlock * block)
-{
-  GumStalker * stalker = block->store->stalker;
-  gsize snapshot_size;
-
-  snapshot_size =
-      _gum_stalker_snapshot_space_needed_for (stalker, block->real_size);
-  memcpy (_gum_slab_writable (&block->code_slab->slab,
-        _gum_exec_block_get_snapshot_start (block)),
-      block->real_start, snapshot_size);
-
-  block->capacity = block->code_size + snapshot_size;
-
-  _gum_slab_reserve (&block->code_slab->slab, block->capacity);
-  _gum_stalker_freeze (stalker, _gum_exec_block_get_trampoline (block),
-      GUM_STALKER_TRAMPOLINE_SIZE + block->code_size);
-
-  _gum_slab_reserve (&block->slow_slab->slab, block->slow_size);
-  _gum_stalker_freeze (stalker, block->slow_start, block->slow_size);
-}
-
-void
-_gum_exec_block_invalidate (GumExecBlock * block)
-{
-  block->invalidated = TRUE;
-  _gum_exec_block_update_patch_point (block);
-}
-
-void
-_gum_exec_block_update_patch_point (GumExecBlock * block)
-{
-  _gum_exec_block_route_entry (block,
-      _gum_exec_block_compute_entry_target (block), GUM_FIELD_WRITE_PATCH,
-      NULL);
-}
-
-gconstpointer
-_gum_exec_block_compute_entry_target (GumExecBlock * block)
-{
-  if (block->invalidated ||
-      _gum_code_store_awaits_activation_at (block->store, block->real_start))
-  {
-    return _gum_exec_block_get_trampoline (block);
-  }
-
-  if (block->storage_block == NULL)
-    return NULL;
-
-  return _gum_exec_block_get_body (block->storage_block);
-}
-
-void
 _gum_exec_block_route_entry (GumExecBlock * block,
                              gconstpointer target,
                              GumFieldWriteMode mode,
@@ -12942,27 +11492,6 @@ _gum_exec_block_route_entry (GumExecBlock * block,
       mode, batch);
 }
 
-gconstpointer
-_gum_exec_block_resolve_entry (GumExecBlock * block,
-                               gconstpointer target)
-{
-  GumCodeStore * store = block->store;
-  gpointer trampoline = _gum_exec_block_get_trampoline (block);
-  gconstpointer far_target = NULL;
-
-  if (target != NULL && target != trampoline &&
-      !_gum_code_store_can_enter_directly (store,
-        _gum_exec_block_get_patch_point (block), target))
-  {
-    far_target = target;
-    target = trampoline;
-  }
-
-  g_atomic_pointer_set (&block->far_target, far_target);
-
-  return target;
-}
-
 #ifdef GUM_HAVE_STALKER_CACHE
 gboolean
 _gum_exec_block_enters_through (GumExecBlock * block,
@@ -12974,42 +11503,6 @@ _gum_exec_block_enters_through (GumExecBlock * block,
       _gum_stalker_encode_jump (GUM_ADDRESS (field), GUM_ADDRESS (target));
 }
 #endif
-
-gpointer
-_gum_exec_block_get_patch_point (GumExecBlock * block)
-{
-  return block->code_start + GUM_STALKER_ENTRY_FIELD_OFFSET;
-}
-
-gpointer
-_gum_exec_block_get_body (GumExecBlock * block)
-{
-  return block->code_start + GUM_STALKER_BODY_OFFSET;
-}
-
-gpointer
-_gum_exec_block_get_snapshot_start (GumExecBlock * block)
-{
-  return block->code_start + block->code_size;
-}
-
-gboolean
-_gum_exec_block_matches_real_code (GumExecBlock * block)
-{
-  GumExecBlock * version = (block->storage_block != NULL)
-      ? block->storage_block
-      : block;
-
-  return memcmp (block->real_start,
-      _gum_exec_block_get_snapshot_start (version), version->real_size) == 0;
-}
-
-void
-_gum_exec_block_add_flags (GumExecBlock * block,
-                           GumExecBlockFlags flags)
-{
-  g_atomic_int_or (&block->flags, flags);
-}
 
 static void
 gum_exec_block_backpatch_call (GumExecBlock * block,
@@ -13208,16 +11701,6 @@ gum_exec_block_backpatch_branch_target (GumExecBlock * block,
 
     gum_stalker_observer_notify_backpatch (ctx->observer, &p, sizeof (p));
   }
-}
-
-GumIcEntry *
-_gum_exec_block_get_ic_entry (GumExecBlock * block)
-{
-  G_STATIC_ASSERT (G_STRUCT_OFFSET (GumExecBlock, code_start) ==
-      G_STRUCT_OFFSET (GumExecBlock, real_start) +
-      G_STRUCT_OFFSET (GumIcEntry, code_start));
-
-  return (GumIcEntry *) &block->real_start;
 }
 
 static GumVirtualizationRequirements
@@ -13466,31 +11949,6 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
 
   return GUM_REQUIRE_NOTHING;
 }
-
-#ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
-void
-_gum_exec_block_add_excluded_call (GumExecBlock * block,
-                                   GumAddress return_address,
-                                   gsize code_offset,
-                                   gpointer real_return_address)
-{
-  GumCodeStore * store = block->store;
-
-  _gum_address_map_insert (&store->excluded_calls,
-      GSIZE_TO_POINTER (return_address), real_return_address);
-
-#ifdef GUM_HAVE_STALKER_CACHE
-  if (store->recorder.active)
-  {
-    GumCachedExcludedCall * call;
-
-    call = gum_metal_array_append (&store->recorder.excluded_calls);
-    call->code_offset = code_offset;
-    call->real_offset = (guint8 *) real_return_address - block->real_start;
-  }
-#endif
-}
-#endif
 
 static GumVirtualizationRequirements
 gum_exec_block_virtualize_ret_insn (GumExecBlock * block,
