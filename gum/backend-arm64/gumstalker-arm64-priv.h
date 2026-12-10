@@ -145,6 +145,8 @@ struct _GumStalker
 struct _GumExecCtx
 {
   volatile gint state;
+  volatile gint departure_held;
+  gconstpointer departure_hold_pc;
   GumExecCtx * successor;
 
   GumStalker * stalker;
