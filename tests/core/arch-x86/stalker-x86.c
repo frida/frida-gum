@@ -221,6 +221,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (jmp_should_not_write_below_stack_pointer)
   TESTENTRY (call_should_not_write_below_stack_pointer)
   TESTENTRY (invalidation_should_not_write_below_stack_pointer)
+  TESTENTRY (recompiled_entry_should_not_write_below_stack_pointer)
+  TESTENTRY (summoned_entry_should_not_write_below_stack_pointer)
   TESTENTRY (excluded_call_should_not_write_below_stack_pointer)
   TESTENTRY (departure_should_not_write_below_stack_pointer)
   TESTENTRY (departure_without_thread_cells_should_stay_within_budget)
@@ -11324,6 +11326,8 @@ typedef enum
   STACK_PROBE_JMP,
   STACK_PROBE_CALL,
   STACK_PROBE_INVALIDATION,
+  STACK_PROBE_RECOMPILE,
+  STACK_PROBE_SUMMONS,
   STACK_PROBE_EXCLUDED_CALL,
   STACK_PROBE_DEPARTURE,
   STACK_PROBE_EMBEDDED_DEPARTURE,
@@ -11337,6 +11341,7 @@ typedef enum
 } StackProbeKind;
 
 typedef struct _GuardedStackProbe GuardedStackProbe;
+typedef struct _StackProbeSharer StackProbeSharer;
 
 struct _GuardedStackProbe
 {
@@ -11351,6 +11356,14 @@ struct _GuardedStackProbe
   gsize flags[GUARDED_STACK_PROBE_N_FLAGS];
 };
 
+struct _StackProbeSharer
+{
+  GumStalker * stalker;
+  volatile GumThreadId thread_id;
+  volatile gint running;
+  volatile gint stop;
+};
+
 static void run_guarded_stack_probe (StackProbeKind kind);
 static void run_guarded_stack_probe_without_thread_cells (StackProbeKind kind,
     gsize budget_start, gsize budget_end);
@@ -11363,7 +11376,10 @@ static void guarded_stack_probe_run (GuardedStackProbe * self,
     GumPageProtection guard_protection, gboolean embedded_cells,
     gsize budget_start, gsize budget_end);
 static gboolean guarded_stack_probe_runs_on_thread (GuardedStackProbe * self);
+static gboolean guarded_stack_probe_modifies_thread (GuardedStackProbe * self);
 static void guarded_stack_probe_run_on_thread (GuardedStackProbe * self);
+static void guarded_stack_probe_summon (GuardedStackProbe * self);
+static gpointer run_stack_probe_sharer (gpointer data);
 static gpointer guarded_stack_probe_thread_main (gpointer data);
 static GumStalkerTransformer * guarded_stack_probe_make_transformer (
     GuardedStackProbe * self);
@@ -11401,6 +11417,19 @@ TESTCASE (call_should_not_write_below_stack_pointer)
 TESTCASE (invalidation_should_not_write_below_stack_pointer)
 {
   run_guarded_stack_probe (STACK_PROBE_INVALIDATION);
+}
+
+TESTCASE (recompiled_entry_should_not_write_below_stack_pointer)
+{
+  run_guarded_stack_probe (STACK_PROBE_RECOMPILE);
+}
+
+TESTCASE (summoned_entry_should_not_write_below_stack_pointer)
+{
+  if (skip_if_stores_are_private ())
+    return;
+
+  run_guarded_stack_probe (STACK_PROBE_SUMMONS);
 }
 
 TESTCASE (excluded_call_should_not_write_below_stack_pointer)
@@ -11523,7 +11552,7 @@ guarded_stack_probe_skip_if_thread_modification_writes (
 {
   GString * writes;
 
-  if (!guarded_stack_probe_runs_on_thread (self))
+  if (!guarded_stack_probe_modifies_thread (self))
     return FALSE;
 
   guarded_stack_probe_fill (self, GUM_PAGE_RW);
@@ -11570,12 +11599,15 @@ guarded_stack_probe_run (GuardedStackProbe * self,
 
     gum_stalker_follow_me (self->stalker, transformer, NULL);
     self->probe (self->flags);
-    if (self->kind == STACK_PROBE_INVALIDATION)
+    if (self->kind == STACK_PROBE_INVALIDATION ||
+        self->kind == STACK_PROBE_RECOMPILE)
     {
       gum_stalker_invalidate (self->stalker,
           GSIZE_TO_POINTER (self->target.base_address));
       self->probe (self->flags);
     }
+    if (self->kind == STACK_PROBE_RECOMPILE)
+      self->probe (self->flags);
     gum_stalker_unfollow_me (self->stalker);
 
     g_clear_object (&transformer);
@@ -11599,6 +11631,13 @@ guarded_stack_probe_run (GuardedStackProbe * self,
 
 static gboolean
 guarded_stack_probe_runs_on_thread (GuardedStackProbe * self)
+{
+  return guarded_stack_probe_modifies_thread (self) ||
+      self->kind == STACK_PROBE_SUMMONS;
+}
+
+static gboolean
+guarded_stack_probe_modifies_thread (GuardedStackProbe * self)
 {
   return self->kind == STACK_PROBE_DEPARTURE ||
       self->kind == STACK_PROBE_EMBEDDED_DEPARTURE ||
@@ -11632,6 +11671,10 @@ guarded_stack_probe_run_on_thread (GuardedStackProbe * self)
     g_assert_true (gum_stalker_run_on_thread_sync (self->stalker,
         self->thread_id, stack_probe_run_on_thread_func, NULL));
   }
+  else if (self->kind == STACK_PROBE_SUMMONS)
+  {
+    guarded_stack_probe_summon (self);
+  }
   else
   {
     gum_stalker_unfollow (self->stalker, self->thread_id);
@@ -11641,6 +11684,43 @@ guarded_stack_probe_run_on_thread (GuardedStackProbe * self)
 
   g_atomic_pointer_set (&self->flags[GUARDED_STACK_PROBE_GO], 1);
   g_thread_join (thread);
+}
+
+static void
+guarded_stack_probe_summon (GuardedStackProbe * self)
+{
+  StackProbeSharer sharer = { 0, };
+  GThread * thread;
+
+  sharer.stalker = self->stalker;
+  thread = g_thread_new ("stalker-test-probe-sharer", run_stack_probe_sharer,
+      &sharer);
+  while (!g_atomic_int_get (&sharer.running))
+    g_usleep (1000);
+
+  gum_stalker_unfollow (self->stalker, sharer.thread_id);
+  gum_stalker_garbage_collect (self->stalker);
+  g_usleep (10000);
+
+  g_atomic_int_set (&sharer.stop, TRUE);
+  g_thread_join (thread);
+}
+
+static gpointer
+run_stack_probe_sharer (gpointer data)
+{
+  StackProbeSharer * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  gum_stalker_follow_me (self->stalker, NULL, NULL);
+  g_atomic_int_set (&self->running, TRUE);
+  while (!g_atomic_int_get (&self->stop))
+    g_thread_yield ();
+  if (gum_stalker_is_following_me (self->stalker))
+    gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
 }
 
 static gpointer
@@ -11657,6 +11737,8 @@ guarded_stack_probe_thread_main (gpointer data)
     gum_stalker_follow_me (self->stalker, transformer, NULL);
   }
   self->probe (self->flags);
+  if (self->kind == STACK_PROBE_SUMMONS)
+    gum_stalker_unfollow_me (self->stalker);
 
   g_clear_object (&transformer);
 
@@ -11763,6 +11845,7 @@ put_guarded_stack_probe (GumX86Writer * cw,
       gum_x86_writer_put_call_reg (cw, GUM_X86_XAX);
       break;
     case STACK_PROBE_INVALIDATION:
+    case STACK_PROBE_RECOMPILE:
       gum_x86_writer_put_jmp_short_label (cw, next);
       target_offset = gum_x86_writer_offset (cw);
       gum_x86_writer_put_label (cw, next);
@@ -11770,6 +11853,7 @@ put_guarded_stack_probe (GumX86Writer * cw,
     case STACK_PROBE_EXCLUDED_CALL:
       gum_x86_writer_put_call_address (cw, target);
       break;
+    case STACK_PROBE_SUMMONS:
     case STACK_PROBE_DEPARTURE:
     case STACK_PROBE_EMBEDDED_DEPARTURE:
     case STACK_PROBE_RUN_ON_THREAD:
