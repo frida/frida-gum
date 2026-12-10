@@ -23,6 +23,14 @@
 # endif
 #endif
 
+#if defined (HAVE_WINDOWS)
+# define WORKLOAD_MODULE_FILENAME "stalker-workload.dll"
+#elif defined (HAVE_DARWIN)
+# define WORKLOAD_MODULE_FILENAME "stalker-workload.dylib"
+#else
+# define WORKLOAD_MODULE_FILENAME "stalker-workload.so"
+#endif
+
 TESTLIST_BEGIN (stalker)
   TESTENTRY (trust_should_be_one_by_default)
 
@@ -107,6 +115,7 @@ TESTLIST_BEGIN (stalker)
 
   TESTENTRY (arm_call_probe)
   TESTENTRY (thumb_call_probe)
+  TESTENTRY (call_probe_should_support_unfollow_from_excluded_code)
 
   TESTENTRY (self_modifying_code_should_be_detected_with_threshold_minus_one)
   TESTENTRY (self_modifying_code_should_not_be_detected_with_threshold_zero)
@@ -188,6 +197,8 @@ typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef struct _BlockingCallLoop BlockingCallLoop;
 typedef enum _TestWaitKind TestWaitKind;
 typedef struct _WaitLoop WaitLoop;
+typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
+    guint32 preset, guint32 * checksum);
 
 struct _CodePatcher
 {
@@ -263,7 +274,7 @@ static void patch_code_pointer_on_thread (CodePatcher * patcher,
 static gpointer code_patcher_worker (gpointer data);
 
 static guint32 pretend_workload (const GumMemoryRange * runner_range);
-static guint32 crc32b (const guint8 * message, gsize size);
+static WorkloadCompressFunc get_workload_compress_func (void);
 static gboolean test_log_fatal_func (const gchar * log_domain,
     GLogLevelFlags log_level, const gchar * message, gpointer user_data);
 static GLogWriterOutput test_log_writer_func (GLogLevelFlags log_level,
@@ -858,6 +869,36 @@ probe_func_a_invocation (GumCallDetails * details,
   g_assert_cmphex (cpu_context->r[2], ==, 0x33);
   g_assert_cmphex (cpu_context->r[3], ==, 0x44);
   g_assert_cmphex (cpu_context->r10, ==, 0xaa);
+}
+
+static void probe_target (guint * calls);
+static void ignore_call (GumCallDetails * details, gpointer user_data);
+
+TESTCASE (call_probe_should_support_unfollow_from_excluded_code)
+{
+  guint calls = 0;
+  GumProbeId probe_id;
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  probe_target (&calls);
+  gum_stalker_unfollow_me (fixture->stalker);
+  g_assert_cmpuint (calls, ==, 1);
+
+  probe_id = gum_stalker_add_call_probe (fixture->stalker, probe_target,
+      ignore_call, NULL, NULL);
+  gum_stalker_remove_call_probe (fixture->stalker, probe_id);
+}
+
+STALKED_CODE static void
+probe_target (guint * calls)
+{
+  (*calls)++;
+}
+
+static void
+ignore_call (GumCallDetails * details,
+             gpointer user_data)
+{
 }
 
 TESTCODE (arm_unmodified_lr,
@@ -2781,88 +2822,49 @@ TESTCASE (performance)
   g_print ("\t<ratio_hot=%f>\n", stalker_hot / normal_hot);
 }
 
-GUM_NOINLINE static guint32
+STALKED_CODE static guint32
 pretend_workload (const GumMemoryRange * runner_range)
 {
-  guint32 crc;
-  lzma_stream stream = LZMA_STREAM_INIT;
-  const uint32_t preset = LZMA_PRESET_DEFAULT;
-  lzma_ret ret;
-  guint8 * outbuf;
-  gsize outbuf_size;
-  const gsize outbuf_size_increment = 1024 * 1024;
+  WorkloadCompressFunc compress;
+  guint32 checksum;
+  gint ret;
 
-  ret = lzma_easy_encoder (&stream, preset, LZMA_CHECK_CRC64);
-  g_assert_cmpint (ret, ==, LZMA_OK);
+  compress = get_workload_compress_func ();
+  ret = compress (GSIZE_TO_POINTER (runner_range->base_address),
+      MIN (runner_range->size, 65536), LZMA_PRESET_DEFAULT, &checksum);
+  g_assert_cmpint (ret, ==, LZMA_STREAM_END);
 
-  outbuf_size = outbuf_size_increment;
-  outbuf = malloc (outbuf_size);
-
-  stream.next_in = GSIZE_TO_POINTER (runner_range->base_address);
-  stream.avail_in = MIN (runner_range->size, 65536);
-  stream.next_out = outbuf;
-  stream.avail_out = outbuf_size;
-
-  while (TRUE)
-  {
-    ret = lzma_code (&stream, LZMA_FINISH);
-
-    if (stream.avail_out == 0)
-    {
-      gsize compressed_size;
-
-      compressed_size = outbuf_size;
-
-      outbuf_size += outbuf_size_increment;
-      outbuf = realloc (outbuf, outbuf_size);
-
-      stream.next_out = outbuf + compressed_size;
-      stream.avail_out = outbuf_size - compressed_size;
-    }
-
-    if (ret != LZMA_OK)
-    {
-      g_assert_cmpint (ret, ==, LZMA_STREAM_END);
-      break;
-    }
-  }
-
-  lzma_end (&stream);
-
-  crc = crc32b (outbuf, stream.total_out);
-
-  free (outbuf);
-
-  return crc;
+  return checksum;
 }
 
-static guint32
-crc32b (const guint8 * message,
-        gsize size)
+static WorkloadCompressFunc
+get_workload_compress_func (void)
 {
-  guint32 crc;
-  gint i;
+  static gsize cached_func = 0;
 
-  crc = 0xffffffff;
-
-  for (i = 0; i != size; i++)
+  if (g_once_init_enter (&cached_func))
   {
-    guint32 byte;
-    gint j;
+    gchar * data_dir, * path;
+    GumModule * module;
+    GError * error = NULL;
+    GumAddress func;
 
-    byte = message[i];
+    data_dir = test_util_get_data_dir ();
+    path = g_build_filename (data_dir, WORKLOAD_MODULE_FILENAME, NULL);
 
-    crc = crc ^ byte;
+    module = gum_module_load (path, &error);
+    g_assert_no_error (error);
+    func = gum_module_find_export_by_name (module, "stalker_workload_compress");
+    g_assert_cmpuint (func, !=, 0);
 
-    for (j = 7; j >= 0; j--)
-    {
-      guint32 mask = -(crc & 1);
+    g_free (path);
+    g_free (data_dir);
 
-      crc = (crc >> 1) ^ (0xedb88320 & mask);
-    }
+    g_once_init_leave (&cached_func, func);
   }
 
-  return ~crc;
+  return GUM_POINTER_TO_FUNCPTR (WorkloadCompressFunc,
+      GSIZE_TO_POINTER (cached_func));
 }
 
 static gboolean
@@ -3902,6 +3904,8 @@ test_invalidation_callout_release_with_target (GumAddress target,
   g_assert_cmpint (get_magic_number (), ==, 42);
 
   gum_stalker_unfollow_me (fixture->stalker);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
 
   g_assert_cmpuint (ctx.num_callouts_invoked, ==, 4);
   g_assert_cmpuint (ctx.num_callouts_released, ==, ctx.num_callouts_put);
@@ -4155,7 +4159,7 @@ run_blocking_call_loop (gpointer data)
   return NULL;
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 blocking_call_target (BlockingCallLoop * self)
 {
   self->target_runs++;
@@ -4720,7 +4724,7 @@ run_wait_loop (gpointer data)
   return NULL;
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 wait_loop_wait (WaitLoop * self)
 {
   switch (self->kind)
@@ -5037,6 +5041,8 @@ TESTCASE (prefetch)
     return;
   }
 
+  get_workload_compress_func ();
+
   /* Initialize Stalker */
   gum_stalker_set_trust_threshold (fixture->stalker, 3);
   trust = gum_stalker_get_trust_threshold (fixture->stalker);
@@ -5202,7 +5208,7 @@ prefetch_run_child (GumStalker * stalker,
   g_assert_cmpint (WEXITSTATUS (status), ==, 0);
 }
 
-GUM_NOINLINE static void
+STALKED_CODE static void
 prefetch_activation_target (void)
 {
   /* Avoid calls being optimized out */

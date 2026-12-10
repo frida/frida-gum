@@ -189,6 +189,7 @@ test_arm_stalker_fixture_setup (TestArmStalkerFixture * fixture,
                                 gconstpointer data)
 {
   fixture->stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (fixture->stalker);
   fixture->transformer = NULL;
   fixture->sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
   fixture->runner_range = gum_module_get_range (gum_process_get_main_module ());
@@ -327,6 +328,9 @@ test_arm_stalker_fixture_follow_and_invoke (TestArmStalkerFixture * fixture,
 
   stalked_func = GUM_POINTER_TO_FUNCPTR (GCallback, fixture->invoker);
   stalked_func ();
+
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (10000);
 
   gum_memory_free (fixture->invoker, fixture->invoker_size);
 
