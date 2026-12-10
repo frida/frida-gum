@@ -60,6 +60,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_excluded_callee_registers_should_reach_caller)
   TESTENTRY (arm_excluded_callee_lr_and_r12_should_reach_caller)
   TESTENTRY (thumb_excluded_callee_lr_and_r12_should_reach_caller)
+#ifdef HAVE_LINUX
+  TESTENTRY (arm_kuser_helper_tail_call_should_return_to_caller)
+  TESTENTRY (thumb_kuser_helper_tail_call_should_return_to_caller)
+#endif
   TESTENTRY (arm_pop_pc_ret_events_generated)
   TESTENTRY (thumb_pop_pc_ret_events_generated)
   TESTENTRY (arm_pop_just_pc_ret_events_generated)
@@ -284,6 +288,10 @@ static void assert_scratch_registers_written (const guint32 * regs);
 static void test_excluded_callee_lr_and_r12 (TestArmStalkerFixture * fixture,
     GumAddress code, GumAddress func, guint callee_offset, guint callee_size,
     guint regs_offset);
+#ifdef HAVE_LINUX
+static void test_kuser_helper_tail_call (TestArmStalkerFixture * fixture,
+    GumAddress func, GumAddress pop);
+#endif
 static void code_patcher_start (CodePatcher * self);
 static void code_patcher_stop (CodePatcher * self);
 static void patch_code_pointer_on_thread (CodePatcher * patcher,
@@ -1468,6 +1476,88 @@ test_excluded_callee_lr_and_r12 (TestArmStalkerFixture * fixture,
   g_assert_cmphex (regs[0], ==, 0xcc);
   g_assert_cmphex (regs[1], ==, 0xee);
 }
+
+#ifdef HAVE_LINUX
+
+TESTCODE (arm_kuser_get_tls_tail_call,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}           */
+  0x00, 0x00, 0x00, 0xeb, /* bl get_tls              */
+  0x10, 0x80, 0xbd, 0xe8, /* pop {r4, pc}            */
+
+  /* get_tls:                                        */
+  0x00, 0x30, 0x9f, 0xe5, /* ldr r3, kuser_get_tls   */
+  0x13, 0xff, 0x2f, 0xe1, /* bx r3                   */
+
+  /* kuser_get_tls:                                  */
+  0xe0, 0x0f, 0xff, 0xff,
+);
+
+TESTCODE (thumb_kuser_get_tls_tail_call,
+  0x10, 0xb5,             /* push {r4, lr}           */
+  0x00, 0xf0, 0x01, 0xf8, /* bl get_tls              */
+  0x10, 0xbd,             /* pop {r4, pc}            */
+
+  /* get_tls:                                        */
+  0x01, 0x4b,             /* ldr r3, kuser_get_tls   */
+  0x18, 0x47,             /* bx r3                   */
+  0x00, 0xbf,             /* nop                     */
+  0x00, 0xbf,             /* nop                     */
+
+  /* kuser_get_tls:                                  */
+  0xe0, 0x0f, 0xff, 0xff,
+);
+
+TESTCASE (arm_kuser_helper_tail_call_should_return_to_caller)
+{
+  GumAddress code = DUP_TESTCODE (arm_kuser_get_tls_tail_call);
+
+  test_kuser_helper_tail_call (fixture, code, code + 8);
+}
+
+TESTCASE (thumb_kuser_helper_tail_call_should_return_to_caller)
+{
+  GumAddress code = DUP_TESTCODE (thumb_kuser_get_tls_tail_call);
+
+  test_kuser_helper_tail_call (fixture, code + 1, code + 6 + 1);
+}
+
+static void
+test_kuser_helper_tail_call (TestArmStalkerFixture * fixture,
+                             GumAddress func,
+                             GumAddress pop)
+{
+  const GumAddress kuser_helper_version = 0xffff0ffc;
+  gpointer (* kuser_get_tls) (void);
+  gboolean pop_executed;
+  guint i;
+
+  if (!gum_memory_is_readable (GSIZE_TO_POINTER (kuser_helper_version),
+        sizeof (guint32)) ||
+      *((guint32 *) GSIZE_TO_POINTER (kuser_helper_version)) < 1)
+  {
+    g_test_skip ("Kernel does not provide __kuser_get_tls");
+    return;
+  }
+
+  kuser_get_tls = GSIZE_TO_POINTER (0xffff0fe0);
+
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmphex (FOLLOW_AND_INVOKE (func), ==,
+      GPOINTER_TO_SIZE (kuser_get_tls ()));
+
+  pop_executed = FALSE;
+  for (i = 0; i != fixture->sink->events->length; i++)
+  {
+    GumExecEvent * ev =
+        &g_array_index (fixture->sink->events, GumEvent, i).exec;
+
+    if (GUM_ADDRESS (ev->location) == pop)
+      pop_executed = TRUE;
+  }
+  g_assert_true (pop_executed);
+}
+
+#endif
 
 TESTCODE (arm_pop_pc,
   0xf0, 0x41, 0x2d, 0xe9, /* push {r4-r8, lr} */
