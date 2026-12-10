@@ -72,6 +72,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (invalidation_should_release_callouts_of_grown_block)
   TESTENTRY (invalidation_should_leave_next_block_intact)
   TESTENTRY (invalidation_should_leave_pending_return_intact)
+  TESTENTRY (entry_should_be_rerouted_while_executing)
   TESTENTRY (conditional_branch_can_be_forced)
 
   TESTENTRY (unconditional_jumps)
@@ -168,6 +169,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (callouts_should_not_write_below_stack_pointer)
   TESTENTRY (jmp_should_not_write_below_stack_pointer)
   TESTENTRY (call_should_not_write_below_stack_pointer)
+  TESTENTRY (invalidation_should_not_write_below_stack_pointer)
 #ifdef HAVE_LINUX
   TESTENTRY (syscall_should_not_write_below_stack_pointer)
 # if GLIB_SIZEOF_VOID_P == 4
@@ -233,6 +235,8 @@ typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef enum _BlockingCallPhase BlockingCallPhase;
 typedef struct _BlockingCallLoop BlockingCallLoop;
+typedef struct _RerouteSpinner RerouteSpinner;
+typedef gint (* RerouteFunc) (void);
 typedef enum _TestWaitKind TestWaitKind;
 typedef struct _WaitLoop WaitLoop;
 typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
@@ -286,6 +290,18 @@ struct _BlockingCallLoop
   volatile guint compilations;
   volatile guint32 phase;
   gpointer blocker;
+};
+
+struct _RerouteSpinner
+{
+  GumStalker * stalker;
+  RerouteFunc original;
+  RerouteFunc replacement;
+  volatile GumThreadId thread_id;
+  volatile gint stop;
+  volatile gint seen_original;
+  volatile gint seen_replacement;
+  volatile gint seen_other;
 };
 
 enum _TestWaitKind
@@ -427,6 +443,7 @@ static gpointer run_blocking_call_loop (gpointer data);
 static void blocking_call_target (BlockingCallLoop * self);
 static void insert_blocking_call (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static gpointer run_reroute_spinner (gpointer data);
 static void test_forced_branch (TestStalkerFixture * fixture, guint8 jcc_opcode,
     gboolean taken_naturally);
 static void force_branch (GumStalkerIterator * iterator,
@@ -3527,6 +3544,93 @@ insert_blocking_call (GumStalkerIterator * iterator,
   }
 }
 
+#define REROUTE_MIN_SIGHTINGS 10000
+
+static const guint8 reroute_code[] = {
+  0xb8, 0x01, 0x00, 0x00, 0x00, /* mov eax, 1 */
+  0xc3,                         /* ret        */
+  0xcc, 0xcc,
+  0xb8, 0x02, 0x00, 0x00, 0x00, /* mov eax, 2 */
+  0xc3,                         /* ret        */
+};
+
+TESTCASE (entry_should_be_rerouted_while_executing)
+{
+  RerouteSpinner spinner = { 0, };
+  guint8 * code;
+  GThread * thread;
+  gint64 deadline;
+
+  if (!gum_query_is_rwx_supported ())
+  {
+    g_print ("<skipping, code cannot be written while it runs> ");
+    return;
+  }
+
+  code = test_stalker_fixture_dup_code (fixture, reroute_code,
+      sizeof (reroute_code));
+  spinner.stalker = fixture->stalker;
+  spinner.original = GUM_POINTER_TO_FUNCPTR (RerouteFunc, code);
+  spinner.replacement = GUM_POINTER_TO_FUNCPTR (RerouteFunc, code + 8);
+
+  thread = g_thread_new ("stalker-test-reroute-spinner", run_reroute_spinner,
+      &spinner);
+  while (spinner.thread_id == 0)
+    g_usleep (1000);
+
+  deadline = g_get_monotonic_time () + 10 * G_USEC_PER_SEC;
+  while ((spinner.seen_original < REROUTE_MIN_SIGHTINGS ||
+        spinner.seen_replacement < REROUTE_MIN_SIGHTINGS) &&
+      g_get_monotonic_time () < deadline)
+  {
+    _gum_stalker_route_entry (fixture->stalker, spinner.thread_id,
+        GUM_FUNCPTR_TO_POINTER (spinner.original),
+        GUM_FUNCPTR_TO_POINTER (spinner.replacement));
+    _gum_stalker_route_entry (fixture->stalker, spinner.thread_id,
+        GUM_FUNCPTR_TO_POINTER (spinner.original),
+        GUM_FUNCPTR_TO_POINTER (spinner.original));
+  }
+
+  g_atomic_int_set (&spinner.stop, TRUE);
+  g_thread_join (thread);
+
+  g_assert_cmpint (spinner.seen_other, ==, 0);
+  g_assert_cmpint (spinner.seen_original, >=, REROUTE_MIN_SIGHTINGS);
+  g_assert_cmpint (spinner.seen_replacement, >=, REROUTE_MIN_SIGHTINGS);
+}
+
+static gpointer
+run_reroute_spinner (gpointer data)
+{
+  RerouteSpinner * self = data;
+
+  gum_stalker_follow_me (self->stalker, NULL, NULL);
+
+  self->original ();
+  self->replacement ();
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  while (!g_atomic_int_get (&self->stop))
+  {
+    switch (self->original ())
+    {
+      case 1:
+        g_atomic_int_inc (&self->seen_original);
+        break;
+      case 2:
+        g_atomic_int_inc (&self->seen_replacement);
+        break;
+      default:
+        g_atomic_int_inc (&self->seen_other);
+        break;
+    }
+  }
+
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
 TESTCASE (conditional_branch_can_be_forced)
 {
   test_forced_branch (fixture, 0x74, TRUE);
@@ -5630,6 +5734,7 @@ typedef enum
   STACK_PROBE_CALLOUT,
   STACK_PROBE_JMP,
   STACK_PROBE_CALL,
+  STACK_PROBE_INVALIDATION,
 #ifdef HAVE_LINUX
   STACK_PROBE_SYSCALL,
 # if GLIB_SIZEOF_VOID_P == 4
@@ -5640,7 +5745,8 @@ typedef enum
 
 static void run_stack_probe (StackProbeKind kind,
     TestStalkerFixture * fixture);
-static GByteArray * build_stack_probe (StackProbeKind kind);
+static GByteArray * build_stack_probe (StackProbeKind kind,
+    guint * invalidation_target_offset);
 static void append_stack_window_fill (GByteArray * code);
 static void append_stack_window_copy (GByteArray * code);
 static void stack_probe_transform (GumStalkerIterator * iterator,
@@ -5661,6 +5767,11 @@ TESTCASE (jmp_should_not_write_below_stack_pointer)
 TESTCASE (call_should_not_write_below_stack_pointer)
 {
   run_stack_probe (STACK_PROBE_CALL, fixture);
+}
+
+TESTCASE (invalidation_should_not_write_below_stack_pointer)
+{
+  run_stack_probe (STACK_PROBE_INVALIDATION, fixture);
 }
 
 #ifdef HAVE_LINUX
@@ -5690,12 +5801,13 @@ run_stack_probe (StackProbeKind kind,
                  TestStalkerFixture * fixture)
 {
   GByteArray * code;
+  guint invalidation_target_offset = 0;
   StackProbeFunc probe;
   GumStalkerTransformer * transformer;
   gsize slots[STACK_WINDOW_SLOTS] = { 0, };
   guint i;
 
-  code = build_stack_probe (kind);
+  code = build_stack_probe (kind, &invalidation_target_offset);
   probe = GUM_POINTER_TO_FUNCPTR (StackProbeFunc,
       test_stalker_fixture_dup_code (fixture, code->data, code->len));
   g_byte_array_free (code, TRUE);
@@ -5707,6 +5819,12 @@ run_stack_probe (StackProbeKind kind,
 
   gum_stalker_follow_me (fixture->stalker, transformer, NULL);
   probe (slots);
+  if (kind == STACK_PROBE_INVALIDATION)
+  {
+    gum_stalker_invalidate (fixture->stalker,
+        (guint8 *) GUM_FUNCPTR_TO_POINTER (probe) + invalidation_target_offset);
+    probe (slots);
+  }
   gum_stalker_unfollow_me (fixture->stalker);
 
   g_clear_object (&transformer);
@@ -5716,7 +5834,8 @@ run_stack_probe (StackProbeKind kind,
 }
 
 static GByteArray *
-build_stack_probe (StackProbeKind kind)
+build_stack_probe (StackProbeKind kind,
+                   guint * invalidation_target_offset)
 {
   GByteArray * code;
   const guint8 epilogue[] = { 0x5b, 0xc3 };
@@ -5806,6 +5925,24 @@ build_stack_probe (StackProbeKind kind)
       g_byte_array_append (code, &ret, 1);
       *((gint32 *) (code->data + imm_index)) = target_index - pop_index;
 #endif
+      break;
+    }
+    case STACK_PROBE_INVALIDATION:
+    {
+      const guint8 jmp_next[] = { 0xeb, 0x00 };
+#if GLIB_SIZEOF_VOID_P == 4
+      const guint8 lea_esp_below[] = { 0x8d, 0x64, 0x24, 0xe0 };
+      const guint8 lea_esp_above[] = { 0x8d, 0x64, 0x24, 0x20 };
+
+      g_byte_array_append (code, lea_esp_below, sizeof (lea_esp_below));
+#endif
+      g_byte_array_append (code, jmp_next, sizeof (jmp_next));
+      *invalidation_target_offset = code->len;
+#if GLIB_SIZEOF_VOID_P == 4
+      g_byte_array_append (code, lea_esp_above, sizeof (lea_esp_above));
+#endif
+      append_stack_window_copy (code);
+      g_byte_array_append (code, epilogue, sizeof (epilogue));
       break;
     }
 #ifdef HAVE_LINUX
