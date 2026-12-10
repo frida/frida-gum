@@ -3069,8 +3069,7 @@ _gum_exec_ctx_compile_storage_block (GumExecCtx * ctx,
 {
   GumExecBlock * storage_block;
 
-  storage_block = _gum_exec_block_new (ctx);
-  storage_block->real_start = block->real_start;
+  storage_block = _gum_exec_block_new (ctx, block->real_start, 0);
   gum_exec_ctx_compile_block (ctx, storage_block, block->real_start,
       storage_block->code_start, GUM_ADDRESS (storage_block->code_start),
       &storage_block->real_size, &storage_block->code_size,

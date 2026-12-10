@@ -47,9 +47,7 @@ _gum_exec_block_build (GumExecCtx * ctx,
   }
   else
   {
-    block = _gum_exec_block_new (ctx);
-    block->real_start = real_address;
-    block->flags |= inherited_flags;
+    block = _gum_exec_block_new (ctx, real_address, inherited_flags);
 
     lookup = (unit != NULL && adoption != GUM_IMAGE_ADOPTION_REJECTED)
         ? _gum_cached_block_load (ctx, block, unit)
@@ -77,9 +75,7 @@ _gum_exec_block_build (GumExecCtx * ctx,
       _gum_exec_block_forward (image_block, block);
   }
 #else
-  block = _gum_exec_block_new (ctx);
-  block->real_start = real_address;
-  block->flags |= inherited_flags;
+  block = _gum_exec_block_new (ctx, real_address, inherited_flags);
   _gum_exec_ctx_compile_new_block (ctx, block);
   _gum_exec_block_commit (block);
 #endif
@@ -111,7 +107,9 @@ gum_exec_block_query_inherited_flags (GumExecBlock * reference,
 }
 
 GumExecBlock *
-_gum_exec_block_new (GumExecCtx * ctx)
+_gum_exec_block_new (GumExecCtx * ctx,
+                     gpointer real_address,
+                     GumExecBlockFlags flags)
 {
   GumCodeStore * store = ctx->store;
   GumStalker * stalker = store->stalker;
@@ -146,8 +144,11 @@ _gum_exec_block_new (GumExecCtx * ctx)
   block->code_slab = code_slab;
   block->slow_slab = slow_slab;
 
+  block->real_start = real_address;
   block->code_start = _gum_slab_cursor (&code_slab->slab);
   block->slow_start = _gum_slab_cursor (&slow_slab->slab);
+
+  block->flags = flags;
 
   _gum_stalker_thaw (stalker, trampoline,
       GUM_STALKER_TRAMPOLINE_SIZE + code_available);

@@ -500,7 +500,8 @@ G_GNUC_INTERNAL gboolean _gum_exec_block_find_code_part (GumExecBlock * block,
 #endif
 G_GNUC_INTERNAL GumExecBlock * _gum_exec_block_build (GumExecCtx * ctx,
     gpointer real_address);
-G_GNUC_INTERNAL GumExecBlock * _gum_exec_block_new (GumExecCtx * ctx);
+G_GNUC_INTERNAL GumExecBlock * _gum_exec_block_new (GumExecCtx * ctx,
+    gpointer real_address, GumExecBlockFlags flags);
 G_GNUC_INTERNAL gpointer _gum_exec_block_get_trampoline (GumExecBlock * block);
 G_GNUC_INTERNAL void _gum_exec_block_clear (GumExecBlock * block);
 G_GNUC_INTERNAL void _gum_exec_block_release_callouts (GumExecBlock * block);
