@@ -2115,6 +2115,7 @@ static void assert_generated_code_does_not_reference_exec_ctx (
 static void instrument_first_blocks (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void count_callout (GumCpuContext * cpu_context, gpointer user_data);
+static void embed_address (GumX86Writer * cw, gconstpointer address);
 static void exercise_generated_code (void);
 static gint compare_ints (gconstpointer a, gconstpointer b);
 static gpointer scan_generated_code (gpointer data);
@@ -2187,6 +2188,8 @@ instrument_first_blocks (GumStalkerIterator * iterator,
     if (is_first_instruction && stats->n_instrumented < 64)
     {
       gum_stalker_iterator_put_callout (iterator, count_callout, stats, NULL);
+      embed_address (output->writer.x86,
+          GUM_FUNCPTR_TO_POINTER (count_callout));
       gum_stalker_iterator_get_user_data_reg (iterator);
       gum_stalker_iterator_release_user_data_reg (iterator);
       stats->n_instrumented++;
@@ -2205,6 +2208,17 @@ count_callout (GumCpuContext * cpu_context,
   CalloutStats * stats = user_data;
 
   stats->n_callouts++;
+}
+
+static void
+embed_address (GumX86Writer * cw,
+               gconstpointer address)
+{
+  gconstpointer after_address = cw->code + 1;
+
+  gum_x86_writer_put_jmp_short_label (cw, after_address);
+  gum_x86_writer_put_bytes (cw, (const guint8 *) &address, sizeof (address));
+  gum_x86_writer_put_label (cw, after_address);
 }
 
 STALKED_CODE static void
