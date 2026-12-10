@@ -279,6 +279,7 @@ gum_arm_relocator_write_one (GumArmRelocator * self)
   switch (insn->id)
   {
     case ARM_INS_LDR:
+    case ARM_INS_LDRH:
       rewritten = gum_arm_relocator_rewrite_ldr (self, &ctx);
       break;
     case ARM_INS_VLDR:
@@ -433,6 +434,7 @@ gum_arm_insn_is_conditional_and_pc_relative (const cs_insn * insn)
   switch (insn->id)
   {
     case ARM_INS_LDR:
+    case ARM_INS_LDRH:
     case ARM_INS_VLDR:
     case ARM_INS_MOV:
     case ARM_INS_ADD:
@@ -556,7 +558,10 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
     gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
   }
 
-  gum_arm_writer_put_ldr_reg_reg_offset (ctx->output, target, target, 0);
+  if (ctx->insn->id == ARM_INS_LDRH)
+    gum_arm_writer_put_ldrh_reg_reg_offset (ctx->output, target, target, 0);
+  else
+    gum_arm_writer_put_ldr_reg_reg_offset (ctx->output, target, target, 0);
 
   if (dst->reg == ARM_REG_PC)
   {

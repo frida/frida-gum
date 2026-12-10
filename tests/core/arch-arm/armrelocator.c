@@ -19,6 +19,10 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (pc_relative_vldr_cond_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_cond_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_reg_cond_should_be_rewritten)
+  TESTENTRY (pc_relative_ldrh_positive_should_be_rewritten)
+  TESTENTRY (pc_relative_ldrh_negative_should_be_rewritten)
+  TESTENTRY (pc_relative_ldrh_reg_should_be_rewritten)
+  TESTENTRY (pc_relative_ldrh_cond_should_be_rewritten)
   TESTENTRY (pc_relative_mov_should_be_rewritten)
   TESTENTRY (pc_relative_add_with_pc_on_lhs_should_be_rewritten)
   TESTENTRY (pc_relative_add_with_pc_on_rhs_should_be_rewritten)
@@ -303,6 +307,77 @@ TESTCASE (pc_relative_ldr_reg_cond_should_be_rewritten)
                                 /* not_taken:            */
     }, 5,
     -1, 0,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_ldrh_positive_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_LDRH,
+    { 0xe1df32b8 }, 1,          /* ldrh r3, [pc, #0x28] */
+    {
+      0xe59f3000,               /* ldr r3, [pc, #0]     */
+      0xe1d330b0,               /* ldrh r3, [r3]        */
+      0xffffffff                /* <calculated PC       */
+                                /*  goes here>          */
+    }, 3,
+    2, 0x28,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_ldrh_negative_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_LDRH,
+    { 0xe15f32b8 }, 1,          /* ldrh r3, [pc, #-0x28] */
+    {
+      0xe59f3000,               /* ldr r3, [pc, #0]      */
+      0xe1d330b0,               /* ldrh r3, [r3]         */
+      0xffffffff                /* <calculated PC        */
+                                /*  goes here>           */
+    }, 3,
+    2, -0x28,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_ldrh_reg_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_LDRH,
+    { 0xe19f30b3 }, 1,          /* ldrh r3, [pc, r3]            */
+    {
+      0xe2833c08,               /* add r3, r3, <0x08 >>> 0xc*2> */
+      0xe2833008,               /* add r3, r3, #8               */
+      0xe1d330b0,               /* ldrh r3, [r3]                */
+    }, 3,
+    -1, 0,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_ldrh_cond_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_LDRH,
+    { 0x11df30b4 }, 1,          /* ldrhne r3, [pc, #4] */
+    {
+      0x1a000000,               /* bne taken           */
+      0xea000001,               /* b not_taken         */
+                                /* taken:              */
+      0xe59f3000,               /* ldr r3, [pc, #0]    */
+      0xe1d330b0,               /* ldrh r3, [r3]       */
+                                /* not_taken:          */
+      0xffffffff                /* <calculated PC      */
+                                /*  goes here>         */
+    }, 5,
+    4, 4,
     -1, -1
   };
   branch_scenario_execute (&bs, fixture);
