@@ -561,6 +561,10 @@ static void gum_exec_block_backpatch_branch_target (GumExecBlock * block,
 
 static GumVirtualizationRequirements gum_exec_block_virtualize_branch_insn (
     GumExecBlock * block, GumGeneratorContext * gc);
+static void gum_exec_block_write_departure_check (GumExecBlock * block,
+    GumExecCtxReplaceCurrentBlockFunc gate, GumGeneratorContext * gc);
+static void gum_exec_block_write_departure (GumExecBlock * block,
+    GumExecCtxReplaceCurrentBlockFunc gate, GumGeneratorContext * gc);
 static gboolean gum_exec_block_is_direct_jmp_to_plt_got (GumExecBlock * block,
     GumGeneratorContext * gc, GumBranchTarget * target);
 #ifdef HAVE_LINUX
@@ -588,6 +592,8 @@ static GumVirtualizationRequirements gum_exec_block_virtualize_int_insn (
 #ifdef HAVE_LINUX
 static GumVirtualizationRequirements gum_exec_block_virtualize_linux_syscall (
     GumExecBlock * block, GumGeneratorContext * gc);
+static void gum_exec_block_write_syscall_departure_check (GumExecBlock * block,
+    GumGeneratorContext * gc);
 static void gum_exec_block_put_clone_check (GumExecBlock * block,
     GumGeneratorContext * gc, gconstpointer is_clone,
     gconstpointer not_clone);
@@ -1214,10 +1220,7 @@ gum_stalker_unfollow_me (GumStalker * self)
   g_atomic_int_set (&ctx->state, GUM_EXEC_CTX_UNFOLLOW_PENDING);
 
   if (!gum_exec_ctx_maybe_unfollow (ctx, NULL))
-  {
-    _gum_code_store_request_summon (ctx->store);
     return;
-  }
 
   g_assert (ctx->unfollow_called_while_still_following);
 
@@ -5362,6 +5365,9 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
           G_STRUCT_OFFSET (GumExecCtx, pending_calls));
       gum_x86_writer_put_dec_reg_ptr (cw, GUM_X86_PTR_DWORD, GUM_X86_XAX);
 
+      gum_exec_block_write_departure_check (block,
+          GUM_ENTRYGATE (excluded_call_imm), gc);
+
       next_instruction.is_indirect = FALSE;
       next_instruction.absolute_address = insn->end;
       gum_exec_block_write_jmp_transfer_code (block, &next_instruction,
@@ -5493,6 +5499,45 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
   }
 
   return GUM_REQUIRE_NOTHING;
+}
+
+static void
+gum_exec_block_write_departure_check (GumExecBlock * block,
+                                      GumExecCtxReplaceCurrentBlockFunc gate,
+                                      GumGeneratorContext * gc)
+{
+  GumX86Writer * cw = gc->code_writer;
+  GumX86Writer * cws = gc->slow_writer;
+
+  gum_exec_ctx_write_load_ctx_from_frame (gc->opened_prolog, GUM_X86_XAX, cw);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_EAX, GUM_X86_XAX,
+      G_STRUCT_OFFSET (GumExecCtx, state));
+  gum_x86_writer_put_cmp_reg_i32 (cw, GUM_X86_EAX,
+      GUM_EXEC_CTX_UNFOLLOW_PENDING);
+  gum_x86_writer_put_jcc_near (cw, X86_INS_JE, GSIZE_TO_POINTER (cws->pc),
+      GUM_NO_HINT);
+
+  gum_exec_block_write_departure (block, gate, gc);
+}
+
+static void
+gum_exec_block_write_departure (GumExecBlock * block,
+                                GumExecCtxReplaceCurrentBlockFunc gate,
+                                GumGeneratorContext * gc)
+{
+  GumX86Writer * cws = gc->slow_writer;
+  const GumPrologType opened_prolog = gc->opened_prolog;
+  GumBranchTarget next_instruction = { 0, };
+
+  next_instruction.is_indirect = FALSE;
+  next_instruction.absolute_address = gc->instruction->end;
+  gum_exec_ctx_get_branch_target_address (gc->ctx, &next_instruction, gc,
+      cws);
+  gum_exec_block_write_entry_gate_call (block, gate, GUM_X86_XAX, gc, cws);
+  gum_exec_block_write_resume (block, gc, cws);
+  gum_exec_ctx_write_jmp_spilled (gc->ctx, cws);
+
+  gc->opened_prolog = opened_prolog;
 }
 
 static gboolean
@@ -5829,7 +5874,39 @@ gum_exec_block_virtualize_linux_syscall (GumExecBlock * block,
 
   gum_x86_writer_put_label (cw, perform_next_instruction);
 
+  gum_exec_block_write_syscall_departure_check (block, gc);
+
   return GUM_REQUIRE_NOTHING;
+}
+
+static void
+gum_exec_block_write_syscall_departure_check (GumExecBlock * block,
+                                              GumGeneratorContext * gc)
+{
+  GumX86Writer * cw = gc->code_writer;
+  GumX86Writer * cws = gc->slow_writer;
+  gconstpointer depart = cw->code + 1;
+  gconstpointer keep_following = cw->code + 2;
+
+  gum_exec_ctx_write_spill (gc->ctx, GUM_X86_XCX, cw);
+  gum_exec_ctx_write_load_current_ctx (gc->ctx, GUM_X86_XCX, cw);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_ECX, GUM_X86_XCX,
+      G_STRUCT_OFFSET (GumExecCtx, state));
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XCX, GUM_X86_XCX,
+      -GUM_EXEC_CTX_UNFOLLOW_PENDING);
+  gum_x86_writer_put_jcc_short_label (cw, X86_INS_JRCXZ, depart, GUM_NO_HINT);
+  gum_exec_ctx_write_unspill (gc->ctx, GUM_X86_XCX, cw);
+  gum_x86_writer_put_jmp_short_label (cw, keep_following);
+
+  gum_x86_writer_put_label (cw, depart);
+  gum_exec_ctx_write_unspill (gc->ctx, GUM_X86_XCX, cw);
+  gum_x86_writer_put_jmp_address (cw, cws->pc);
+
+  gum_x86_writer_put_label (cw, keep_following);
+
+  gum_exec_block_open_prolog (block, GUM_PROLOG_MINIMAL, gc, cws);
+  gum_exec_block_write_departure (block, GUM_ENTRYGATE (jmp_imm), gc);
+  gc->opened_prolog = GUM_PROLOG_NONE;
 }
 
 static void
