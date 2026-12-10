@@ -516,6 +516,7 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
   const cs_arm_op * dst = &ctx->detail->operands[0];
   const cs_arm_op * src = &ctx->detail->operands[1];
   arm_reg target;
+  guint32 pushed_size;
 
   if (src->type != ARM_OP_MEM || src->mem.base != ARM_REG_PC)
     return FALSE;
@@ -527,7 +528,7 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
     return FALSE;
   }
 
-  if (dst->reg == ARM_REG_PC)
+  if (dst->reg == ARM_REG_PC || dst->reg == ARM_REG_SP)
   {
     /*
      * When choosing a scratch register, we favor Rm since it is often this
@@ -536,13 +537,16 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
      *
      * If however Rm is an immediate, we choose an arbitrary register.
      */
-    target = (src->mem.index != ARM_REG_INVALID) ? src->mem.index : ARM_REG_R0;
+    target = (src->mem.index != ARM_REG_INVALID &&
+        src->mem.index != ARM_REG_SP) ? src->mem.index : ARM_REG_R0;
 
     gum_arm_writer_put_push_regs (ctx->output, 2, target, ARM_REG_PC);
+    pushed_size = 2 * sizeof (guint32);
   }
   else
   {
     target = dst->reg;
+    pushed_size = 0;
   }
 
   /* Handle 'LDR Rt, [Rn, #x]' or 'LDR Rt, [Rn, #-x]' */
@@ -561,8 +565,8 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
     }
 
     /* Handle 'LDR Rt, [Rn, Rm, lsl #x]' */
-    gum_arm_writer_put_mov_reg_reg_shift (ctx->output, target, src->mem.index,
-        src->shift.type, src->shift.value);
+    gum_arm_relocator_put_original_value (ctx, target, src->mem.index,
+        src->shift.type, src->shift.value, pushed_size);
 
     gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
   }
@@ -576,6 +580,13 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
   {
     gum_arm_writer_put_str_reg_reg_offset (ctx->output, target, ARM_REG_SP, 4);
     gum_arm_writer_put_pop_regs (ctx->output, 2, target, ARM_REG_PC);
+  }
+  else if (dst->reg == ARM_REG_SP)
+  {
+    gum_arm_writer_put_str_reg_reg_offset (ctx->output, target, ARM_REG_SP, 4);
+    gum_arm_writer_put_pop_regs (ctx->output, 1, target);
+    gum_arm_writer_put_ldr_reg_reg_offset (ctx->output, ARM_REG_SP, ARM_REG_SP,
+        0);
   }
 
   return TRUE;

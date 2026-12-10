@@ -14,6 +14,8 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (pc_relative_ldr_reg_shift_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_into_pc_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_into_pc_with_shift_should_be_rewritten)
+  TESTENTRY (pc_relative_ldr_into_pc_with_sp_index_should_see_original_sp)
+  TESTENTRY (pc_relative_ldr_into_sp_should_not_load_address_into_sp)
   TESTENTRY (pc_relative_vldr_positive_should_be_rewritten)
   TESTENTRY (pc_relative_vldr_negative_should_be_rewritten)
   TESTENTRY (pc_relative_vldr_cond_should_be_rewritten)
@@ -67,6 +69,8 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (relocated_str_of_sp_should_match_native)
   TESTENTRY (relocated_str_of_sp_with_sp_index_should_match_native)
   TESTENTRY (relocated_str_of_pc_should_match_native)
+  TESTENTRY (relocated_ldr_into_pc_with_sp_index_should_match_native)
+  TESTENTRY (relocated_ldr_into_sp_should_match_native)
 #endif
 TESTLIST_END ()
 
@@ -104,6 +108,8 @@ TESTCASE (one_to_one)
 typedef struct _BranchScenario BranchScenario;
 #ifdef HAVE_ARM
 typedef enum _StrIndex StrIndex;
+typedef struct _ArmProof ArmProof;
+typedef enum _ProofResult ProofResult;
 #endif
 
 struct _BranchScenario
@@ -125,6 +131,26 @@ enum _StrIndex
   STR_INDEX_R2,
   STR_INDEX_SP,
 };
+
+struct _ArmProof
+{
+  TestArmRelocatorFixture * fixture;
+  gsize page_size;
+  guint32 * native;
+  guint32 * relocated;
+  gpointer stack;
+  gpointer extra_page;
+  guint32 pc;
+  guint32 sp;
+  guint32 landing;
+};
+
+enum _ProofResult
+{
+  PROOF_RESULT_R3,
+  PROOF_RESULT_SP,
+  PROOF_RESULT_LANDING,
+};
 #endif
 
 static void branch_scenario_execute (BranchScenario * bs,
@@ -133,6 +159,14 @@ static void show_disassembly (const guint32 * input, gsize length);
 #ifdef HAVE_ARM
 static void assert_relocated_str_matches_native (
     TestArmRelocatorFixture * fixture, guint32 str_insn, StrIndex index);
+static void arm_proof_init (ArmProof * proof,
+    TestArmRelocatorFixture * fixture, guint32 insn, ProofResult result,
+    guint32 stack_distance);
+static void arm_proof_store_at (ArmProof * proof, guint32 address,
+    guint32 value);
+static gpointer arm_proof_allocate_at (ArmProof * proof, guint32 address);
+static guint32 arm_proof_run (ArmProof * proof, guint32 r1);
+static void arm_proof_finalize (ArmProof * proof);
 #endif
 
 TESTCASE (pc_relative_ldr_positive_should_be_rewritten)
@@ -237,6 +271,47 @@ TESTCASE (pc_relative_ldr_into_pc_with_shift_should_be_rewritten)
       0xe8bd8008,               /* pop {r3, pc}        */
     }, 7,
     -1, -1,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_ldr_into_pc_with_sp_index_should_see_original_sp)
+{
+  BranchScenario bs = {
+    ARM_INS_LDR,
+    { 0xe79ff00d }, 1,          /* ldr pc, [pc, sp]    */
+    {
+      0xe92d8001,               /* push {r0, pc}       */
+      0xe28d0008,               /* add r0, sp, #8      */
+      0xe2800c08,               /* add r0, r0, #8, #24 */
+      0xe2800008,               /* add r0, r0, #8      */
+      0xe5900000,               /* ldr r0, [r0]        */
+      0xe58d0004,               /* str r0, [sp, #4]    */
+      0xe8bd8001                /* pop {r0, pc}        */
+    }, 7,
+    -1, -1,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_ldr_into_sp_should_not_load_address_into_sp)
+{
+  BranchScenario bs = {
+    ARM_INS_LDR,
+    { 0xe59fd008 }, 1,          /* ldr sp, [pc, #8]   */
+    {
+      0xe92d8001,               /* push {r0, pc}      */
+      0xe59f000c,               /* ldr r0, [pc, #0xc] */
+      0xe5900000,               /* ldr r0, [r0]       */
+      0xe58d0004,               /* str r0, [sp, #4]   */
+      0xe8bd0001,               /* pop {r0}           */
+      0xe59dd000,               /* ldr sp, [sp]       */
+      0xffffffff                /* <calculated PC     */
+                                /*  goes here>        */
+    }, 7,
+    6, 8,
     -1, -1
   };
   branch_scenario_execute (&bs, fixture);
@@ -1156,6 +1231,25 @@ TESTCASE (relocated_str_of_pc_should_match_native)
   assert_relocated_str_matches_native (fixture, 0xe78ff002, STR_INDEX_R2);
 }
 
+TESTCASE (relocated_ldr_into_pc_with_sp_index_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe79ff00d, PROOF_RESULT_LANDING, 0);
+  arm_proof_store_at (&proof, proof.pc + proof.sp, proof.landing);
+  g_assert_cmpuint (arm_proof_run (&proof, 0), ==, 1);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_ldr_into_sp_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe59fd008, PROOF_RESULT_SP, 0);
+  g_assert_cmphex (arm_proof_run (&proof, 0), ==, 0x13371337);
+  arm_proof_finalize (&proof);
+}
+
 #endif
 
 static void
@@ -1338,6 +1432,130 @@ assert_relocated_str_matches_native (TestArmRelocatorFixture * fixture,
   gum_memory_free (stack, page_size);
   gum_memory_free (relocated, page_size);
   gum_memory_free (native, page_size);
+}
+
+static void
+arm_proof_init (ArmProof * proof,
+                TestArmRelocatorFixture * fixture,
+                guint32 insn,
+                ProofResult result,
+                guint32 stack_distance)
+{
+  const guint32 results[] = {
+    0xe1a00003, /* mov r0, r3 */
+    0xe1a0000d, /* mov r0, sp */
+    0xe3a00000, /* mov r0, #0 */
+  };
+  const guint32 harness[] = {
+    0xe92d4010, /* push {r4, lr}       */
+    0xe1a0400d, /* mov r4, sp          */
+    0xe1a0d000, /* mov sp, r0          */
+    insn,
+    results[result],
+    0xe1a0d004, /* mov sp, r4          */
+    0xe8bd8010, /* pop {r4, pc}        */
+    0x13371337, /* literal             */
+    0xe3a00001, /* landing: mov r0, #1 */
+    0xe1a0d004, /* mov sp, r4          */
+    0xe8bd8010, /* pop {r4, pc}        */
+  };
+  guint i;
+
+  proof->fixture = fixture;
+  proof->page_size = gum_query_page_size ();
+  proof->extra_page = NULL;
+
+  proof->native = gum_memory_allocate (NULL, proof->page_size,
+      proof->page_size, GUM_PAGE_RW);
+  memcpy (proof->native, harness, sizeof (harness));
+  gum_memory_mark_code (proof->native, sizeof (harness));
+  proof->pc = GPOINTER_TO_SIZE (proof->native) + (3 * sizeof (guint32)) + 8;
+  proof->landing = GPOINTER_TO_SIZE (proof->native) + (8 * sizeof (guint32));
+
+  proof->relocated = gum_memory_allocate (NULL, proof->page_size,
+      proof->page_size, GUM_PAGE_RW);
+  gum_arm_writer_reset (&fixture->aw, proof->relocated);
+  gum_arm_relocator_init (&fixture->rl, proof->native, &fixture->aw);
+  for (i = 0; i != 7; i++)
+  {
+    if (gum_arm_relocator_read_one (&fixture->rl, NULL) == 0)
+      break;
+  }
+  gum_arm_relocator_write_all (&fixture->rl);
+  gum_arm_writer_flush (&fixture->aw);
+  gum_memory_mark_code (proof->relocated, gum_arm_writer_offset (&fixture->aw));
+
+  if (stack_distance == 0)
+  {
+    proof->stack = gum_memory_allocate (NULL, proof->page_size,
+        proof->page_size, GUM_PAGE_RW);
+  }
+  else
+  {
+    GumAddressSpec spec;
+
+    spec.near_address = GSIZE_TO_POINTER (
+        (proof->pc + stack_distance) & ~(proof->page_size - 1));
+    spec.max_distance = 16 * 1024 * 1024;
+    proof->stack = gum_memory_allocate_near (&spec, proof->page_size,
+        proof->page_size, GUM_PAGE_RW);
+    g_assert_nonnull (proof->stack);
+  }
+  proof->sp = GPOINTER_TO_SIZE (proof->stack) + proof->page_size;
+}
+
+static void
+arm_proof_store_at (ArmProof * proof,
+                    guint32 address,
+                    guint32 value)
+{
+  arm_proof_allocate_at (proof, address);
+
+  *((guint32 *) GSIZE_TO_POINTER (address)) = value;
+}
+
+static gpointer
+arm_proof_allocate_at (ArmProof * proof,
+                       guint32 address)
+{
+  GumAddressSpec spec;
+
+  spec.near_address = GSIZE_TO_POINTER (address & ~(proof->page_size - 1));
+  spec.max_distance = 0;
+  proof->extra_page = gum_memory_allocate_near (&spec, proof->page_size,
+      proof->page_size, GUM_PAGE_RW);
+  g_assert_nonnull (proof->extra_page);
+
+  return proof->extra_page;
+}
+
+static guint32
+arm_proof_run (ArmProof * proof,
+               guint32 r1)
+{
+  guint32 (* run) (guint32 sp, guint32 r1);
+  guint32 native_result, relocated_result;
+
+  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32), proof->native);
+  native_result = run (proof->sp, r1);
+
+  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32),
+      proof->relocated);
+  relocated_result = run (proof->sp, r1);
+
+  g_assert_cmphex (relocated_result, ==, native_result);
+
+  return native_result;
+}
+
+static void
+arm_proof_finalize (ArmProof * proof)
+{
+  if (proof->extra_page != NULL)
+    gum_memory_free (proof->extra_page, proof->page_size);
+  gum_memory_free (proof->stack, proof->page_size);
+  gum_memory_free (proof->relocated, proof->page_size);
+  gum_memory_free (proof->native, proof->page_size);
 }
 
 #endif
