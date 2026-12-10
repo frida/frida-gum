@@ -188,6 +188,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (unfollow_should_take_effect_after_call_from_transform)
   TESTENTRY (pthread_create)
 #ifdef HAVE_LINUX
+  TESTENTRY (arm_clone_child_should_start_unfollowed)
+  TESTENTRY (thumb_clone_child_should_start_unfollowed)
   TESTENTRY (arm_clone3_child_should_start_unfollowed)
   TESTENTRY (thumb_clone3_child_should_start_unfollowed)
 #endif
@@ -5355,6 +5357,8 @@ increment_integer (gpointer data)
 
 #ifdef HAVE_LINUX
 
+typedef glong (* CloneSpawnFunc) (gpointer child_stack, guint * child_ran,
+    volatile gint * child_tid);
 typedef struct _Clone3Args Clone3Args;
 typedef glong (* Clone3SpawnFunc) (Clone3Args * args, guint * child_ran);
 
@@ -5370,9 +5374,47 @@ struct _Clone3Args
   guint64 tls;
 };
 
+static void test_clone_child (TestArmStalkerFixture * fixture,
+    GumAddress spawner);
 static void test_clone3_child (TestArmStalkerFixture * fixture,
     GumAddress spawner);
 static gboolean clone3_is_supported (void);
+
+TESTCODE (arm_clone_spawner,
+  0xb0, 0x40, 0x2d, 0xe9, /* push {r4, r5, r7, lr}   */
+  0x01, 0x50, 0xa0, 0xe1, /* mov r5, r1              */
+  0x00, 0x10, 0xa0, 0xe1, /* mov r1, r0              */
+  0x02, 0x40, 0xa0, 0xe1, /* mov r4, r2              */
+  0x00, 0x0f, 0x00, 0xe3, /* movw r0, 0xf00          */
+  0x35, 0x00, 0x40, 0xe3, /* movt r0, 0x35           */
+  0x78, 0x70, 0xa0, 0xe3, /* mov r7, 120             */
+  0x00, 0x00, 0x00, 0xef, /* svc 0                   */
+  0x00, 0x00, 0x50, 0xe3, /* cmp r0, 0               */
+  0xb0, 0x80, 0xbd, 0x18, /* popne {r4, r5, r7, pc}  */
+  0x01, 0x30, 0xa0, 0xe3, /* mov r3, 1               */
+  0x00, 0x30, 0x85, 0xe5, /* str r3, [r5]            */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, 0               */
+  0x01, 0x70, 0xa0, 0xe3, /* mov r7, 1               */
+  0x00, 0x00, 0x00, 0xef, /* svc 0                   */
+);
+
+TESTCODE (thumb_clone_spawner,
+  0xb0, 0xb5,             /* push {r4, r5, r7, lr}   */
+  0x0d, 0x46,             /* mov r5, r1              */
+  0x01, 0x46,             /* mov r1, r0              */
+  0x14, 0x46,             /* mov r4, r2              */
+  0x40, 0xf6, 0x00, 0x70, /* movw r0, 0xf00          */
+  0xc0, 0xf2, 0x35, 0x00, /* movt r0, 0x35           */
+  0x78, 0x27,             /* movs r7, 120            */
+  0x00, 0xdf,             /* svc 0                   */
+  0x20, 0xb9,             /* cbnz r0, parent         */
+  0x01, 0x23,             /* movs r3, 1              */
+  0x2b, 0x60,             /* str r3, [r5]            */
+  0x00, 0x20,             /* movs r0, 0              */
+  0x01, 0x27,             /* movs r7, 1              */
+  0x00, 0xdf,             /* svc 0                   */
+  0xb0, 0xbd,             /* parent: pop {r4, r5, r7, pc} */
+);
 
 TESTCODE (arm_clone3_spawner,
   0x80, 0x40, 0x2d, 0xe9, /* push {r7, lr}       */
@@ -5404,6 +5446,16 @@ TESTCODE (thumb_clone3_spawner,
   0x80, 0xbd,             /* parent: pop {r7, pc} */
 );
 
+TESTCASE (arm_clone_child_should_start_unfollowed)
+{
+  test_clone_child (fixture, DUP_TESTCODE (arm_clone_spawner));
+}
+
+TESTCASE (thumb_clone_child_should_start_unfollowed)
+{
+  test_clone_child (fixture, DUP_TESTCODE (thumb_clone_spawner) + 1);
+}
+
 TESTCASE (arm_clone3_child_should_start_unfollowed)
 {
   test_clone3_child (fixture, DUP_TESTCODE (arm_clone3_spawner));
@@ -5412,6 +5464,33 @@ TESTCASE (arm_clone3_child_should_start_unfollowed)
 TESTCASE (thumb_clone3_child_should_start_unfollowed)
 {
   test_clone3_child (fixture, DUP_TESTCODE (thumb_clone3_spawner) + 1);
+}
+
+static void
+test_clone_child (TestArmStalkerFixture * fixture,
+                  GumAddress spawner)
+{
+  CloneSpawnFunc spawn;
+  const gsize stack_size = 64 * 1024;
+  guint8 * stack;
+  volatile gint child_tid = 0;
+  volatile guint child_ran = 0;
+  glong ret;
+  gint tid;
+
+  spawn = GUM_POINTER_TO_FUNCPTR (CloneSpawnFunc, spawner);
+  stack = g_malloc (stack_size);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  ret = spawn (stack + stack_size, (guint *) &child_ran, &child_tid);
+  gum_stalker_unfollow_me (fixture->stalker);
+  g_assert_cmpint (ret, >, 0);
+
+  while ((tid = child_tid) != 0)
+    syscall (SYS_futex, &child_tid, FUTEX_WAIT, tid, NULL);
+  g_assert_cmpuint (child_ran, ==, 1);
+
+  g_free (stack);
 }
 
 static void
