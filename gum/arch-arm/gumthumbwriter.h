@@ -196,6 +196,8 @@ GUM_API void gum_thumb_writer_put_instruction (GumThumbWriter * self,
     guint16 insn);
 GUM_API void gum_thumb_writer_put_instruction_wide (GumThumbWriter * self,
     guint16 upper, guint16 lower);
+GUM_API void gum_thumb_writer_put_arm_instruction (GumThumbWriter * self,
+    guint32 insn);
 GUM_API gboolean gum_thumb_writer_put_bytes (GumThumbWriter * self,
     const guint8 * data, guint n);
 
