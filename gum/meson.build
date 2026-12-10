@@ -350,6 +350,7 @@ if host_arch == 'arm64'
     'backend-arm64' / 'gumprocess-arm64.c',
     'backend-arm64' / 'guminterceptor-arm64.c',
     'backend-arm64' / 'gumstalker-arm64.c',
+    'gumcodestore.c',
   ]
   if cc.get_argument_syntax() == 'msvc'
     gum_sources += [
