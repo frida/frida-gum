@@ -27,6 +27,7 @@
     defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
 #  define GUM_HAVE_STALKER_CACHE 1
 # endif
+# define GUM_HAVE_SHARED_CODE_STORES 1
 #endif
 
 #ifdef HAVE_I386
