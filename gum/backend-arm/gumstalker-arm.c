@@ -106,7 +106,15 @@ struct _GumCallProbe
 #define GUM_STALKER_STACK_SIZE (256 * 1024)
 #define GUM_FRAME_OFFSET_FROM_CPU_CONTEXT sizeof (GumCpuContext)
 
-static void gum_generator_context_release_user_data_reg (GumExecBlock * block,
+static void gum_generator_context_release_borrowed_regs (GumExecBlock * block,
+    GumGeneratorContext * gc);
+static void gum_generator_context_release_regs (GumExecBlock * block,
+    GumGeneratorContext * gc, guint16 mask);
+static void gum_generator_context_lend_scratch_regs (GumGeneratorContext * gc,
+    guint16 withheld);
+static void gum_generator_context_withhold_scratch_regs (
+    GumGeneratorContext * gc);
+static void gum_generator_context_collect_clobbered_regs (
     GumGeneratorContext * gc);
 static void gum_generator_context_write_through_insn (GumExecBlock * block,
     GumGeneratorContext * gc);
@@ -124,11 +132,18 @@ static arm_reg gum_generator_context_pick_user_data_reg (
 static csh gum_instruction_capstone (GumGeneratorContext * gc);
 static guint16 gum_insn_written_scratch_mask (GumGeneratorContext * gc,
     const cs_insn * insn);
-static gboolean gum_insn_writes_reg (GumGeneratorContext * gc,
-    const cs_insn * insn, arm_reg reg);
+static guint16 gum_insn_touched_scratch_mask (GumGeneratorContext * gc,
+    const cs_insn * insn);
+static void gum_insn_get_scratch_access (GumGeneratorContext * gc,
+    const cs_insn * insn, guint16 * read, guint16 * written);
+static guint16 gum_scratch_mask_of_regs (const uint16_t * regs,
+    guint n_regs);
 static arm_reg gum_insn_writeback_base (const cs_insn * insn);
-static gboolean gum_instruction_touches_reg (GumGeneratorContext * gc,
-    arm_reg reg);
+static guint16 gum_instruction_written_scratch_mask (
+    GumGeneratorContext * gc);
+static guint16 gum_instruction_touched_scratch_mask (
+    GumGeneratorContext * gc);
+static void gum_instruction_ensure_scratch_access (GumGeneratorContext * gc);
 static void gum_generator_context_put_load_frame (GumGeneratorContext * gc,
     GumExecCtx * ctx, arm_reg reg);
 static void gum_generator_context_put_ldr_offset (GumGeneratorContext * gc,
@@ -219,6 +234,7 @@ struct _GumGeneratorContext
 
   gpointer continuation_real_address;
   arm_reg user_data_reg;
+  guint16 borrowed_regs;
 };
 
 struct _GumInstruction
@@ -226,6 +242,10 @@ struct _GumInstruction
   const cs_insn * ci;
   guint8 * start;
   guint8 * end;
+
+  gboolean scratch_access_known;
+  guint16 scratch_read;
+  guint16 scratch_written;
 };
 
 struct _GumStalkerIterator
@@ -430,6 +450,8 @@ static void gum_stalker_iterator_handle_thumb_branch_insn (
     GumStalkerIterator * self, const cs_insn * insn);
 static void gum_stalker_iterator_handle_thumb_it_insn (
     GumStalkerIterator * self);
+static guint16 gum_it_block_touched_scratch_mask (GumGeneratorContext * gc,
+    const GumITBlock * it_block);
 
 static void gum_stalker_get_target_address (const cs_insn * insn,
     gboolean thumb, GumBranchTarget * target, guint16 * mask);
@@ -648,18 +670,100 @@ gum_stalker_is_supported (void)
 }
 
 static void
-gum_generator_context_release_user_data_reg (GumExecBlock * block,
+gum_generator_context_release_borrowed_regs (GumExecBlock * block,
                                              GumGeneratorContext * gc)
 {
-  arm_reg reg = gc->user_data_reg;
+  gum_generator_context_release_regs (block, gc, gc->borrowed_regs);
+}
 
-  if (reg == ARM_REG_INVALID)
+static void
+gum_generator_context_release_regs (GumExecBlock * block,
+                                    GumGeneratorContext * gc,
+                                    guint16 mask)
+{
+  guint16 released = gc->borrowed_regs & mask;
+  arm_reg base = ARM_REG_INVALID;
+  guint i;
+
+  if (released == 0)
     return;
 
-  gum_generator_context_put_load_frame (gc, gc->ctx, reg);
-  gum_generator_context_put_ldr_offset (gc, reg, reg,
-      gum_scratch_shadow_offset (reg));
-  gc->user_data_reg = ARM_REG_INVALID;
+  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
+  {
+    arm_reg reg = gum_scratch_regs[i];
+
+    if ((released & (1 << (reg - ARM_REG_R0))) == 0)
+      continue;
+
+    if (base == ARM_REG_INVALID)
+    {
+      base = reg;
+      gum_generator_context_put_load_frame (gc, gc->ctx, base);
+    }
+    else
+    {
+      gum_generator_context_put_ldr_offset (gc, reg, base,
+          gum_scratch_shadow_offset (reg));
+    }
+  }
+  gum_generator_context_put_ldr_offset (gc, base, base,
+      gum_scratch_shadow_offset (base));
+
+  gc->borrowed_regs &= ~released;
+  if (gc->user_data_reg != ARM_REG_INVALID &&
+      (released & (1 << (gc->user_data_reg - ARM_REG_R0))) != 0)
+  {
+    gc->user_data_reg = ARM_REG_INVALID;
+  }
+}
+
+static void
+gum_generator_context_lend_scratch_regs (GumGeneratorContext * gc,
+                                         guint16 withheld)
+{
+  arm_reg lent[GUM_SCRATCH_REG_COUNT];
+  guint n_lent = 0;
+  guint i;
+
+  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
+  {
+    arm_reg reg = gum_scratch_regs[i];
+
+    if ((withheld & (1 << (reg - ARM_REG_R0))) == 0 &&
+        reg != gc->user_data_reg)
+    {
+      lent[n_lent++] = reg;
+    }
+  }
+
+  if (gc->is_thumb)
+    gum_thumb_relocator_set_scratch_regs (gc->thumb_relocator, lent, n_lent);
+  else
+    gum_arm_relocator_set_scratch_regs (gc->arm_relocator, lent, n_lent);
+}
+
+static void
+gum_generator_context_withhold_scratch_regs (GumGeneratorContext * gc)
+{
+  if (gc->is_thumb)
+    gum_thumb_relocator_set_scratch_regs (gc->thumb_relocator, NULL, 0);
+  else
+    gum_arm_relocator_set_scratch_regs (gc->arm_relocator, NULL, 0);
+}
+
+static void
+gum_generator_context_collect_clobbered_regs (GumGeneratorContext * gc)
+{
+  if (gc->is_thumb)
+  {
+    gc->borrowed_regs |=
+        gum_thumb_relocator_get_clobbered_regs (gc->thumb_relocator);
+  }
+  else
+  {
+    gc->borrowed_regs |=
+        gum_arm_relocator_get_clobbered_regs (gc->arm_relocator);
+  }
 }
 
 static void
@@ -667,7 +771,7 @@ gum_generator_context_write_through_insn (GumExecBlock * block,
                                           GumGeneratorContext * gc)
 {
   gum_generator_context_write_through_mask (block, gc,
-      gum_insn_written_scratch_mask (gc, gc->instruction->ci));
+      gum_instruction_written_scratch_mask (gc));
 }
 
 static void
@@ -786,7 +890,7 @@ gum_generator_context_pick_write_through_base (GumExecBlock * block,
 
   if (base == ARM_REG_INVALID)
   {
-    gum_generator_context_release_user_data_reg (block, gc);
+    gum_generator_context_release_borrowed_regs (block, gc);
     base = gum_find_write_through_base (gc, written, num_written);
   }
 
@@ -821,12 +925,15 @@ gum_find_write_through_base (GumGeneratorContext * gc,
 static arm_reg
 gum_generator_context_pick_user_data_reg (GumGeneratorContext * gc)
 {
+  guint16 touched = gum_instruction_touched_scratch_mask (gc);
   guint i;
 
   for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
   {
-    if (!gum_instruction_touches_reg (gc, gum_scratch_regs[i]))
-      return gum_scratch_regs[i];
+    arm_reg reg = gum_scratch_regs[i];
+
+    if ((touched & (1 << (reg - ARM_REG_R0))) == 0)
+      return reg;
   }
 
   g_assert_not_reached ();
@@ -844,39 +951,62 @@ static guint16
 gum_insn_written_scratch_mask (GumGeneratorContext * gc,
                                const cs_insn * insn)
 {
-  guint16 mask = 0;
-  guint i;
+  guint16 read, written;
 
-  for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
-  {
-    arm_reg reg = gum_scratch_regs[i];
+  gum_insn_get_scratch_access (gc, insn, &read, &written);
 
-    if (gum_insn_writes_reg (gc, insn, reg))
-      mask |= 1 << (reg - ARM_REG_R0);
-  }
-
-  return mask;
+  return written;
 }
 
-static gboolean
-gum_insn_writes_reg (GumGeneratorContext * gc,
-                     const cs_insn * insn,
-                     arm_reg reg)
+static guint16
+gum_insn_touched_scratch_mask (GumGeneratorContext * gc,
+                               const cs_insn * insn)
+{
+  guint16 read, written;
+
+  gum_insn_get_scratch_access (gc, insn, &read, &written);
+
+  return read | written;
+}
+
+static void
+gum_insn_get_scratch_access (GumGeneratorContext * gc,
+                             const cs_insn * insn,
+                             guint16 * read,
+                             guint16 * written)
 {
   cs_regs regs_read, regs_written;
   uint8_t num_regs_read, num_regs_written;
-  guint i;
+  uint16_t writeback_base;
 
   cs_regs_access (gum_instruction_capstone (gc), insn, regs_read,
       &num_regs_read, regs_written, &num_regs_written);
 
-  for (i = 0; i != num_regs_written; i++)
+  *read = gum_scratch_mask_of_regs (regs_read, num_regs_read);
+  *written = gum_scratch_mask_of_regs (regs_written, num_regs_written);
+
+  writeback_base = gum_insn_writeback_base (insn);
+  if (writeback_base != (uint16_t) ARM_REG_INVALID)
+    *written |= gum_scratch_mask_of_regs (&writeback_base, 1);
+}
+
+static guint16
+gum_scratch_mask_of_regs (const uint16_t * regs,
+                          guint n_regs)
+{
+  guint16 mask = 0;
+  guint i, j;
+
+  for (i = 0; i != n_regs; i++)
   {
-    if (regs_written[i] == reg)
-      return TRUE;
+    for (j = 0; j != GUM_SCRATCH_REG_COUNT; j++)
+    {
+      if (regs[i] == gum_scratch_regs[j])
+        mask |= 1 << (regs[i] - ARM_REG_R0);
+    }
   }
 
-  return gum_insn_writeback_base (insn) == reg;
+  return mask;
 }
 
 static arm_reg
@@ -900,24 +1030,33 @@ gum_insn_writeback_base (const cs_insn * insn)
   return ARM_REG_INVALID;
 }
 
-static gboolean
-gum_instruction_touches_reg (GumGeneratorContext * gc,
-                             arm_reg reg)
+static guint16
+gum_instruction_written_scratch_mask (GumGeneratorContext * gc)
 {
-  cs_regs regs_read, regs_written;
-  uint8_t num_regs_read, num_regs_written;
-  guint i;
+  gum_instruction_ensure_scratch_access (gc);
 
-  cs_regs_access (gum_instruction_capstone (gc), gc->instruction->ci,
-      regs_read, &num_regs_read, regs_written, &num_regs_written);
+  return gc->instruction->scratch_written;
+}
 
-  for (i = 0; i != num_regs_read; i++)
-  {
-    if (regs_read[i] == reg)
-      return TRUE;
-  }
+static guint16
+gum_instruction_touched_scratch_mask (GumGeneratorContext * gc)
+{
+  gum_instruction_ensure_scratch_access (gc);
 
-  return gum_insn_writes_reg (gc, gc->instruction->ci, reg);
+  return gc->instruction->scratch_read | gc->instruction->scratch_written;
+}
+
+static void
+gum_instruction_ensure_scratch_access (GumGeneratorContext * gc)
+{
+  GumInstruction * instruction = gc->instruction;
+
+  if (instruction->scratch_access_known)
+    return;
+
+  gum_insn_get_scratch_access (gc, instruction->ci,
+      &instruction->scratch_read, &instruction->scratch_written);
+  instruction->scratch_access_known = TRUE;
 }
 
 static gboolean
@@ -3141,6 +3280,7 @@ gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
   gc.arm_slow_writer = cws;
   gc.continuation_real_address = NULL;
   gc.user_data_reg = ARM_REG_INVALID;
+  gc.borrowed_regs = 0;
 
   iterator.exec_context = ctx;
   iterator.exec_block = block;
@@ -3231,6 +3371,7 @@ gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
   gc.thumb_slow_writer = cws;
   gc.continuation_real_address = NULL;
   gc.user_data_reg = ARM_REG_INVALID;
+  gc.borrowed_regs = 0;
 
   iterator.exec_context = ctx;
   iterator.exec_block = block;
@@ -3323,7 +3464,7 @@ gum_stalker_iterator_next (GumStalkerIterator * self,
     has_next = gum_stalker_iterator_arm_next (self, insn);
 
   if (!has_next)
-    gum_generator_context_release_user_data_reg (self->exec_block, gc);
+    gum_generator_context_release_borrowed_regs (self->exec_block, gc);
 
   return has_next;
 }
@@ -3372,10 +3513,12 @@ gum_stalker_iterator_arm_next (GumStalkerIterator * self,
 
   self->generator_context->instruction = instruction;
 
-  if (gc->user_data_reg != ARM_REG_INVALID &&
-      gum_instruction_touches_reg (gc, gc->user_data_reg))
+  instruction->scratch_access_known = FALSE;
+
+  if (gc->borrowed_regs != 0)
   {
-    gum_generator_context_release_user_data_reg (self->exec_block, gc);
+    gum_generator_context_release_regs (self->exec_block, gc,
+        gum_instruction_touched_scratch_mask (gc));
   }
 
   if (is_first_instruction && (self->exec_context->sink_mask & GUM_BLOCK) != 0)
@@ -3437,10 +3580,12 @@ gum_stalker_iterator_thumb_next (GumStalkerIterator * self,
 
   self->generator_context->instruction = instruction;
 
-  if (gc->user_data_reg != ARM_REG_INVALID &&
-      gum_instruction_touches_reg (gc, gc->user_data_reg))
+  instruction->scratch_access_known = FALSE;
+
+  if (gc->borrowed_regs != 0)
   {
-    gum_generator_context_release_user_data_reg (self->exec_block, gc);
+    gum_generator_context_release_regs (self->exec_block, gc,
+        gum_instruction_touched_scratch_mask (gc));
   }
 
   if (is_first_instruction && (self->exec_context->sink_mask & GUM_BLOCK) != 0)
@@ -3532,7 +3677,7 @@ gum_stalker_iterator_arm_keep (GumStalkerIterator * self)
   const cs_insn * insn = gc->instruction->ci;
 
   if (gum_arm_relocator_eob (gc->arm_relocator) || insn->id == ARM_INS_SVC)
-    gum_generator_context_release_user_data_reg (block, gc);
+    gum_generator_context_release_borrowed_regs (block, gc);
 
   if (gum_arm_relocator_eob (gc->arm_relocator))
   {
@@ -3597,7 +3742,7 @@ gum_stalker_iterator_thumb_keep (GumStalkerIterator * self)
   const cs_insn * insn = gc->instruction->ci;
 
   if (gum_thumb_relocator_eob (gc->thumb_relocator) || insn->id == ARM_INS_SVC)
-    gum_generator_context_release_user_data_reg (block, gc);
+    gum_generator_context_release_borrowed_regs (block, gc);
 
   if (gum_thumb_relocator_eob (gc->thumb_relocator))
     gum_stalker_iterator_handle_thumb_branch_insn (self, insn);
@@ -3680,6 +3825,7 @@ gum_stalker_iterator_handle_thumb_it_insn (GumStalkerIterator * self)
   GumThumbRelocator * rl = gc->thumb_relocator;
   const cs_insn * insn;
   guint16 scratch_written = 0;
+  guint16 borrowed;
 
   /*
    * This function needs only to handle IT blocks which terminate with a branch
@@ -3718,12 +3864,24 @@ gum_stalker_iterator_handle_thumb_it_insn (GumStalkerIterator * self)
        */
       insn->detail->arm.cc = ARM_CC_AL;
       gum_generator_context_write_through_mask (block, gc, scratch_written);
+      borrowed = gc->borrowed_regs;
       gum_stalker_iterator_handle_thumb_branch_insn (self, insn);
+      gc->borrowed_regs |= borrowed;
     }
     else
     {
       scratch_written |= gum_insn_written_scratch_mask (gc, insn);
+      if (rl->it_block.active)
+      {
+        gum_generator_context_lend_scratch_regs (gc,
+            gum_it_block_touched_scratch_mask (gc, &rl->it_block));
+      }
+      else
+      {
+        gum_generator_context_withhold_scratch_regs (gc);
+      }
       gum_thumb_relocator_write_one (gc->thumb_relocator);
+      gum_generator_context_collect_clobbered_regs (gc);
     }
   }
 
@@ -3739,6 +3897,19 @@ gum_stalker_iterator_handle_thumb_it_insn (GumStalkerIterator * self)
   gum_generator_context_write_through_mask (block, gc, scratch_written);
   gum_exec_block_thumb_open_prolog (block, gc);
   gum_exec_block_write_thumb_handle_continue (block, gc);
+}
+
+static guint16
+gum_it_block_touched_scratch_mask (GumGeneratorContext * gc,
+                                   const GumITBlock * it_block)
+{
+  guint16 mask = 0;
+  guint i;
+
+  for (i = 0; i != it_block->size; i++)
+    mask |= gum_insn_touched_scratch_mask (gc, it_block->insns[i]);
+
+  return mask;
 }
 
 static void
@@ -4253,7 +4424,7 @@ gum_stalker_iterator_put_chaining_jump (GumStalkerIterator * self,
   GumBranchTarget branch_target;
   GumWriteback writeback = { .target = ARM_REG_INVALID };
 
-  gum_generator_context_release_user_data_reg (block, gc);
+  gum_generator_context_release_borrowed_regs (block, gc);
 
   branch_target.type = GUM_TARGET_DIRECT_ADDRESS;
   branch_target.value.direct_address.address = (gpointer) target;
@@ -4312,6 +4483,7 @@ gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self)
   gum_generator_context_put_ldr_offset (gc, reg, reg,
       G_STRUCT_OFFSET (GumExecCtxFrame, user_data));
   gc->user_data_reg = reg;
+  gc->borrowed_regs |= 1 << (reg - ARM_REG_R0);
 
   return reg;
 }
@@ -4319,7 +4491,7 @@ gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self)
 void
 gum_stalker_iterator_release_user_data_reg (GumStalkerIterator * self)
 {
-  gum_generator_context_release_user_data_reg (self->exec_block,
+  gum_generator_context_release_borrowed_regs (self->exec_block,
       self->generator_context);
 }
 
@@ -5858,7 +6030,7 @@ gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
     gconstpointer not_cloned_child = cw->code + 1;
     gconstpointer check_tid = cw->code + 2;
 
-    gum_generator_context_release_user_data_reg (block, gc);
+    gum_generator_context_release_borrowed_regs (block, gc);
 
     /* Save the flags */
     gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R3);
@@ -6203,7 +6375,10 @@ gum_exec_block_dont_virtualize_arm_insn (GumExecBlock * block,
 
   pre_written = gum_instruction_pre_write_through (block, gc);
 
+  gum_generator_context_lend_scratch_regs (gc,
+      gum_instruction_touched_scratch_mask (gc));
   gum_arm_relocator_write_all (gc->arm_relocator);
+  gum_generator_context_collect_clobbered_regs (gc);
 
   if (!pre_written)
     gum_generator_context_write_through_insn (block, gc);
@@ -6225,7 +6400,10 @@ gum_exec_block_dont_virtualize_thumb_insn (GumExecBlock * block,
 
   pre_written = gum_instruction_pre_write_through (block, gc);
 
+  gum_generator_context_lend_scratch_regs (gc,
+      gum_instruction_touched_scratch_mask (gc));
   gum_thumb_relocator_write_all (gc->thumb_relocator);
+  gum_generator_context_collect_clobbered_regs (gc);
 
   if (!pre_written)
     gum_generator_context_write_through_insn (block, gc);
@@ -6286,6 +6464,7 @@ gum_exec_block_write_arm_handle_excluded (GumExecBlock * block,
   gum_exec_block_arm_close_prolog (block, gc);
 
   /* Emit the original instruction (relocated) */
+  gum_generator_context_withhold_scratch_regs (gc);
   gum_arm_relocator_write_one (gc->arm_relocator);
 
 #ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
@@ -6363,6 +6542,7 @@ gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
 
   gum_exec_block_thumb_close_prolog (block, gc);
 
+  gum_generator_context_withhold_scratch_regs (gc);
   gum_thumb_relocator_copy_one (gc->thumb_relocator);
 
 #ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
@@ -6515,7 +6695,7 @@ gum_exec_block_write_arm_exit (GumExecBlock * block,
   }
   else
   {
-    gum_generator_context_release_user_data_reg (block, gc);
+    gum_generator_context_release_borrowed_regs (block, gc);
   }
 
   return gum_exec_block_write_arm_link_site (block, gc);
@@ -6534,7 +6714,7 @@ gum_exec_block_write_thumb_exit (GumExecBlock * block,
   }
   else
   {
-    gum_generator_context_release_user_data_reg (block, gc);
+    gum_generator_context_release_borrowed_regs (block, gc);
   }
 
   return gum_exec_block_write_thumb_link_site (block, gc);
@@ -7012,7 +7192,7 @@ static void
 gum_exec_block_arm_open_prolog (GumExecBlock * block,
                                 GumGeneratorContext * gc)
 {
-  gum_generator_context_release_user_data_reg (block, gc);
+  gum_generator_context_release_borrowed_regs (block, gc);
   gum_exec_ctx_write_arm_prolog (gc->ctx, gc->arm_writer,
       GUM_ARM_PROLOG_ATTACHED);
 }
@@ -7021,7 +7201,7 @@ static void
 gum_exec_block_thumb_open_prolog (GumExecBlock * block,
                                   GumGeneratorContext * gc)
 {
-  gum_generator_context_release_user_data_reg (block, gc);
+  gum_generator_context_release_borrowed_regs (block, gc);
   gum_exec_ctx_write_thumb_prolog (gc->ctx, gc->thumb_writer);
 }
 
