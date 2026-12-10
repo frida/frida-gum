@@ -534,6 +534,8 @@ typedef struct _CodePatcher CodePatcher;
 typedef struct _ReturnSiteCode ReturnSiteCode;
 typedef enum _ReturnSiteCalleeKind ReturnSiteCalleeKind;
 typedef guint (* ReturnSiteFunc) (guint n);
+typedef struct _SlowPathMeasurement SlowPathMeasurement;
+typedef guint (* SlowPathMeterFunc) (SlowPathMeasurement * measurement);
 typedef struct _IndirectSiteCode IndirectSiteCode;
 typedef enum _IndirectSiteKind IndirectSiteKind;
 typedef struct _SharedTargetCode SharedTargetCode;
@@ -697,6 +699,8 @@ struct _ReturnSiteCode
   ReturnSiteFunc run;
   ReturnSiteFunc run_after_escape;
   ReturnSiteFunc recurse;
+  SlowPathMeterFunc metered_run;
+  SlowPathMeterFunc metered_run_after_escape;
   gconstpointer return_sites[RETURN_SITE_COUNT];
 };
 
@@ -707,12 +711,20 @@ enum _ReturnSiteCalleeKind
   RETURN_SITE_CALLEE_SKIPPING_ON_ODD_ROUNDS,
 };
 
+struct _SlowPathMeasurement
+{
+  const volatile guint64 * counter;
+  gsize n;
+  gsize n_slow_paths;
+};
+
 struct _IndirectSiteCode
 {
   guint8 * code;
   gsize size;
   ReturnSiteFunc run;
   ReturnSiteFunc activate;
+  SlowPathMeterFunc metered_run;
   gconstpointer site;
   gconstpointer targets[INDIRECT_SITE_TARGET_COUNT];
   GumMemoryRange excluded_range;
@@ -1548,8 +1560,12 @@ static void test_return_site_slow_paths (TestArm64StalkerFixture * fixture,
     ReturnSiteCalleeKind callee_kind);
 static guint64 count_slow_paths (ReturnSiteFunc func, guint n,
     const volatile guint64 * counter, guint * result);
+static guint64 count_metered_slow_paths (SlowPathMeterFunc meter, guint n,
+    const volatile guint64 * counter, guint * result);
 static void return_site_code_init (ReturnSiteCode * self,
     ReturnSiteCalleeKind callee_kind);
+static GumAddress put_slow_path_meter (GumArm64Writer * cw, GumAddress func);
+static void put_load_slow_path_count (GumArm64Writer * cw, arm64_reg reg);
 static void return_site_code_clear (ReturnSiteCode * self);
 static void prefetch_recorded_backpatches (GumStalker * stalker,
     const guint8 * backpatches, gsize size, const guint8 * code,
@@ -1558,7 +1574,7 @@ static void test_prefetched_indirect_site (TestArm64StalkerFixture * fixture,
     IndirectSiteKind kind);
 static void test_switch_callback_edges (TestArm64StalkerFixture * fixture,
     EdgeSiteKind kind);
-static void count_slow_paths_per_round (ReturnSiteFunc func,
+static void count_slow_paths_per_round (SlowPathMeterFunc meter,
     const volatile guint64 * counter, guint64 * n_slow_paths, guint * result);
 static void assert_calls_from_site (GumMetalArray * events,
     const IndirectSiteCode * code, guint n_each);
@@ -3634,7 +3650,8 @@ TESTCASE (invalidation_should_reach_block_at_return_target)
   gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
   gum_stalker_set_observer (fixture->stalker, observer);
 
-  count_slow_paths (code.run, RETURN_SITE_ITERATIONS, &test_observer->n_rets,
+  count_metered_slow_paths (code.metered_run,
+      RETURN_SITE_ITERATIONS, &test_observer->n_rets,
       &result);
   g_assert_cmpuint (result, ==, RETURN_SITE_ITERATIONS * per_round);
 
@@ -3642,7 +3659,8 @@ TESTCASE (invalidation_should_reach_block_at_return_target)
   {
     ctx.n = round;
     gum_stalker_invalidate (fixture->stalker, ctx.target_function);
-    n_slow_returns = count_slow_paths (code.run, RETURN_SITE_ITERATIONS,
+    n_slow_returns = count_metered_slow_paths (code.metered_run,
+        RETURN_SITE_ITERATIONS,
         &test_observer->n_rets, &result);
     g_assert_cmpuint (result, ==, RETURN_SITE_ITERATIONS * (per_round + round));
     g_assert_cmpuint (n_slow_returns, ==, 0);
@@ -5359,7 +5377,8 @@ TESTCASE (shared_store_should_share_return_targets)
   gum_stalker_follow_me (fixture->stalker, NULL,
       GUM_EVENT_SINK (fixture->sink));
   gum_stalker_set_observer (fixture->stalker, observer);
-  n_slow_returns = count_slow_paths (code.run, RETURN_SITE_ITERATIONS,
+  n_slow_returns = count_metered_slow_paths (code.metered_run,
+      RETURN_SITE_ITERATIONS,
       &test_observer->n_rets, &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
@@ -5417,7 +5436,8 @@ test_store_sharing_of_indirect_site (TestArm64StalkerFixture * fixture,
   gum_stalker_follow_me (fixture->stalker, NULL,
       GUM_EVENT_SINK (fixture->sink));
   gum_stalker_set_observer (fixture->stalker, observer);
-  n_slow_paths = count_slow_paths (code.run, INDIRECT_SITE_ITERATIONS,
+  n_slow_paths = count_metered_slow_paths (code.metered_run,
+      INDIRECT_SITE_ITERATIONS,
       (kind == INDIRECT_SITE_JUMPS)
           ? &test_observer->n_jmp_regs
           : &test_observer->n_call_regs,
@@ -8729,7 +8749,8 @@ test_return_site_slow_paths (TestArm64StalkerFixture * fixture,
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
   gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
   gum_stalker_set_observer (fixture->stalker, observer);
-  n_slow_returns = count_slow_paths (code.run, RETURN_SITE_ITERATIONS,
+  n_slow_returns = count_metered_slow_paths (code.metered_run,
+      RETURN_SITE_ITERATIONS,
       &test_observer->n_rets, &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
@@ -8760,7 +8781,8 @@ TESTCASE (return_to_modified_link_register_should_be_honored)
   gum_stalker_follow_me (fixture->stalker, fixture->transformer,
       GUM_EVENT_SINK (fixture->sink));
   gum_stalker_set_observer (fixture->stalker, observer);
-  n_slow_returns = count_slow_paths (code.run, RETURN_SITE_ITERATIONS,
+  n_slow_returns = count_metered_slow_paths (code.metered_run,
+      RETURN_SITE_ITERATIONS,
       &test_observer->n_rets, &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
@@ -8830,7 +8852,7 @@ TESTCASE (escape_from_nested_calls_should_leave_returns_intact)
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
   gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
   gum_stalker_set_observer (fixture->stalker, observer);
-  n_slow_returns = count_slow_paths (code.run_after_escape,
+  n_slow_returns = count_metered_slow_paths (code.metered_run_after_escape,
       RETURN_SITE_ITERATIONS, &test_observer->n_rets, &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
@@ -8862,7 +8884,8 @@ TESTCASE (prefetched_return_targets_should_bypass_slow_path)
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
   gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
   gum_stalker_set_observer (fixture->stalker, recorder_observer);
-  count_slow_paths (code.run, RETURN_SITE_ITERATIONS, &recorder->n_rets,
+  count_metered_slow_paths (code.metered_run,
+      RETURN_SITE_ITERATIONS, &recorder->n_rets,
       &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
@@ -8877,7 +8900,8 @@ TESTCASE (prefetched_return_targets_should_bypass_slow_path)
   gum_stalker_set_observer (stalker, observer);
   gum_stalker_activate (stalker, code.recurse);
   code.recurse (0);
-  n_slow_returns = count_slow_paths (code.run, RETURN_SITE_ITERATIONS,
+  n_slow_returns = count_metered_slow_paths (code.metered_run,
+      RETURN_SITE_ITERATIONS,
       &test_observer->n_rets, &result);
   gum_stalker_set_observer (stalker, NULL);
   gum_stalker_unfollow_me (stalker);
@@ -8916,12 +8940,33 @@ count_slow_paths (ReturnSiteFunc func,
   return n_slow_paths;
 }
 
+STALKED_CODE static guint64
+count_metered_slow_paths (SlowPathMeterFunc meter,
+                          guint n,
+                          const volatile guint64 * counter,
+                          guint * result)
+{
+  SlowPathMeasurement measurement;
+  const guint rounds[] = { 0, n };
+  guint i;
+
+  measurement.counter = counter;
+  for (i = 0; i != G_N_ELEMENTS (rounds); i++)
+  {
+    measurement.n = rounds[i];
+    *result = meter (&measurement);
+  }
+
+  return measurement.n_slow_paths;
+}
+
 static void
 return_site_code_init (ReturnSiteCode * self,
                        ReturnSiteCalleeKind callee_kind)
 {
   GumArm64Writer cw;
-  GumAddress callee, nest, enter_nest, run, run_after_escape, recurse;
+  GumAddress callee, nest, enter_nest, run, run_after_escape, recurse,
+      metered_run, metered_run_after_escape;
   gconstpointer plain_return = self + 1;
   gconstpointer escape = self + 2;
   gconstpointer done = self + 3;
@@ -9013,6 +9058,9 @@ return_site_code_init (ReturnSiteCode * self,
   gum_arm64_writer_put_label (&cw, base_case);
   gum_arm64_writer_put_ret (&cw);
 
+  metered_run = put_slow_path_meter (&cw, run);
+  metered_run_after_escape = put_slow_path_meter (&cw, run_after_escape);
+
   gum_arm64_writer_flush (&cw);
   g_assert_cmpuint (gum_arm64_writer_offset (&cw), <=, self->size);
   gum_memory_mark_code (self->code, gum_arm64_writer_offset (&cw));
@@ -9024,6 +9072,46 @@ return_site_code_init (ReturnSiteCode * self,
       gum_sign_code_pointer (GSIZE_TO_POINTER (run_after_escape)));
   self->recurse = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc,
       gum_sign_code_pointer (GSIZE_TO_POINTER (recurse)));
+  self->metered_run = GUM_POINTER_TO_FUNCPTR (SlowPathMeterFunc,
+      gum_sign_code_pointer (GSIZE_TO_POINTER (metered_run)));
+  self->metered_run_after_escape = GUM_POINTER_TO_FUNCPTR (SlowPathMeterFunc,
+      gum_sign_code_pointer (GSIZE_TO_POINTER (metered_run_after_escape)));
+}
+
+static GumAddress
+put_slow_path_meter (GumArm64Writer * cw,
+                     GumAddress func)
+{
+  GumAddress meter = cw->pc;
+
+  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
+  gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X0);
+  put_load_slow_path_count (cw, ARM64_REG_X9);
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X9, ARM64_REG_X19,
+      G_STRUCT_OFFSET (SlowPathMeasurement, n_slow_paths));
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X0, ARM64_REG_X19,
+      G_STRUCT_OFFSET (SlowPathMeasurement, n));
+  gum_arm64_writer_put_bl_imm (cw, func);
+  put_load_slow_path_count (cw, ARM64_REG_X9);
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X10, ARM64_REG_X19,
+      G_STRUCT_OFFSET (SlowPathMeasurement, n_slow_paths));
+  gum_arm64_writer_put_sub_reg_reg_reg (cw, ARM64_REG_X9, ARM64_REG_X9,
+      ARM64_REG_X10);
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X9, ARM64_REG_X19,
+      G_STRUCT_OFFSET (SlowPathMeasurement, n_slow_paths));
+  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
+  gum_arm64_writer_put_ret (cw);
+
+  return meter;
+}
+
+static void
+put_load_slow_path_count (GumArm64Writer * cw,
+                          arm64_reg reg)
+{
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, reg, ARM64_REG_X19,
+      G_STRUCT_OFFSET (SlowPathMeasurement, counter));
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, reg, reg, 0);
 }
 
 static void
@@ -9070,7 +9158,7 @@ TESTCASE (indirect_jumps_to_many_targets_should_bypass_slow_path)
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
   gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
   gum_stalker_set_observer (fixture->stalker, observer);
-  count_slow_paths_per_round (code.run, &test_observer->n_jmp_regs,
+  count_slow_paths_per_round (code.metered_run, &test_observer->n_jmp_regs,
       n_slow_jumps, &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
@@ -9101,7 +9189,7 @@ TESTCASE (indirect_calls_to_many_targets_should_bypass_slow_path)
   gum_stalker_follow_me (fixture->stalker, fixture->transformer,
       GUM_EVENT_SINK (fixture->sink));
   gum_stalker_set_observer (fixture->stalker, observer);
-  count_slow_paths_per_round (code.run, &test_observer->n_call_regs,
+  count_slow_paths_per_round (code.metered_run, &test_observer->n_call_regs,
       n_slow_calls, &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
@@ -9137,7 +9225,7 @@ TESTCASE (indirect_calls_to_excluded_targets_should_bypass_slow_path)
   gum_stalker_follow_me (fixture->stalker, fixture->transformer,
       GUM_EVENT_SINK (fixture->sink));
   gum_stalker_set_observer (fixture->stalker, observer);
-  count_slow_paths_per_round (code.run, &test_observer->n_call_regs,
+  count_slow_paths_per_round (code.metered_run, &test_observer->n_call_regs,
       n_slow_calls, &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
@@ -9247,7 +9335,8 @@ test_prefetched_indirect_site (TestArm64StalkerFixture * fixture,
   gum_stalker_set_observer (stalker, observer);
   gum_stalker_activate (stalker, code.activate);
   code.activate (0);
-  n_slow_paths = count_slow_paths (code.run, INDIRECT_SITE_ITERATIONS,
+  n_slow_paths = count_metered_slow_paths (code.metered_run,
+      INDIRECT_SITE_ITERATIONS,
       (kind == INDIRECT_SITE_JUMPS)
           ? &test_observer->n_jmp_regs
           : &test_observer->n_call_regs,
@@ -9322,7 +9411,7 @@ test_switch_callback_edges (TestArm64StalkerFixture * fixture,
 }
 
 STALKED_CODE static void
-count_slow_paths_per_round (ReturnSiteFunc func,
+count_slow_paths_per_round (SlowPathMeterFunc meter,
                             const volatile guint64 * counter,
                             guint64 * n_slow_paths,
                             guint * result)
@@ -9331,8 +9420,8 @@ count_slow_paths_per_round (ReturnSiteFunc func,
 
   for (i = 0; i != INDIRECT_SITE_SETTLING_ROUNDS; i++)
   {
-    n_slow_paths[i] = count_slow_paths (func, INDIRECT_SITE_ITERATIONS,
-        counter, result);
+    n_slow_paths[i] = count_metered_slow_paths (meter,
+        INDIRECT_SITE_ITERATIONS, counter, result);
   }
 }
 
@@ -9454,7 +9543,7 @@ indirect_site_code_init (IndirectSiteCode * self,
                          IndirectSiteKind kind)
 {
   GumArm64Writer cw;
-  GumAddress run, activate;
+  GumAddress run, activate, metered_run;
   gconstpointer dispatch = self + 1;
   gconstpointer loop = self + 2;
   gconstpointer done = self + 3;
@@ -9525,6 +9614,8 @@ indirect_site_code_init (IndirectSiteCode * self,
   activate = cw.pc;
   gum_arm64_writer_put_ret (&cw);
 
+  metered_run = put_slow_path_meter (&cw, run);
+
   gum_arm64_writer_flush (&cw);
   g_assert_cmpuint (gum_arm64_writer_offset (&cw), <=, self->size);
   gum_memory_mark_code (self->code, gum_arm64_writer_offset (&cw));
@@ -9534,6 +9625,8 @@ indirect_site_code_init (IndirectSiteCode * self,
       gum_sign_code_pointer (GSIZE_TO_POINTER (run)));
   self->activate = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc,
       gum_sign_code_pointer (GSIZE_TO_POINTER (activate)));
+  self->metered_run = GUM_POINTER_TO_FUNCPTR (SlowPathMeterFunc,
+      gum_sign_code_pointer (GSIZE_TO_POINTER (metered_run)));
 }
 
 static void
