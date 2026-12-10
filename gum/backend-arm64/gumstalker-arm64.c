@@ -516,7 +516,7 @@ static void gum_exec_ctx_write_block_prefix (GumExecCtx * ctx,
 static void gum_exec_block_write_patch_point (GumArm64Writer * cw);
 
 static void gum_exec_ctx_write_thunk_prolog (GumExecCtx * ctx,
-    gboolean switch_stack, GumArm64Writer * cw);
+    GumArm64Writer * cw);
 static void gum_exec_ctx_write_thunk_epilog (GumExecCtx * ctx,
     GumArm64Writer * cw);
 static void gum_exec_ctx_write_thunk_jmp_to_block (GumExecCtx * ctx,
@@ -559,8 +559,7 @@ static void gum_append_code_references (GumMetalArray * references,
 #endif
 static void gum_code_store_write_prolog_with_loaded_ctx (GumCodeStore * store,
     GumPrologType type, GumArm64Writer * cw);
-static void gum_write_prolog_with_helper (gpointer helper,
-    gboolean switch_stack, GumArm64Writer * cw);
+static void gum_write_prolog_with_helper (gpointer helper, GumArm64Writer * cw);
 static void gum_code_store_write_epilog (GumCodeStore * store,
     GumPrologType type, GumArm64Writer * cw);
 static void gum_write_epilog_with_helper (gpointer helper, GumArm64Writer * cw);
@@ -1335,7 +1334,7 @@ gum_exec_ctx_write_infect_thunk (GumExecCtx * ctx,
       GSIZE_TO_POINTER (ctx->infect_body), ptrauth_key_process_independent_code,
       ptrauth_string_discriminator ("pc")));
 #endif
-  gum_exec_ctx_write_thunk_prolog (ctx, TRUE, &cw);
+  gum_exec_ctx_write_thunk_prolog (ctx, &cw);
   gum_arm64_writer_put_call_address_with_arguments (&cw,
       GUM_ADDRESS (gum_stalker_attach_exec_ctx), 1,
       GUM_ARG_ADDRESS, GUM_ADDRESS (ctx));
@@ -1964,7 +1963,7 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
       ptrauth_key_process_independent_code,
       ptrauth_string_discriminator ("pc")));
 #endif
-  gum_exec_ctx_write_thunk_prolog (ctx, FALSE, &cw);
+  gum_exec_ctx_write_thunk_prolog (ctx, &cw);
 
   gum_arm64_writer_put_call_address_with_arguments (&cw,
       GUM_ADDRESS (func), 2,
@@ -4152,11 +4151,10 @@ gum_exec_block_write_patch_point (GumArm64Writer * cw)
 
 static void
 gum_exec_ctx_write_thunk_prolog (GumExecCtx * ctx,
-                                 gboolean switch_stack,
                                  GumArm64Writer * cw)
 {
   gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X21, GUM_ADDRESS (ctx));
-  gum_write_prolog_with_helper (ctx->thunk_prolog, switch_stack, cw);
+  gum_write_prolog_with_helper (ctx->thunk_prolog, cw);
 }
 
 static void
@@ -4615,8 +4613,7 @@ gum_cache_image_write_invalidator (const GumCacheRecipe * recipe,
 
   gum_write_load_ctx_from_slot (layout, cw, ARM64_REG_X21);
   gum_write_prolog_with_helper (
-      GSIZE_TO_POINTER (templates->helpers[GUM_HELPER_PROLOG_MINIMAL]), TRUE,
-      cw);
+      GSIZE_TO_POINTER (templates->helpers[GUM_HELPER_PROLOG_MINIMAL]), cw);
 
   gum_write_load_ctx_from_prolog_frame (cw, ARM64_REG_X0);
   gum_arm64_writer_put_call_address_with_arguments (cw,
@@ -4860,23 +4857,19 @@ gum_code_store_write_prolog_with_loaded_ctx (GumCodeStore * store,
       ? store->helpers[GUM_HELPER_PROLOG_MINIMAL]
       : store->helpers[GUM_HELPER_PROLOG_FULL];
 
-  gum_write_prolog_with_helper (helper, TRUE, cw);
+  gum_write_prolog_with_helper (helper, cw);
 }
 
 static void
 gum_write_prolog_with_helper (gpointer helper,
-                              gboolean switch_stack,
                               GumArm64Writer * cw)
 {
   gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X22, ARM64_REG_SP);
   gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X22, ARM64_REG_X21,
       G_STRUCT_OFFSET (GumExecCtx, prolog_sp));
-  if (switch_stack)
-  {
-    gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X22, ARM64_REG_X21,
-        G_STRUCT_OFFSET (GumExecCtx, stack_top));
-    gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_SP, ARM64_REG_X22);
-  }
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X22, ARM64_REG_X21,
+      G_STRUCT_OFFSET (GumExecCtx, stack_top));
+  gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_SP, ARM64_REG_X22);
 
   gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X22, ARM64_REG_X21,
       G_STRUCT_OFFSET (GumExecCtx, prolog_sp));
