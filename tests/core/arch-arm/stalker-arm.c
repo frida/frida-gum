@@ -64,8 +64,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_excluded_range_ret_events)
   TESTENTRY (arm_excluded_callee_registers_should_reach_caller)
   TESTENTRY (thumb_excluded_callee_registers_should_reach_caller)
-  TESTENTRY (arm_excluded_callee_lr_and_r12_should_reach_caller)
-  TESTENTRY (thumb_excluded_callee_lr_and_r12_should_reach_caller)
+  TESTENTRY (arm_excluded_callee_r12_should_reach_caller)
+  TESTENTRY (thumb_excluded_callee_r12_should_reach_caller)
+  TESTENTRY (arm_excluded_callee_should_return_with_original_lr)
+  TESTENTRY (thumb_excluded_callee_should_return_with_original_lr)
   TESTENTRY (arm_unfollow_in_excluded_callee_should_keep_scratch_registers)
   TESTENTRY (thumb_unfollow_in_excluded_callee_should_keep_scratch_registers)
 #ifdef HAVE_LINUX
@@ -115,13 +117,15 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_ldr_literal_should_not_write_below_stack_pointer)
   TESTENTRY (thumb_ldr_sp_literal_should_not_write_below_stack_pointer)
   TESTENTRY (thumb_vldr_literal_should_not_write_below_stack_pointer)
-  TESTENTRY (arm_excluded_bl_should_only_use_four_bytes_of_stack)
+  TESTENTRY (arm_excluded_bl_should_not_write_below_stack_pointer)
+  TESTENTRY (arm_excluded_bl_should_not_touch_stack_guard_page)
   TESTENTRY (arm_unfollow_should_only_use_eight_bytes_of_stack)
 #ifdef HAVE_LINUX
   TESTENTRY (arm_svc_should_not_write_below_stack_pointer)
   TESTENTRY (thumb_svc_should_not_write_below_stack_pointer)
 #endif
-  TESTENTRY (thumb_excluded_bl_should_only_use_four_bytes_of_stack)
+  TESTENTRY (thumb_excluded_bl_should_not_write_below_stack_pointer)
+  TESTENTRY (thumb_excluded_bl_should_not_touch_stack_guard_page)
   TESTENTRY (thumb_unfollow_should_only_use_eight_bytes_of_stack)
   TESTENTRY (thumb_invalidated_block_should_not_write_below_stack_pointer)
   TESTENTRY (arm_ldr_pc)
@@ -397,7 +401,10 @@ static void test_excluded_callee_registers (TestArmStalkerFixture * fixture,
 static void assert_scratch_registers_written (const guint32 * regs);
 static void test_excluded_callee_lr_and_r12 (TestArmStalkerFixture * fixture,
     GumAddress code, GumAddress func, guint callee_offset, guint callee_size,
-    guint regs_offset);
+    guint regs_offset, GumAddress original_return_address);
+static void test_excluded_callee_lr (TestArmStalkerFixture * fixture,
+    GumAddress code, GumAddress func, guint callee_offset, guint callee_size,
+    guint regs_offset, GumAddress original_return_address);
 static void test_unfollow_in_excluded_callee (TestArmStalkerFixture * fixture,
     GumAddress code, GumAddress func, guint callee_offset, guint callee_size);
 #ifdef HAVE_LINUX
@@ -2011,18 +2018,19 @@ TESTCODE (thumb_excluded_callee_lr_and_r12,
   0x00, 0x00, 0x00, 0x00,
 );
 
-TESTCASE (arm_excluded_callee_lr_and_r12_should_reach_caller)
+TESTCASE (arm_excluded_callee_r12_should_reach_caller)
 {
   GumAddress code = DUP_TESTCODE (arm_excluded_callee_lr_and_r12);
 
-  test_excluded_callee_lr_and_r12 (fixture, code, code, 24, 16, 40);
+  test_excluded_callee_lr_and_r12 (fixture, code, code, 24, 16, 40, code + 8);
 }
 
-TESTCASE (thumb_excluded_callee_lr_and_r12_should_reach_caller)
+TESTCASE (thumb_excluded_callee_r12_should_reach_caller)
 {
   GumAddress code = DUP_TESTCODE (thumb_excluded_callee_lr_and_r12);
 
-  test_excluded_callee_lr_and_r12 (fixture, code, code + 1, 20, 12, 32);
+  test_excluded_callee_lr_and_r12 (fixture, code, code + 1, 20, 12, 32,
+      code + 6 + 1);
 }
 
 static void
@@ -2031,7 +2039,8 @@ test_excluded_callee_lr_and_r12 (TestArmStalkerFixture * fixture,
                                  GumAddress func,
                                  guint callee_offset,
                                  guint callee_size,
-                                 guint regs_offset)
+                                 guint regs_offset,
+                                 GumAddress original_return_address)
 {
   guint32 regs[2] = { 0, };
   GumMemoryRange callee;
@@ -2045,7 +2054,73 @@ test_excluded_callee_lr_and_r12 (TestArmStalkerFixture * fixture,
   FOLLOW_AND_INVOKE (func);
 
   g_assert_cmphex (regs[0], ==, 0xcc);
-  g_assert_cmphex (regs[1], ==, 0xee);
+  g_assert_cmphex (regs[1], ==, original_return_address);
+}
+
+TESTCODE (arm_excluded_callee_returning_through_lr,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}           */
+  0x02, 0x00, 0x00, 0xeb, /* bl callee               */
+  0x08, 0x00, 0x9f, 0xe5, /* ldr r0, regs            */
+  0x00, 0xe0, 0x80, 0xe5, /* str lr, [r0]            */
+  0x10, 0x80, 0xbd, 0xe8, /* pop {r4, pc}            */
+
+  /* callee:                                         */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr                   */
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCODE (thumb_excluded_callee_returning_through_lr,
+  0x10, 0xb5,             /* push {r4, lr}           */
+  0x00, 0xf0, 0x04, 0xf8, /* bl callee               */
+  0x02, 0x48,             /* ldr r0, regs            */
+  0x71, 0x46,             /* mov r1, lr              */
+  0x01, 0x60,             /* str r1, [r0]            */
+  0x10, 0xbd,             /* pop {r4, pc}            */
+
+  /* callee:                                         */
+  0x70, 0x47,             /* bx lr                   */
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCASE (arm_excluded_callee_should_return_with_original_lr)
+{
+  GumAddress code = DUP_TESTCODE (arm_excluded_callee_returning_through_lr);
+
+  test_excluded_callee_lr (fixture, code, code, 20, 4, 24, code + 8);
+}
+
+TESTCASE (thumb_excluded_callee_should_return_with_original_lr)
+{
+  GumAddress code = DUP_TESTCODE (thumb_excluded_callee_returning_through_lr);
+
+  test_excluded_callee_lr (fixture, code, code + 1, 14, 2, 16, code + 6 + 1);
+}
+
+static void
+test_excluded_callee_lr (TestArmStalkerFixture * fixture,
+                         GumAddress code,
+                         GumAddress func,
+                         guint callee_offset,
+                         guint callee_size,
+                         guint regs_offset,
+                         GumAddress original_return_address)
+{
+  guint32 lr = 0;
+  GumMemoryRange callee;
+
+  patch_code_pointer (code, regs_offset, GUM_ADDRESS (&lr));
+
+  callee.base_address = code + callee_offset;
+  callee.size = callee_size;
+  gum_stalker_exclude (fixture->stalker, &callee);
+
+  FOLLOW_AND_INVOKE (func);
+
+  g_assert_cmphex (lr, ==, original_return_address);
 }
 
 TESTCODE (arm_unfollow_in_excluded_callee,
@@ -7991,7 +8066,8 @@ static void run_arm_stack_page_probe (TestArmStalkerFixture * fixture,
 static void run_thumb_stack_page_probe (TestArmStalkerFixture * fixture,
     const guint16 * insns, guint n_insns);
 static void run_stack_page_probe (TestArmStalkerFixture * fixture,
-    GByteArray * code, guint thumb_bit);
+    GByteArray * code, guint thumb_bit, guint excluded_offset,
+    guint excluded_size);
 static void append_stack_page_arm_word (GByteArray * code, guint32 insn);
 static void hold_user_data_reg_over_pc_relative_add (
     GumStalkerIterator * iterator, GumStalkerOutput * output,
@@ -8238,7 +8314,53 @@ hold_user_data_reg_over_pc_relative_add (GumStalkerIterator * iterator,
   }
 }
 
-TESTCASE (arm_excluded_bl_should_only_use_four_bytes_of_stack)
+TESTCASE (arm_excluded_bl_should_not_touch_stack_guard_page)
+{
+  const guint32 insns[] = {
+    0xe92d4030, /* push {r4, r5, lr}      */
+    0xe1a04000, /* mov r4, r0             */
+    0xe1a0500d, /* mov r5, sp             */
+    0xe1a0d000, /* mov sp, r0             */
+    0xe3a01001, /* mov r1, #1             */
+    0xeb000001, /* bl callee              */
+    0xe1a0d005, /* mov sp, r5             */
+    0xe8bd8030, /* pop {r4, r5, pc}       */
+    0xe12fff1e, /* callee: bx lr          */
+  };
+  GByteArray * code;
+  guint i;
+
+  code = g_byte_array_new ();
+  for (i = 0; i != G_N_ELEMENTS (insns); i++)
+    append_stack_page_arm_word (code, insns[i]);
+
+  run_stack_page_probe (fixture, code, 0, 32, 4);
+}
+
+TESTCASE (thumb_excluded_bl_should_not_touch_stack_guard_page)
+{
+  const guint16 insns[] = {
+    0xb5b0,         /* push {r4, r5, r7, lr} */
+    0x1c04,         /* adds r4, r0, #0       */
+    0x466d,         /* mov r5, sp            */
+    0x4685,         /* mov sp, r0            */
+    0x2101,         /* movs r1, #1           */
+    0xf000, 0xf802, /* bl callee             */
+    0x46ad,         /* mov sp, r5            */
+    0xbdb0,         /* pop {r4, r5, r7, pc}  */
+    0x4770,         /* callee: bx lr         */
+  };
+  GByteArray * code;
+  guint i;
+
+  code = g_byte_array_new ();
+  for (i = 0; i != G_N_ELEMENTS (insns); i++)
+    append_stack_page_thumb_halfword (code, insns[i]);
+
+  run_stack_page_probe (fixture, code, 1, 18, 2);
+}
+
+TESTCASE (arm_excluded_bl_should_not_write_below_stack_pointer)
 {
   run_stack_probe (STACK_PROBE_EXCLUDED_BL, fixture);
 }
@@ -8260,7 +8382,7 @@ TESTCASE (thumb_svc_should_not_write_below_stack_pointer)
 }
 #endif
 
-TESTCASE (thumb_excluded_bl_should_only_use_four_bytes_of_stack)
+TESTCASE (thumb_excluded_bl_should_not_write_below_stack_pointer)
 {
   run_stack_probe (STACK_PROBE_THUMB_EXCLUDED_BL, fixture);
 }
@@ -8394,7 +8516,7 @@ run_arm_stack_page_probe (TestArmStalkerFixture * fixture,
   append_stack_page_arm_word (code, 0xe1a0d005); /* mov sp, r5        */
   append_stack_page_arm_word (code, 0xe8bd8030); /* pop {r4, r5, pc}  */
 
-  run_stack_page_probe (fixture, code, 0);
+  run_stack_page_probe (fixture, code, 0, 0, 0);
 }
 
 static void
@@ -8417,13 +8539,15 @@ run_thumb_stack_page_probe (TestArmStalkerFixture * fixture,
   append_stack_page_thumb_halfword (code, 0xbdb0); /* pop {r4, r5, r7, pc}  */
   append_stack_page_thumb_halfword (code, 0x46c0); /* mov r8, r8            */
 
-  run_stack_page_probe (fixture, code, 1);
+  run_stack_page_probe (fixture, code, 1, 0, 0);
 }
 
 static void
 run_stack_page_probe (TestArmStalkerFixture * fixture,
                       GByteArray * code,
-                      guint thumb_bit)
+                      guint thumb_bit,
+                      guint excluded_offset,
+                      guint excluded_size)
 {
   GumAddress address;
   StackPageProbeFunc probe;
@@ -8433,6 +8557,13 @@ run_stack_page_probe (TestArmStalkerFixture * fixture,
       (const guint32 *) code->data, code->len);
   probe = GUM_POINTER_TO_FUNCPTR (StackPageProbeFunc, address + thumb_bit);
   g_byte_array_free (code, TRUE);
+
+  if (excluded_size != 0)
+  {
+    GumMemoryRange excluded = { address + excluded_offset, excluded_size };
+
+    gum_stalker_exclude (fixture->stalker, &excluded);
+  }
 
   pages = stack_pages_new ();
 
@@ -8495,7 +8626,6 @@ run_stack_probe (StackProbeKind kind,
     GumMemoryRange callee = { address + landmark, size - landmark };
 
     gum_stalker_exclude (fixture->stalker, &callee);
-    n_used_slots = 1;
   }
   else if (kind == STACK_PROBE_UNFOLLOW || kind == STACK_PROBE_THUMB_UNFOLLOW)
   {
@@ -8515,12 +8645,7 @@ run_stack_probe (StackProbeKind kind,
   for (i = 0; i != STACK_WINDOW_SLOTS - n_used_slots; i++)
     g_assert_cmphex (slots[i], ==, STACK_CANARY);
 
-  if (n_used_slots == 1)
-  {
-    g_assert_cmphex (slots[STACK_WINDOW_SLOTS - 1], ==,
-        slots[STACK_WINDOW_SLOTS]);
-  }
-  else if (n_used_slots == 2)
+  if (n_used_slots == 2)
   {
     g_assert_cmphex (slots[STACK_WINDOW_SLOTS - 2], ==, STACK_DEPARTING_R3);
     g_assert_cmphex (slots[STACK_WINDOW_SLOTS - 1], ==,
