@@ -23,6 +23,12 @@
 # endif
 #endif
 
+#ifdef HAVE_I386
+# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_GLIBC)
+#  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
+# endif
+#endif
+
 G_BEGIN_DECLS
 
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -67,6 +73,16 @@ G_GNUC_INTERNAL void _gum_stalker_set_code_range_size (GumStalker * self,
 G_GNUC_INTERNAL void _gum_stalker_set_entry_reach (GumStalker * self,
     gsize reach);
 G_GNUC_INTERNAL guint _gum_stalker_get_entry_gate_visits (GumStalker * self);
+G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
+    void);
+#endif
+
+#ifdef HAVE_I386
+G_GNUC_INTERNAL void _gum_stalker_enumerate_code (GumStalker * self,
+    GumThreadId thread_id, GumFoundRangeFunc func, gpointer user_data);
+G_GNUC_INTERNAL void _gum_stalker_enumerate_exec_ctx_memory (
+    GumStalker * self, GumThreadId thread_id, GumFoundRangeFunc func,
+    gpointer user_data);
 G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
     void);
 #endif
