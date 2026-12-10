@@ -67,6 +67,8 @@ TESTLIST_BEGIN (stalker)
 #ifdef HAVE_LINUX
   TESTENTRY (arm_kuser_helper_tail_call_should_return_to_caller)
   TESTENTRY (thumb_kuser_helper_tail_call_should_return_to_caller)
+  TESTENTRY (arm_kuser_helper_call_should_preserve_r12)
+  TESTENTRY (thumb_kuser_helper_call_should_preserve_r12)
 #endif
   TESTENTRY (arm_pop_pc_ret_events_generated)
   TESTENTRY (thumb_pop_pc_ret_events_generated)
@@ -305,6 +307,8 @@ static void test_excluded_callee_lr_and_r12 (TestArmStalkerFixture * fixture,
 static void test_unfollow_in_excluded_callee (TestArmStalkerFixture * fixture,
     GumAddress code, GumAddress func, guint callee_offset, guint callee_size);
 #ifdef HAVE_LINUX
+static void test_kuser_helper_call_preserving_r12 (
+    TestArmStalkerFixture * fixture, GumAddress func);
 static void test_kuser_helper_tail_call (TestArmStalkerFixture * fixture,
     GumAddress func, GumAddress pop);
 static gint run_forked_child (GumStalker * stalker);
@@ -1944,6 +1948,61 @@ TESTCODE (thumb_kuser_get_tls_tail_call,
   /* kuser_get_tls:                                  */
   0xe0, 0x0f, 0xff, 0xff,
 );
+
+TESTCODE (arm_kuser_get_tls_call_with_live_r12,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}           */
+  0x42, 0xc0, 0xa0, 0xe3, /* mov r12, #0x42          */
+  0x0f, 0x0a, 0xe0, 0xe3, /* mvn r0, #0xf000         */
+  0x0f, 0xe0, 0xa0, 0xe1, /* mov lr, pc              */
+  0x1f, 0xf0, 0x40, 0xe2, /* sub pc, r0, #0x1f       */
+  0x0c, 0x00, 0xa0, 0xe1, /* mov r0, r12             */
+  0x10, 0x80, 0xbd, 0xe8, /* pop {r4, pc}            */
+);
+
+TESTCODE (thumb_kuser_get_tls_call_with_live_r12,
+  0x10, 0xb5,             /* push {r4, lr}           */
+  0x4f, 0xf0, 0x42, 0x0c, /* mov.w r12, #0x42        */
+  0x00, 0xf0, 0x02, 0xf8, /* bl get_tls              */
+  0x60, 0x46,             /* mov r0, r12             */
+  0x10, 0xbd,             /* pop {r4, pc}            */
+
+  /* get_tls:                                        */
+  0x01, 0x4b,             /* ldr r3, kuser_get_tls   */
+  0x18, 0x47,             /* bx r3                   */
+  0x00, 0xbf,             /* nop                     */
+
+  /* kuser_get_tls:                                  */
+  0xe0, 0x0f, 0xff, 0xff,
+);
+
+TESTCASE (arm_kuser_helper_call_should_preserve_r12)
+{
+  test_kuser_helper_call_preserving_r12 (fixture,
+      DUP_TESTCODE (arm_kuser_get_tls_call_with_live_r12));
+}
+
+TESTCASE (thumb_kuser_helper_call_should_preserve_r12)
+{
+  test_kuser_helper_call_preserving_r12 (fixture,
+      DUP_TESTCODE (thumb_kuser_get_tls_call_with_live_r12) + 1);
+}
+
+static void
+test_kuser_helper_call_preserving_r12 (TestArmStalkerFixture * fixture,
+                                       GumAddress func)
+{
+  const GumAddress kuser_helper_version = 0xffff0ffc;
+
+  if (!gum_memory_is_readable (GSIZE_TO_POINTER (kuser_helper_version),
+        sizeof (guint32)) ||
+      *((guint32 *) GSIZE_TO_POINTER (kuser_helper_version)) < 1)
+  {
+    g_test_skip ("Kernel does not provide __kuser_get_tls");
+    return;
+  }
+
+  g_assert_cmphex (FOLLOW_AND_INVOKE (func), ==, 0x42);
+}
 
 TESTCASE (arm_kuser_helper_tail_call_should_return_to_caller)
 {

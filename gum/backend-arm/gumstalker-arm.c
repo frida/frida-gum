@@ -6562,6 +6562,10 @@ gum_exec_block_write_arm_handle_kuser_helper (GumExecBlock * block,
   gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R10,
       GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
       G_STRUCT_OFFSET (GumExecCtxFrame, kuh_target));
+  gum_generator_context_put_load_real_register (gc, ARM_REG_R0, ARM_REG_LR);
+  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R10,
+      GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
+      G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
 
   gum_exec_block_arm_close_prolog (block, gc);
 
@@ -6588,12 +6592,10 @@ gum_exec_block_write_arm_handle_kuser_helper (GumExecBlock * block,
    * documentation states that all of the input and output make use of registers
    * rather than the stack.
    */
-  gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R12);
-  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_R12,
-      G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
-  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R12, ARM_REG_R12,
+  gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_LR);
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_LR,
       G_STRUCT_OFFSET (GumExecCtxFrame, kuh_target));
-  gum_arm_writer_put_call_reg (cw, ARM_REG_R12);
+  gum_arm_writer_put_call_reg (cw, ARM_REG_LR);
   gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_LR);
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_LR,
       G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
@@ -6670,15 +6672,17 @@ gum_exec_block_write_thumb_handle_kuser_helper (GumExecBlock * block,
   gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R10,
       GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
       G_STRUCT_OFFSET (GumExecCtxFrame, kuh_target));
+  gum_generator_context_put_load_real_register (gc, ARM_REG_R0, ARM_REG_LR);
+  gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R10,
+      GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
+      G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
 
   gum_exec_block_thumb_close_prolog (block, gc);
 
-  gum_exec_ctx_write_thumb_load_frame (ctx, cw, ARM_REG_R12);
-  gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_R12,
-      G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
-  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R12, ARM_REG_R12,
+  gum_exec_ctx_write_thumb_load_frame (ctx, cw, ARM_REG_LR);
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_LR,
       G_STRUCT_OFFSET (GumExecCtxFrame, kuh_target));
-  gum_thumb_writer_put_blx_reg (cw, ARM_REG_R12);
+  gum_thumb_writer_put_blx_reg (cw, ARM_REG_LR);
   gum_exec_ctx_write_thumb_load_frame (ctx, cw, ARM_REG_LR);
   gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_LR,
       G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
