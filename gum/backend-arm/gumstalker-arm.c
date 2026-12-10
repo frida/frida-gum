@@ -263,7 +263,10 @@ struct _GumExecCtx
   gconstpointer activation_target;
   guint32 cpsr;
 
+  gpointer departure_target;
+
   gpointer thunks;
+  gpointer departure_thunk;
   gpointer infect_thunk;
 
   GumSpinlock code_lock;
@@ -556,6 +559,7 @@ static gboolean gum_stalker_install_unwind_resume_context (
 
 static GumExecCtx * gum_exec_ctx_new (GumStalker * self, GumThreadId thread_id,
     GumStalkerTransformer * transformer, GumEventSink * sink);
+static void gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx);
 static void gum_exec_ctx_free (GumExecCtx * ctx);
 static void gum_exec_ctx_dispose (GumExecCtx * ctx);
 static GumCodeSlab * gum_exec_ctx_add_code_slab (GumExecCtx * ctx,
@@ -2587,7 +2591,6 @@ gum_exec_ctx_new (GumStalker * stalker,
   ctx->current_frame = ctx->first_frame;
 
   ctx->thunks = base + stalker->thunks_offset;
-  ctx->infect_thunk = ctx->thunks;
 
   gum_spinlock_init (&ctx->code_lock);
 
@@ -2609,9 +2612,39 @@ gum_exec_ctx_new (GumStalker * stalker,
   ctx->excluded_calls = gum_metal_hash_table_new (NULL, NULL);
 #endif
 
+  gum_exec_ctx_write_departure_thunk (ctx);
+
   gum_exec_ctx_ensure_inline_helpers_reachable (ctx);
 
   return ctx;
+}
+
+static void
+gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx)
+{
+  GumStalker * stalker = ctx->stalker;
+  GumArmWriter * cw = &ctx->arm_writer;
+
+  gum_stalker_thaw (stalker, ctx->thunks, stalker->thunks_size);
+  gum_arm_writer_reset (cw, ctx->thunks);
+
+  ctx->departure_thunk = gum_arm_writer_cur (cw);
+  gum_arm_writer_put_sub_reg_u16 (cw, ARM_REG_SP, 8);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R3,
+      GUM_ADDRESS (&ctx->departure_target));
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3, 0);
+  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_SP, 4);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R3,
+      GUM_ADDRESS (ctx->frame));
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
+      gum_scratch_shadow_offset (ARM_REG_R3));
+  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_SP, 0);
+  gum_arm_writer_put_pop_regs (cw, 2, ARM_REG_R3, ARM_REG_PC);
+  gum_arm_writer_flush (cw);
+
+  ctx->infect_thunk = gum_arm_writer_cur (cw);
+
+  gum_stalker_freeze (stalker, cw->base, gum_arm_writer_offset (cw));
 }
 
 static void
@@ -2766,7 +2799,8 @@ gum_exec_ctx_unfollow (GumExecCtx * ctx,
 {
   ctx->current_block = NULL;
 
-  ctx->frame->resume_at = resume_at;
+  ctx->departure_target = resume_at;
+  ctx->frame->resume_at = ctx->departure_thunk;
 
   g_private_set (&gum_stalker_exec_ctx_private, NULL);
 
@@ -2821,6 +2855,8 @@ gum_exec_ctx_switch_block (GumExecCtx * ctx,
                            gpointer start_address,
                            gpointer from_insn)
 {
+  gpointer * target;
+
   if (ctx->observer != NULL)
     gum_stalker_observer_increment_total (ctx->observer);
 
@@ -2857,8 +2893,11 @@ gum_exec_ctx_switch_block (GumExecCtx * ctx,
     gum_exec_ctx_maybe_unfollow (ctx, start_address);
   }
 
+  target = (g_atomic_int_get (&ctx->state) == GUM_EXEC_CTX_DESTROY_PENDING)
+      ? &ctx->departure_target
+      : &ctx->frame->resume_at;
   gum_exec_ctx_query_block_switch_callback (ctx, block, start_address,
-      from_insn, &ctx->frame->resume_at);
+      from_insn, target);
 
   return ctx->frame->resume_at;
 }
