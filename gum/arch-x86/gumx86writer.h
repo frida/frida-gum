@@ -249,6 +249,8 @@ GUM_API gboolean gum_x86_writer_put_shr_reg_u8 (GumX86Writer * self,
     GumX86Reg reg, guint8 imm_value);
 GUM_API gboolean gum_x86_writer_put_xor_reg_reg (GumX86Writer * self,
     GumX86Reg dst_reg, GumX86Reg src_reg);
+GUM_API gboolean gum_x86_writer_put_bswap_reg (GumX86Writer * self,
+    GumX86Reg reg);
 
 GUM_API gboolean gum_x86_writer_put_mov_reg_reg (GumX86Writer * self,
     GumX86Reg dst_reg, GumX86Reg src_reg);
