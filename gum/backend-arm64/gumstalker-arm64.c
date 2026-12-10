@@ -88,18 +88,19 @@
 #define GUM_EXEC_BLOCK_WORST_CASE_CAPACITY (64 * 1024)
 #define GUM_EXEC_BLOCK_WORST_CASE_POOL_CAPACITY (32 * 1024)
 #define GUM_DATA_BLOCK_MIN_CAPACITY (sizeof (GumExecBlock) + 1024)
-#define GUM_STALKER_CODE_ALIGNMENT       4
-#define GUM_STALKER_BRANCH_TARGET_SHIFT  2
-#define GUM_STALKER_SLOT_ALIGNMENT       8
-#define GUM_STALKER_TAG_EXCLUDED_CALL(t) ((guint8 *) (t) + 1)
-#define GUM_STALKER_CPU_TYPE             GUM_CPU_ARM64
-#define GUM_STALKER_CODE_VERSION         1
-#define GUM_STALKER_N_HELPERS            5
-#define GUM_STALKER_N_INVALIDATORS       1
-#define GUM_STALKER_FIRST_INVALIDATOR    GUM_HELPER_INVALIDATOR
-#define GUM_STALKER_TRAMPOLINE_SIZE      16
-#define GUM_STALKER_BODY_OFFSET          GUM_RESTORATION_PROLOG_SIZE
-#define GUM_STALKER_ENTRY_FIELD_OFFSET   GUM_RESTORATION_PROLOG_SIZE
+#define GUM_STALKER_CODE_ALIGNMENT         4
+#define GUM_STALKER_BRANCH_TARGET_SHIFT    2
+#define GUM_STALKER_SLOT_ALIGNMENT         8
+#define GUM_STALKER_TAG_EXCLUDED_CALL(t)   ((guint8 *) (t) + 1)
+#define GUM_STALKER_CPU_TYPE               GUM_CPU_ARM64
+#define GUM_STALKER_CODE_VERSION           1
+#define GUM_STALKER_N_HELPERS              5
+#define GUM_STALKER_N_INVALIDATORS         1
+#define GUM_STALKER_FIRST_INVALIDATOR      GUM_HELPER_INVALIDATOR
+#define GUM_STALKER_TRAMPOLINE_SIZE        16
+#define GUM_STALKER_FAR_LINK_STUB_MAX_SIZE 64
+#define GUM_STALKER_BODY_OFFSET            GUM_RESTORATION_PROLOG_SIZE
+#define GUM_STALKER_ENTRY_FIELD_OFFSET     GUM_RESTORATION_PROLOG_SIZE
 
 #if defined (HAVE_WINDOWS)
 # define GUM_LOAD_CURRENT_CTX_SIZE         8
@@ -137,7 +138,6 @@
 
 #define GUM_EXEC_CTX_COOKIE                G_GUINT64_CONSTANT (0xffffffffff0000)
 #define GUM_RESTORATION_PROLOG_SIZE        (GUM_LOAD_CURRENT_CTX_SIZE + 8)
-#define GUM_FAR_LINK_STUB_MAX_SIZE         64
 #define GUM_LATE_LINK_STUB_MAX_SIZE        64
 #define GUM_EXCLUSIVE_ACCESS_MAX_DEPTH     8
 
@@ -1284,7 +1284,7 @@ struct _GumCacheImageLinkStub
 
 struct _GumCacheImageStubTemplates
 {
-  guint8 far_link_stub[GUM_FAR_LINK_STUB_MAX_SIZE];
+  guint8 far_link_stub[GUM_STALKER_FAR_LINK_STUB_MAX_SIZE];
   guint32 far_link_stub_reference;
   guint8 late_link_stub[GUM_LATE_LINK_STUB_MAX_SIZE];
   guint32 late_link_stub_cell_load;
@@ -1696,7 +1696,10 @@ static void gum_exec_ctx_write_thunk_jmp_to_block (GumExecCtx * ctx,
 static void gum_exec_ctx_write_prolog (GumExecCtx * ctx, GumPrologType type,
     GumArm64Writer * cw);
 
-static void gum_exec_ctx_write_inline_helpers (GumExecCtx * ctx);
+static void gum_code_store_write_helpers (GumCodeStore * store,
+    GumExecCtx * ctx);
+static gsize _gum_exec_ctx_put_helper (GumExecCtx * ctx, guint helper,
+    GumCodeSlab * code_slab, gpointer code);
 static void gum_write_minimal_prolog_helper (GumExecCtx * ctx,
     GumArm64Writer * cw);
 static void gum_write_minimal_epilog_helper (GumExecCtx * ctx,
@@ -1710,8 +1713,6 @@ static void gum_write_epilog_helper (GumPrologType type, GumArm64Writer * cw);
 static void gum_exec_ctx_write_invalidator (GumExecCtx * ctx,
     GumArm64Writer * cw);
 static void gum_write_far_entry (GumArm64Writer * cw);
-static void gum_exec_ctx_write_helper (GumExecCtx * ctx, gpointer * helper_ptr,
-    GumExecHelperWriteFunc write);
 
 static gboolean gum_exec_ctx_link (GumExecCtx * ctx, GumExecBlock * from,
     gsize code_offset, gpointer target);
@@ -1719,8 +1720,10 @@ static gboolean gum_exec_ctx_link (GumExecCtx * ctx, GumExecBlock * from,
 static gboolean gum_store_image_link_late (GumStoreImage * self,
     guint source, gsize code_offset, gpointer target, GumCodeStore * store);
 #endif
-static gpointer gum_exec_ctx_write_far_link_stub (GumExecCtx * ctx,
-    gconstpointer link_site, gpointer target);
+static gpointer gum_code_store_write_far_link_stub (GumCodeStore * store,
+    GumExecCtx * ctx, gconstpointer link_site, gpointer target);
+static gsize _gum_exec_ctx_put_far_link_stub (GumExecCtx * ctx,
+    GumCodeSlab * code_slab, gpointer code, gpointer target);
 static void gum_exec_ctx_write_jmp_to_block_start (GumExecCtx * ctx,
     gpointer block_start);
 static gboolean gum_exec_ctx_publish_ic_entry (GumExecCtx * ctx,
@@ -2186,7 +2189,7 @@ static gint gum_classify_trust_threshold (gint trust_threshold);
 static GumExecBlock * gum_exec_block_new (GumExecCtx * ctx);
 static void gum_exec_block_maybe_create_new_code_slabs (GumExecCtx * ctx);
 static void gum_exec_block_maybe_create_new_data_slab (GumCodeStore * store);
-static void gum_exec_block_write_invalidation_trampoline (GumExecBlock * block);
+static void _gum_exec_block_write_trampoline (GumExecBlock * block);
 static gpointer gum_exec_block_get_trampoline (GumExecBlock * block);
 static void gum_exec_block_clear (GumExecBlock * block);
 static void gum_exec_block_release_callouts (GumExecBlock * block);
@@ -3843,7 +3846,7 @@ gum_stalker_join_code_store (GumStalker * self,
     store = gum_code_store_new (self, key, shareable ? NULL : ctx);
     ctx->store = store;
 
-    gum_exec_ctx_write_inline_helpers (ctx);
+    gum_code_store_write_helpers (store, ctx);
 
     if (shareable)
       self->shared_stores = g_slist_prepend (self->shared_stores, store);
@@ -7251,24 +7254,60 @@ gum_exec_ctx_write_prolog (GumExecCtx * ctx,
 }
 
 static void
-gum_exec_ctx_write_inline_helpers (GumExecCtx * ctx)
+gum_code_store_write_helpers (GumCodeStore * store,
+                              GumExecCtx * ctx)
 {
-  GumCodeStore * store = ctx->store;
+  GumCodeSlab * code_slab = store->code_slab;
+  GumSlab * slab = &code_slab->slab;
+  guint i;
 
-  gum_exec_ctx_write_helper (ctx, &store->helpers[GUM_HELPER_PROLOG_MINIMAL],
-      gum_write_minimal_prolog_helper);
-  gum_exec_ctx_write_helper (ctx, &store->helpers[GUM_HELPER_EPILOG_MINIMAL],
-      gum_write_minimal_epilog_helper);
+  for (i = 0; i != GUM_STALKER_N_HELPERS; i++)
+  {
+    gpointer start = gum_slab_cursor (slab);
+    gsize size;
 
-  gum_exec_ctx_write_helper (ctx, &store->helpers[GUM_HELPER_PROLOG_FULL],
-      gum_write_full_prolog_helper);
-  gum_exec_ctx_write_helper (ctx, &store->helpers[GUM_HELPER_EPILOG_FULL],
-      gum_write_full_epilog_helper);
+    gum_stalker_thaw (store->stalker, start, gum_slab_available (slab));
+    store->helpers[i] = start;
 
-  gum_exec_ctx_write_helper (ctx, &store->helpers[GUM_HELPER_INVALIDATOR],
-      gum_exec_ctx_write_invalidator);
-  store->code_slab->invalidators[0] = store->helpers[GUM_HELPER_INVALIDATOR];
-  store->slow_slab->invalidators[0] = store->helpers[GUM_HELPER_INVALIDATOR];
+    size = _gum_exec_ctx_put_helper (ctx, i, code_slab, start);
+
+    gum_stalker_freeze (store->stalker, start, size);
+    gum_slab_reserve (slab, size);
+  }
+
+  for (i = 0; i != GUM_STALKER_N_INVALIDATORS; i++)
+  {
+    gpointer invalidator = store->helpers[GUM_STALKER_FIRST_INVALIDATOR + i];
+
+    code_slab->invalidators[i] = invalidator;
+    store->slow_slab->invalidators[i] = invalidator;
+  }
+}
+
+static gsize
+_gum_exec_ctx_put_helper (GumExecCtx * ctx,
+                          guint helper,
+                          GumCodeSlab * code_slab,
+                          gpointer code)
+{
+  static const GumExecHelperWriteFunc writers[GUM_STALKER_N_HELPERS] = {
+    gum_write_minimal_prolog_helper,
+    gum_write_minimal_epilog_helper,
+    gum_write_full_prolog_helper,
+    gum_write_full_epilog_helper,
+    gum_exec_ctx_write_invalidator,
+  };
+  GumArm64Writer * cw = &ctx->store->writers.code_writer;
+
+  gum_reset_code_writer (cw, code, code_slab->slab.writable_delta,
+      code_slab->pool);
+
+  writers[helper] (ctx, cw);
+
+  gum_arm64_writer_flush (cw);
+  gum_sync_literal_pool (cw, code_slab->pool);
+
+  return gum_arm64_writer_offset (cw);
 }
 
 static void
@@ -7482,30 +7521,6 @@ gum_write_far_entry (GumArm64Writer * cw)
   gum_arm64_writer_put_label (cw, gate);
 }
 
-static void
-gum_exec_ctx_write_helper (GumExecCtx * ctx,
-                           gpointer * helper_ptr,
-                           GumExecHelperWriteFunc write)
-{
-  GumCodeSlab * code_slab = ctx->store->code_slab;
-  GumSlab * slab = &code_slab->slab;
-  GumArm64Writer * cw = &ctx->store->writers.code_writer;
-  gpointer start;
-
-  start = gum_slab_cursor (slab);
-  gum_stalker_thaw (ctx->stalker, start, gum_slab_available (slab));
-  gum_reset_code_writer (cw, start, slab->writable_delta, code_slab->pool);
-  *helper_ptr = start;
-
-  write (ctx, cw);
-
-  gum_arm64_writer_flush (cw);
-  gum_sync_literal_pool (cw, code_slab->pool);
-  gum_stalker_freeze (ctx->stalker, start, gum_arm64_writer_offset (cw));
-
-  gum_slab_reserve (slab, gum_arm64_writer_offset (cw));
-}
-
 static gboolean
 gum_exec_ctx_link (GumExecCtx * ctx,
                    GumExecBlock * from,
@@ -7543,7 +7558,8 @@ gum_exec_ctx_link (GumExecCtx * ctx,
   }
   else
   {
-    destination = gum_exec_ctx_write_far_link_stub (ctx, link_site, target);
+    destination = gum_code_store_write_far_link_stub (store, ctx, link_site,
+        target);
   }
 
   linked = destination != NULL;
@@ -7603,41 +7619,55 @@ gum_store_image_link_late (GumStoreImage * self,
 #endif
 
 static gpointer
-gum_exec_ctx_write_far_link_stub (GumExecCtx * ctx,
-                                  gconstpointer link_site,
-                                  gpointer target)
+gum_code_store_write_far_link_stub (GumCodeStore * store,
+                                    GumExecCtx * ctx,
+                                    gconstpointer link_site,
+                                    gpointer target)
 {
-  GumCodeStore * store = ctx->store;
   GumStalker * stalker = store->stalker;
-  GumArm64Writer * cw = &store->writers.code_writer;
   GumSlab * slab;
 
   for (slab = &store->code_slab->slab; slab != NULL; slab = slab->next)
   {
     gpointer stub = gum_slab_cursor (slab);
-    GumDataSlab * pool = ((GumCodeSlab *) slab)->pool;
+    GumCodeSlab * code_slab = (GumCodeSlab *) slab;
+    gsize size;
 
-    if (gum_slab_available (slab) < GUM_FAR_LINK_STUB_MAX_SIZE ||
-        gum_slab_available (&pool->slab) < GUM_FAR_LINK_STUB_MAX_SIZE ||
-        !gum_arm64_writer_can_branch_directly_between (cw,
-          GUM_ADDRESS (link_site), GUM_ADDRESS (stub)))
+    if (gum_slab_available (slab) < GUM_STALKER_FAR_LINK_STUB_MAX_SIZE ||
+        gum_slab_available (&code_slab->pool->slab) <
+          GUM_STALKER_FAR_LINK_STUB_MAX_SIZE ||
+        !_gum_stalker_can_jump (GUM_ADDRESS (link_site), GUM_ADDRESS (stub)))
     {
       continue;
     }
 
-    gum_stalker_thaw (stalker, stub, GUM_FAR_LINK_STUB_MAX_SIZE);
-    gum_reset_code_writer (cw, stub, slab->writable_delta, pool);
-    gum_exec_ctx_write_jmp_to_block_start (ctx, target);
-    gum_arm64_writer_flush (cw);
-    gum_sync_literal_pool (cw, pool);
-    gum_stalker_freeze (stalker, stub, gum_arm64_writer_offset (cw));
+    gum_stalker_thaw (stalker, stub, GUM_STALKER_FAR_LINK_STUB_MAX_SIZE);
+    size = _gum_exec_ctx_put_far_link_stub (ctx, code_slab, stub, target);
+    gum_stalker_freeze (stalker, stub, size);
 
-    gum_slab_reserve (slab, gum_arm64_writer_offset (cw));
+    gum_slab_reserve (slab, size);
 
     return stub;
   }
 
   return NULL;
+}
+
+static gsize
+_gum_exec_ctx_put_far_link_stub (GumExecCtx * ctx,
+                                 GumCodeSlab * code_slab,
+                                 gpointer code,
+                                 gpointer target)
+{
+  GumArm64Writer * cw = &ctx->store->writers.code_writer;
+
+  gum_reset_code_writer (cw, code, code_slab->slab.writable_delta,
+      code_slab->pool);
+  gum_exec_ctx_write_jmp_to_block_start (ctx, target);
+  gum_arm64_writer_flush (cw);
+  gum_sync_literal_pool (cw, code_slab->pool);
+
+  return gum_arm64_writer_offset (cw);
 }
 
 static void
@@ -14019,7 +14049,7 @@ gum_exec_block_new (GumExecCtx * ctx)
       GUM_STALKER_TRAMPOLINE_SIZE + code_available);
   gum_stalker_thaw (stalker, block->slow_start, slow_available);
 
-  gum_exec_block_write_invalidation_trampoline (block);
+  _gum_exec_block_write_trampoline (block);
 
   return block;
 }
@@ -14052,7 +14082,7 @@ gum_exec_block_maybe_create_new_code_slabs (GumExecCtx * ctx)
   gum_code_store_add_slow_slab (store,
       gum_slab_end (&store->code_slab->pool->slab));
 
-  gum_exec_ctx_write_inline_helpers (ctx);
+  gum_code_store_write_helpers (store, ctx);
 }
 
 static void
@@ -14072,7 +14102,7 @@ gum_exec_block_maybe_create_new_data_slab (GumCodeStore * store)
 }
 
 static void
-gum_exec_block_write_invalidation_trampoline (GumExecBlock * block)
+_gum_exec_block_write_trampoline (GumExecBlock * block)
 {
   GumArm64Writer * cw = &block->store->writers.code_writer;
 
