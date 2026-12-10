@@ -71,6 +71,9 @@ static gboolean gum_thumb_writer_put_transfer_reg_reg_offset (
     GumThumbWriter * self, GumThumbMemoryOperation operation, arm_reg left_reg,
     arm_reg right_reg, gsize right_offset);
 static void gum_thumb_writer_put_it_al (GumThumbWriter * self);
+static gboolean gum_thumb_writer_put_add_or_sub_wide_reg_reg_imm (
+    GumThumbWriter * self, guint16 upper_template, arm_reg dst_reg,
+    arm_reg left_reg, guint16 right_value);
 
 static gboolean gum_thumb_writer_try_commit_label_refs (GumThumbWriter * self);
 static gboolean gum_thumb_writer_do_commit_label (GumThumbLabelRef * r,
@@ -1183,6 +1186,52 @@ gum_thumb_writer_put_mov_cpsr_reg (GumThumbWriter * self,
 }
 
 gboolean
+gum_thumb_writer_put_mrc (GumThumbWriter * self,
+                          guint8 coproc,
+                          guint8 opc1,
+                          arm_reg dst_reg,
+                          guint8 crn,
+                          guint8 crm,
+                          guint8 opc2)
+{
+  GumArmRegInfo dst;
+
+  gum_arm_reg_describe (dst_reg, &dst);
+
+  if (dst.meta == GUM_ARM_MREG_SP || dst.meta == GUM_ARM_MREG_PC)
+    return FALSE;
+
+  gum_thumb_writer_put_instruction_wide (self,
+      0xee10 | ((opc1 & 7) << 5) | (crn & 15),
+      (dst.index << 12) | ((coproc & 15) << 8) | ((opc2 & 7) << 5) | 0x10 |
+          (crm & 15));
+
+  return TRUE;
+}
+
+void
+gum_thumb_writer_put_rev_reg_reg (GumThumbWriter * self,
+                                  arm_reg dst_reg,
+                                  arm_reg src_reg)
+{
+  GumArmRegInfo dst, src;
+
+  gum_arm_reg_describe (dst_reg, &dst);
+  gum_arm_reg_describe (src_reg, &src);
+
+  if (dst.meta <= GUM_ARM_MREG_R7 && src.meta <= GUM_ARM_MREG_R7)
+  {
+    gum_thumb_writer_put_instruction (self,
+        0xba00 | (src.index << 3) | dst.index);
+  }
+  else
+  {
+    gum_thumb_writer_put_instruction_wide (self, 0xfa90 | src.index,
+        0xf080 | (dst.index << 8) | src.index);
+  }
+}
+
+gboolean
 gum_thumb_writer_put_add_reg_imm (GumThumbWriter * self,
                                   arm_reg dst_reg,
                                   gssize imm_value)
@@ -1329,6 +1378,16 @@ gum_thumb_writer_put_it_al (GumThumbWriter * self)
 }
 
 gboolean
+gum_thumb_writer_put_addw_reg_reg_imm (GumThumbWriter * self,
+                                       arm_reg dst_reg,
+                                       arm_reg left_reg,
+                                       guint16 right_value)
+{
+  return gum_thumb_writer_put_add_or_sub_wide_reg_reg_imm (self, 0xf200,
+      dst_reg, left_reg, right_value);
+}
+
+gboolean
 gum_thumb_writer_put_sub_reg_imm (GumThumbWriter * self,
                                   arm_reg dst_reg,
                                   gssize imm_value)
@@ -1371,6 +1430,45 @@ gum_thumb_writer_put_sub_reg_reg_imm (GumThumbWriter * self,
 {
   return gum_thumb_writer_put_add_reg_reg_imm (self, dst_reg, left_reg,
       -right_value);
+}
+
+gboolean
+gum_thumb_writer_put_subw_reg_reg_imm (GumThumbWriter * self,
+                                       arm_reg dst_reg,
+                                       arm_reg left_reg,
+                                       guint16 right_value)
+{
+  return gum_thumb_writer_put_add_or_sub_wide_reg_reg_imm (self, 0xf2a0,
+      dst_reg, left_reg, right_value);
+}
+
+static gboolean
+gum_thumb_writer_put_add_or_sub_wide_reg_reg_imm (GumThumbWriter * self,
+                                                  guint16 upper_template,
+                                                  arm_reg dst_reg,
+                                                  arm_reg left_reg,
+                                                  guint16 right_value)
+{
+  GumArmRegInfo dst, left;
+
+  gum_arm_reg_describe (dst_reg, &dst);
+  gum_arm_reg_describe (left_reg, &left);
+
+  if (dst.meta == GUM_ARM_MREG_PC || left.meta == GUM_ARM_MREG_PC)
+    return FALSE;
+
+  if (dst.meta == GUM_ARM_MREG_SP && left.meta != GUM_ARM_MREG_SP)
+    return FALSE;
+
+  if (right_value > 4095)
+    return FALSE;
+
+  gum_thumb_writer_put_instruction_wide (self,
+      upper_template | ((right_value >> 11) << 10) | left.index,
+      (((right_value >> 8) & 7) << 12) | (dst.index << 8) |
+          (right_value & 0xff));
+
+  return TRUE;
 }
 
 gboolean

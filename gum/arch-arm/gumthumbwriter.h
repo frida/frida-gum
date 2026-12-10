@@ -143,6 +143,11 @@ GUM_API void gum_thumb_writer_put_mov_reg_cpsr (GumThumbWriter * self,
     arm_reg reg);
 GUM_API void gum_thumb_writer_put_mov_cpsr_reg (GumThumbWriter * self,
     arm_reg reg);
+GUM_API gboolean gum_thumb_writer_put_mrc (GumThumbWriter * self,
+    guint8 coproc, guint8 opc1, arm_reg dst_reg, guint8 crn, guint8 crm,
+    guint8 opc2);
+GUM_API void gum_thumb_writer_put_rev_reg_reg (GumThumbWriter * self,
+    arm_reg dst_reg, arm_reg src_reg);
 GUM_API gboolean gum_thumb_writer_put_add_reg_imm (GumThumbWriter * self,
     arm_reg dst_reg, gssize imm_value);
 GUM_API void gum_thumb_writer_put_add_reg_reg (GumThumbWriter * self,
@@ -151,6 +156,9 @@ GUM_API void gum_thumb_writer_put_add_reg_reg_reg (GumThumbWriter * self,
     arm_reg dst_reg, arm_reg left_reg, arm_reg right_reg);
 GUM_API gboolean gum_thumb_writer_put_add_reg_reg_imm (GumThumbWriter * self,
     arm_reg dst_reg, arm_reg left_reg, gssize right_value);
+GUM_API gboolean gum_thumb_writer_put_addw_reg_reg_imm (
+    GumThumbWriter * self, arm_reg dst_reg, arm_reg left_reg,
+    guint16 right_value);
 GUM_API gboolean gum_thumb_writer_put_sub_reg_imm (GumThumbWriter * self,
     arm_reg dst_reg, gssize imm_value);
 GUM_API void gum_thumb_writer_put_sub_reg_reg (GumThumbWriter * self,
@@ -159,6 +167,9 @@ GUM_API void gum_thumb_writer_put_sub_reg_reg_reg (GumThumbWriter * self,
     arm_reg dst_reg, arm_reg left_reg, arm_reg right_reg);
 GUM_API gboolean gum_thumb_writer_put_sub_reg_reg_imm (GumThumbWriter * self,
     arm_reg dst_reg, arm_reg left_reg, gssize right_value);
+GUM_API gboolean gum_thumb_writer_put_subw_reg_reg_imm (
+    GumThumbWriter * self, arm_reg dst_reg, arm_reg left_reg,
+    guint16 right_value);
 GUM_API gboolean gum_thumb_writer_put_and_reg_reg_imm (GumThumbWriter * self,
     arm_reg dst_reg, arm_reg left_reg, gssize right_value);
 GUM_API gboolean gum_thumb_writer_put_or_reg_reg_imm (GumThumbWriter * self,

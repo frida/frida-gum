@@ -21,6 +21,8 @@ TESTLIST_BEGIN (armwriter)
   TESTENTRY (ldmia_with_rn_in_reglist_wb)
   TESTENTRY (vpush_range)
   TESTENTRY (vpop_range)
+  TESTENTRY (mrc)
+  TESTENTRY (rev_reg_reg)
 TESTLIST_END ()
 
 #ifdef HAVE_ARM
@@ -237,4 +239,22 @@ TESTCASE (vpop_range)
 
   gum_arm_writer_put_vpop_range (&fixture->aw, ARM_REG_S0, ARM_REG_S31);
   assert_output_n_equals (3, 0xecbd0a20);
+}
+
+TESTCASE (mrc)
+{
+  gum_arm_writer_put_mrc (&fixture->aw, 15, 0, ARM_REG_R3, 13, 0, 3);
+  assert_output_n_equals (0, 0xee1d3f70);
+
+  gum_arm_writer_put_mrc (&fixture->aw, 15, 0, ARM_REG_LR, 13, 0, 3);
+  assert_output_n_equals (1, 0xee1def70);
+}
+
+TESTCASE (rev_reg_reg)
+{
+  gum_arm_writer_put_rev_reg_reg (&fixture->aw, ARM_REG_R3, ARM_REG_R3);
+  assert_output_n_equals (0, 0xe6bf3f33);
+
+  gum_arm_writer_put_rev_reg_reg (&fixture->aw, ARM_REG_R9, ARM_REG_R11);
+  assert_output_n_equals (1, 0xe6bf9f3b);
 }
