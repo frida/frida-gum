@@ -26,6 +26,7 @@ struct _GumCodeGenCtx
 static void gum_stalker_relocator_advance (GumThumbRelocator * self);
 static void gum_thumb_relocator_write_instruction (GumThumbRelocator * self,
     const cs_insn * insn);
+static gboolean gum_thumb_insn_requires_thumb2 (const cs_insn * insn);
 static void gum_stalker_relocator_write_it_branches (GumThumbRelocator * self);
 
 static gboolean gum_arm_branch_is_unconditional (const cs_insn * insn);
@@ -46,7 +47,7 @@ static gboolean gum_thumb_relocator_rewrite_sub (GumThumbRelocator * self,
 static gboolean gum_thumb_relocator_rewrite_pc_offset (
     GumThumbRelocator * self, GumCodeGenCtx * ctx, gint sign);
 static gboolean gum_thumb_relocator_rewrite_b (GumThumbRelocator * self,
-    cs_mode target_mode, GumCodeGenCtx * ctx);
+    GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_b_cond (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_bl (GumThumbRelocator * self,
@@ -397,12 +398,17 @@ gum_thumb_relocator_write_instruction (GumThumbRelocator * self,
                                        const cs_insn * insn)
 {
   GumCodeGenCtx ctx;
+  GumCpuFeatures output_features;
   gboolean rewritten = FALSE;
 
   ctx.insn = insn;
   ctx.detail = &insn->detail->arm;
   ctx.pc = insn->address + 4;
   ctx.output = self->output;
+
+  output_features = ctx.output->cpu_features;
+  if (self->it_block.active || gum_thumb_insn_requires_thumb2 (insn))
+    ctx.output->cpu_features |= GUM_CPU_THUMB2;
 
   switch (insn->id)
   {
@@ -423,12 +429,9 @@ gum_thumb_relocator_write_instruction (GumThumbRelocator * self,
       break;
     case ARM_INS_B:
       if (self->it_block.active || gum_arm_branch_is_unconditional (ctx.insn))
-        rewritten = gum_thumb_relocator_rewrite_b (self, CS_MODE_THUMB, &ctx);
+        rewritten = gum_thumb_relocator_rewrite_b (self, &ctx);
       else
         rewritten = gum_thumb_relocator_rewrite_b_cond (self, &ctx);
-      break;
-    case ARM_INS_BX:
-      rewritten = gum_thumb_relocator_rewrite_b (self, CS_MODE_ARM, &ctx);
       break;
     case ARM_INS_BL:
       rewritten = gum_thumb_relocator_rewrite_bl (self, CS_MODE_THUMB, &ctx);
@@ -450,6 +453,25 @@ gum_thumb_relocator_write_instruction (GumThumbRelocator * self,
 
   if (!rewritten)
     gum_thumb_writer_put_bytes (ctx.output, insn->bytes, insn->size);
+
+  ctx.output->cpu_features = output_features;
+}
+
+static gboolean
+gum_thumb_insn_requires_thumb2 (const cs_insn * insn)
+{
+  switch (insn->id)
+  {
+    case ARM_INS_BL:
+    case ARM_INS_BLX:
+      return FALSE;
+    case ARM_INS_CBZ:
+    case ARM_INS_CBNZ:
+    case ARM_INS_IT:
+      return TRUE;
+    default:
+      return insn->size == 4;
+  }
 }
 
 static void
@@ -887,7 +909,6 @@ gum_thumb_relocator_rewrite_pc_offset (GumThumbRelocator * self,
 
 static gboolean
 gum_thumb_relocator_rewrite_b (GumThumbRelocator * self,
-                               cs_mode target_mode,
                                GumCodeGenCtx * ctx)
 {
   const cs_arm_op * target = &ctx->detail->operands[0];
@@ -895,13 +916,7 @@ gum_thumb_relocator_rewrite_b (GumThumbRelocator * self,
   if (target->type != ARM_OP_IMM)
     return FALSE;
 
-  gum_thumb_writer_put_push_regs (ctx->output, 1, ARM_REG_R0);
-  gum_thumb_writer_put_push_regs (ctx->output, 1, ARM_REG_R0);
-  gum_thumb_writer_put_ldr_reg_address (ctx->output, ARM_REG_R0,
-      (target_mode == CS_MODE_THUMB) ? target->imm | 1 : target->imm);
-  gum_thumb_writer_put_str_reg_reg_offset (ctx->output, ARM_REG_R0,
-      ARM_REG_SP, 4);
-  gum_thumb_writer_put_pop_regs (ctx->output, 2, ARM_REG_R0, ARM_REG_PC);
+  gum_thumb_writer_put_branch_address (ctx->output, target->imm | 1);
 
   return TRUE;
 }
@@ -922,13 +937,7 @@ gum_thumb_relocator_rewrite_b_cond (GumThumbRelocator * self,
   gum_thumb_writer_put_b_label (ctx->output, is_false);
 
   gum_thumb_writer_put_label (ctx->output, is_true);
-  gum_thumb_writer_put_push_regs (ctx->output, 1, ARM_REG_R0);
-  gum_thumb_writer_put_push_regs (ctx->output, 1, ARM_REG_R0);
-  gum_thumb_writer_put_ldr_reg_address (ctx->output, ARM_REG_R0,
-      target->imm | 1);
-  gum_thumb_writer_put_str_reg_reg_offset (ctx->output, ARM_REG_R0,
-      ARM_REG_SP, 4);
-  gum_thumb_writer_put_pop_regs (ctx->output, 2, ARM_REG_R0, ARM_REG_PC);
+  gum_thumb_writer_put_branch_address (ctx->output, target->imm | 1);
 
   gum_thumb_writer_put_label (ctx->output, is_false);
 
@@ -945,12 +954,8 @@ gum_thumb_relocator_rewrite_bl (GumThumbRelocator * self,
   if (target->type != ARM_OP_IMM)
     return FALSE;
 
-  gum_thumb_writer_put_push_regs (ctx->output, 1, ARM_REG_R0);
-  gum_thumb_writer_put_ldr_reg_address (ctx->output, ARM_REG_R0,
+  gum_thumb_writer_put_branch_link_address (ctx->output,
       (target_mode == CS_MODE_THUMB) ? target->imm | 1 : target->imm);
-  gum_thumb_writer_put_mov_reg_reg (ctx->output, ARM_REG_LR, ARM_REG_R0);
-  gum_thumb_writer_put_pop_regs (ctx->output, 1, ARM_REG_R0);
-  gum_thumb_writer_put_blx_reg (ctx->output, ARM_REG_LR);
 
   return TRUE;
 }
@@ -972,13 +977,7 @@ gum_thumb_relocator_rewrite_cbz (GumThumbRelocator * self,
   gum_thumb_writer_put_b_label (ctx->output, is_false);
 
   gum_thumb_writer_put_label (ctx->output, is_true);
-  gum_thumb_writer_put_push_regs (ctx->output, 1, ARM_REG_R0);
-  gum_thumb_writer_put_push_regs (ctx->output, 1, ARM_REG_R0);
-  gum_thumb_writer_put_ldr_reg_address (ctx->output, ARM_REG_R0,
-      target->imm | 1);
-  gum_thumb_writer_put_str_reg_reg_offset (ctx->output, ARM_REG_R0,
-      ARM_REG_SP, 4);
-  gum_thumb_writer_put_pop_regs (ctx->output, 2, ARM_REG_R0, ARM_REG_PC);
+  gum_thumb_writer_put_branch_address (ctx->output, target->imm | 1);
 
   gum_thumb_writer_put_label (ctx->output, is_false);
 

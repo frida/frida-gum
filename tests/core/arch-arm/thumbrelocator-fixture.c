@@ -43,6 +43,7 @@ test_thumb_relocator_fixture_setup (TestThumbRelocatorFixture * fixture,
 
   gum_thumb_writer_init (&fixture->tw, fixture->output);
   fixture->tw.pc = 1024;
+  fixture->tw.cpu_features = GUM_CPU_THUMB2;
 }
 
 static void
