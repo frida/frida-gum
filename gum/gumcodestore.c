@@ -29,6 +29,9 @@ static GumDataSlab * gum_code_store_add_data_slab (GumCodeStore * store,
 static void gum_code_store_write_helpers (GumCodeStore * store,
     GumExecCtx * ctx);
 static void gum_code_store_dispose (GumCodeStore * store);
+#ifdef GUM_HAVE_STALKER_CACHE
+static void gum_code_store_clear_image_blocks (GumCodeStore * store);
+#endif
 static void gum_code_store_free (GumCodeStore * store);
 #ifdef GUM_HAVE_STALKER_CACHE
 static void gum_code_store_teardown_cache (GumCodeStore * store);
@@ -38,6 +41,9 @@ static void gum_code_store_summon_blocks (GumCodeStore * store);
 static void gum_code_store_summon_blocks_on_thread (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 static void gum_code_store_patch_summons (GumCodeStore * store);
+#ifdef GUM_HAVE_STALKER_CACHE
+static void gum_code_store_summon_image_blocks (GumCodeStore * store);
+#endif
 static gboolean gum_code_store_is_excluding (GumCodeStore * store,
     gconstpointer address);
 static gboolean gum_code_store_has_exclusions (GumCodeStore * store);
@@ -404,6 +410,30 @@ gum_code_store_dispose (GumCodeStore * store)
 #endif
 }
 
+#ifdef GUM_HAVE_STALKER_CACHE
+static void
+gum_code_store_clear_image_blocks (GumCodeStore * store)
+{
+  GumMetalHashTableIter iter;
+  GumStoreImage * image;
+
+  if (store->cache == NULL)
+    return;
+
+  gum_metal_hash_table_iter_init (&iter, store->images);
+  while (gum_metal_hash_table_iter_next (&iter, NULL, (gpointer *) &image))
+  {
+    guint i;
+
+    if (image->spans == NULL)
+      continue;
+
+    for (i = 0; i != image->n_blocks; i++)
+      _gum_exec_block_clear (_gum_store_image_get_block (image, i));
+  }
+}
+#endif
+
 static void
 gum_code_store_free (GumCodeStore * store)
 {
@@ -552,6 +582,41 @@ gum_code_store_patch_summons (GumCodeStore * store)
   for (slab = &store->code_slab->slab; slab != NULL; slab = slab->next)
     _gum_stalker_freeze (store->stalker, gum_slab_start (slab), slab->offset);
 }
+
+#ifdef GUM_HAVE_STALKER_CACHE
+static void
+gum_code_store_summon_image_blocks (GumCodeStore * store)
+{
+  GumCodeWriteBatch batch;
+  GumMetalHashTableIter iter;
+  GumStoreImage * image;
+
+  if (store->cache == NULL)
+    return;
+
+  _gum_code_write_batch_init (&batch);
+
+  gum_metal_hash_table_iter_init (&iter, store->images);
+  while (gum_metal_hash_table_iter_next (&iter, NULL, (gpointer *) &image))
+  {
+    guint i;
+
+    if (image->spans == NULL)
+      continue;
+
+    for (i = 0; i != image->n_blocks; i++)
+    {
+      GumExecBlock * block = _gum_store_image_get_block (image, i);
+
+      _gum_exec_block_route_entry (block,
+          _gum_exec_block_get_trampoline (block), GUM_FIELD_WRITE_THAW,
+          &batch);
+    }
+  }
+
+  _gum_code_write_batch_finish (&batch);
+}
+#endif
 
 void
 _gum_code_store_request_summon (GumCodeStore * store)
@@ -848,6 +913,36 @@ _gum_code_store_link (GumCodeStore * store,
   return linked;
 }
 
+#ifdef GUM_HAVE_STALKER_CACHE
+GumStoreImage *
+_gum_code_store_find_image_block (GumCodeStore * store,
+                                  gconstpointer address,
+                                  guint * index)
+{
+  const GumStalkerCacheUnit * unit;
+  GumStoreImage * image;
+
+  if (store->cache == NULL)
+    return NULL;
+
+  unit = _gum_stalker_cache_find_unit (store->cache, GUM_ADDRESS (address));
+  if (unit == NULL)
+    return NULL;
+
+  image = gum_metal_hash_table_lookup (store->images, unit);
+  if (image == NULL || image->spans == NULL || unit->base != image->unit_base)
+    return NULL;
+
+  if (!_gum_store_image_find_block (image, GUM_ADDRESS (address) - unit->base,
+      index))
+  {
+    return NULL;
+  }
+
+  return image;
+}
+#endif
+
 static gpointer
 gum_code_store_write_far_link_stub (GumCodeStore * store,
                                     GumExecCtx * ctx,
@@ -958,6 +1053,20 @@ _gum_code_store_withhold_block (GumCodeStore * store,
 
   if (_gum_code_store_lookup_image_block (store, block->real_start) != NULL)
     _gum_stalker_cache_outdate_image (store->cache, store->cache_recipe, unit);
+}
+
+GumExecBlock *
+_gum_code_store_lookup_image_block (GumCodeStore * store,
+                                    gconstpointer address)
+{
+  GumStoreImage * image;
+  guint index;
+
+  image = _gum_code_store_find_image_block (store, address, &index);
+  if (image == NULL)
+    return NULL;
+
+  return _gum_store_image_get_block (image, index);
 }
 #endif
 
@@ -1147,6 +1256,43 @@ gum_code_store_take_code (GumCodeStore * store,
 
   return code;
 }
+
+#ifdef GUM_HAVE_STALKER_CACHE
+GumStoreImage *
+gum_code_store_obtain_image (GumCodeStore * store,
+                             GumExecCtx * ctx,
+                             const GumStalkerCacheUnit * unit,
+                             gconstpointer requested_address)
+{
+  GumStoreImage * image;
+
+  image = gum_metal_hash_table_lookup (store->images, unit);
+  if (image == NULL)
+  {
+    image = gum_internal_calloc (1, sizeof (GumStoreImage));
+    image->unit = unit;
+    gum_metal_hash_table_insert (store->images, (gpointer) unit, image);
+
+    _gum_store_image_load (image, store, ctx, requested_address);
+  }
+
+  return (image->spans != NULL) ? image : NULL;
+}
+
+void
+_gum_code_store_spread_exclusive_access (GumCodeStore * store,
+                                         GumExecBlock * block)
+{
+  GumStoreImage * image;
+  guint index;
+
+  image = _gum_code_store_find_image_block (store, block->real_start, &index);
+  if (image == NULL || _gum_store_image_get_block (image, index) != block)
+    return;
+
+  _gum_store_image_mark_exclusive_successors (image, index, 0);
+}
+#endif
 
 static gboolean
 gum_code_store_key_is_shareable (const GumCodeStoreKey * self,

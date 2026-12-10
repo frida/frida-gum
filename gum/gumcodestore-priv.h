@@ -365,14 +365,6 @@ struct _GumStoreImageSpan
   GumDataSlab pool;
 };
 
-struct _GumStoreImageDataGroup
-{
-  guint32 first_block;
-  guint32 first_ic_table;
-  GumExecBlock * exec_blocks;
-  guint8 * ic_tables;
-};
-
 struct _GumCodeWriteBatch
 {
   gsize page_size;
@@ -523,14 +515,8 @@ G_GNUC_INTERNAL void _gum_exec_block_add_excluded_call (GumExecBlock * block,
 #endif
 
 #ifdef GUM_HAVE_STALKER_CACHE
-G_GNUC_INTERNAL gboolean _gum_store_image_reconsider_block (
-    GumStoreImage * self, guint index, GumExecCtx * ctx);
-G_GNUC_INTERNAL gboolean _gum_store_image_link_late (GumStoreImage * self,
-    guint source, gsize code_offset, gpointer target, GumCodeStore * store);
 G_GNUC_INTERNAL void _gum_store_image_load (GumStoreImage * self,
     GumCodeStore * store, GumExecCtx * ctx, gconstpointer requested_address);
-G_GNUC_INTERNAL gboolean _gum_store_image_call_verdict_holds (
-    GumCodeStore * store, GumCachedBlockFlags flags, GumAddress target);
 G_GNUC_INTERNAL void _gum_store_image_free (GumStoreImage * self);
 G_GNUC_INTERNAL gboolean _gum_store_image_find_block (GumStoreImage * self,
     guint64 real_offset, guint * index);
@@ -540,6 +526,12 @@ G_GNUC_INTERNAL void _gum_store_image_list_block (GumStoreImage * self,
     guint index, GumCodeStore * store);
 G_GNUC_INTERNAL void _gum_store_image_verify_units (GumStoreImage * self,
     GumStalkerCache * cache);
+G_GNUC_INTERNAL gboolean _gum_store_image_reconsider_block (
+    GumStoreImage * self, guint index, GumExecCtx * ctx);
+G_GNUC_INTERNAL gboolean _gum_store_image_link_late (GumStoreImage * self,
+    guint source, gsize code_offset, gpointer target, GumCodeStore * store);
+G_GNUC_INTERNAL gboolean _gum_store_image_call_verdict_holds (
+    GumCodeStore * store, GumCachedBlockFlags flags, GumAddress target);
 G_GNUC_INTERNAL void _gum_store_image_mark_exclusive_successors (
     GumStoreImage * self, guint index, guint depth);
 #endif
@@ -580,8 +572,9 @@ G_GNUC_INTERNAL void _gum_block_recorder_maybe_store (GumBlockRecorder * self,
 #endif
 
 #ifdef GUM_HAVE_STALKER_CACHE
-G_GNUC_INTERNAL void gum_code_store_summon_image_blocks (GumCodeStore * store);
-G_GNUC_INTERNAL void gum_code_store_clear_image_blocks (GumCodeStore * store);
+G_GNUC_INTERNAL GumStoreImage * gum_code_store_obtain_image (
+    GumCodeStore * store, GumExecCtx * ctx, const GumStalkerCacheUnit * unit,
+    gconstpointer requested_address);
 #endif
 G_GNUC_INTERNAL gint gum_code_store_key_classify_trust (gint trust_threshold);
 
