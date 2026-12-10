@@ -96,6 +96,10 @@ static gboolean gum_x86_writer_put_prefix_for_reg_info (GumX86Writer * self,
     const GumX86RegInfo * ri, guint operand_index);
 static gboolean gum_x86_writer_put_prefix_for_registers (GumX86Writer * self,
     const GumX86RegInfo * width_reg, guint default_width, ...);
+static void gum_x86_writer_put_base_ptr_operand (GumX86Writer * self,
+    guint reg_field, const GumX86RegInfo * base);
+static gboolean gum_x86_base_requires_sib (const GumX86RegInfo * base);
+static gboolean gum_x86_base_requires_disp (const GumX86RegInfo * base);
 
 static guint8 gum_get_jcc_opcode (x86_insn instruction_id);
 
@@ -970,7 +974,7 @@ gum_x86_writer_put_call_reg_offset_ptr (GumX86Writer * self,
   self->code[1] = (offset_fits_in_i8 ? 0x50 : 0x90) | ri.index;
   gum_x86_writer_commit (self, 2);
 
-  if (ri.index == 4)
+  if (gum_x86_base_requires_sib (&ri))
     gum_x86_writer_put_u8 (self, 0x24);
 
   if (offset_fits_in_i8)
@@ -1217,12 +1221,8 @@ gum_x86_writer_put_jmp_reg_ptr (GumX86Writer * self,
   if (!gum_x86_writer_put_prefix_for_registers (self, &ri, 64, &ri, NULL))
     return FALSE;
 
-  self->code[0] = 0xff;
-  self->code[1] = 0x20 | ri.index;
-  gum_x86_writer_commit (self, 2);
-
-  if (ri.meta == GUM_X86_META_XSP)
-    gum_x86_writer_put_u8 (self, 0x24);
+  gum_x86_writer_put_u8 (self, 0xff);
+  gum_x86_writer_put_base_ptr_operand (self, 4, &ri);
 
   gum_x86_writer_put_ud2 (self);
 
@@ -1259,7 +1259,7 @@ gum_x86_writer_put_jmp_reg_offset_ptr (GumX86Writer * self,
   self->code[1] = (offset_fits_in_i8 ? 0x60 : 0xa0) | ri.index;
   gum_x86_writer_commit (self, 2);
 
-  if (ri.index == 4)
+  if (gum_x86_base_requires_sib (&ri))
     gum_x86_writer_put_u8 (self, 0x24);
 
   if (offset_fits_in_i8)
@@ -1639,7 +1639,7 @@ gum_x86_writer_put_inc_or_dec_reg_ptr (GumX86Writer * self,
       break;
   }
 
-  gum_x86_writer_put_u8 (self, (increment ? 0x00 : 0x08) | ri.index);
+  gum_x86_writer_put_base_ptr_operand (self, increment ? 0 : 1, &ri);
 
   return TRUE;
 }
@@ -1678,18 +1678,8 @@ gum_x86_writer_put_lock_xadd_reg_ptr_reg (GumX86Writer * self,
 
   self->code[0] = 0x0f;
   self->code[1] = 0xc1;
-  self->code[2] = 0x00 | (src.index << 3) | dst.index;
-  gum_x86_writer_commit (self, 3);
-
-  if (dst.meta == GUM_X86_META_XSP)
-  {
-    gum_x86_writer_put_u8 (self, 0x24);
-  }
-  else if (dst.meta == GUM_X86_META_XBP)
-  {
-    self->code[-1] |= 0x40;
-    gum_x86_writer_put_u8 (self, 0x00);
-  }
+  gum_x86_writer_commit (self, 2);
+  gum_x86_writer_put_base_ptr_operand (self, src.index, &dst);
 
   return TRUE;
 }
@@ -1722,18 +1712,8 @@ gum_x86_writer_put_lock_cmpxchg_reg_ptr_reg (GumX86Writer * self,
   self->code[0] = 0xf0; /* lock prefix */
   self->code[1] = 0x0f;
   self->code[2] = 0xb1;
-  self->code[3] = 0x00 | (src.index << 3) | dst.index;
-  gum_x86_writer_commit (self, 4);
-
-  if (dst.meta == GUM_X86_META_XSP)
-  {
-    gum_x86_writer_put_u8 (self, 0x24);
-  }
-  else if (dst.meta == GUM_X86_META_XBP)
-  {
-    self->code[-1] |= 0x40;
-    gum_x86_writer_put_u8 (self, 0x00);
-  }
+  gum_x86_writer_commit (self, 3);
+  gum_x86_writer_put_base_ptr_operand (self, src.index, &dst);
 
   return TRUE;
 }
@@ -2025,7 +2005,7 @@ gum_x86_writer_put_mov_reg_offset_ptr_u32 (GumX86Writer * self,
 
   if (self->target_cpu == GUM_CPU_IA32)
   {
-    if (dst.width != 32)
+    if (dst.width != 32 || dst.index_is_extended)
       return FALSE;
   }
   else
@@ -2036,20 +2016,21 @@ gum_x86_writer_put_mov_reg_offset_ptr_u32 (GumX86Writer * self,
 
   offset_fits_in_i8 = GUM_IS_WITHIN_INT8_RANGE (dst_offset);
 
+  if (dst.index_is_extended)
+    gum_x86_writer_put_u8 (self, 0x41);
+
   gum_x86_writer_put_u8 (self, 0xc7);
 
-  if (dst_offset == 0 && dst.meta != GUM_X86_META_XBP)
+  if (dst_offset == 0)
   {
-    gum_x86_writer_put_u8 (self, 0x00 | dst.index);
-    if (dst.meta == GUM_X86_META_XSP)
-      gum_x86_writer_put_u8 (self, 0x24);
+    gum_x86_writer_put_base_ptr_operand (self, 0, &dst);
   }
   else
   {
     gum_x86_writer_put_u8 (self,
         (offset_fits_in_i8 ? 0x40 : 0x80) | dst.index);
 
-    if (dst.meta == GUM_X86_META_XSP)
+    if (gum_x86_base_requires_sib (&dst))
       gum_x86_writer_put_u8 (self, 0x24);
 
     if (offset_fits_in_i8)
@@ -2108,18 +2089,16 @@ gum_x86_writer_put_mov_reg_offset_ptr_reg (GumX86Writer * self,
 
   gum_x86_writer_put_u8 (self, 0x89);
 
-  if (dst_offset == 0 && (dst.index & 7) != 5)
+  if (dst_offset == 0)
   {
-    gum_x86_writer_put_u8 (self, 0x00 | (src.index << 3) | dst.index);
-    if ((dst.index & 7) == 4)
-      gum_x86_writer_put_u8 (self, 0x24);
+    gum_x86_writer_put_base_ptr_operand (self, src.index, &dst);
   }
   else
   {
     gum_x86_writer_put_u8 (self, (offset_fits_in_i8 ? 0x40 : 0x80) |
         (src.index << 3) | dst.index);
 
-    if ((dst.index & 7) == 4)
+    if (gum_x86_base_requires_sib (&dst))
       gum_x86_writer_put_u8 (self, 0x24);
 
     if (offset_fits_in_i8)
@@ -2178,7 +2157,7 @@ gum_x86_writer_put_mov_reg_reg_offset_ptr (GumX86Writer * self,
       | (dst.index << 3) | src.index;
   gum_x86_writer_commit (self, 2);
 
-  if (src.index == 4)
+  if (gum_x86_base_requires_sib (&src))
     gum_x86_writer_put_u8 (self, 0x24);
 
   if (offset_fits_in_i8)
@@ -2537,7 +2516,7 @@ gum_x86_writer_put_lea_reg_reg_offset (GumX86Writer * self,
   self->code[1] = 0x80 | (dst.index << 3) | src.index;
   gum_x86_writer_commit (self, 2);
 
-  if (src.meta == GUM_X86_META_XSP)
+  if (gum_x86_base_requires_sib (&src))
     gum_x86_writer_put_u8 (self, 0x24);
 
   *((gint32 *) self->code) = GINT32_TO_LE (src_offset);
@@ -2567,22 +2546,12 @@ gum_x86_writer_put_xchg_reg_reg_ptr (GumX86Writer * self,
       return FALSE;
   }
 
-  if (!gum_x86_writer_put_prefix_for_reg_info (self, &left, 1))
+  if (!gum_x86_writer_put_prefix_for_registers (self, &left, 32, &right,
+      &left, NULL))
     return FALSE;
 
-  self->code[0] = 0x87;
-  self->code[1] = 0x00 | (left.index << 3) | right.index;
-  gum_x86_writer_commit (self, 2);
-
-  if (right.meta == GUM_X86_META_XSP)
-  {
-    gum_x86_writer_put_u8 (self, 0x24);
-  }
-  else if (right.meta == GUM_X86_META_XBP)
-  {
-    self->code[-1] |= 0x40;
-    gum_x86_writer_put_u8 (self, 0x00);
-  }
+  gum_x86_writer_put_u8 (self, 0x87);
+  gum_x86_writer_put_base_ptr_operand (self, left.index, &right);
 
   return TRUE;
 }
@@ -2876,7 +2845,7 @@ gum_x86_writer_put_cmp_reg_offset_ptr_reg (GumX86Writer * self,
   self->code[1] = (offset_fits_in_i8 ? 0x40 : 0x80) | (b.index << 3) | a.index;
   gum_x86_writer_commit (self, 2);
 
-  if (a.index == 4)
+  if (gum_x86_base_requires_sib (&a))
     gum_x86_writer_put_u8 (self, 0x24);
 
   if (offset_fits_in_i8)
@@ -3122,11 +3091,8 @@ gum_x86_writer_put_fx_save_or_restore_reg_ptr (GumX86Writer * self,
 
   self->code[0] = 0x0f;
   self->code[1] = 0xae;
-  self->code[2] = (operation << 3) | ri.index;
-  gum_x86_writer_commit (self, 3);
-
-  if (ri.index == 4)
-    gum_x86_writer_put_u8 (self, 0x24);
+  gum_x86_writer_commit (self, 2);
+  gum_x86_writer_put_base_ptr_operand (self, operation, &ri);
 
   return TRUE;
 }
@@ -3216,7 +3182,7 @@ gum_x86_writer_put_vector_base_offset (GumX86Writer * self,
   if (base.width != 64)
     return FALSE;
 
-  base_forces_disp = base.meta == GUM_X86_META_XBP;
+  base_forces_disp = gum_x86_base_requires_disp (&base);
   has_disp = offset != 0 || base_forces_disp;
   disp_fits_in_i8 = has_disp && offset % (gssize) tuple == 0 &&
       GUM_IS_WITHIN_INT8_RANGE (offset / (gssize) tuple);
@@ -3239,7 +3205,7 @@ gum_x86_writer_put_vector_base_offset (GumX86Writer * self,
   gum_x86_writer_put_u8 (self,
       (mod << 6) | ((reg & 0x7) << 3) | (base.index & 0x7));
 
-  if (base.index == 4)
+  if (gum_x86_base_requires_sib (&base))
     gum_x86_writer_put_u8 (self, 0x24);
 
   if (mod == 1)
@@ -3271,7 +3237,7 @@ gum_x86_writer_put_kmov_base_offset (GumX86Writer * self,
   if (base.width != 64)
     return FALSE;
 
-  base_forces_disp = base.meta == GUM_X86_META_XBP;
+  base_forces_disp = gum_x86_base_requires_disp (&base);
   has_disp = offset != 0 || base_forces_disp;
   disp_fits_in_i8 = has_disp && GUM_IS_WITHIN_INT8_RANGE (offset);
   mod = !has_disp ? 0 : (disp_fits_in_i8 ? 1 : 2);
@@ -3285,7 +3251,7 @@ gum_x86_writer_put_kmov_base_offset (GumX86Writer * self,
   gum_x86_writer_put_u8 (self,
       (mod << 6) | ((mask_reg & 0x7) << 3) | (base.index & 0x7));
 
-  if (base.index == 4)
+  if (gum_x86_base_requires_sib (&base))
     gum_x86_writer_put_u8 (self, 0x24);
 
   if (mod == 1)
@@ -3476,6 +3442,36 @@ gum_x86_writer_put_prefix_for_registers (GumX86Writer * self,
   }
 
   return TRUE;
+}
+
+static void
+gum_x86_writer_put_base_ptr_operand (GumX86Writer * self,
+                                     guint reg_field,
+                                     const GumX86RegInfo * base)
+{
+  if (gum_x86_base_requires_disp (base))
+  {
+    gum_x86_writer_put_u8 (self, 0x40 | (reg_field << 3) | base->index);
+    gum_x86_writer_put_u8 (self, 0x00);
+    return;
+  }
+
+  gum_x86_writer_put_u8 (self, (reg_field << 3) | base->index);
+
+  if (gum_x86_base_requires_sib (base))
+    gum_x86_writer_put_u8 (self, 0x24);
+}
+
+static gboolean
+gum_x86_base_requires_sib (const GumX86RegInfo * base)
+{
+  return base->index == 4;
+}
+
+static gboolean
+gum_x86_base_requires_disp (const GumX86RegInfo * base)
+{
+  return base->index == 5;
 }
 
 static guint8
