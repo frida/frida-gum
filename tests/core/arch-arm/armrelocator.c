@@ -60,6 +60,9 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (pc_relative_sub_shift_imm_should_be_rewritten)
   TESTENTRY (pc_relative_sub_pc_shift_reg_should_be_rewritten)
   TESTENTRY (pc_relative_sub_shift_reg_should_be_rewritten)
+  TESTENTRY (pc_relative_sub_into_pc_with_sp_should_see_original_sp)
+  TESTENTRY (pc_relative_sub_pc_from_sp_into_pc_should_see_original_sp)
+  TESTENTRY (pc_relative_sub_into_sp_should_not_compute_in_sp)
   TESTENTRY (b_imm_a1_positive_should_be_rewritten)
   TESTENTRY (b_imm_a1_negative_should_be_rewritten)
   TESTENTRY (b_cond_imm_a1_positive_should_be_rewritten)
@@ -79,6 +82,11 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (relocated_add_into_pc_should_match_native)
   TESTENTRY (relocated_add_pc_pc_should_match_native)
   TESTENTRY (relocated_add_into_sp_should_match_native)
+  TESTENTRY (relocated_sub_into_pc_with_sp_should_match_native)
+  TESTENTRY (relocated_sub_pc_from_sp_into_pc_should_match_native)
+  TESTENTRY (relocated_sub_rm_from_pc_should_match_native)
+  TESTENTRY (relocated_sub_pc_from_rn_should_match_native)
+  TESTENTRY (relocated_sub_into_sp_should_match_native)
 #endif
 TESTLIST_END ()
 
@@ -993,14 +1001,14 @@ TESTCASE (pc_relative_sub_with_pc_on_rhs_and_dest_should_be_rewritten)
 {
   BranchScenario bs = {
     ARM_INS_SUB,
-    { 0xe04cf00f }, 1,          /* sub pc, ip, pc               */
+    { 0xe04cf00f }, 1,          /* sub pc, ip, pc      */
     {
-      0xe92d8001,               /* push {r0, pc}                */
-      0xe28c0000,               /* add r0, ip, #0               */
-      0xe2400c08,               /* sub r0, r0, <0xXX >>> 0xc*2> */
-      0xe2400008,               /* sub r0, r0, 0xXX             */
-      0xe58d0004,               /* str r0, [sp, #4]             */
-      0xe8bd8001,               /* pop {r0, pc}                 */
+      0xe92d8001,               /* push {r0, pc}       */
+      0xe1a0000c,               /* mov r0, ip          */
+      0xe2400c08,               /* sub r0, r0, #8, #24 */
+      0xe2400008,               /* sub r0, r0, #8      */
+      0xe58d0004,               /* str r0, [sp, #4]    */
+      0xe8bd8001                /* pop {r0, pc}        */
     }, 6,
     -1, -1,
     -1, -1
@@ -1032,14 +1040,14 @@ TESTCASE (pc_relative_sub_rd_pc_rm_should_be_rewritten)
 {
   BranchScenario bs = {
     ARM_INS_SUB,
-    { 0xe04f300c }, 1,          /* sub r3, pc, ip */
+    { 0xe04f300c }, 1,          /* sub r3, pc, ip      */
     {
-      0xe59f3000,               /* ldr r3, [pc]   */
-      0xe24c3000,               /* sub r3, ip, #0 */
-      0xffffffff                /* <calculated PC */
-                                /*  goes here>    */
-    }, 3,
-    2, 0,
+      0xe1a0300c,               /* mov r3, ip          */
+      0xe2633000,               /* rsb r3, r3, #0      */
+      0xe2833c08,               /* add r3, r3, #8, #24 */
+      0xe2833008                /* add r3, r3, #8      */
+    }, 4,
+    -1, -1,
     -1, -1
   };
   branch_scenario_execute (&bs, fixture);
@@ -1049,15 +1057,13 @@ TESTCASE (pc_relative_sub_rd_rn_pc_should_be_rewritten)
 {
   BranchScenario bs = {
     ARM_INS_SUB,
-    { 0xe04c300f }, 1,          /* sub r3, ip, pc   */
+    { 0xe04c300f }, 1,          /* sub r3, ip, pc      */
     {
-      0xe59f3004,               /* ldr r3, [pc, #4] */
-      0xe2633000,               /* rsb r3, r3, #0   */
-      0xe28c3000,               /* add r3, ip, #0   */
-      0xffffffff                /* <calculated PC   */
-                                /*  goes here>      */
-    }, 4,
-    3, 0,
+      0xe1a0300c,               /* mov r3, ip          */
+      0xe2433c08,               /* sub r3, r3, #8, #24 */
+      0xe2433008                /* sub r3, r3, #8      */
+    }, 3,
+    -1, -1,
     -1, -1
   };
   branch_scenario_execute (&bs, fixture);
@@ -1126,14 +1132,72 @@ TESTCASE (pc_relative_sub_shift_reg_should_be_rewritten)
 {
   BranchScenario bs = {
     ARM_INS_SUB,
-    { 0xe04f3101 }, 1,          /* sub r3, pc, r1, lsl #2       */
+    { 0xe04f3101 }, 1,          /* sub r3, pc, r1, lsl #2 */
     {
-      0xe2813000,               /* add r3, r1, #0               */
-      0xe1a03103,               /* lsl r3, r3, #2               */
-      0xe2633000,               /* rsb r3, r3, #0               */
-      0xe2833c08,               /* add r3, r3, <0xXX >>> 0xc*2> */
-      0xe2833008,               /* add r3, r3, 0xXX             */
-    }, 5,
+      0xe1a03101,               /* lsl r3, r1, #2         */
+      0xe2633000,               /* rsb r3, r3, #0         */
+      0xe2833c08,               /* add r3, r3, #8, #24    */
+      0xe2833008                /* add r3, r3, #8         */
+    }, 4,
+    -1, -1,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_sub_into_pc_with_sp_should_see_original_sp)
+{
+  BranchScenario bs = {
+    ARM_INS_SUB,
+    { 0xe04ff00d }, 1,          /* sub pc, pc, sp      */
+    {
+      0xe92d8001,               /* push {r0, pc}       */
+      0xe28d0008,               /* add r0, sp, #8      */
+      0xe2600000,               /* rsb r0, r0, #0      */
+      0xe2800c08,               /* add r0, r0, #8, #24 */
+      0xe2800008,               /* add r0, r0, #8      */
+      0xe58d0004,               /* str r0, [sp, #4]    */
+      0xe8bd8001                /* pop {r0, pc}        */
+    }, 7,
+    -1, -1,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_sub_pc_from_sp_into_pc_should_see_original_sp)
+{
+  BranchScenario bs = {
+    ARM_INS_SUB,
+    { 0xe04df00f }, 1,          /* sub pc, sp, pc      */
+    {
+      0xe92d8001,               /* push {r0, pc}       */
+      0xe28d0008,               /* add r0, sp, #8      */
+      0xe2400c08,               /* sub r0, r0, #8, #24 */
+      0xe2400008,               /* sub r0, r0, #8      */
+      0xe58d0004,               /* str r0, [sp, #4]    */
+      0xe8bd8001                /* pop {r0, pc}        */
+    }, 6,
+    -1, -1,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_sub_into_sp_should_not_compute_in_sp)
+{
+  BranchScenario bs = {
+    ARM_INS_SUB,
+    { 0xe04fd001 }, 1,          /* sub sp, pc, r1      */
+    {
+      0xe92d8002,               /* push {r1, pc}       */
+      0xe2611000,               /* rsb r1, r1, #0      */
+      0xe2811c08,               /* add r1, r1, #8, #24 */
+      0xe2811008,               /* add r1, r1, #8      */
+      0xe58d1004,               /* str r1, [sp, #4]    */
+      0xe8bd0002,               /* pop {r1}            */
+      0xe59dd000                /* ldr sp, [sp]        */
+    }, 7,
     -1, -1,
     -1, -1
   };
@@ -1367,6 +1431,55 @@ TESTCASE (relocated_add_into_sp_should_match_native)
 
   arm_proof_init (&proof, fixture, 0xe08fd001, PROOF_RESULT_SP, 0);
   g_assert_cmphex (arm_proof_run (&proof, 0x1000), ==, proof.pc + 0x1000);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_sub_into_pc_with_sp_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe04ff00d, PROOF_RESULT_LANDING,
+      0x60000000);
+  arm_proof_land_at (&proof, proof.pc - proof.sp);
+  g_assert_cmpuint (arm_proof_run (&proof, 0), ==, 1);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_sub_pc_from_sp_into_pc_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe04df00f, PROOF_RESULT_LANDING,
+      0x60000000);
+  arm_proof_land_at (&proof, proof.sp - proof.pc);
+  g_assert_cmpuint (arm_proof_run (&proof, 0), ==, 1);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_sub_rm_from_pc_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe04f3001, PROOF_RESULT_R3, 0);
+  g_assert_cmphex (arm_proof_run (&proof, 0x1000), ==, proof.pc - 0x1000);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_sub_pc_from_rn_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe041300f, PROOF_RESULT_R3, 0);
+  g_assert_cmphex (arm_proof_run (&proof, 0x1000), ==, 0x1000 - proof.pc);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_sub_into_sp_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe04fd001, PROOF_RESULT_SP, 0);
+  g_assert_cmphex (arm_proof_run (&proof, 0x1000), ==, proof.pc - 0x1000);
   arm_proof_finalize (&proof);
 }
 
