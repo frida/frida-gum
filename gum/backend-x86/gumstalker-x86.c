@@ -577,6 +577,8 @@ static void gum_exec_block_backpatch_jmp (GumExecBlock * block,
     gsize code_offset, GumPrologType opened_prolog);
 static void gum_exec_block_backpatch_inline_cache (GumExecBlock * block,
     GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn);
+static void gum_exec_block_backpatch_call_inline_cache (GumExecBlock * block,
+    GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn);
 static void gum_exec_block_backpatch_excluded_call (GumExecBlock * block,
     GumExecCtx * ctx, GumIcEntry * entry, gpointer from_insn);
 static void gum_exec_block_backpatch_jump_target (GumExecBlock * block,
@@ -5520,6 +5522,24 @@ gum_exec_block_backpatch_inline_cache (GumExecBlock * block,
 }
 
 static void
+gum_exec_block_backpatch_call_inline_cache (GumExecBlock * block,
+                                            GumExecCtx * ctx,
+                                            GumExecBlock * from,
+                                            gpointer from_insn)
+{
+  gboolean exclusions_suspended;
+
+  exclusions_suspended = ctx->activation_target != NULL;
+  if (exclusions_suspended && block != NULL &&
+      _gum_code_store_is_excluding_call (ctx->store, block->real_start))
+  {
+    return;
+  }
+
+  gum_exec_block_backpatch_inline_cache (block, ctx, from, from_insn);
+}
+
+static void
 gum_exec_block_backpatch_excluded_call (GumExecBlock * block,
                                         GumExecCtx * ctx,
                                         GumIcEntry * entry,
@@ -6535,7 +6555,7 @@ gum_exec_block_write_call_invoke_code (GumExecBlock * block,
     gum_exec_ctx_write_load_ctx_from_frame (gc->opened_prolog,
         GUM_X86_CTX_ARG_REG, cws);
     gum_x86_writer_put_call_address_with_aligned_arguments (cws, GUM_CALL_CAPI,
-        GUM_ADDRESS (gum_exec_block_backpatch_inline_cache), 4,
+        GUM_ADDRESS (gum_exec_block_backpatch_call_inline_cache), 4,
         GUM_ARG_REGISTER, GUM_X86_XAX,
         GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG,
         GUM_ARG_ADDRESS, GUM_ADDRESS (block),

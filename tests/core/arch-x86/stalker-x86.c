@@ -151,6 +151,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (sharers_should_run_link_fields_being_patched)
   TESTENTRY (sharers_should_run_inline_caches_being_filled)
   TESTENTRY (activation_should_complete_through_link_made_by_sharer)
+  TESTENTRY (excluded_indirect_call_should_stay_excluded_after_activation)
+  TESTENTRY (activation_window_should_link_its_own_blocks)
   TESTENTRY (summons_should_unfollow_thread_spinning_in_linked_code)
   TESTENTRY (unfollow_should_summon_thread_that_only_ran_linked_code)
   TESTENTRY (summons_should_unfollow_thread_spinning_among_sharers)
@@ -1664,6 +1666,7 @@ await_thread_in_syscall (GumThreadId thread_id,
 #define SUMMON_DEADLINE_SECONDS 30
 
 typedef guint (* SharingWorkloadFunc) (guint n);
+typedef guint (* ActivationLoopFunc) (guint n);
 typedef guint (* SpinnerFunc) (guint n);
 typedef void (* SummonSpinFunc) (gpointer spinner);
 typedef enum _SummonParkCall SummonParkCall;
@@ -1900,6 +1903,7 @@ static gboolean spinner_thread_await_iterations (SpinnerThread * self,
 static gpointer run_spinner_thread (gpointer data);
 static void count_excluded_transforms (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static guint count_execs_at (GumFakeEventSink * sink, gconstpointer location);
 static void summon_code_init (SummonCode * self, GumStalker * stalker);
 static void summon_code_clear (SummonCode * self);
 static gpointer write_excluded_trampoline (gpointer page, gpointer target,
@@ -1950,12 +1954,17 @@ static void mark_park_call (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static gpointer run_parked_func (gpointer data);
 static void park_until_released (Parking * parking);
+static guint run_activation_window (GumStalker * stalker,
+    ActivationLoopFunc loop, guint n);
 static guint activation_caller (guint x);
+static guint activation_indirect_caller (guint x);
 static guint activation_target (guint x);
 static guint activation_epilogue (guint x);
 static guint activation_excluded (guint x);
 
 static GPrivate sharing_loop_key;
+static guint (* volatile activation_indirect_callee) (guint x) =
+    activation_excluded;
 
 TESTCASE (shared_store_should_serve_blocks_compiled_by_other_thread)
 {
@@ -2403,6 +2412,96 @@ TESTCASE (activation_should_complete_through_link_made_by_sharer)
   g_assert_cmpuint (state.n_excluded_transforms, ==, 0);
 
   g_object_unref (transformer);
+}
+
+TESTCASE (excluded_indirect_call_should_stay_excluded_after_activation)
+{
+  gconstpointer excluded_start = GUM_FUNCPTR_TO_POINTER (activation_excluded);
+  GumMemoryRange excluded;
+  GumStalkerTransformer * transformer;
+  SharingThread sharer;
+  GumFakeEventSink * sink;
+  guint result;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  excluded.base_address = GUM_ADDRESS (excluded_start);
+  excluded.size = 1;
+  gum_stalker_exclude (fixture->stalker, &excluded);
+
+  transformer = make_keyed_transformer ("activation");
+
+  sharing_thread_start (&sharer, fixture->stalker, transformer, GUM_EXEC,
+      activation_target, activation_indirect_caller);
+  sdc_await_run_confirmation (&sharer.channel);
+
+  sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  sink->mask = GUM_EXEC;
+
+  gum_stalker_follow_me (fixture->stalker, transformer, GUM_EVENT_SINK (sink));
+  gum_stalker_deactivate (fixture->stalker);
+  gum_stalker_activate (fixture->stalker,
+      GUM_FUNCPTR_TO_POINTER (activation_target));
+  activation_indirect_caller (3);
+  result = activation_caller (1);
+  activation_indirect_caller (5);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  sharing_thread_run_late (&sharer);
+  sharing_thread_finish (&sharer);
+
+  g_assert_cmpuint (result, ==, activation_target (1));
+  g_assert_cmpuint (count_execs_at (sink, excluded_start), ==, 3);
+  g_assert_cmpuint (count_execs_at (sharer.sink, excluded_start), ==, 0);
+
+  g_object_unref (sink);
+  g_object_unref (transformer);
+}
+
+TESTCASE (activation_window_should_link_its_own_blocks)
+{
+  const gsize page_size = gum_query_page_size ();
+  gpointer code;
+  GumX86Writer cw;
+  gconstpointer loop = "loop";
+  GumMemoryRange excluded;
+  ActivationLoopFunc window_loop;
+  guint few_visits, many_visits;
+
+  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+
+  gum_x86_writer_init (&cw, code);
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  put_load_first_argument_after_push (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_label (&cw, loop);
+  gum_x86_writer_put_dec_reg (&cw, GUM_X86_EBX);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JNE, loop, GUM_NO_HINT);
+  gum_x86_writer_put_mov_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EBX);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+  gum_x86_writer_flush (&cw);
+  gum_x86_writer_clear (&cw);
+  gum_memory_mark_code (code, page_size);
+
+  window_loop = GUM_POINTER_TO_FUNCPTR (ActivationLoopFunc, code);
+
+  excluded.base_address = GUM_ADDRESS (code);
+  excluded.size = page_size;
+  gum_stalker_exclude (fixture->stalker, &excluded);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  run_activation_window (fixture->stalker, window_loop, 3);
+  few_visits = run_activation_window (fixture->stalker, window_loop, 3);
+  many_visits = run_activation_window (fixture->stalker, window_loop, 1000);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (many_visits, ==, few_visits);
+
+  gum_memory_free (code, page_size);
 }
 
 TESTCASE (summons_should_unfollow_thread_spinning_in_linked_code)
@@ -3528,6 +3627,24 @@ count_excluded_transforms (GumStalkerIterator * iterator,
   }
 }
 
+static guint
+count_execs_at (GumFakeEventSink * sink,
+                gconstpointer location)
+{
+  guint n, i;
+
+  n = 0;
+  for (i = 0; i != sink->events->length; i++)
+  {
+    const GumEvent * ev = gum_metal_array_element_at (sink->events, i);
+
+    if (ev->type == GUM_EXEC && ev->exec.location == location)
+      n++;
+  }
+
+  return n;
+}
+
 #ifndef HAVE_WINDOWS
 static guint8 summon_read_buffer;
 #endif
@@ -4107,6 +4224,23 @@ park_until_released (Parking * parking)
 }
 
 STALKED_CODE static guint
+run_activation_window (GumStalker * stalker,
+                       ActivationLoopFunc loop,
+                       guint n)
+{
+  guint visits_before;
+
+  visits_before = _gum_stalker_get_current_entry_gate_visits ();
+
+  gum_stalker_deactivate (stalker);
+  gum_stalker_activate (stalker, GUM_FUNCPTR_TO_POINTER (activation_target));
+  loop (n);
+  activation_caller (1);
+
+  return _gum_stalker_get_current_entry_gate_visits () - visits_before;
+}
+
+STALKED_CODE static guint
 activation_caller (guint x)
 {
   volatile guint acc = x;
@@ -4114,6 +4248,18 @@ activation_caller (guint x)
 
   for (i = 0; i != x; i++)
     acc = activation_target (acc);
+
+  return acc;
+}
+
+STALKED_CODE static guint
+activation_indirect_caller (guint x)
+{
+  volatile guint acc = x;
+  guint i;
+
+  for (i = 0; i != x; i++)
+    acc = activation_indirect_callee (acc);
 
   return acc;
 }
