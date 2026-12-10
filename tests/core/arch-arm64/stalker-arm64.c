@@ -813,7 +813,7 @@ struct _SummonSpinner
   GumStalkerTransformer * transformer;
   SummonSpinFunc spin;
   gboolean park_first;
-  gint read_fd;
+  gpointer read_source;
 
   GThread * thread;
   volatile gint parked;
@@ -1479,10 +1479,10 @@ static void summon_hot_spinner_start (SummonSpinner * self,
 #ifndef HAVE_WINDOWS
 static void summon_reader_escape (SummonSpinner * relinker,
     SummonSpinner * reader, GumStalker * stalker,
-    GumStalkerTransformer * transformer, SummonCode * code, gint zero_fd,
-    const gint * pipe_fds);
+    GumStalkerTransformer * transformer, SummonCode * code,
+    gpointer zero_source, gpointer pipe_source);
 static void summon_reader_start (SummonSpinner * self, GumStalker * stalker,
-    GumStalkerTransformer * transformer, SummonCode * code, gint fd);
+    GumStalkerTransformer * transformer, SummonCode * code, gpointer source);
 static void await_thread_blocked (GumThreadId thread_id);
 static gboolean collect_thread_state (const GumThreadDetails * details,
     gpointer user_data);
@@ -6100,7 +6100,8 @@ TESTCASE (system_call_return_should_unfollow_thread_that_escaped_summons)
   g_assert_cmpint (pipe (pipe_fds), ==, 0);
 
   summon_reader_escape (&relinker, &reader, fixture->stalker, transformer,
-      &code, zero_fd, pipe_fds);
+      &code, GINT_TO_POINTER (zero_fd), GINT_TO_POINTER (pipe_fds[0]));
+  close (pipe_fds[1]);
   g_assert_true (summon_spinner_await_departure (&reader, NULL));
   g_assert_true (summon_spinner_is_stalked (&relinker));
 
@@ -6137,7 +6138,8 @@ TESTCASE (garbage_collect_should_unfollow_thread_that_escaped_summons)
   g_assert_cmpint (pipe (pipe_fds), ==, 0);
 
   summon_reader_escape (&relinker, &reader, fixture->stalker, transformer,
-      &code, zero_fd, pipe_fds);
+      &code, GINT_TO_POINTER (zero_fd), GINT_TO_POINTER (pipe_fds[0]));
+  close (pipe_fds[1]);
   summon_spinner_await_progress (&reader);
   g_assert_true (summon_spinner_is_stalked (&reader));
 
@@ -6500,15 +6502,17 @@ summon_code_init (SummonCode * self,
       G_STRUCT_OFFSET (SummonSpinner, stop));
   gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_W17, ARM64_REG_X19,
       G_STRUCT_OFFSET (SummonSpinner, stopped));
-  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_W0, ARM64_REG_X19,
-      G_STRUCT_OFFSET (SummonSpinner, read_fd));
 #ifdef HAVE_LINUX
+  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_W0, ARM64_REG_X19,
+      G_STRUCT_OFFSET (SummonSpinner, read_source));
   gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X1,
       GUM_ADDRESS (&summon_read_buffer));
   gum_arm64_writer_put_ldr_reg_u64 (&cw, ARM64_REG_X2, 1);
   gum_arm64_writer_put_ldr_reg_u64 (&cw, ARM64_REG_X8, __NR_read);
   gum_arm64_writer_put_svc_imm (&cw, 0);
 #else
+  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_W0, ARM64_REG_X19,
+      G_STRUCT_OFFSET (SummonSpinner, read_source));
   gum_arm64_writer_put_call_address_with_arguments (&cw,
       GUM_ADDRESS (gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (read))), 3,
       GUM_ARG_REGISTER, ARM64_REG_X0,
@@ -6760,18 +6764,16 @@ summon_reader_escape (SummonSpinner * relinker,
                       GumStalker * stalker,
                       GumStalkerTransformer * transformer,
                       SummonCode * code,
-                      gint zero_fd,
-                      const gint * pipe_fds)
+                      gpointer zero_source,
+                      gpointer pipe_source)
 {
-  summon_reader_start (relinker, stalker, transformer, code, zero_fd);
+  summon_reader_start (relinker, stalker, transformer, code, zero_source);
   summon_spinner_await_progress (relinker);
-  summon_reader_start (reader, stalker, transformer, code, pipe_fds[0]);
+  summon_reader_start (reader, stalker, transformer, code, pipe_source);
   await_thread_blocked (reader->thread_id);
 
   gum_stalker_unfollow (stalker, reader->thread_id);
   summon_spinner_await_progress (relinker);
-
-  close (pipe_fds[1]);
 }
 
 static void
@@ -6779,13 +6781,13 @@ summon_reader_start (SummonSpinner * self,
                      GumStalker * stalker,
                      GumStalkerTransformer * transformer,
                      SummonCode * code,
-                     gint fd)
+                     gpointer source)
 {
   memset (self, 0, sizeof (SummonSpinner));
   self->stalker = stalker;
   self->transformer = transformer;
   self->spin = code->read_spin;
-  self->read_fd = fd;
+  self->read_source = source;
 
   self->thread = g_thread_new ("stalker-test-reader", run_summon_spinner,
       self);
