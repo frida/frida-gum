@@ -53,6 +53,8 @@ static gboolean gum_thumb_relocator_rewrite_bl (GumThumbRelocator * self,
     cs_mode target_mode, GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_cbz (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
+static gboolean gum_thumb_relocator_rewrite_it_child (GumThumbRelocator * self,
+    GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_it_block_start (
     GumThumbRelocator * self, GumCodeGenCtx * ctx);
 static void gum_thumb_relocator_rewrite_it_block_else (GumThumbRelocator * self,
@@ -439,6 +441,9 @@ gum_thumb_relocator_write_instruction (GumThumbRelocator * self,
       rewritten = gum_thumb_relocator_rewrite_it_block_start (self, &ctx);
       break;
   }
+
+  if (!rewritten && self->it_block.active)
+    rewritten = gum_thumb_relocator_rewrite_it_child (self, &ctx);
 
   if (!rewritten)
     gum_thumb_writer_put_bytes (ctx.output, insn->bytes, insn->size);
@@ -939,6 +944,122 @@ gum_thumb_relocator_rewrite_cbz (GumThumbRelocator * self,
   gum_thumb_writer_put_pop_regs (ctx->output, 2, ARM_REG_R0, ARM_REG_PC);
 
   gum_thumb_writer_put_label (ctx->output, is_false);
+
+  return TRUE;
+}
+
+static gboolean
+gum_thumb_relocator_rewrite_it_child (GumThumbRelocator * self,
+                                      GumCodeGenCtx * ctx)
+{
+  guint16 insn, rd, rn, rm, imm, first, second;
+
+  if (ctx->insn->size != 2)
+    return FALSE;
+
+  memcpy (&insn, ctx->insn->bytes, sizeof (insn));
+  insn = GUINT16_FROM_LE (insn);
+
+  rd = insn & 7;
+  rn = (insn >> 3) & 7;
+  rm = rn;
+
+  switch (insn >> 11)
+  {
+    case 0x00:
+    case 0x01:
+    case 0x02:
+      imm = (insn >> 6) & 0x1f;
+      first = 0xea4f;
+      second = ((imm >> 2) << 12) | (rd << 8) | ((imm & 3) << 6) |
+          ((insn >> 11) << 4) | rm;
+      break;
+    case 0x03:
+    {
+      const guint16 add_sub_ops[] = { 0xeb00, 0xeba0, 0xf100, 0xf1a0 };
+
+      first = add_sub_ops[(insn >> 9) & 3] | rn;
+      second = (rd << 8) | ((insn >> 6) & 7);
+      break;
+    }
+    case 0x04:
+      rd = (insn >> 8) & 7;
+      first = 0xf04f;
+      second = (rd << 8) | (insn & 0xff);
+      break;
+    case 0x06:
+    case 0x07:
+      rd = (insn >> 8) & 7;
+      first = (((insn >> 11) == 0x06) ? 0xf100 : 0xf1a0) | rd;
+      second = (rd << 8) | (insn & 0xff);
+      break;
+    case 0x08:
+      if ((insn & 0x0400) != 0)
+        return FALSE;
+
+      switch ((insn >> 6) & 0xf)
+      {
+        case 0x0:
+          first = 0xea00 | rd;
+          second = (rd << 8) | rm;
+          break;
+        case 0x1:
+          first = 0xea80 | rd;
+          second = (rd << 8) | rm;
+          break;
+        case 0x2:
+          first = 0xfa00 | rd;
+          second = 0xf000 | (rd << 8) | rm;
+          break;
+        case 0x3:
+          first = 0xfa20 | rd;
+          second = 0xf000 | (rd << 8) | rm;
+          break;
+        case 0x4:
+          first = 0xfa40 | rd;
+          second = 0xf000 | (rd << 8) | rm;
+          break;
+        case 0x5:
+          first = 0xeb40 | rd;
+          second = (rd << 8) | rm;
+          break;
+        case 0x6:
+          first = 0xeb60 | rd;
+          second = (rd << 8) | rm;
+          break;
+        case 0x7:
+          first = 0xfa60 | rd;
+          second = 0xf000 | (rd << 8) | rm;
+          break;
+        case 0x9:
+          first = 0xf1c0 | rn;
+          second = rd << 8;
+          break;
+        case 0xc:
+          first = 0xea40 | rd;
+          second = (rd << 8) | rm;
+          break;
+        case 0xd:
+          first = 0xfb00 | rn;
+          second = 0xf000 | (rd << 8) | rd;
+          break;
+        case 0xe:
+          first = 0xea20 | rd;
+          second = (rd << 8) | rm;
+          break;
+        case 0xf:
+          first = 0xea6f;
+          second = (rd << 8) | rm;
+          break;
+        default:
+          return FALSE;
+      }
+      break;
+    default:
+      return FALSE;
+  }
+
+  gum_thumb_writer_put_instruction_wide (ctx->output, first, second);
 
   return TRUE;
 }

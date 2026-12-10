@@ -36,6 +36,13 @@ TESTLIST_BEGIN (thumbrelocator)
   TESTENTRY (it_block_with_b_should_be_rewritten)
   TESTENTRY (it_block_should_be_rewritten_as_a_whole)
   TESTENTRY (it_block_with_eoi_insn_should_be_rewritten)
+  TESTENTRY (it_block_shift_imm_child_should_not_set_flags)
+  TESTENTRY (it_block_add_sub_reg_child_should_not_set_flags)
+  TESTENTRY (it_block_add_sub_imm3_child_should_not_set_flags)
+  TESTENTRY (it_block_mov_imm_child_should_not_set_flags)
+  TESTENTRY (it_block_add_sub_imm8_child_should_not_set_flags)
+  TESTENTRY (it_block_data_processing_child_should_not_set_flags)
+  TESTENTRY (it_block_compare_child_should_be_kept)
   TESTENTRY (eob_and_eoi_on_ret)
 TESTLIST_END ()
 
@@ -810,14 +817,16 @@ TESTCASE (it_block_with_pc_relative_load_should_be_rewritten)
  };
  const guint16 expected_output[] = {
    GUINT16_TO_LE (0x2800),      /* cmp r0, #0         */
-   GUINT16_TO_LE (0xd001),      /* beq if_true        */
+   GUINT16_TO_LE (0xd002),      /* beq if_true        */
    /* if_false:                                       */
-   GUINT16_TO_LE (0x3001),      /* adds r0, #1        */
-   GUINT16_TO_LE (0xe002),      /* b next_instruction */
+   GUINT16_TO_LE (0xf100),
+   GUINT16_TO_LE (0x0001),      /* add.w r0, r0, #1   */
+   GUINT16_TO_LE (0xe003),      /* b next_instruction */
    /* if_true:                                        */
    GUINT16_TO_LE (0x4800),      /* ldr r0, [pc, #0]   */
    GUINT16_TO_LE (0x6800),      /* ldr r0, [r0, #0]   */
-   GUINT16_TO_LE (0x3001),      /* adds r0, #1        */
+   GUINT16_TO_LE (0xf100),
+   GUINT16_TO_LE (0x0001),      /* add.w r0, r0, #1   */
    /* next_instruction:                               */
   };
   const cs_insn * insn;
@@ -895,9 +904,9 @@ TESTCASE (it_block_with_b_should_be_rewritten)
   const guint16 expected_output[] = {
     GUINT16_TO_LE (0xb580),                         /* push {r7, lr}       */
     GUINT16_TO_LE (0x2801),                         /* cmp r0, #1          */
-    GUINT16_TO_LE (0xd001),                         /* beq if_true         */
+    GUINT16_TO_LE (0xd002),                         /* beq if_true         */
     /* if_false:                                                           */
-    GUINT16_TO_LE (0x1c4f),                         /* adds r7, r1, #1     */
+    GUINT16_TO_LE (0xf101), GUINT16_TO_LE (0x0701), /* add.w r7, r1, #1    */
     GUINT16_TO_LE (0xe006),                         /* b next_instruction  */
     /* if_true:                                                            */
     GUINT16_TO_LE (0xf101), GUINT16_TO_LE (0x37ff), /* add.w r7, r1, #-1   */
@@ -1015,6 +1024,172 @@ TESTCASE (it_block_with_eoi_insn_should_be_rewritten)
 
   check_output (input, sizeof (input), fixture->output, expected_output,
       sizeof (expected_output));
+}
+
+typedef struct _ItChildRewrite ItChildRewrite;
+
+struct _ItChildRewrite
+{
+  guint16 child;
+  guint16 expected[2];
+};
+
+static void assert_it_children_rewritten (TestThumbRelocatorFixture * fixture,
+    const ItChildRewrite * rewrites, guint n);
+static void assert_it_child_rewritten (TestThumbRelocatorFixture * fixture,
+    guint16 child, const guint16 * expected_child,
+    guint expected_child_length);
+
+TESTCASE (it_block_shift_imm_child_should_not_set_flags)
+{
+  const ItChildRewrite rewrites[] = {
+    { 0x00d1, { 0xea4f, 0x01c2 } }, /* mov.w r1, r2, lsl #3 */
+    { 0x0823, { 0xea4f, 0x0314 } }, /* mov.w r3, r4, lsr #32 */
+    { 0x1475, { 0xea4f, 0x4566 } }, /* mov.w r5, r6, asr #17 */
+    { 0x0008, { 0xea4f, 0x0001 } }, /* mov.w r0, r1 */
+  };
+
+  assert_it_children_rewritten (fixture, rewrites, G_N_ELEMENTS (rewrites));
+}
+
+TESTCASE (it_block_add_sub_reg_child_should_not_set_flags)
+{
+  const ItChildRewrite rewrites[] = {
+    { 0x1888, { 0xeb01, 0x0002 } }, /* add.w r0, r1, r2 */
+    { 0x1a8b, { 0xeba1, 0x0302 } }, /* sub.w r3, r1, r2 */
+  };
+
+  assert_it_children_rewritten (fixture, rewrites, G_N_ELEMENTS (rewrites));
+}
+
+TESTCASE (it_block_add_sub_imm3_child_should_not_set_flags)
+{
+  const ItChildRewrite rewrites[] = {
+    { 0x1ccb, { 0xf101, 0x0303 } }, /* add.w r3, r1, #3 */
+    { 0x1e4f, { 0xf1a1, 0x0701 } }, /* sub.w r7, r1, #1 */
+  };
+
+  assert_it_children_rewritten (fixture, rewrites, G_N_ELEMENTS (rewrites));
+}
+
+TESTCASE (it_block_mov_imm_child_should_not_set_flags)
+{
+  const ItChildRewrite rewrites[] = {
+    { 0x2007, { 0xf04f, 0x0007 } }, /* mov.w r0, #7 */
+    { 0x27ff, { 0xf04f, 0x07ff } }, /* mov.w r7, #255 */
+  };
+
+  assert_it_children_rewritten (fixture, rewrites, G_N_ELEMENTS (rewrites));
+}
+
+TESTCASE (it_block_add_sub_imm8_child_should_not_set_flags)
+{
+  const ItChildRewrite rewrites[] = {
+    { 0x3001, { 0xf100, 0x0001 } }, /* add.w r0, r0, #1 */
+    { 0x3bc0, { 0xf1a3, 0x03c0 } }, /* sub.w r3, r3, #192 */
+  };
+
+  assert_it_children_rewritten (fixture, rewrites, G_N_ELEMENTS (rewrites));
+}
+
+TESTCASE (it_block_data_processing_child_should_not_set_flags)
+{
+  const ItChildRewrite rewrites[] = {
+    { 0x4011, { 0xea01, 0x0102 } }, /* and.w r1, r1, r2 */
+    { 0x4051, { 0xea81, 0x0102 } }, /* eor.w r1, r1, r2 */
+    { 0x4091, { 0xfa01, 0xf102 } }, /* lsl.w r1, r1, r2 */
+    { 0x40d1, { 0xfa21, 0xf102 } }, /* lsr.w r1, r1, r2 */
+    { 0x4111, { 0xfa41, 0xf102 } }, /* asr.w r1, r1, r2 */
+    { 0x4151, { 0xeb41, 0x0102 } }, /* adc.w r1, r1, r2 */
+    { 0x4191, { 0xeb61, 0x0102 } }, /* sbc.w r1, r1, r2 */
+    { 0x41d1, { 0xfa61, 0xf102 } }, /* ror.w r1, r1, r2 */
+    { 0x4251, { 0xf1c2, 0x0100 } }, /* rsb.w r1, r2, #0 */
+    { 0x4311, { 0xea41, 0x0102 } }, /* orr.w r1, r1, r2 */
+    { 0x4351, { 0xfb02, 0xf101 } }, /* mul r1, r2, r1 */
+    { 0x4391, { 0xea21, 0x0102 } }, /* bic.w r1, r1, r2 */
+    { 0x43d1, { 0xea6f, 0x0102 } }, /* mvn.w r1, r2 */
+  };
+
+  assert_it_children_rewritten (fixture, rewrites, G_N_ELEMENTS (rewrites));
+}
+
+static void
+assert_it_children_rewritten (TestThumbRelocatorFixture * fixture,
+                              const ItChildRewrite * rewrites,
+                              guint n)
+{
+  guint i;
+
+  for (i = 0; i != n; i++)
+  {
+    if (i != 0)
+    {
+      gum_thumb_relocator_clear (&fixture->rl);
+      gum_thumb_writer_reset (&fixture->tw, fixture->output);
+      fixture->tw.pc = 1024;
+    }
+
+    assert_it_child_rewritten (fixture, rewrites[i].child,
+        rewrites[i].expected, G_N_ELEMENTS (rewrites[i].expected));
+  }
+}
+
+static void
+assert_it_child_rewritten (TestThumbRelocatorFixture * fixture,
+                           guint16 child,
+                           const guint16 * expected_child,
+                           guint expected_child_length)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0x2800),          /* cmp r0, #0         */
+    GUINT16_TO_LE (0xbf08),          /* it eq              */
+    GUINT16_TO_LE (child),
+  };
+  guint16 expected_output[5] = {
+    GUINT16_TO_LE (0x2800),          /* cmp r0, #0         */
+    GUINT16_TO_LE (0xd000),          /* beq if_true        */
+    /* if_false:                                           */
+    GUINT16_TO_LE (0xe000),          /* b next_instruction */
+    /* if_true:                                            */
+  };
+  guint i;
+
+  expected_output[2] |= GUINT16_TO_LE (expected_child_length - 1);
+  for (i = 0; i != expected_child_length; i++)
+    expected_output[3 + i] = GUINT16_TO_LE (expected_child[i]);
+
+  SETUP_RELOCATOR_WITH (input);
+
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, NULL), ==, 2);
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, NULL), ==, 6);
+  gum_thumb_relocator_write_all (&fixture->rl);
+  gum_thumb_writer_flush (&fixture->tw);
+
+  check_output (input, sizeof (input), fixture->output, expected_output,
+      (3 + expected_child_length) * sizeof (guint16));
+}
+
+TESTCASE (it_block_compare_child_should_be_kept)
+{
+  const guint16 children[] = {
+    0x2805, /* cmpeq r0, #5 */
+    0x4288, /* cmpeq r0, r1 */
+    0x42c8, /* cmneq r0, r1 */
+    0x4208, /* tsteq r0, r1 */
+  };
+  guint i;
+
+  for (i = 0; i != G_N_ELEMENTS (children); i++)
+  {
+    if (i != 0)
+    {
+      gum_thumb_relocator_clear (&fixture->rl);
+      gum_thumb_writer_reset (&fixture->tw, fixture->output);
+      fixture->tw.pc = 1024;
+    }
+
+    assert_it_child_rewritten (fixture, children[i], &children[i], 1);
+  }
 }
 
 TESTCASE (eob_and_eoi_on_ret)
