@@ -12,6 +12,7 @@
 #include <string.h>
 
 #define GUM_DATA_BLOCK_MIN_CAPACITY (sizeof (GumExecBlock) + 1024)
+#define GUM_DEPARTURE_HOLD_MSEC 100
 
 static GumCodeStore * gum_code_store_find_shared (GumStalker * stalker,
     const GumCodeStoreKey * key);
@@ -638,6 +639,40 @@ _gum_code_store_request_summon (GumCodeStore * store)
   g_atomic_int_set (&store->summon_requested, TRUE);
 
   gum_code_store_try_summon (store);
+}
+
+void
+_gum_code_store_hold_departure (GumCodeStore * store)
+{
+  _gum_code_store_renew_departure_hold (store);
+  g_atomic_int_inc (&store->held_departures);
+}
+
+void
+_gum_code_store_renew_departure_hold (GumCodeStore * store)
+{
+  g_atomic_int_set (&store->departure_hold_expiry,
+      (guint) (g_get_monotonic_time () / 1000) + GUM_DEPARTURE_HOLD_MSEC);
+}
+
+void
+_gum_code_store_release_departure (GumCodeStore * store)
+{
+  g_atomic_int_dec_and_test (&store->held_departures);
+}
+
+gboolean
+_gum_code_store_is_holding_departures (GumCodeStore * store)
+{
+  guint expiry, now;
+
+  if (g_atomic_int_get (&store->held_departures) == 0)
+    return FALSE;
+
+  expiry = g_atomic_int_get (&store->departure_hold_expiry);
+  now = g_get_monotonic_time () / 1000;
+
+  return (gint) (expiry - now) > 0;
 }
 
 void

@@ -124,6 +124,8 @@ struct _GumCodeStore
 
   GumSpinlock code_lock;
   volatile gint summon_requested;
+  volatile gint held_departures;
+  volatile gint departure_hold_expiry;
   GumStoreRange * range;
   GumCodeSlab * code_slab;
   GumSlowSlab * slow_slab;
@@ -400,6 +402,12 @@ G_GNUC_INTERNAL gboolean _gum_code_store_is_thread_agnostic (
 #endif
 G_GNUC_INTERNAL void _gum_code_store_unlock (GumCodeStore * store);
 G_GNUC_INTERNAL void _gum_code_store_request_summon (GumCodeStore * store);
+G_GNUC_INTERNAL void _gum_code_store_hold_departure (GumCodeStore * store);
+G_GNUC_INTERNAL void _gum_code_store_renew_departure_hold (
+    GumCodeStore * store);
+G_GNUC_INTERNAL void _gum_code_store_release_departure (GumCodeStore * store);
+G_GNUC_INTERNAL gboolean _gum_code_store_is_holding_departures (
+    GumCodeStore * store);
 #ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL GumExecBlock * _gum_code_store_lookup_image_block (
     GumCodeStore * store, gconstpointer address);
