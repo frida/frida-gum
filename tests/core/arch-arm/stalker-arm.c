@@ -56,6 +56,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_excluded_range_call_events)
   TESTENTRY (arm_excluded_range_ret_events)
   TESTENTRY (thumb_excluded_range_ret_events)
+  TESTENTRY (arm_excluded_callee_registers_should_reach_caller)
+  TESTENTRY (thumb_excluded_callee_registers_should_reach_caller)
+  TESTENTRY (arm_excluded_callee_lr_and_r12_should_reach_caller)
+  TESTENTRY (thumb_excluded_callee_lr_and_r12_should_reach_caller)
   TESTENTRY (arm_pop_pc_ret_events_generated)
   TESTENTRY (thumb_pop_pc_ret_events_generated)
   TESTENTRY (arm_pop_just_pc_ret_events_generated)
@@ -140,6 +144,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_many_callouts_should_not_overflow_literal_pool)
   TESTENTRY (arm_backpatch_should_not_clobber_literals)
   TESTENTRY (thumb_backpatch_should_not_clobber_literals)
+  TESTENTRY (arm_callout_should_be_able_to_write_scratch_registers)
+  TESTENTRY (thumb_callout_should_be_able_to_write_scratch_registers)
+  TESTENTRY (arm_call_probe_should_be_able_to_write_scratch_registers)
+  TESTENTRY (thumb_call_probe_should_be_able_to_write_scratch_registers)
   TESTENTRY (unfollow_should_be_allowed_before_first_transform)
   TESTENTRY (unfollow_should_be_allowed_mid_first_transform)
   TESTENTRY (unfollow_should_be_allowed_after_first_transform)
@@ -269,6 +277,13 @@ struct _WaitLoop
 };
 
 static void store_plt_slot (gpointer mem, gpointer user_data);
+static void test_excluded_callee_registers (TestArmStalkerFixture * fixture,
+    GumAddress code, GumAddress func, guint callee_offset, guint callee_size,
+    guint regs_offset);
+static void assert_scratch_registers_written (const guint32 * regs);
+static void test_excluded_callee_lr_and_r12 (TestArmStalkerFixture * fixture,
+    GumAddress code, GumAddress func, guint callee_offset, guint callee_size,
+    guint regs_offset);
 static void code_patcher_start (CodePatcher * self);
 static void code_patcher_stop (CodePatcher * self);
 static void patch_code_pointer_on_thread (CodePatcher * patcher,
@@ -314,6 +329,18 @@ static void test_backpatch_with_padding (TestArmStalkerFixture * fixture,
     const guint32 * code, guint code_size, gboolean thumb, guint max_nops);
 static void pad_conditional_branch (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static void test_callout_writing_scratch_registers (
+    TestArmStalkerFixture * fixture, GumAddress code, GumAddress func,
+    guint callout_offset, guint regs_offset);
+static void put_scratch_register_writing_callout (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void write_scratch_registers (GumCpuContext * cpu_context,
+    gpointer user_data);
+static void test_call_probe_writing_scratch_registers (
+    TestArmStalkerFixture * fixture, GumAddress code, GumAddress func,
+    GumAddress probe_target, guint regs_offset);
+static void write_scratch_registers_from_probe (GumCallDetails * details,
+    gpointer user_data);
 static void unfollow_during_transform (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void test_invalidation_for_current_thread_with_target (GumAddress target,
@@ -1274,6 +1301,172 @@ TESTCASE (thumb_excluded_range_ret_events)
     GUM_ASSERT_EVENT_ADDR (ret, 1, location, func + 14 + 1);
     GUM_ASSERT_EVENT_ADDR (ret, 1, depth, 0);
   }
+}
+
+TESTCODE (arm_excluded_callee_registers,
+  0x40, 0x4a, 0x2d, 0xe9, /* push {r6, r9, r11, lr}  */
+  0x07, 0x00, 0x00, 0xeb, /* bl write_registers      */
+  0x03, 0x30, 0xa0, 0xe1, /* mov r3, r3              */
+  0x48, 0x00, 0x2d, 0xe9, /* push {r3, r6}           */
+  0x48, 0x00, 0xbd, 0xe8, /* pop {r3, r6}            */
+  0x48, 0x02, 0x2d, 0xe9, /* push {r3, r6, r9}       */
+  0x48, 0x02, 0xbd, 0xe8, /* pop {r3, r6, r9}        */
+  0x18, 0x00, 0x9f, 0xe5, /* ldr r0, regs            */
+  0x48, 0x0a, 0x80, 0xe8, /* stm r0, {r3, r6, r9, r11} */
+  0x40, 0x8a, 0xbd, 0xe8, /* pop {r6, r9, r11, pc}   */
+
+  /* write_registers:                                */
+  0x33, 0x30, 0xa0, 0xe3, /* mov r3, 0x33            */
+  0x66, 0x60, 0xa0, 0xe3, /* mov r6, 0x66            */
+  0x99, 0x90, 0xa0, 0xe3, /* mov r9, 0x99            */
+  0xbb, 0xb0, 0xa0, 0xe3, /* mov r11, 0xbb           */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr                   */
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCODE (thumb_excluded_callee_registers,
+  0x2d, 0xe9, 0x40, 0x4a, /* push.w {r6, r9, r11, lr} */
+  0x00, 0xf0, 0x0c, 0xf8, /* bl write_registers      */
+  0x1b, 0x46,             /* mov r3, r3              */
+  0x48, 0xb4,             /* push {r3, r6}           */
+  0x48, 0xbc,             /* pop {r3, r6}            */
+  0x2d, 0xe9, 0x48, 0x02, /* push.w {r3, r6, r9}     */
+  0xbd, 0xe8, 0x48, 0x02, /* pop.w {r3, r6, r9}      */
+  0x06, 0x48,             /* ldr r0, regs            */
+  0x80, 0xe8, 0x48, 0x0a, /* stm.w r0, {r3, r6, r9, r11} */
+  0xbd, 0xe8, 0x40, 0x8a, /* pop.w {r6, r9, r11, pc} */
+
+  /* write_registers:                                */
+  0x33, 0x23,             /* movs r3, 0x33           */
+  0x66, 0x26,             /* movs r6, 0x66           */
+  0x4f, 0xf0, 0x99, 0x09, /* mov.w r9, 0x99          */
+  0x4f, 0xf0, 0xbb, 0x0b, /* mov.w r11, 0xbb         */
+  0x70, 0x47,             /* bx lr                   */
+  0x00, 0xbf,             /* nop                     */
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCASE (arm_excluded_callee_registers_should_reach_caller)
+{
+  GumAddress code = DUP_TESTCODE (arm_excluded_callee_registers);
+
+  test_excluded_callee_registers (fixture, code, code, 40, 20, 60);
+}
+
+TESTCASE (thumb_excluded_callee_registers_should_reach_caller)
+{
+  GumAddress code = DUP_TESTCODE (thumb_excluded_callee_registers);
+
+  test_excluded_callee_registers (fixture, code, code + 1, 32, 16, 48);
+}
+
+static void
+test_excluded_callee_registers (TestArmStalkerFixture * fixture,
+                                GumAddress code,
+                                GumAddress func,
+                                guint callee_offset,
+                                guint callee_size,
+                                guint regs_offset)
+{
+  guint32 regs[4] = { 0, };
+  GumMemoryRange callee;
+
+  patch_code_pointer (code, regs_offset, GUM_ADDRESS (regs));
+
+  callee.base_address = code + callee_offset;
+  callee.size = callee_size;
+  gum_stalker_exclude (fixture->stalker, &callee);
+
+  FOLLOW_AND_INVOKE (func);
+
+  assert_scratch_registers_written (regs);
+}
+
+static void
+assert_scratch_registers_written (const guint32 * regs)
+{
+  g_assert_cmphex (regs[0], ==, 0x33);
+  g_assert_cmphex (regs[1], ==, 0x66);
+  g_assert_cmphex (regs[2], ==, 0x99);
+  g_assert_cmphex (regs[3], ==, 0xbb);
+}
+
+TESTCODE (arm_excluded_callee_lr_and_r12,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}           */
+  0x03, 0x00, 0x00, 0xeb, /* bl write_lr_and_r12     */
+  0x18, 0x00, 0x9f, 0xe5, /* ldr r0, regs            */
+  0x00, 0xc0, 0x80, 0xe5, /* str r12, [r0]           */
+  0x04, 0xe0, 0x80, 0xe5, /* str lr, [r0, #4]        */
+  0x10, 0x80, 0xbd, 0xe8, /* pop {r4, pc}            */
+
+  /* write_lr_and_r12:                               */
+  0xcc, 0xc0, 0xa0, 0xe3, /* mov r12, 0xcc           */
+  0x0e, 0x20, 0xa0, 0xe1, /* mov r2, lr              */
+  0xee, 0xe0, 0xa0, 0xe3, /* mov lr, 0xee            */
+  0x12, 0xff, 0x2f, 0xe1, /* bx r2                   */
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCODE (thumb_excluded_callee_lr_and_r12,
+  0x10, 0xb5,             /* push {r4, lr}           */
+  0x00, 0xf0, 0x07, 0xf8, /* bl write_lr_and_r12     */
+  0x06, 0x48,             /* ldr r0, regs            */
+  0xc0, 0xf8, 0x00, 0xc0, /* str.w r12, [r0]         */
+  0xc0, 0xf8, 0x04, 0xe0, /* str.w lr, [r0, #4]      */
+  0x10, 0xbd,             /* pop {r4, pc}            */
+  0x00, 0xbf,             /* nop                     */
+
+  /* write_lr_and_r12:                               */
+  0x4f, 0xf0, 0xcc, 0x0c, /* mov.w r12, 0xcc         */
+  0x72, 0x46,             /* mov r2, lr              */
+  0x4f, 0xf0, 0xee, 0x0e, /* mov.w lr, 0xee          */
+  0x10, 0x47,             /* bx r2                   */
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCASE (arm_excluded_callee_lr_and_r12_should_reach_caller)
+{
+  GumAddress code = DUP_TESTCODE (arm_excluded_callee_lr_and_r12);
+
+  test_excluded_callee_lr_and_r12 (fixture, code, code, 24, 16, 40);
+}
+
+TESTCASE (thumb_excluded_callee_lr_and_r12_should_reach_caller)
+{
+  GumAddress code = DUP_TESTCODE (thumb_excluded_callee_lr_and_r12);
+
+  test_excluded_callee_lr_and_r12 (fixture, code, code + 1, 20, 12, 32);
+}
+
+static void
+test_excluded_callee_lr_and_r12 (TestArmStalkerFixture * fixture,
+                                 GumAddress code,
+                                 GumAddress func,
+                                 guint callee_offset,
+                                 guint callee_size,
+                                 guint regs_offset)
+{
+  guint32 regs[2] = { 0, };
+  GumMemoryRange callee;
+
+  patch_code_pointer (code, regs_offset, GUM_ADDRESS (regs));
+
+  callee.base_address = code + callee_offset;
+  callee.size = callee_size;
+  gum_stalker_exclude (fixture->stalker, &callee);
+
+  FOLLOW_AND_INVOKE (func);
+
+  g_assert_cmphex (regs[0], ==, 0xcc);
+  g_assert_cmphex (regs[1], ==, 0xee);
 }
 
 TESTCODE (arm_pop_pc,
@@ -3476,6 +3669,184 @@ pad_conditional_branch (GumStalkerIterator * iterator,
 
     gum_stalker_iterator_keep (iterator);
   }
+}
+
+TESTCODE (arm_callout_scratch_registers,
+  0x40, 0x4a, 0x2d, 0xe9, /* push {r6, r9, r11, lr}  */
+  0x00, 0x00, 0xa0, 0xe1, /* nop                     */
+  0x03, 0x30, 0xa0, 0xe1, /* mov r3, r3              */
+  0x48, 0x00, 0x2d, 0xe9, /* push {r3, r6}           */
+  0x48, 0x00, 0xbd, 0xe8, /* pop {r3, r6}            */
+  0x48, 0x02, 0x2d, 0xe9, /* push {r3, r6, r9}       */
+  0x48, 0x02, 0xbd, 0xe8, /* pop {r3, r6, r9}        */
+  0x04, 0x00, 0x9f, 0xe5, /* ldr r0, regs            */
+  0x48, 0x0a, 0x80, 0xe8, /* stm r0, {r3, r6, r9, r11} */
+  0x40, 0x8a, 0xbd, 0xe8, /* pop {r6, r9, r11, pc}   */
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCODE (thumb_callout_scratch_registers,
+  0x2d, 0xe9, 0x40, 0x4a, /* push.w {r6, r9, r11, lr} */
+  0x00, 0xbf,             /* nop                     */
+  0x1b, 0x46,             /* mov r3, r3              */
+  0x48, 0xb4,             /* push {r3, r6}           */
+  0x48, 0xbc,             /* pop {r3, r6}            */
+  0x2d, 0xe9, 0x48, 0x02, /* push.w {r3, r6, r9}     */
+  0xbd, 0xe8, 0x48, 0x02, /* pop.w {r3, r6, r9}      */
+  0x02, 0x48,             /* ldr r0, regs            */
+  0x80, 0xe8, 0x48, 0x0a, /* stm.w r0, {r3, r6, r9, r11} */
+  0xbd, 0xe8, 0x40, 0x8a, /* pop.w {r6, r9, r11, pc} */
+  0x00, 0xbf,             /* nop                     */
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCASE (arm_callout_should_be_able_to_write_scratch_registers)
+{
+  GumAddress code = DUP_TESTCODE (arm_callout_scratch_registers);
+
+  test_callout_writing_scratch_registers (fixture, code, code, 4, 40);
+}
+
+TESTCASE (thumb_callout_should_be_able_to_write_scratch_registers)
+{
+  GumAddress code = DUP_TESTCODE (thumb_callout_scratch_registers);
+
+  test_callout_writing_scratch_registers (fixture, code, code + 1, 4, 32);
+}
+
+static void
+test_callout_writing_scratch_registers (TestArmStalkerFixture * fixture,
+                                        GumAddress code,
+                                        GumAddress func,
+                                        guint callout_offset,
+                                        guint regs_offset)
+{
+  guint32 regs[4] = { 0, };
+
+  patch_code_pointer (code, regs_offset, GUM_ADDRESS (regs));
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      put_scratch_register_writing_callout,
+      GSIZE_TO_POINTER (code + callout_offset), NULL);
+
+  FOLLOW_AND_INVOKE (func);
+
+  assert_scratch_registers_written (regs);
+}
+
+static void
+put_scratch_register_writing_callout (GumStalkerIterator * iterator,
+                                      GumStalkerOutput * output,
+                                      gpointer user_data)
+{
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->address == GPOINTER_TO_SIZE (user_data))
+    {
+      gum_stalker_iterator_put_callout (iterator, write_scratch_registers,
+          NULL, NULL);
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+write_scratch_registers (GumCpuContext * cpu_context,
+                         gpointer user_data)
+{
+  cpu_context->r[3] = 0x33;
+  cpu_context->r[6] = 0x66;
+  cpu_context->r9 = 0x99;
+  cpu_context->r11 = 0xbb;
+}
+
+TESTCODE (arm_call_probe_scratch_registers,
+  0x40, 0x4a, 0x2d, 0xe9, /* push {r6, r9, r11, lr}  */
+  0x00, 0x00, 0x00, 0xeb, /* bl probed               */
+  0x40, 0x8a, 0xbd, 0xe8, /* pop {r6, r9, r11, pc}   */
+
+  /* probed:                                         */
+  0x03, 0x30, 0xa0, 0xe1, /* mov r3, r3              */
+  0x48, 0x00, 0x2d, 0xe9, /* push {r3, r6}           */
+  0x48, 0x00, 0xbd, 0xe8, /* pop {r3, r6}            */
+  0x48, 0x02, 0x2d, 0xe9, /* push {r3, r6, r9}       */
+  0x48, 0x02, 0xbd, 0xe8, /* pop {r3, r6, r9}        */
+  0x04, 0x00, 0x9f, 0xe5, /* ldr r0, regs            */
+  0x48, 0x0a, 0x80, 0xe8, /* stm r0, {r3, r6, r9, r11} */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr                   */
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCODE (thumb_call_probe_scratch_registers,
+  0x2d, 0xe9, 0x40, 0x4a, /* push.w {r6, r9, r11, lr} */
+  0x00, 0xf0, 0x02, 0xf8, /* bl probed               */
+  0xbd, 0xe8, 0x40, 0x8a, /* pop.w {r6, r9, r11, pc} */
+
+  /* probed:                                         */
+  0x1b, 0x46,             /* mov r3, r3              */
+  0x48, 0xb4,             /* push {r3, r6}           */
+  0x48, 0xbc,             /* pop {r3, r6}            */
+  0x2d, 0xe9, 0x48, 0x02, /* push.w {r3, r6, r9}     */
+  0xbd, 0xe8, 0x48, 0x02, /* pop.w {r3, r6, r9}      */
+  0x02, 0x48,             /* ldr r0, regs            */
+  0x80, 0xe8, 0x48, 0x0a, /* stm.w r0, {r3, r6, r9, r11} */
+  0x70, 0x47,             /* bx lr                   */
+  0x00, 0xbf,             /* nop                     */
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCASE (arm_call_probe_should_be_able_to_write_scratch_registers)
+{
+  GumAddress code = DUP_TESTCODE (arm_call_probe_scratch_registers);
+
+  test_call_probe_writing_scratch_registers (fixture, code, code, code + 12,
+      44);
+}
+
+TESTCASE (thumb_call_probe_should_be_able_to_write_scratch_registers)
+{
+  GumAddress code = DUP_TESTCODE (thumb_call_probe_scratch_registers);
+
+  test_call_probe_writing_scratch_registers (fixture, code, code + 1,
+      code + 12 + 1, 36);
+}
+
+static void
+test_call_probe_writing_scratch_registers (TestArmStalkerFixture * fixture,
+                                           GumAddress code,
+                                           GumAddress func,
+                                           GumAddress probe_target,
+                                           guint regs_offset)
+{
+  guint32 regs[4] = { 0, };
+
+  patch_code_pointer (code, regs_offset, GUM_ADDRESS (regs));
+
+  gum_stalker_add_call_probe (fixture->stalker,
+      GSIZE_TO_POINTER (probe_target), write_scratch_registers_from_probe,
+      NULL, NULL);
+
+  FOLLOW_AND_INVOKE (func);
+
+  assert_scratch_registers_written (regs);
+}
+
+static void
+write_scratch_registers_from_probe (GumCallDetails * details,
+                                    gpointer user_data)
+{
+  write_scratch_registers (details->cpu_context, user_data);
 }
 
 TESTCASE (unfollow_should_be_allowed_before_first_transform)
