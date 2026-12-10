@@ -2997,16 +2997,20 @@ static void
 gum_exec_ctx_rewrite_block (GumExecCtx * ctx,
                             GumExecBlock * block)
 {
+  GumCodeStore * store = ctx->store;
   GumStalker * stalker = ctx->stalker;
   guint8 * internal_code = block->code_start;
   GumSlab * code_slab = &block->code_slab->slab;
-  guint8 * scratch_base = ctx->store->scratch_slab->slab.data;
+  guint8 * scratch_base = store->scratch_slab->slab.data;
   gboolean helpers_in_reach, pool_has_room;
   guint input_size, output_size, slow_size;
   gsize new_snapshot_size, new_block_size;
 
+  _gum_code_store_maybe_create_new_code_slabs (store, ctx);
+  _gum_code_store_maybe_create_new_data_slab (store);
+
   helpers_in_reach =
-      _gum_store_range_contains_code (ctx->store->range, internal_code);
+      _gum_store_range_contains_code (store->range, internal_code);
   pool_has_room = _gum_slab_available (&block->code_slab->pool->slab) >=
       GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY;
   if (!helpers_in_reach || !pool_has_room)
@@ -3061,9 +3065,6 @@ gum_exec_ctx_write_scratch_slab (GumExecCtx * ctx,
   GumCodeSlab * prev_code_slab;
   GumSlowSlab * prev_slow_slab;
   guint8 * scratch_base;
-
-  _gum_code_store_maybe_create_new_code_slabs (store, ctx);
-  _gum_code_store_maybe_create_new_data_slab (store);
 
   slow_slab = store->slow_slab;
 

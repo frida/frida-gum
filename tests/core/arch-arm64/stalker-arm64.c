@@ -47,6 +47,14 @@
 #define SHARING_CHURN_ROUNDS 120
 #define BLOCK_CHAIN_LENGTH 16384
 #define TINY_CODE_RANGE_SIZE (2 * 1024 * 1024)
+#define TINY_RANGE_RESERVATION_SIZE \
+    (TINY_CODE_RANGE_SIZE + (TINY_CODE_RANGE_SIZE / 2))
+#define DIRECT_BRANCH_REACH (128 * 1024 * 1024)
+#define NEAR_HOLE_DISTANCE (2 * DIRECT_BRANCH_REACH)
+#define RELAY_VALUE 1337
+#define RELAY_SLACK_SIZE 64
+#define PAD_FUNC_COUNT 64
+#define PAD_FUNC_SIZE 4096
 #define IDENTITY_WORKLOAD_ITERATIONS 200
 #define IDENTITY_HELPER_ENV "GUM_STALKER_IDENTITY_TEST"
 #define IDENTITY_HELPER_RESULT_FORMAT "digest=%64s"
@@ -283,6 +291,7 @@ TESTLIST_BEGIN (stalker)
 #endif
   TESTENTRY (heap_api)
   TESTENTRY (store_should_chain_ranges_when_exhausted)
+  TESTENTRY (store_should_keep_rewrites_within_reach)
   TESTENTRY (no_register_clobber)
   TESTENTRY (no_vector_register_clobber)
   TESTENTRY (follow_me_should_restore_link_register)
@@ -496,6 +505,8 @@ typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
     guint32 preset, guint32 * checksum);
 typedef struct _BlockChain BlockChain;
 typedef struct _BlockChainProgress BlockChainProgress;
+typedef struct _RelayCode RelayCode;
+typedef struct _PadCode PadCode;
 typedef struct _IdentityRun IdentityRun;
 typedef guint (* IdentityOperation) (guint value, guint i);
 typedef struct _StalkedLoop StalkedLoop;
@@ -606,6 +617,20 @@ struct _BlockChainProgress
 {
   guint64 n_blocks_run;
   guint64 stop_halfway;
+};
+
+struct _RelayCode
+{
+  gpointer code;
+  gsize size;
+  StalkerTestFunc run;
+  guint n_transforms;
+};
+
+struct _PadCode
+{
+  gpointer code;
+  gsize size;
 };
 
 struct _IdentityRun
@@ -1376,6 +1401,18 @@ static void block_chain_clear (BlockChain * self);
 static guint count_code_store_units (void);
 static gboolean count_code_range (const GumRangeDetails * details,
     gpointer user_data);
+static void relay_code_init (RelayCode * self);
+static void relay_code_clear (RelayCode * self);
+static void pad_code_init (PadCode * self);
+static void pad_code_clear (PadCode * self);
+static void leave_slack_in_first_relay (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static StalkerTestFunc pad_code_get_func (PadCode * self, guint index);
+static GumAddress find_current_code_slab (void);
+static gboolean store_first_code_range (const GumRangeDetails * details,
+    gpointer user_data);
+static GArray * occupy_holes_near (GumAddress anchor);
+static void release_holes (GArray * holes);
 static void test_blr_into_excluded_range (TestArm64StalkerFixture * fixture,
     arm64_reg target_reg);
 static void test_return_site_slow_paths (TestArm64StalkerFixture * fixture,
@@ -6820,6 +6857,218 @@ count_code_range (const GumRangeDetails * details,
   (*n_ranges)++;
 
   return TRUE;
+}
+
+TESTCASE (store_should_keep_rewrites_within_reach)
+{
+  GumStalker * stalker = fixture->stalker;
+  RelayCode relay;
+  PadCode pad;
+  guint n_pad_funcs, n_padded_units;
+  GumAddress padded_slab;
+  GArray * near_holes;
+  guint n_wrong_results, n_units;
+  GumAddress final_slab;
+
+  relay_code_init (&relay);
+  pad_code_init (&pad);
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      leave_slack_in_first_relay, &relay, NULL);
+  _gum_stalker_set_code_range_size (stalker, TINY_CODE_RANGE_SIZE);
+
+  gum_stalker_follow_me (stalker, fixture->transformer, NULL);
+
+  relay.run (RELAY_VALUE);
+
+  n_pad_funcs = 0;
+  do
+  {
+    pad_code_get_func (&pad, n_pad_funcs++) (0);
+    n_padded_units = count_code_store_units ();
+  }
+  while (n_padded_units == 0 && n_pad_funcs != PAD_FUNC_COUNT);
+
+  padded_slab = find_current_code_slab ();
+  near_holes = occupy_holes_near (padded_slab);
+
+  n_wrong_results = 0;
+  do
+  {
+    pad_code_get_func (&pad, n_pad_funcs++) (0);
+    gum_stalker_invalidate (stalker, relay.code);
+    if (relay.run (RELAY_VALUE) != RELAY_VALUE)
+      n_wrong_results++;
+    n_units = count_code_store_units ();
+  }
+  while (n_units == n_padded_units && n_pad_funcs != PAD_FUNC_COUNT);
+  final_slab = find_current_code_slab ();
+
+  gum_stalker_unfollow_me (stalker);
+
+  release_holes (near_holes);
+  pad_code_clear (&pad);
+  relay_code_clear (&relay);
+
+  g_assert_cmpuint (n_padded_units, ==, 1);
+  g_assert_cmpuint (n_units, ==, 2);
+  g_assert_cmpuint (ABS ((gint64) final_slab - (gint64) padded_slab), >=,
+      DIRECT_BRANCH_REACH);
+  g_assert_cmpuint (n_wrong_results, ==, 0);
+}
+
+static void
+relay_code_init (RelayCode * self)
+{
+  gsize page_size;
+  GumArm64Writer cw;
+
+  page_size = gum_query_page_size ();
+  self->size = page_size;
+  self->code = gum_memory_allocate (NULL, self->size, page_size, GUM_PAGE_RW);
+
+  gum_arm64_writer_init (&cw, self->code);
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_X16, ARM64_REG_X0);
+  gum_arm64_writer_put_b_imm (&cw, cw.pc + sizeof (guint32));
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_X0, ARM64_REG_X16);
+  gum_arm64_writer_put_ret (&cw);
+  gum_arm64_writer_flush (&cw);
+  gum_memory_mark_code (self->code, gum_arm64_writer_offset (&cw));
+  gum_arm64_writer_clear (&cw);
+
+  self->run = GUM_POINTER_TO_FUNCPTR (StalkerTestFunc,
+      gum_sign_code_pointer (self->code));
+  self->n_transforms = 0;
+}
+
+static void
+relay_code_clear (RelayCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static void
+pad_code_init (PadCode * self)
+{
+  gsize page_size;
+  guint i;
+
+  page_size = gum_query_page_size ();
+  self->size = GUM_ALIGN_SIZE (PAD_FUNC_COUNT * PAD_FUNC_SIZE, page_size);
+  self->code = gum_memory_allocate (NULL, self->size, page_size, GUM_PAGE_RW);
+
+  for (i = 0; i != PAD_FUNC_COUNT; i++)
+  {
+    GumArm64Writer cw;
+
+    gum_arm64_writer_init (&cw, (guint8 *) self->code + (i * PAD_FUNC_SIZE));
+    while (gum_arm64_writer_offset (&cw) != PAD_FUNC_SIZE - sizeof (guint32))
+      gum_arm64_writer_put_add_reg_reg_imm (&cw, ARM64_REG_X0, ARM64_REG_X0, 1);
+    gum_arm64_writer_put_ret (&cw);
+    gum_arm64_writer_flush (&cw);
+    gum_arm64_writer_clear (&cw);
+  }
+
+  gum_memory_mark_code (self->code, self->size);
+}
+
+static void
+pad_code_clear (PadCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static void
+leave_slack_in_first_relay (GumStalkerIterator * iterator,
+                            GumStalkerOutput * output,
+                            gpointer user_data)
+{
+  RelayCode * relay = user_data;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->address == GUM_ADDRESS (relay->code) &&
+        relay->n_transforms++ == 0)
+    {
+      guint i;
+
+      for (i = 0; i != RELAY_SLACK_SIZE / sizeof (guint32); i++)
+        gum_arm64_writer_put_nop (output->writer.arm64);
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static StalkerTestFunc
+pad_code_get_func (PadCode * self,
+                   guint index)
+{
+  return GUM_POINTER_TO_FUNCPTR (StalkerTestFunc,
+      gum_sign_code_pointer ((guint8 *) self->code + (index * PAD_FUNC_SIZE)));
+}
+
+static GumAddress
+find_current_code_slab (void)
+{
+  GumAddress slab = 0;
+
+  _gum_stalker_enumerate_current_code (store_first_code_range, &slab);
+
+  return slab;
+}
+
+static gboolean
+store_first_code_range (const GumRangeDetails * details,
+                        gpointer user_data)
+{
+  GumAddress * slab = user_data;
+
+  *slab = details->range->base_address;
+
+  return FALSE;
+}
+
+static GArray *
+occupy_holes_near (GumAddress anchor)
+{
+  GArray * holes;
+  gsize page_size;
+
+  holes = g_array_new (FALSE, FALSE, sizeof (gpointer));
+  page_size = gum_query_page_size ();
+
+  while (TRUE)
+  {
+    gpointer hole;
+
+    hole = gum_memory_allocate (NULL, TINY_RANGE_RESERVATION_SIZE, page_size,
+        GUM_PAGE_NO_ACCESS);
+    if (ABS ((gint64) GUM_ADDRESS (hole) - (gint64) anchor) >=
+        NEAR_HOLE_DISTANCE)
+    {
+      gum_memory_free (hole, TINY_RANGE_RESERVATION_SIZE);
+      break;
+    }
+
+    g_array_append_val (holes, hole);
+  }
+
+  return holes;
+}
+
+static void
+release_holes (GArray * holes)
+{
+  guint i;
+
+  for (i = 0; i != holes->len; i++)
+  {
+    gum_memory_free (g_array_index (holes, gpointer, i),
+        TINY_RANGE_RESERVATION_SIZE);
+  }
+
+  g_array_free (holes, TRUE);
 }
 
 typedef void (* ClobberFunc) (GumCpuContext * ctx);
