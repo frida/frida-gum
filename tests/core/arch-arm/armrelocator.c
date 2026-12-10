@@ -14,6 +14,8 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (pc_relative_ldr_reg_shift_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_into_pc_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_into_pc_with_shift_should_be_rewritten)
+  TESTENTRY (pc_relative_vldr_positive_should_be_rewritten)
+  TESTENTRY (pc_relative_vldr_negative_should_be_rewritten)
   TESTENTRY (pc_relative_mov_should_be_rewritten)
   TESTENTRY (pc_relative_add_with_pc_on_lhs_should_be_rewritten)
   TESTENTRY (pc_relative_add_with_pc_on_rhs_should_be_rewritten)
@@ -196,6 +198,44 @@ TESTCASE (pc_relative_ldr_into_pc_with_shift_should_be_rewritten)
       0xe8bd8008,               /* pop {r3, pc}        */
     }, 7,
     -1, -1,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_vldr_positive_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_VLDR,
+    { 0xed9f7b55 }, 1,          /* vldr d7, [pc, #0x154] */
+    {
+      0xe92d0001,               /* push {r0}             */
+      0xe59f0004,               /* ldr r0, [pc, #4]      */
+      0xed907b00,               /* vldr d7, [r0]         */
+      0xe8bd0001,               /* pop {r0}              */
+      0xffffffff                /* <calculated PC        */
+                                /*  goes here>           */
+    }, 5,
+    4, 0x154,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_vldr_negative_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_VLDR,
+    { 0xed5f0a02 }, 1,          /* vldr s1, [pc, #-8]    */
+    {
+      0xe92d0001,               /* push {r0}             */
+      0xe59f0004,               /* ldr r0, [pc, #4]      */
+      0xedd00a00,               /* vldr s1, [r0]         */
+      0xe8bd0001,               /* pop {r0}              */
+      0xffffffff                /* <calculated PC        */
+                                /*  goes here>           */
+    }, 5,
+    4, -8,
     -1, -1
   };
   branch_scenario_execute (&bs, fixture);
