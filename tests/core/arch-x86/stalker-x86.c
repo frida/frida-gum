@@ -222,6 +222,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (excluded_call_should_not_write_below_stack_pointer)
   TESTENTRY (departure_should_not_write_below_stack_pointer)
   TESTENTRY (departure_without_thread_cells_should_stay_within_budget)
+  TESTENTRY (run_on_thread_should_not_write_below_stack_pointer)
 #ifdef HAVE_LINUX
   TESTENTRY (syscall_should_not_write_below_stack_pointer)
 # if GLIB_SIZEOF_VOID_P == 4
@@ -11253,6 +11254,7 @@ typedef enum
   STACK_PROBE_EXCLUDED_CALL,
   STACK_PROBE_DEPARTURE,
   STACK_PROBE_EMBEDDED_DEPARTURE,
+  STACK_PROBE_RUN_ON_THREAD,
 #ifdef HAVE_LINUX
   STACK_PROBE_SYSCALL,
 # if GLIB_SIZEOF_VOID_P == 4
@@ -11269,6 +11271,7 @@ struct _StackProbeThread
   gsize * slots;
   GumStalker * stalker;
   GumStalkerTransformer * transformer;
+  gboolean follow;
   volatile GumThreadId thread_id;
 };
 
@@ -11281,9 +11284,12 @@ static void run_stack_probe (StackProbeKind kind,
     TestStalkerFixture * fixture);
 static void assert_stack_window_intact (const gsize * slots,
     guint budget_start, guint budget_end);
-static void run_stack_probe_on_thread (StackProbeFunc probe, gsize * slots,
-    GumStalker * stalker, GumStalkerTransformer * transformer);
+static void run_stack_probe_on_thread (StackProbeKind kind,
+    StackProbeFunc probe, gsize * slots, GumStalker * stalker,
+    GumStalkerTransformer * transformer);
 static gpointer stack_probe_thread_main (gpointer data);
+static void stack_probe_run_on_thread_func (const GumCpuContext * cpu_context,
+    gpointer user_data);
 static GByteArray * build_stack_probe (StackProbeKind kind,
     guint * target_offset);
 static void append_stack_window_fill (GByteArray * code);
@@ -11334,6 +11340,14 @@ TESTCASE (departure_without_thread_cells_should_stay_within_budget)
     return;
 
   run_stack_probe (STACK_PROBE_EMBEDDED_DEPARTURE, fixture);
+}
+
+TESTCASE (run_on_thread_should_not_write_below_stack_pointer)
+{
+  if (skip_if_thread_modification_writes_below_stack_pointer (fixture))
+    return;
+
+  run_stack_probe (STACK_PROBE_RUN_ON_THREAD, fixture);
 }
 
 #ifdef HAVE_LINUX
@@ -11458,7 +11472,8 @@ run_stack_probe (StackProbeKind kind,
     transformer = gum_stalker_transformer_make_from_callback (
         stack_probe_transform, NULL, NULL);
     _gum_stalker_force_embedded_cells (fixture->stalker);
-    run_stack_probe_on_thread (probe, slots, fixture->stalker, transformer);
+    run_stack_probe_on_thread (kind, probe, slots, fixture->stalker,
+        transformer);
     g_object_unref (transformer);
 
     assert_stack_window_intact (slots, budget_start, budget_start + 2);
@@ -11466,9 +11481,9 @@ run_stack_probe (StackProbeKind kind,
     return;
   }
 
-  if (kind == STACK_PROBE_DEPARTURE)
+  if (kind == STACK_PROBE_DEPARTURE || kind == STACK_PROBE_RUN_ON_THREAD)
   {
-    run_stack_probe_on_thread (probe, slots, fixture->stalker, NULL);
+    run_stack_probe_on_thread (kind, probe, slots, fixture->stalker, NULL);
 
     assert_stack_window_intact (slots, 0, 0);
 
@@ -11527,7 +11542,8 @@ assert_stack_window_intact (const gsize * slots,
 }
 
 static void
-run_stack_probe_on_thread (StackProbeFunc probe,
+run_stack_probe_on_thread (StackProbeKind kind,
+                           StackProbeFunc probe,
                            gsize * slots,
                            GumStalker * stalker,
                            GumStalkerTransformer * transformer)
@@ -11539,15 +11555,24 @@ run_stack_probe_on_thread (StackProbeFunc probe,
   pt.slots = slots;
   pt.stalker = stalker;
   pt.transformer = transformer;
+  pt.follow = kind != STACK_PROBE_RUN_ON_THREAD;
 
   thread = g_thread_new ("stalker-test-stack-probe", stack_probe_thread_main,
       &pt);
   while (g_atomic_pointer_get (&slots[STACK_PROBE_RUNNING_SLOT]) == 0)
     g_usleep (1000);
 
-  gum_stalker_unfollow (stalker, pt.thread_id);
-  while (gum_stalker_garbage_collect (stalker))
-    g_usleep (1000);
+  if (kind != STACK_PROBE_RUN_ON_THREAD)
+  {
+    gum_stalker_unfollow (stalker, pt.thread_id);
+    while (gum_stalker_garbage_collect (stalker))
+      g_usleep (1000);
+  }
+  else
+  {
+    g_assert_true (gum_stalker_run_on_thread_sync (stalker, pt.thread_id,
+        stack_probe_run_on_thread_func, NULL));
+  }
 
   g_atomic_pointer_set (&slots[STACK_PROBE_GO_SLOT], 1);
   g_thread_join (thread);
@@ -11560,10 +11585,17 @@ stack_probe_thread_main (gpointer data)
 
   self->thread_id = gum_process_get_current_thread_id ();
 
-  gum_stalker_follow_me (self->stalker, self->transformer, NULL);
+  if (self->follow)
+    gum_stalker_follow_me (self->stalker, self->transformer, NULL);
   self->probe (self->slots);
 
   return NULL;
+}
+
+static void
+stack_probe_run_on_thread_func (const GumCpuContext * cpu_context,
+                                gpointer user_data)
+{
 }
 
 static GByteArray *
@@ -11705,6 +11737,7 @@ build_stack_probe (StackProbeKind kind,
     }
     case STACK_PROBE_DEPARTURE:
     case STACK_PROBE_EMBEDDED_DEPARTURE:
+    case STACK_PROBE_RUN_ON_THREAD:
       append_stack_spin (code);
       append_stack_window_copy (code);
       g_byte_array_append (code, epilogue, sizeof (epilogue));
