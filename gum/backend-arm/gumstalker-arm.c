@@ -5497,6 +5497,8 @@ gum_exec_block_virtualize_arm_branch_insn (GumExecBlock * block,
     backpatch_prolog_state = GUM_PROLOG_CLOSED;
   }
 
+  gum_arm_writer_commit_literals (cw);
+
   backpatch_code_start = cw->pc;
 
   if (backpatch_prolog_state == GUM_PROLOG_CLOSED)
@@ -5559,6 +5561,8 @@ gum_exec_block_virtualize_thumb_branch_insn (GumExecBlock * block,
   {
     backpatch_prolog_state = GUM_PROLOG_CLOSED;
   }
+
+  gum_thumb_writer_commit_literals (cw);
 
   backpatch_code_start = cw->pc;
 
@@ -6395,6 +6399,8 @@ gum_exec_block_write_arm_handle_not_taken (GumExecBlock * block,
     backpatch_prolog_state = GUM_PROLOG_CLOSED;
   }
 
+  gum_arm_writer_commit_literals (cw);
+
   backpatch_code_start = cw->pc;
 
   if (backpatch_prolog_state == GUM_PROLOG_CLOSED)
@@ -6485,6 +6491,8 @@ gum_exec_block_write_thumb_handle_not_taken (GumExecBlock * block,
     {
       backpatch_prolog_state = GUM_PROLOG_CLOSED;
     }
+
+    gum_thumb_writer_commit_literals (cw);
 
     backpatch_code_start = cw->pc;
 
