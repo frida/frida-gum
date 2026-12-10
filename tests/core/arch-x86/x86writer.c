@@ -52,6 +52,7 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (shl_rax_u8)
 
   TESTENTRY (mov_ecx_rsi_offset_ptr)
+  TESTENTRY (mov_r12_r12_offset_ptr)
   TESTENTRY (mov_rcx_rsi_offset_ptr)
   TESTENTRY (mov_r10d_rsi_offset_ptr)
   TESTENTRY (mov_r10_rsi_offset_ptr)
@@ -587,6 +588,14 @@ TESTCASE (shl_rax_u8)
 {
   const guint8 expected_code[] = { 0x48, 0xc1, 0xe0, 0x07 };
   gum_x86_writer_put_shl_reg_u8 (&fixture->cw, GUM_X86_RAX, 7);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r12_r12_offset_ptr)
+{
+  const guint8 expected_code[] = { 0x4d, 0x8b, 0x64, 0x24, 0x08 };
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (&fixture->cw, GUM_X86_R12,
+      GUM_X86_R12, 8);
   assert_output_equals (expected_code);
 }
 
