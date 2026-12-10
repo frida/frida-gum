@@ -64,7 +64,8 @@ static void gum_code_store_write_code (GumSlab * slab, gconstpointer location,
 static void gum_code_store_update_entries_at (GumCodeStore * store,
     gconstpointer address);
 static gpointer gum_code_store_take_data (GumCodeStore * store, gsize size);
-static void gum_code_store_add_range (GumCodeStore * store);
+static void gum_code_store_add_range (GumCodeStore * store,
+    gsize min_code_size);
 static gpointer gum_code_store_take_code (GumCodeStore * store, gsize size);
 #ifdef GUM_HAVE_STALKER_CACHE
 static gboolean gum_code_store_is_foreign_libgum (GumCodeStore * store,
@@ -1333,7 +1334,8 @@ gum_code_store_take_data (GumCodeStore * store,
   data = _gum_store_range_take_data (store->range, size);
   if (data == NULL)
   {
-    gum_code_store_add_range (store);
+    gum_code_store_add_range (store,
+        2 * (store->stalker->range_header_size + size));
     data = _gum_store_range_take_data (store->range, size);
   }
 
@@ -1341,11 +1343,14 @@ gum_code_store_take_data (GumCodeStore * store,
 }
 
 static void
-gum_code_store_add_range (GumCodeStore * store)
+gum_code_store_add_range (GumCodeStore * store,
+                          gsize min_code_size)
 {
+  GumStalker * stalker = store->stalker;
   GumStoreRange * range;
 
-  range = _gum_store_range_new (store->stalker, store->range->code_size);
+  range = _gum_store_range_new (stalker, MAX (store->range->code_size,
+      GUM_ALIGN_SIZE (min_code_size, 2 * stalker->page_size)));
   range->next = store->range;
   g_atomic_pointer_set (&store->range, range);
 }
@@ -1359,7 +1364,7 @@ gum_code_store_take_code (GumCodeStore * store,
   code = _gum_store_range_take_code (store->range, size);
   if (code == NULL)
   {
-    gum_code_store_add_range (store);
+    gum_code_store_add_range (store, size);
     code = _gum_store_range_take_code (store->range, size);
   }
 
