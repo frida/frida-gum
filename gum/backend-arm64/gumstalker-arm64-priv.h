@@ -116,6 +116,7 @@ struct _GumStalker
   gsize page_size;
   GumCpuFeatures cpu_features;
   GumCodeWriteMode code_write_mode;
+  gboolean uses_thread_cells;
 
   GMutex mutex;
   GSList * contexts;
