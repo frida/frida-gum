@@ -655,7 +655,9 @@ _gum_code_store_maybe_create_new_code_slabs (GumCodeStore * store,
    * we do write an unrolled loop which walks the table looking for the right
    * entry, so we need to ensure we have some extra space for that anyway.
    */
-  enough_code = code_available >= GUM_STALKER_TRAMPOLINE_SIZE +
+  enough_code = code_available >=
+      _gum_code_slab_compute_entry_padding (store->code_slab) +
+      GUM_STALKER_TRAMPOLINE_SIZE +
       GUM_STALKER_BLOCK_WORST_CASE_CAPACITY +
       _gum_stalker_get_ic_entry_size (store->stalker);
   enough_pool = pool_available >= GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY;
@@ -1793,6 +1795,15 @@ _gum_code_slab_init_scratch (GumCodeSlab * scratch_slab,
 
   scratch_slab->pool = NULL;
   memset (scratch_slab->invalidators, 0, sizeof (scratch_slab->invalidators));
+}
+
+gsize
+_gum_code_slab_compute_entry_padding (GumCodeSlab * self)
+{
+  guint8 * entry_field = (guint8 *) _gum_slab_cursor (&self->slab) +
+      GUM_STALKER_TRAMPOLINE_SIZE + GUM_STALKER_ENTRY_FIELD_OFFSET;
+
+  return GUM_ALIGN_POINTER (guint8 *, entry_field, 4) - entry_field;
 }
 
 static GumCodeSlab *
