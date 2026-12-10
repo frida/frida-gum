@@ -195,6 +195,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (invalidation_should_leave_pending_return_intact)
   TESTENTRY (arm_conditional_branch_can_be_forced)
   TESTENTRY (thumb_conditional_branch_can_be_forced)
+  TESTENTRY (thumb_it_block_child_should_leave_flags_intact)
+  TESTENTRY (thumb_it_block_child_should_be_able_to_set_flags)
 
   TESTENTRY (arm_exclusive_load_store_should_not_be_disturbed)
   TESTENTRY (thumb_exclusive_load_store_should_not_be_disturbed)
@@ -6064,6 +6066,60 @@ force_branch (GumStalkerIterator * iterator,
 
     gum_stalker_iterator_keep (iterator);
   }
+}
+
+TESTCODE (thumb_it_block_with_narrow_add,
+  0x88, 0x42,             /* cmp r0, r1       */
+  0x88, 0xbf,             /* it hi            */
+  0xc0, 0x1c,             /* addhi r0, r0, 3  */
+  0x00, 0xd9,             /* bls done         */
+  0x64, 0x30,             /* adds r0, 100     */
+  /* done:                                    */
+  0x70, 0x47,             /* bx lr            */
+);
+
+TESTCASE (thumb_it_block_child_should_leave_flags_intact)
+{
+  GumAddress code = DUP_TESTCODE (thumb_it_block_with_narrow_add);
+  gint (* add_unless_lower_or_same) (gint a, gint b) =
+      GSIZE_TO_POINTER (code + 1);
+  gint native, followed;
+
+  native = add_unless_lower_or_same (5, 1);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  followed = add_unless_lower_or_same (5, 1);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (native, ==, 108);
+  g_assert_cmpint (followed, ==, 108);
+}
+
+TESTCODE (thumb_it_block_with_wide_adds,
+  0x88, 0x42,             /* cmp r0, r1         */
+  0x88, 0xbf,             /* it hi              */
+  0x10, 0xf1, 0x03, 0x00, /* addshi.w r0, r0, 3 */
+  0x00, 0xd9,             /* bls done           */
+  0x64, 0x30,             /* adds r0, 100       */
+  /* done:                                      */
+  0x70, 0x47,             /* bx lr              */
+);
+
+TESTCASE (thumb_it_block_child_should_be_able_to_set_flags)
+{
+  GumAddress code = DUP_TESTCODE (thumb_it_block_with_wide_adds);
+  gint (* add_unless_carry_clear) (gint a, gint b) =
+      GSIZE_TO_POINTER (code + 1);
+  gint native, followed;
+
+  native = add_unless_carry_clear (5, 1);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  followed = add_unless_carry_clear (5, 1);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (native, ==, 8);
+  g_assert_cmpint (followed, ==, 8);
 }
 
 TESTCODE (arm_ldrex_strex,

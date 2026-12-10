@@ -431,11 +431,6 @@ static void gum_stalker_iterator_handle_thumb_branch_insn (
 static void gum_stalker_iterator_handle_thumb_it_insn (
     GumStalkerIterator * self);
 
-static void gum_stalker_save_cpsr (GumCpuContext * cpu_context,
-    GumExecCtx * ctx);
-static void gum_stalker_restore_cpsr (GumCpuContext * cpu_context,
-    GumExecCtx * ctx);
-
 static void gum_stalker_get_target_address (const cs_insn * insn,
     gboolean thumb, GumBranchTarget * target, guint16 * mask);
 static void gum_stalker_get_writeback (const cs_insn * insn,
@@ -3725,59 +3720,8 @@ gum_stalker_iterator_handle_thumb_it_insn (GumStalkerIterator * self)
     }
     else
     {
-      gboolean preserve_flags;
-
-      switch (insn->id)
-      {
-        case ARM_INS_CMN:
-        case ARM_INS_CMP:
-        case ARM_INS_TST:
-          preserve_flags = FALSE;
-          break;
-        default:
-          preserve_flags = TRUE;
-          break;
-      }
-
-      /*
-       * If the instruction in the IT block is not a branch, then just emit the
-       * relocated instruction as normal. We must preserve the flags in the CPSR
-       * unless we are executing a CMN, CMP or TST instruction:
-       *
-       * https://developer.arm.com/documentation/dui0489/c/
-       *     arm-and-thumb-instructions/branch-and-control-instructions/it
-       */
-
-      if (preserve_flags)
-      {
-        gum_generator_context_write_through_mask (block, gc, scratch_written);
-        gum_exec_block_thumb_open_prolog (block, gc);
-
-        gum_exec_ctx_write_thumb_load_ctx (gc->thumb_writer, ARM_REG_R1);
-        gum_thumb_writer_put_call_address_with_arguments (gc->thumb_writer,
-            GUM_ADDRESS (gum_stalker_save_cpsr), 2,
-            GUM_ARG_REGISTER, ARM_REG_R10,
-            GUM_ARG_REGISTER, ARM_REG_R1);
-
-        gum_exec_block_thumb_close_prolog (block, gc);
-      }
-
       scratch_written |= gum_insn_written_scratch_mask (gc, insn);
       gum_thumb_relocator_write_one (gc->thumb_relocator);
-
-      if (preserve_flags)
-      {
-        gum_generator_context_write_through_mask (block, gc, scratch_written);
-        gum_exec_block_thumb_open_prolog (block, gc);
-
-        gum_exec_ctx_write_thumb_load_ctx (gc->thumb_writer, ARM_REG_R1);
-        gum_thumb_writer_put_call_address_with_arguments (gc->thumb_writer,
-            GUM_ADDRESS (gum_stalker_restore_cpsr), 2,
-            GUM_ARG_REGISTER, ARM_REG_R10,
-            GUM_ARG_REGISTER, ARM_REG_R1);
-
-        gum_exec_block_thumb_close_prolog (block, gc);
-      }
     }
   }
 
@@ -3793,20 +3737,6 @@ gum_stalker_iterator_handle_thumb_it_insn (GumStalkerIterator * self)
   gum_generator_context_write_through_mask (block, gc, scratch_written);
   gum_exec_block_thumb_open_prolog (block, gc);
   gum_exec_block_write_thumb_handle_continue (block, gc);
-}
-
-static void
-gum_stalker_save_cpsr (GumCpuContext * cpu_context,
-                       GumExecCtx * ctx)
-{
-  ctx->cpsr = cpu_context->cpsr;
-}
-
-static void
-gum_stalker_restore_cpsr (GumCpuContext * cpu_context,
-                          GumExecCtx * ctx)
-{
-  cpu_context->cpsr = ctx->cpsr;
 }
 
 static void
