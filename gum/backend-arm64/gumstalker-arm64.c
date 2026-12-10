@@ -199,6 +199,8 @@ typedef struct _GumStoreRange GumStoreRange;
 typedef void (* GumExecHelperWriteFunc) (GumExecCtx * ctx, GumArm64Writer * cw);
 typedef struct _GumExecBlock GumExecBlock;
 typedef guint GumExecBlockFlags;
+typedef guint GumFieldWriteMode;
+typedef struct _GumCodeWriteBatch GumCodeWriteBatch;
 typedef gpointer (* GumExecCtxReplaceCurrentBlockFunc) (GumExecCtx * ctx,
     GumExecBlock * block, gpointer start_address, gpointer from_insn);
 
@@ -252,7 +254,6 @@ typedef struct _GumCacheImageSection GumCacheImageSection;
 typedef guint GumCacheImageSectionId;
 typedef struct _GumStoreImageSpan GumStoreImageSpan;
 typedef struct _GumStoreImageDataGroup GumStoreImageDataGroup;
-typedef struct _GumCodeWriteBatch GumCodeWriteBatch;
 typedef struct _GumCacheImageBlock GumCacheImageBlock;
 typedef struct _GumCacheImageLookupEntry GumCacheImageLookupEntry;
 typedef struct _GumCacheImageSpan GumCacheImageSpan;
@@ -693,6 +694,13 @@ enum _GumExecBlockFlags
   GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS = 1 << 3,
   GUM_EXEC_BLOCK_FOLLOWS_EXCLUDED_CALL = 1 << 4,
   GUM_EXEC_BLOCK_DETACHED              = 1 << 5,
+};
+
+enum _GumFieldWriteMode
+{
+  GUM_FIELD_WRITE_PATCH,
+  GUM_FIELD_WRITE_THAW,
+  GUM_FIELD_WRITE_DIRECT,
 };
 
 struct _GumSlab
@@ -2117,6 +2125,9 @@ static GumAddress _gum_stalker_decode_jump (guint32 value, GumAddress field);
 #endif
 static gboolean gum_code_store_can_enter_directly (GumCodeStore * store,
     gconstpointer field, gconstpointer target);
+static void gum_code_store_update_field (GumCodeStore * store, GumSlab * slab,
+    gpointer location, guint32 value, GumFieldWriteMode mode,
+    GumCodeWriteBatch * batch);
 static void gum_code_store_patch_field (GumCodeStore * store, GumSlab * slab,
     gpointer location, guint32 value);
 static void gum_code_store_write_field (GumCodeStore * store, GumSlab * slab,
@@ -2125,10 +2136,6 @@ static void gum_code_store_write_code (GumSlab * slab,
     gconstpointer location, guint32 value);
 #ifdef GUM_HAVE_STALKER_CACHE
 static void gum_code_write_batch_init (GumCodeWriteBatch * self);
-static void gum_code_write_batch_patch_field (GumCodeWriteBatch * self,
-    GumCodeStore * store, GumSlab * slab, gpointer location, guint32 value);
-static void gum_code_write_batch_write_field (GumCodeWriteBatch * self,
-    GumCodeStore * store, GumSlab * slab, gpointer location, guint32 value);
 static void gum_code_write_batch_write_code (GumCodeWriteBatch * self,
     GumSlab * slab, gconstpointer location, guint32 value);
 static void gum_code_write_batch_queue (GumCodeWriteBatch * self,
@@ -2190,9 +2197,16 @@ static void gum_exec_block_invalidate (GumExecBlock * block);
 static void gum_exec_block_update_patch_point (GumExecBlock * block);
 static gconstpointer gum_exec_block_compute_entry_target (
     GumExecBlock * block);
-static gconstpointer gum_exec_block_route_entry (GumExecBlock * block,
+static void _gum_exec_block_route_entry (GumExecBlock * block,
+    gconstpointer target, GumFieldWriteMode mode, GumCodeWriteBatch * batch);
+static gconstpointer gum_exec_block_resolve_entry (GumExecBlock * block,
     gconstpointer target);
+#ifdef GUM_HAVE_STALKER_CACHE
+static gboolean _gum_exec_block_enters_through (GumExecBlock * block,
+    gconstpointer target);
+#endif
 static gpointer gum_exec_block_get_patch_point (GumExecBlock * block);
+static gpointer gum_exec_block_get_body (GumExecBlock * block);
 static gpointer gum_exec_block_get_snapshot_start (GumExecBlock * block);
 static gboolean gum_exec_block_matches_real_code (GumExecBlock * block);
 static void gum_exec_block_add_flags (GumExecBlock * block,
@@ -4133,12 +4147,9 @@ _gum_stalker_count_summoned_image_blocks (GumStalker * self,
       for (i = 0; i != image->n_blocks; i++)
       {
         GumExecBlock * block = gum_store_image_get_block (image, i);
-        const guint32 * patch_point = gum_exec_block_get_patch_point (block);
 
-        if (*patch_point == _gum_stalker_encode_jump (
-              GUM_ADDRESS (patch_point),
-              GUM_ADDRESS (gum_exec_block_route_entry (block,
-                gum_exec_block_get_trampoline (block)))))
+        if (_gum_exec_block_enters_through (block,
+              gum_exec_block_get_trampoline (block)))
         {
           n_summoned++;
         }
@@ -7958,12 +7969,8 @@ gum_code_store_patch_summons (GumCodeStore * store)
 
   for (block = store->block_list; block != NULL; block = block->next)
   {
-    gpointer patch_point = gum_exec_block_get_patch_point (block);
-
-    gum_code_store_write_field (store, &block->code_slab->slab, patch_point,
-        _gum_stalker_encode_jump (GUM_ADDRESS (patch_point),
-          GUM_ADDRESS (gum_exec_block_route_entry (block,
-            gum_exec_block_get_trampoline (block)))));
+    _gum_exec_block_route_entry (block, gum_exec_block_get_trampoline (block),
+        GUM_FIELD_WRITE_THAW, NULL);
   }
 
   for (slab = &store->code_slab->slab; slab != NULL; slab = slab->next)
@@ -8667,13 +8674,10 @@ gum_code_store_summon_image_blocks (GumCodeStore * store)
     for (i = 0; i != image->n_blocks; i++)
     {
       GumExecBlock * block = gum_store_image_get_block (image, i);
-      gpointer patch_point = gum_exec_block_get_patch_point (block);
 
-      gum_code_write_batch_write_field (&batch, store,
-          &block->code_slab->slab, patch_point,
-          _gum_stalker_encode_jump (GUM_ADDRESS (patch_point),
-            GUM_ADDRESS (gum_exec_block_route_entry (block,
-              gum_exec_block_get_trampoline (block)))));
+      _gum_exec_block_route_entry (block,
+          gum_exec_block_get_trampoline (block), GUM_FIELD_WRITE_THAW,
+          &batch);
     }
   }
 
@@ -9125,19 +9129,12 @@ gum_store_image_divert_failed_blocks (GumStoreImage * self,
 
   for (i = 0; i != self->n_blocks; i++)
   {
-    GumExecBlock * block;
-    gpointer patch_point;
-
     if ((self->block_flags[i] & GUM_IMAGE_BLOCK_FAILED) == 0)
       continue;
 
-    block = gum_store_image_get_block (self, i);
-    patch_point = gum_exec_block_get_patch_point (block);
-
-    gum_code_write_batch_write_code (&batch, &block->code_slab->slab,
-        patch_point, _gum_stalker_encode_jump (GUM_ADDRESS (patch_point),
-          GUM_ADDRESS (gum_exec_block_route_entry (block,
-            gum_store_image_find_diversion (self, i)))));
+    _gum_exec_block_route_entry (gum_store_image_get_block (self, i),
+        gum_store_image_find_diversion (self, i), GUM_FIELD_WRITE_DIRECT,
+        &batch);
   }
 
   gum_code_write_batch_finish (&batch);
@@ -9153,7 +9150,7 @@ gum_store_image_find_diversion (GumStoreImage * self,
     return gum_exec_block_get_trampoline (gum_store_image_get_block (self,
         index));
 
-  return gum_exec_block_get_patch_point (
+  return gum_exec_block_get_body (
       gum_store_image_get_block (self, replacement));
 }
 
@@ -9187,7 +9184,6 @@ gum_store_image_route_activation_targets (GumStoreImage * self,
         gum_metal_array_element_at (activations, i);
     guint index;
     GumExecBlock * block;
-    gpointer patch_point;
 
     if (!gum_store_image_find_block (self,
         GUM_ADDRESS (activation->target) - self->unit_base, &index))
@@ -9196,12 +9192,9 @@ gum_store_image_route_activation_targets (GumStoreImage * self,
     }
 
     block = gum_store_image_get_block (self, index);
-    patch_point = gum_exec_block_get_patch_point (block);
 
-    gum_code_write_batch_write_code (&batch, &block->code_slab->slab,
-        patch_point, _gum_stalker_encode_jump (GUM_ADDRESS (patch_point),
-          GUM_ADDRESS (gum_exec_block_route_entry (block,
-            gum_exec_block_get_trampoline (block)))));
+    _gum_exec_block_route_entry (block, gum_exec_block_get_trampoline (block),
+        GUM_FIELD_WRITE_DIRECT, &batch);
   }
 
   gum_code_write_batch_finish (&batch);
@@ -9346,7 +9339,6 @@ gum_store_image_invalidate_units (GumStoreImage * self,
   for (i = 0; i != self->n_blocks; i++)
   {
     GumExecBlock * block;
-    gpointer patch_point;
 
     if ((self->blocks[i].unit_mask & unit_mask) == 0 ||
         (self->block_flags[i] & GUM_IMAGE_BLOCK_FAILED) != 0)
@@ -9355,14 +9347,11 @@ gum_store_image_invalidate_units (GumStoreImage * self,
     }
 
     block = gum_store_image_get_block (self, i);
-    patch_point = gum_exec_block_get_patch_point (block);
 
     block->invalidated = TRUE;
-    gum_code_write_batch_patch_field (&batch, block->store,
-        &block->code_slab->slab, patch_point,
-        _gum_stalker_encode_jump (GUM_ADDRESS (patch_point),
-          GUM_ADDRESS (gum_exec_block_route_entry (block,
-            gum_exec_block_compute_entry_target (block)))));
+    _gum_exec_block_route_entry (block,
+        gum_exec_block_compute_entry_target (block), GUM_FIELD_WRITE_PATCH,
+        &batch);
   }
 
   gum_code_write_batch_finish (&batch);
@@ -13492,6 +13481,36 @@ gum_code_store_can_enter_directly (GumCodeStore * store,
 }
 
 static void
+gum_code_store_update_field (GumCodeStore * store,
+                             GumSlab * slab,
+                             gpointer location,
+                             guint32 value,
+                             GumFieldWriteMode mode,
+                             GumCodeWriteBatch * batch)
+{
+#ifdef GUM_HAVE_STALKER_CACHE
+  if (batch != NULL && slab->is_mapped)
+  {
+    gum_code_write_batch_queue (batch, location, value);
+    return;
+  }
+#endif
+
+  switch (mode)
+  {
+    case GUM_FIELD_WRITE_PATCH:
+      gum_code_store_patch_field (store, slab, location, value);
+      break;
+    case GUM_FIELD_WRITE_THAW:
+      gum_code_store_write_field (store, slab, location, value);
+      break;
+    case GUM_FIELD_WRITE_DIRECT:
+      gum_code_store_write_code (slab, location, value);
+      break;
+  }
+}
+
+static void
 gum_code_store_patch_field (GumCodeStore * store,
                             GumSlab * slab,
                             gpointer location,
@@ -13549,32 +13568,6 @@ gum_code_write_batch_init (GumCodeWriteBatch * self)
 {
   self->page_size = gum_query_page_size ();
   gum_metal_array_init (&self->patches, sizeof (GumStalkerCacheCodePatch));
-}
-
-static void
-gum_code_write_batch_patch_field (GumCodeWriteBatch * self,
-                                  GumCodeStore * store,
-                                  GumSlab * slab,
-                                  gpointer location,
-                                  guint32 value)
-{
-  if (slab->is_mapped)
-    gum_code_write_batch_queue (self, location, value);
-  else
-    gum_code_store_patch_field (store, slab, location, value);
-}
-
-static void
-gum_code_write_batch_write_field (GumCodeWriteBatch * self,
-                                  GumCodeStore * store,
-                                  GumSlab * slab,
-                                  gpointer location,
-                                  guint32 value)
-{
-  if (slab->is_mapped)
-    gum_code_write_batch_queue (self, location, value);
-  else
-    gum_code_store_write_field (store, slab, location, value);
 }
 
 static void
@@ -14164,13 +14157,9 @@ gum_exec_block_invalidate (GumExecBlock * block)
 static void
 gum_exec_block_update_patch_point (GumExecBlock * block)
 {
-  GumCodeStore * store = block->store;
-  gpointer patch_point = gum_exec_block_get_patch_point (block);
-
-  gum_code_store_patch_field (store, &block->code_slab->slab, patch_point,
-      _gum_stalker_encode_jump (GUM_ADDRESS (patch_point),
-        GUM_ADDRESS (gum_exec_block_route_entry (block,
-          gum_exec_block_compute_entry_target (block)))));
+  _gum_exec_block_route_entry (block,
+      gum_exec_block_compute_entry_target (block), GUM_FIELD_WRITE_PATCH,
+      NULL);
 }
 
 static gconstpointer
@@ -14185,12 +14174,26 @@ gum_exec_block_compute_entry_target (GumExecBlock * block)
   if (block->storage_block == NULL)
     return NULL;
 
-  return gum_exec_block_get_patch_point (block->storage_block);
+  return gum_exec_block_get_body (block->storage_block);
+}
+
+static void
+_gum_exec_block_route_entry (GumExecBlock * block,
+                             gconstpointer target,
+                             GumFieldWriteMode mode,
+                             GumCodeWriteBatch * batch)
+{
+  gpointer field = gum_exec_block_get_patch_point (block);
+
+  gum_code_store_update_field (block->store, &block->code_slab->slab, field,
+      _gum_stalker_encode_jump (GUM_ADDRESS (field),
+        GUM_ADDRESS (gum_exec_block_resolve_entry (block, target))),
+      mode, batch);
 }
 
 static gconstpointer
-gum_exec_block_route_entry (GumExecBlock * block,
-                            gconstpointer target)
+gum_exec_block_resolve_entry (GumExecBlock * block,
+                              gconstpointer target)
 {
   GumCodeStore * store = block->store;
   gpointer trampoline = gum_exec_block_get_trampoline (block);
@@ -14209,10 +14212,30 @@ gum_exec_block_route_entry (GumExecBlock * block,
   return target;
 }
 
+#ifdef GUM_HAVE_STALKER_CACHE
+
+static gboolean
+_gum_exec_block_enters_through (GumExecBlock * block,
+                                gconstpointer target)
+{
+  const guint32 * field = gum_exec_block_get_patch_point (block);
+
+  return *field ==
+      _gum_stalker_encode_jump (GUM_ADDRESS (field), GUM_ADDRESS (target));
+}
+
+#endif
+
 static gpointer
 gum_exec_block_get_patch_point (GumExecBlock * block)
 {
   return block->code_start + GUM_STALKER_ENTRY_FIELD_OFFSET;
+}
+
+static gpointer
+gum_exec_block_get_body (GumExecBlock * block)
+{
+  return block->code_start + GUM_STALKER_BODY_OFFSET;
 }
 
 static gpointer
