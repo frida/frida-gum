@@ -920,13 +920,13 @@ struct _CacheImageHeader
 {
   guint32 magic;
   guint32 format_version;
+  guint32 code_version;
   guint32 page_size;
   guint32 helpers[CACHE_IMAGE_N_HELPERS];
   guint32 helpers_size;
   guint32 helpers_literals;
   guint32 invalidator_literal;
   guint32 far_link_stub_size;
-  guint32 far_link_stub_reference;
   guint32 n_ic_tables;
   CacheImageSection sections[CACHE_IMAGE_SECTION_CODE + 1];
 };
@@ -15978,9 +15978,15 @@ static guint32
 cache_image_view_find_stub_literal (const CacheImageView * self,
                                     guint32 stub)
 {
-  const guint32 reference = stub + self->header->far_link_stub_reference;
-  guint32 adrp, ldr;
+  guint32 reference, adrp, ldr;
   gint64 pages;
+
+  reference = stub;
+  while ((*((const guint32 *) (self->code + reference)) & 0x9f000000) !=
+      0x90000000)
+  {
+    reference += 4;
+  }
 
   adrp = *((const guint32 *) (self->code + reference));
   ldr = *((const guint32 *) (self->code + reference + 4));
