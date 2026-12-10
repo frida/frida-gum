@@ -213,7 +213,6 @@ enum _GumPrologType
 
 enum _GumStackPolicy
 {
-  GUM_STACK_SKIP_RED_ZONE,
   GUM_STACK_SWITCH,
   GUM_STACK_SWITCH_TO_LITERAL_FRAME
 };
@@ -2077,8 +2076,8 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
 #endif
 
   ctx->infect_body = GUM_ADDRESS (gum_x86_writer_cur (cw));
-  gum_exec_ctx_write_prolog (ctx, GUM_PROLOG_MINIMAL, GUM_STACK_SKIP_RED_ZONE,
-      cw);
+  gum_exec_ctx_write_prolog (ctx, GUM_PROLOG_MINIMAL,
+      GUM_STACK_SWITCH_TO_LITERAL_FRAME, cw);
   gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
       GUM_ADDRESS (func), 2,
       GUM_ARG_ADDRESS, GUM_ADDRESS (cpu_context_copy),
@@ -2087,8 +2086,8 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
       GUM_ADDRESS (gum_exec_ctx_unfollow), 2,
       GUM_ARG_ADDRESS, GUM_ADDRESS (ctx),
       GUM_ARG_ADDRESS, GUM_ADDRESS (resume_at));
-  gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_MINIMAL, GUM_STACK_SKIP_RED_ZONE,
-      cw);
+  gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_MINIMAL,
+      GUM_STACK_SWITCH_TO_LITERAL_FRAME, cw);
 
   gum_x86_writer_put_jmp_near_ptr (cw, GUM_ADDRESS (&ctx->resume_at));
 
@@ -4215,13 +4214,6 @@ gum_exec_ctx_write_stack_switch (GumExecCtx * ctx,
                                  GumStackPolicy policy,
                                  GumX86Writer * cw)
 {
-  if (policy == GUM_STACK_SKIP_RED_ZONE)
-  {
-    gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
-        -GUM_RED_ZONE_SIZE);
-    return;
-  }
-
   gum_exec_ctx_write_spill (ctx, GUM_X86_XAX, cw);
   if (policy == GUM_STACK_SWITCH)
   {
@@ -4241,15 +4233,7 @@ static void
 gum_exec_ctx_write_stack_restore (GumStackPolicy policy,
                                   GumX86Writer * cw)
 {
-  if (policy == GUM_STACK_SKIP_RED_ZONE)
-  {
-    gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
-        GUM_RED_ZONE_SIZE);
-  }
-  else
-  {
-    gum_x86_writer_put_pop_reg (cw, GUM_X86_XSP);
-  }
+  gum_x86_writer_put_pop_reg (cw, GUM_X86_XSP);
 }
 
 static void
