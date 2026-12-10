@@ -247,6 +247,8 @@ jobs:
         with:
           submodules: recursive
       - name: Build
+        env:
+          LDFLAGS: -static-libstdc++
         run: |
           ./configure --host=$XTOOLS_HOST --without-prebuilds=sdk:host ${{ env.GUM_OPTIONS }}
           make
