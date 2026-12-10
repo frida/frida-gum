@@ -39,8 +39,6 @@
 #endif
 
 #define STACK_CANARY G_GUINT64_CONSTANT (0xdeadbeefcafebabe)
-#define STACK_PROBE_OFFSET 0x90
-#define STACK_WINDOW_SIZE 0x100
 #define GUARDED_STACK_PROBE_RUNNING 0
 #define GUARDED_STACK_PROBE_GO 1
 #define GUARDED_STACK_PROBE_N_FLAGS 2
@@ -345,6 +343,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (excluded_blr_should_not_write_below_stack_pointer)
   TESTENTRY (departure_should_not_write_below_stack_pointer)
   TESTENTRY (departure_without_thread_cells_should_stay_within_budget)
+  TESTENTRY (run_on_thread_should_not_write_below_stack_pointer)
   TESTENTRY (performance)
   TESTENTRY (compile_performance)
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -8500,89 +8499,17 @@ TESTCASE (user_data_should_not_disturb_scratch_registers)
   gum_memory_free (code, page_size);
 }
 
-static void
-noop_callout (GumCpuContext * cpu_context,
-              gpointer user_data)
-{
-}
-
-static void
-callout_transform (GumStalkerIterator * iterator,
-                   GumStalkerOutput * output,
-                   gpointer user_data)
-{
-  const cs_insn * insn;
-
-  while (gum_stalker_iterator_next (iterator, &insn))
-  {
-    gum_stalker_iterator_put_callout (iterator, noop_callout, NULL, NULL);
-    gum_stalker_iterator_keep (iterator);
-  }
-}
-
-TESTCASE (callouts_should_not_write_below_stack_pointer)
-{
-  gsize page_size;
-  guint8 * code;
-  GumArm64Writer cw;
-  StackProbeFunc probe;
-  guint64 slots[2];
-  GumStalkerTransformer * transformer;
-  guint i;
-
-  page_size = gum_query_page_size ();
-  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
-  gum_arm64_writer_init (&cw, code);
-
-  gum_arm64_writer_put_ldr_reg_u64 (&cw, ARM64_REG_X10, STACK_CANARY);
-  gum_arm64_writer_put_sub_reg_reg_imm (&cw, ARM64_REG_X9, ARM64_REG_SP,
-      STACK_PROBE_OFFSET);
-  gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X10,
-      ARM64_REG_X9, 0);
-  gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X10,
-      ARM64_REG_X9, sizeof (guint64));
-  for (i = 0; i != 8; i++)
-    gum_arm64_writer_put_nop (&cw);
-  gum_arm64_writer_put_sub_reg_reg_imm (&cw, ARM64_REG_X9, ARM64_REG_SP,
-      STACK_PROBE_OFFSET);
-  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X11,
-      ARM64_REG_X9, 0);
-  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X12,
-      ARM64_REG_X9, sizeof (guint64));
-  gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X11,
-      ARM64_REG_X0, 0);
-  gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X12,
-      ARM64_REG_X0, sizeof (guint64));
-  gum_arm64_writer_put_ret (&cw);
-
-  gum_arm64_writer_flush (&cw);
-  gum_memory_mark_code (code, gum_arm64_writer_offset (&cw));
-  gum_arm64_writer_clear (&cw);
-
-  probe = GUM_POINTER_TO_FUNCPTR (StackProbeFunc, gum_sign_code_pointer (code));
-  transformer = gum_stalker_transformer_make_from_callback (
-      callout_transform, NULL, NULL);
-
-  gum_stalker_follow_me (fixture->stalker, transformer, NULL);
-  probe (slots);
-  gum_stalker_unfollow_me (fixture->stalker);
-
-  g_object_unref (transformer);
-
-  g_assert_cmphex (slots[0], ==, STACK_CANARY);
-  g_assert_cmphex (slots[1], ==, STACK_CANARY);
-
-  gum_memory_free (code, page_size);
-}
-
 typedef enum
 {
+  STACK_PROBE_CALLOUTS,
+  STACK_PROBE_BL,
   STACK_PROBE_BR,
   STACK_PROBE_BLR,
   STACK_PROBE_SVC,
   STACK_PROBE_EXCLUDED_BL,
   STACK_PROBE_EXCLUDED_BLR,
   STACK_PROBE_DEPARTURE,
+  STACK_PROBE_RUN_ON_THREAD,
 } StackProbeKind;
 
 typedef struct _GuardedStackProbe GuardedStackProbe;
@@ -8594,43 +8521,65 @@ struct _GuardedStackProbe
   guint64 * guard_page;
   guint8 * code;
   StackProbeFunc probe;
-  GumMemoryRange excluded;
+  GumMemoryRange target;
   GumStalker * stalker;
   volatile GumThreadId thread_id;
   guint64 flags[GUARDED_STACK_PROBE_N_FLAGS];
 };
 
-static gsize put_stack_probe (GumArm64Writer * cw, StackProbeKind kind,
-    guint64 target);
-static void run_stack_probe (StackProbeKind kind, GumStalker * stalker);
 static void run_guarded_stack_probe (StackProbeKind kind);
 static void run_guarded_stack_probe_without_thread_cells (StackProbeKind kind,
     gsize budget_start, gsize budget_end);
 static void guarded_stack_probe_init (GuardedStackProbe * self,
     StackProbeKind kind);
 static void guarded_stack_probe_clear (GuardedStackProbe * self);
+static gboolean guarded_stack_probe_skip_if_thread_modification_writes (
+    GuardedStackProbe * self);
 static void guarded_stack_probe_run (GuardedStackProbe * self,
     GumPageProtection guard_protection, gboolean embedded_cells,
     gsize budget_start, gsize budget_end);
+static gboolean guarded_stack_probe_runs_on_thread (GuardedStackProbe * self);
 static void guarded_stack_probe_run_on_thread (GuardedStackProbe * self);
 static gpointer guarded_stack_probe_thread_main (gpointer data);
+static void guarded_stack_probe_fill (GuardedStackProbe * self,
+    GumPageProtection guard_protection);
+static GString * guarded_stack_probe_describe_writes (GuardedStackProbe * self,
+    gsize budget_start, gsize budget_end);
 static gsize put_guarded_stack_probe (GumArm64Writer * cw,
     StackProbeKind kind, guint64 target, guint64 stack_top);
+static guint stack_probe_kind_get_n_runs (StackProbeKind kind);
+static void callout_transform (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void noop_callout (GumCpuContext * cpu_context, gpointer user_data);
+static void noop_modify_thread_func (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
+static void noop_run_on_thread_func (const GumCpuContext * cpu_context,
+    gpointer user_data);
+
+TESTCASE (callouts_should_not_write_below_stack_pointer)
+{
+  run_guarded_stack_probe (STACK_PROBE_CALLOUTS);
+}
+
+TESTCASE (no_writes_below_stack_pointer)
+{
+  run_guarded_stack_probe (STACK_PROBE_BL);
+}
 
 TESTCASE (br_should_not_write_below_stack_pointer)
 {
-  run_stack_probe (STACK_PROBE_BR, fixture->stalker);
+  run_guarded_stack_probe (STACK_PROBE_BR);
 }
 
 TESTCASE (blr_should_not_write_below_stack_pointer)
 {
-  run_stack_probe (STACK_PROBE_BLR, fixture->stalker);
+  run_guarded_stack_probe (STACK_PROBE_BLR);
 }
 
 #ifdef HAVE_LINUX
 TESTCASE (svc_should_not_write_below_stack_pointer)
 {
-  run_stack_probe (STACK_PROBE_SVC, fixture->stalker);
+  run_guarded_stack_probe (STACK_PROBE_SVC);
 }
 #endif
 
@@ -8663,100 +8612,9 @@ TESTCASE (departure_without_thread_cells_should_stay_within_budget)
       GUM_RED_ZONE_SIZE, GUM_RED_ZONE_SIZE + 16);
 }
 
-static void
-run_stack_probe (StackProbeKind kind,
-                 GumStalker * stalker)
+TESTCASE (run_on_thread_should_not_write_below_stack_pointer)
 {
-  gsize page_size, target_offset, i;
-  guint8 * code;
-  GumArm64Writer cw;
-  StackProbeFunc probe;
-  guint64 slots[2 + STACK_WINDOW_SIZE / sizeof (guint64)] = { 0, };
-
-  page_size = gum_query_page_size ();
-  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
-
-  gum_arm64_writer_init (&cw, code);
-  target_offset = put_stack_probe (&cw, kind, 0);
-  gum_arm64_writer_clear (&cw);
-
-  gum_arm64_writer_init (&cw, code);
-  g_assert_cmpuint (put_stack_probe (&cw, kind,
-      GPOINTER_TO_SIZE (code) + target_offset), ==, target_offset);
-  gum_arm64_writer_flush (&cw);
-  gum_memory_mark_code (code, gum_arm64_writer_offset (&cw));
-  gum_arm64_writer_clear (&cw);
-
-  probe = GUM_POINTER_TO_FUNCPTR (StackProbeFunc, gum_sign_code_pointer (code));
-
-  gum_stalker_follow_me (stalker, NULL, NULL);
-  probe (slots);
-  gum_stalker_unfollow_me (stalker);
-
-  for (i = 2; i != G_N_ELEMENTS (slots); i++)
-    g_assert_cmphex (slots[i], ==, STACK_CANARY);
-
-  gum_memory_free (code, page_size);
-}
-
-static gsize
-put_stack_probe (GumArm64Writer * cw,
-                 StackProbeKind kind,
-                 guint64 target)
-{
-  gsize target_offset = 0;
-  guint i;
-
-  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
-  gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X0);
-  gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X10, STACK_CANARY);
-  gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_X9, ARM64_REG_SP,
-      STACK_WINDOW_SIZE);
-  for (i = 0; i != STACK_WINDOW_SIZE / sizeof (guint64); i++)
-  {
-    gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X10,
-        ARM64_REG_X9, i * sizeof (guint64));
-  }
-
-  switch (kind)
-  {
-    case STACK_PROBE_BR:
-      gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X11, target);
-      gum_arm64_writer_put_br_reg (cw, ARM64_REG_X11);
-      target_offset = gum_arm64_writer_offset (cw);
-      break;
-    case STACK_PROBE_BLR:
-      gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X11, target);
-      gum_arm64_writer_put_blr_reg (cw, ARM64_REG_X11);
-      break;
-    case STACK_PROBE_SVC:
-      gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X8, 172);
-      gum_arm64_writer_put_svc_imm (cw, 0);
-      break;
-    default:
-      g_assert_not_reached ();
-  }
-
-  gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_X9, ARM64_REG_SP,
-      STACK_WINDOW_SIZE);
-  for (i = 0; i != STACK_WINDOW_SIZE / sizeof (guint64); i++)
-  {
-    gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X11,
-        ARM64_REG_X9, i * sizeof (guint64));
-    gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X11,
-        ARM64_REG_X19, (2 + i) * sizeof (guint64));
-  }
-
-  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
-  gum_arm64_writer_put_ret (cw);
-
-  if (kind == STACK_PROBE_BLR)
-  {
-    target_offset = gum_arm64_writer_offset (cw);
-    gum_arm64_writer_put_ret (cw);
-  }
-
-  return target_offset;
+  run_guarded_stack_probe (STACK_PROBE_RUN_ON_THREAD);
 }
 
 static void
@@ -8765,8 +8623,11 @@ run_guarded_stack_probe (StackProbeKind kind)
   GuardedStackProbe probe;
 
   guarded_stack_probe_init (&probe, kind);
-  guarded_stack_probe_run (&probe, GUM_PAGE_RW, FALSE, 0, 0);
-  guarded_stack_probe_run (&probe, GUM_PAGE_READ, FALSE, 0, 0);
+  if (!guarded_stack_probe_skip_if_thread_modification_writes (&probe))
+  {
+    guarded_stack_probe_run (&probe, GUM_PAGE_RW, FALSE, 0, 0);
+    guarded_stack_probe_run (&probe, GUM_PAGE_READ, FALSE, 0, 0);
+  }
   guarded_stack_probe_clear (&probe);
 }
 
@@ -8778,8 +8639,11 @@ run_guarded_stack_probe_without_thread_cells (StackProbeKind kind,
   GuardedStackProbe probe;
 
   guarded_stack_probe_init (&probe, kind);
-  guarded_stack_probe_run (&probe, GUM_PAGE_RW, TRUE, budget_start,
-      budget_end);
+  if (!guarded_stack_probe_skip_if_thread_modification_writes (&probe))
+  {
+    guarded_stack_probe_run (&probe, GUM_PAGE_RW, TRUE, budget_start,
+        budget_end);
+  }
   guarded_stack_probe_clear (&probe);
 }
 
@@ -8811,10 +8675,11 @@ guarded_stack_probe_init (GuardedStackProbe * self,
   gum_memory_mark_code (self->code, gum_arm64_writer_offset (&cw));
   gum_arm64_writer_clear (&cw);
 
-  self->excluded.base_address = GUM_ADDRESS (self->code + target_offset);
-  self->excluded.size = 4;
+  self->target.base_address = GUM_ADDRESS (self->code + target_offset);
+  self->target.size = 4;
   self->probe = GUM_POINTER_TO_FUNCPTR (StackProbeFunc,
       gum_sign_code_pointer (self->code));
+  self->stalker = NULL;
 }
 
 static void
@@ -8824,6 +8689,30 @@ guarded_stack_probe_clear (GuardedStackProbe * self)
   gum_memory_free (self->guard_page, 2 * self->page_size);
 }
 
+static gboolean
+guarded_stack_probe_skip_if_thread_modification_writes (
+    GuardedStackProbe * self)
+{
+  GString * writes;
+
+  if (!guarded_stack_probe_runs_on_thread (self))
+    return FALSE;
+
+  guarded_stack_probe_fill (self, GUM_PAGE_RW);
+  guarded_stack_probe_run_on_thread (self);
+
+  writes = guarded_stack_probe_describe_writes (self, 0, 0);
+  if (writes == NULL)
+    return FALSE;
+
+  g_string_prepend (writes, "Modifying a thread from another thread writes "
+      "below its stack pointer on this system:");
+  g_test_skip (writes->str);
+  g_string_free (writes, TRUE);
+
+  return TRUE;
+}
+
 static void
 guarded_stack_probe_run (GuardedStackProbe * self,
                          GumPageProtection guard_protection,
@@ -8831,31 +8720,39 @@ guarded_stack_probe_run (GuardedStackProbe * self,
                          gsize budget_start,
                          gsize budget_end)
 {
-  const guint n_slots = self->page_size / sizeof (guint64);
+  GumStalkerTransformer * transformer = NULL;
+  GString * writes;
   guint i;
-  gboolean intact;
 
-  gum_mprotect (self->guard_page, self->page_size, GUM_PAGE_RW);
-  for (i = 0; i != n_slots; i++)
-    self->guard_page[i] = STACK_CANARY;
-  gum_mprotect (self->guard_page, self->page_size, guard_protection);
-
-  memset (self->flags, 0, sizeof (self->flags));
+  guarded_stack_probe_fill (self, guard_protection);
 
   self->stalker = gum_stalker_new ();
   if (embedded_cells)
     _gum_stalker_force_embedded_cells (self->stalker);
-  gum_stalker_exclude (self->stalker, &self->excluded);
+  if (self->kind == STACK_PROBE_EXCLUDED_BL ||
+      self->kind == STACK_PROBE_EXCLUDED_BLR)
+  {
+    gum_stalker_exclude (self->stalker, &self->target);
+  }
 
-  if (self->kind == STACK_PROBE_DEPARTURE)
+  if (guarded_stack_probe_runs_on_thread (self))
   {
     guarded_stack_probe_run_on_thread (self);
   }
   else
   {
-    gum_stalker_follow_me (self->stalker, NULL, NULL);
-    self->probe (self->flags);
+    if (self->kind == STACK_PROBE_CALLOUTS)
+    {
+      transformer = gum_stalker_transformer_make_from_callback (
+          callout_transform, NULL, NULL);
+    }
+
+    gum_stalker_follow_me (self->stalker, transformer, NULL);
+    for (i = 0; i != stack_probe_kind_get_n_runs (self->kind); i++)
+      self->probe (self->flags);
     gum_stalker_unfollow_me (self->stalker);
+
+    g_clear_object (&transformer);
   }
 
   while (gum_stalker_garbage_collect (self->stalker))
@@ -8864,28 +8761,28 @@ guarded_stack_probe_run (GuardedStackProbe * self,
 
   gum_mprotect (self->guard_page, self->page_size, GUM_PAGE_RW);
 
-  intact = TRUE;
-  for (i = 0; i != n_slots; i++)
+  writes = guarded_stack_probe_describe_writes (self, budget_start,
+      budget_end);
+  if (writes != NULL)
   {
-    gsize offset = (n_slots - i) * sizeof (guint64);
-
-    if (self->guard_page[i] == STACK_CANARY ||
-        (offset > budget_start && offset <= budget_end))
-    {
-      continue;
-    }
-
-    g_printerr ("SP-0x%x holds 0x%" G_GINT64_MODIFIER "x\n",
-        (guint) offset, self->guard_page[i]);
-    intact = FALSE;
+    g_printerr ("%s\n", writes->str);
+    g_string_free (writes, TRUE);
   }
-  g_assert_true (intact);
+  g_assert_null (writes);
+}
+
+static gboolean
+guarded_stack_probe_runs_on_thread (GuardedStackProbe * self)
+{
+  return self->kind == STACK_PROBE_DEPARTURE ||
+      self->kind == STACK_PROBE_RUN_ON_THREAD;
 }
 
 static void
 guarded_stack_probe_run_on_thread (GuardedStackProbe * self)
 {
   GThread * thread;
+  guint i;
 
   thread = g_thread_new ("stalker-test-guarded-probe",
       guarded_stack_probe_thread_main, self);
@@ -8895,9 +8792,25 @@ guarded_stack_probe_run_on_thread (GuardedStackProbe * self)
     g_usleep (1000);
   }
 
-  gum_stalker_unfollow (self->stalker, self->thread_id);
-  while (gum_stalker_garbage_collect (self->stalker))
-    g_usleep (1000);
+  if (self->stalker == NULL)
+  {
+    for (i = 0; i != 8; i++)
+    {
+      gum_process_modify_thread (self->thread_id, noop_modify_thread_func,
+          NULL, GUM_MODIFY_THREAD_FLAGS_NONE);
+    }
+  }
+  else if (self->kind == STACK_PROBE_DEPARTURE)
+  {
+    gum_stalker_unfollow (self->stalker, self->thread_id);
+    while (gum_stalker_garbage_collect (self->stalker))
+      g_usleep (1000);
+  }
+  else
+  {
+    g_assert_true (gum_stalker_run_on_thread_sync (self->stalker,
+        self->thread_id, noop_run_on_thread_func, NULL));
+  }
 
   g_atomic_pointer_set (&self->flags[GUARDED_STACK_PROBE_GO], 1);
   g_thread_join (thread);
@@ -8910,10 +8823,54 @@ guarded_stack_probe_thread_main (gpointer data)
 
   self->thread_id = gum_process_get_current_thread_id ();
 
-  gum_stalker_follow_me (self->stalker, NULL, NULL);
+  if (self->stalker != NULL && self->kind == STACK_PROBE_DEPARTURE)
+    gum_stalker_follow_me (self->stalker, NULL, NULL);
   self->probe (self->flags);
 
   return NULL;
+}
+
+static void
+guarded_stack_probe_fill (GuardedStackProbe * self,
+                          GumPageProtection guard_protection)
+{
+  const guint n_slots = self->page_size / sizeof (guint64);
+  guint i;
+
+  gum_mprotect (self->guard_page, self->page_size, GUM_PAGE_RW);
+  for (i = 0; i != n_slots; i++)
+    self->guard_page[i] = STACK_CANARY;
+  gum_mprotect (self->guard_page, self->page_size, guard_protection);
+
+  memset (self->flags, 0, sizeof (self->flags));
+}
+
+static GString *
+guarded_stack_probe_describe_writes (GuardedStackProbe * self,
+                                     gsize budget_start,
+                                     gsize budget_end)
+{
+  GString * writes = NULL;
+  const guint n_slots = self->page_size / sizeof (guint64);
+  guint i;
+
+  for (i = 0; i != n_slots; i++)
+  {
+    gsize offset = (n_slots - i) * sizeof (guint64);
+
+    if (self->guard_page[i] == STACK_CANARY ||
+        (offset > budget_start && offset <= budget_end))
+    {
+      continue;
+    }
+
+    if (writes == NULL)
+      writes = g_string_new (NULL);
+    g_string_append_printf (writes, " SP-0x%x holds 0x%" G_GINT64_MODIFIER "x",
+        (guint) offset, self->guard_page[i]);
+  }
+
+  return writes;
 }
 
 static gsize
@@ -8922,8 +8879,9 @@ put_guarded_stack_probe (GumArm64Writer * cw,
                          guint64 target,
                          guint64 stack_top)
 {
-  gsize target_offset;
+  gsize target_offset = 0;
   gconstpointer spin = cw->code + 1;
+  guint i;
 
   gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
   gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X20, ARM64_REG_X21);
@@ -8934,14 +8892,30 @@ put_guarded_stack_probe (GumArm64Writer * cw,
 
   switch (kind)
   {
-    case STACK_PROBE_EXCLUDED_BL:
-      gum_arm64_writer_put_bl_imm (cw, (target != 0) ? target : cw->pc);
+    case STACK_PROBE_CALLOUTS:
+      for (i = 0; i != 8; i++)
+        gum_arm64_writer_put_nop (cw);
       break;
+    case STACK_PROBE_BR:
+      gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X11, target);
+      gum_arm64_writer_put_br_reg_no_auth (cw, ARM64_REG_X11);
+      target_offset = gum_arm64_writer_offset (cw);
+      break;
+    case STACK_PROBE_BLR:
     case STACK_PROBE_EXCLUDED_BLR:
       gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X11, target);
       gum_arm64_writer_put_blr_reg_no_auth (cw, ARM64_REG_X11);
       break;
+    case STACK_PROBE_SVC:
+      gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X8, 172);
+      gum_arm64_writer_put_svc_imm (cw, 0);
+      break;
+    case STACK_PROBE_BL:
+    case STACK_PROBE_EXCLUDED_BL:
+      gum_arm64_writer_put_bl_imm (cw, (target != 0) ? target : cw->pc);
+      break;
     case STACK_PROBE_DEPARTURE:
+    case STACK_PROBE_RUN_ON_THREAD:
       gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X9, 1);
       gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X9, ARM64_REG_X20,
           GUARDED_STACK_PROBE_RUNNING * sizeof (guint64));
@@ -8950,8 +8924,6 @@ put_guarded_stack_probe (GumArm64Writer * cw,
           GUARDED_STACK_PROBE_GO * sizeof (guint64));
       gum_arm64_writer_put_cbz_reg_label (cw, ARM64_REG_X9, spin);
       break;
-    default:
-      g_assert_not_reached ();
   }
 
   gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_SP, ARM64_REG_X19);
@@ -8959,72 +8931,52 @@ put_guarded_stack_probe (GumArm64Writer * cw,
   gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
   gum_arm64_writer_put_ret (cw);
 
-  target_offset = gum_arm64_writer_offset (cw);
-  gum_arm64_writer_put_ret (cw);
+  if (kind != STACK_PROBE_BR)
+  {
+    target_offset = gum_arm64_writer_offset (cw);
+    gum_arm64_writer_put_ret (cw);
+  }
 
   return target_offset;
 }
 
-TESTCASE (no_writes_below_stack_pointer)
+static guint
+stack_probe_kind_get_n_runs (StackProbeKind kind)
 {
-  gsize page_size;
-  guint8 * code;
-  GumArm64Writer cw;
-  StackProbeFunc probe;
-  guint64 slots[2];
-  guint i;
+  return (kind == STACK_PROBE_BL) ? 9 : 1;
+}
 
-  page_size = gum_query_page_size ();
-  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
-  gum_arm64_writer_init (&cw, code);
+static void
+callout_transform (GumStalkerIterator * iterator,
+                   GumStalkerOutput * output,
+                   gpointer user_data)
+{
+  const cs_insn * insn;
 
-  gum_arm64_writer_put_push_reg_reg (&cw, ARM64_REG_X29, ARM64_REG_X30);
-  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_X29, ARM64_REG_SP);
-  gum_arm64_writer_put_ldr_reg_u64 (&cw, ARM64_REG_X10, STACK_CANARY);
-  gum_arm64_writer_put_sub_reg_reg_imm (&cw, ARM64_REG_X9, ARM64_REG_SP,
-      STACK_PROBE_OFFSET);
-  gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X10,
-      ARM64_REG_X9, 0);
-  gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X10,
-      ARM64_REG_X9, sizeof (guint64));
-  gum_arm64_writer_put_bl_label (&cw, "stack_probe_callee");
-  gum_arm64_writer_put_b_label (&cw, "stack_probe_check");
-  gum_arm64_writer_put_label (&cw, "stack_probe_callee");
-  gum_arm64_writer_put_ret (&cw);
-  gum_arm64_writer_put_label (&cw, "stack_probe_check");
-  gum_arm64_writer_put_sub_reg_reg_imm (&cw, ARM64_REG_X9, ARM64_REG_SP,
-      STACK_PROBE_OFFSET);
-  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X11,
-      ARM64_REG_X9, 0);
-  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X12,
-      ARM64_REG_X9, sizeof (guint64));
-  gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X11,
-      ARM64_REG_X0, 0);
-  gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X12,
-      ARM64_REG_X0, sizeof (guint64));
-  gum_arm64_writer_put_pop_reg_reg (&cw, ARM64_REG_X29, ARM64_REG_X30);
-  gum_arm64_writer_put_ret (&cw);
-
-  gum_arm64_writer_flush (&cw);
-  gum_memory_mark_code (code, gum_arm64_writer_offset (&cw));
-  gum_arm64_writer_clear (&cw);
-
-  probe = GUM_POINTER_TO_FUNCPTR (StackProbeFunc,
-      gum_sign_code_pointer (code));
-
-  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
-  for (i = 0; i != 9; i++)
+  while (gum_stalker_iterator_next (iterator, &insn))
   {
-    probe (slots);
-    if (slots[0] != STACK_CANARY || slots[1] != STACK_CANARY)
-      break;
+    gum_stalker_iterator_put_callout (iterator, noop_callout, NULL, NULL);
+    gum_stalker_iterator_keep (iterator);
   }
-  gum_stalker_unfollow_me (fixture->stalker);
+}
 
-  g_assert_cmphex (slots[0], ==, STACK_CANARY);
-  g_assert_cmphex (slots[1], ==, STACK_CANARY);
+static void
+noop_callout (GumCpuContext * cpu_context,
+              gpointer user_data)
+{
+}
 
-  gum_memory_free (code, page_size);
+static void
+noop_modify_thread_func (GumThreadId thread_id,
+                         GumCpuContext * cpu_context,
+                         gpointer user_data)
+{
+}
+
+static void
+noop_run_on_thread_func (const GumCpuContext * cpu_context,
+                         gpointer user_data)
+{
 }
 
 static char blr_loop_tag;
