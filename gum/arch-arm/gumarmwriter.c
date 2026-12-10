@@ -785,6 +785,46 @@ gum_arm_writer_put_ldr_cond_reg_reg_offset (GumArmWriter * self,
   return TRUE;
 }
 
+gboolean
+gum_arm_writer_put_vldr_reg_reg_offset (GumArmWriter * self,
+                                        arm_reg dst_reg,
+                                        arm_reg src_reg,
+                                        gssize src_offset)
+{
+  GumArmRegInfo dst, src;
+  guint32 u, d, vd, size;
+  gsize abs_src_offset;
+
+  gum_arm_reg_describe (dst_reg, &dst);
+  gum_arm_reg_describe (src_reg, &src);
+
+  u = src_offset >= 0;
+
+  abs_src_offset = ABS (src_offset) / 4;
+  if (abs_src_offset > G_MAXUINT8)
+    return FALSE;
+
+  if (dst.meta >= GUM_ARM_MREG_S0 && dst.meta <= GUM_ARM_MREG_S31)
+  {
+    vd = (dst.index >> 1) & GUM_INT4_MASK;
+    d = dst.index & 1;
+
+    size = 0x2;
+  }
+  else
+  {
+    d = (dst.index >> 4) & 1;
+    vd = dst.index & GUM_INT4_MASK;
+
+    size = 0x3;
+  }
+
+  gum_arm_writer_put_instruction (self, 0xed100800 | (u << 23) | (d << 22) |
+      (src.index << 16) | (vd << 12) | (size << 8) | abs_src_offset);
+
+  return TRUE;
+}
+
 void
 gum_arm_writer_put_ldmia_reg_mask (GumArmWriter * self,
                                    arm_reg reg,
