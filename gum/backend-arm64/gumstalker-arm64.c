@@ -1074,7 +1074,10 @@ gum_stalker_unfollow_me (GumStalker * self)
   g_atomic_int_set (&ctx->state, GUM_EXEC_CTX_UNFOLLOW_PENDING);
 
   if (!gum_exec_ctx_maybe_unfollow (ctx, NULL))
+  {
+    _gum_code_store_request_summon (ctx->store);
     return;
+  }
 
   g_assert (ctx->unfollow_called_while_still_following);
 
