@@ -725,6 +725,7 @@ G_DEFINE_TYPE_WITH_CODE (GumStalker, gum_stalker, G_TYPE_OBJECT,
 
 static GumIcEntry ** gum_no_branch_targets;
 static gpointer gum_departure_gate;
+static gpointer gum_cell_departure_gate;
 static gsize gum_jump_reach = GUM_REL32_REACH;
 
 static gpointer _gum_thread_exit_impl;
@@ -2619,6 +2620,17 @@ gum_stalker_create_departure_gate (GumStalker * self)
   gum_x86_writer_put_pop_reg (&cw, GUM_X86_XAX);
   gum_x86_writer_put_ret_imm (&cw, GUM_RED_ZONE_SIZE);
 
+  if (_gum_stalker_exec_ctx_slot.has_layout)
+  {
+    gum_cell_departure_gate = gum_x86_writer_cur (&cw);
+    gum_x86_writer_put_mov_reg_ptr_u32 (&cw, GUM_X86_XAX,
+        GUM_EXEC_CTX_DEPARTED);
+    gum_write_mov_reg_thread_ptr (&cw, GUM_X86_XAX,
+        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_SPILL));
+    gum_write_jmp_thread_ptr (&cw,
+        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_USER_DATA_SAVE));
+  }
+
   gum_x86_writer_flush (&cw);
   _gum_stalker_freeze (self, cw.base, gum_x86_writer_offset (&cw));
   gum_x86_writer_clear (&cw);
@@ -2804,12 +2816,35 @@ gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx)
       sizeof (state_location));
 
   ctx->departure_thunk = gum_x86_writer_cur (cw);
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
-      -GUM_RED_ZONE_SIZE);
-  gum_x86_writer_put_push_near_ptr (cw, GUM_ADDRESS (&ctx->departure_target));
-  gum_x86_writer_put_push_near_ptr (cw, GUM_ADDRESS (state_location_slot));
-  gum_x86_writer_put_jmp_address (cw,
-      GUM_ADDRESS (gum_stalker_obtain_departure_gate (stalker)));
+  if (stalker->uses_thread_cells)
+  {
+    gum_stalker_obtain_departure_gate (stalker);
+
+    gum_write_mov_thread_ptr_reg (cw,
+        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_SPILL), GUM_X86_XAX);
+    if (!gum_x86_writer_put_mov_reg_near_ptr (cw, GUM_X86_XAX,
+        GUM_ADDRESS (&ctx->departure_target)))
+    {
+      g_assert_not_reached ();
+    }
+    gum_write_mov_thread_ptr_reg (cw,
+        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_USER_DATA_SAVE),
+        GUM_X86_XAX);
+    gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX,
+        GUM_ADDRESS (state_location));
+    gum_x86_writer_put_jmp_address (cw,
+        GUM_ADDRESS (gum_cell_departure_gate));
+  }
+  else
+  {
+    gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
+        -GUM_RED_ZONE_SIZE);
+    gum_x86_writer_put_push_near_ptr (cw,
+        GUM_ADDRESS (&ctx->departure_target));
+    gum_x86_writer_put_push_near_ptr (cw, GUM_ADDRESS (state_location_slot));
+    gum_x86_writer_put_jmp_address (cw,
+        GUM_ADDRESS (gum_stalker_obtain_departure_gate (stalker)));
+  }
 
   ctx->infect_thunk = gum_x86_writer_cur (cw);
 
