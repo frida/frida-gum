@@ -785,7 +785,7 @@ _gum_stalker_cache_fs_patch_code (gpointer page,
   for (i = 0; i != n_patches; i++)
   {
     InterlockedExchange ((volatile LONG *) patches[i].location,
-        (LONG) patches[i].insn);
+        (LONG) patches[i].value);
   }
   VirtualProtect (page, page_size, PAGE_EXECUTE_READ, &old_protection);
   FlushInstructionCache (GetCurrentProcess (), page, page_size);

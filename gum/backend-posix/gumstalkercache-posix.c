@@ -222,7 +222,7 @@ _gum_stalker_cache_fs_patch_code (gpointer page,
     const GumStalkerCacheCodePatch * patch = &patches[i];
 
     *((guint32 *) (copy + ((guint8 *) patch->location - (guint8 *) page))) =
-        patch->insn;
+        patch->value;
   }
   gum_clear_cache (copy, page_size);
   mprotect (copy, page_size, PROT_READ | PROT_EXEC);
@@ -231,7 +231,7 @@ _gum_stalker_cache_fs_patch_code (gpointer page,
 #else
   mprotect (page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
   for (i = 0; i != n_patches; i++)
-    g_atomic_int_set ((gint *) patches[i].location, patches[i].insn);
+    g_atomic_int_set ((gint *) patches[i].location, patches[i].value);
   mprotect (page, page_size, PROT_READ | PROT_EXEC);
 #endif
   gum_clear_cache (page, page_size);
