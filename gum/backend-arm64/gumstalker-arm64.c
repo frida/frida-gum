@@ -69,6 +69,8 @@
 #define GUM_EXEC_BLOCK_MIN_CAPACITY 2048
 
 #define GUM_EXEC_CTX_CELL           0
+#define GUM_EXEC_CTX_CELL_SPILL     1
+#define GUM_EXEC_CTX_N_CELLS        2
 #define GUM_EXEC_CTX_COOKIE         G_GUINT64_CONSTANT (0xffffffffff0000)
 #define GUM_SUB_IMM_LIMIT           4096
 #define GUM_LDR_OFFSET_LIMIT        (4096 * 8)
@@ -82,6 +84,16 @@
 #define GUM_B_IMM                       0x14000000
 #define GUM_NOP                         0xd503201f
 #define GUM_STLR_W17_X16                0x889ffe11
+#define GUM_ADR_X16                     0x10000010
+#define GUM_PACIASP                     0xd503233f
+#define GUM_PACIBSP                     0xd503237f
+#ifdef HAVE_DARWIN
+# define GUM_PAC_RETURN_ADDRESS         GUM_PACIBSP
+# define GUM_PAC_RETURN_ADDRESS_ASM     "hint #27"
+#else
+# define GUM_PAC_RETURN_ADDRESS         GUM_PACIASP
+# define GUM_PAC_RETURN_ADDRESS_ASM     "hint #25"
+#endif
 
 typedef enum _GumSuccession GumSuccession;
 typedef struct _GumInfectContext GumInfectContext;
@@ -348,6 +360,11 @@ enum _GumArm64FixupForm
 
 static void gum_stalker_unwind_translator_iface_init (gpointer iface,
     gpointer iface_data);
+#ifndef HAVE_WINDOWS
+static gboolean gum_query_return_addresses_are_signed (void);
+static guint64 gum_sign_return_address (guint64 address);
+static guint gum_query_code_address_bits (void);
+#endif
 static void gum_stalker_dispose (GObject * object);
 static void gum_stalker_finalize (GObject * object);
 static void gum_stalker_get_property (GObject * object, guint property_id,
@@ -605,7 +622,10 @@ static void gum_exec_block_write_call_invoke_code (GumExecBlock * block,
     const GumBranchTarget * target, GumGeneratorContext * gc);
 static void gum_exec_ctx_write_begin_call (GumExecCtx * ctx,
     GumArm64Writer * cw, gpointer ret_addr);
-static void gum_exec_ctx_write_end_call (GumExecCtx * ctx, GumArm64Writer * cw);
+static void gum_exec_ctx_write_end_call (GumExecCtx * ctx,
+    GumArm64Writer * cw, gpointer ret_addr);
+static void gum_exec_ctx_write_end_call_bookkeeping (GumExecCtx * ctx,
+    GumArm64Writer * cw, arm64_reg ctx_reg);
 static void gum_write_scratch_regs_to_shadow (GumArm64Writer * cw,
     arm64_reg ctx_reg);
 static void gum_exec_block_write_departure_check (GumExecBlock * block,
@@ -717,7 +737,7 @@ gum_stalker_class_init (GumStalkerClass * klass)
         GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS),
       gum_query_page_size (), GUM_PAGE_READ);
 
-  _gum_exec_ctx_slot_claim (&_gum_stalker_exec_ctx_slot, 1);
+  _gum_exec_ctx_slot_claim (&_gum_stalker_exec_ctx_slot, GUM_EXEC_CTX_N_CELLS);
 }
 
 static void
@@ -800,6 +820,13 @@ gum_stalker_init (GumStalker * self)
 
   self->page_size = page_size;
   self->cpu_features = gum_query_cpu_features ();
+#ifndef HAVE_WINDOWS
+  if ((self->cpu_features & GUM_CPU_PTRAUTH) != 0)
+  {
+    self->signs_return_addresses = gum_query_return_addresses_are_signed ();
+    self->code_address_bits = gum_query_code_address_bits ();
+  }
+#endif
   if (gum_query_rwx_support () != GUM_RWX_NONE)
     self->code_write_mode = GUM_CODE_WRITE_IN_PLACE;
   else if (gum_memory_can_alias_writable ())
@@ -815,6 +842,45 @@ gum_stalker_init (GumStalker * self)
   gum_unwind_broker_add_pc_translator (self->unwind_broker,
       GUM_UNWIND_PC_TRANSLATOR (self));
 }
+
+#ifndef HAVE_WINDOWS
+
+static gboolean
+gum_query_return_addresses_are_signed (void)
+{
+  const guint64 addresses[] = { 0x10000, 0x20000 };
+  guint i;
+
+  for (i = 0; i != G_N_ELEMENTS (addresses); i++)
+  {
+    if (gum_sign_return_address (addresses[i]) != addresses[i])
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+static guint64
+gum_sign_return_address (guint64 address)
+{
+  register guint64 lr asm ("x30") = address;
+
+  asm volatile (GUM_PAC_RETURN_ADDRESS_ASM : "+r" (lr));
+
+  return lr;
+}
+
+static guint
+gum_query_code_address_bits (void)
+{
+  register guint64 lr asm ("x30") = G_MAXUINT64 >> 9;
+
+  asm volatile ("hint #7" : "+r" (lr));
+
+  return g_bit_storage (lr);
+}
+
+#endif
 
 static void
 gum_stalker_dispose (GObject * object)
@@ -5463,7 +5529,7 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
         _gum_exec_block_add_excluded_call (block, cw->pc,
             gum_arm64_writer_offset (cw), insn->end);
 #endif
-        gum_exec_ctx_write_end_call (ctx, cw);
+        gum_exec_ctx_write_end_call (ctx, cw, insn->end);
         gum_exec_block_write_departure_check (block,
             GUM_ENTRYGATE (excluded_call_imm), gc);
 
@@ -5855,7 +5921,7 @@ gum_exec_block_write_call_invoke_code (GumExecBlock * block,
         gum_arm64_writer_offset (cw), insn->end);
 #endif
 
-    gum_exec_ctx_write_end_call (ctx, cw);
+    gum_exec_ctx_write_end_call (ctx, cw, gc->instruction->end);
     gum_exec_block_write_departure_check (block,
         GUM_ENTRYGATE (excluded_call_reg), gc);
 
@@ -5894,27 +5960,82 @@ gum_exec_ctx_write_begin_call (GumExecCtx * ctx,
 
 static void
 gum_exec_ctx_write_end_call (GumExecCtx * ctx,
-                             GumArm64Writer * cw)
+                             GumArm64Writer * cw,
+                             gpointer ret_addr)
 {
-  gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
-      GUM_RED_ZONE_SIZE + 16);
-  gum_arm64_writer_put_stp_reg_reg_reg_offset (cw, ARM64_REG_X16,
-      ARM64_REG_X17, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
+  gconstpointer signed_return = cw->code + 1;
+  gconstpointer done = cw->code + 2;
+  guint bit;
 
-  gum_exec_ctx_write_load_current_ctx (ctx, cw, ARM64_REG_X16);
-  gum_write_scratch_regs_to_shadow (cw, ARM64_REG_X16);
+#ifdef HAVE_WINDOWS
+  if (ctx->stalker->uses_thread_cells)
+  {
+    const gsize spill_offset =
+        ctx->store->ctx_slot->cells[GUM_EXEC_CTX_CELL_SPILL].layout
+        .value_offset;
+    const GumAddress generated_return = cw->pc;
+
+    gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X16, ARM64_REG_X18,
+        spill_offset);
+    gum_exec_ctx_write_end_call_bookkeeping (ctx, cw, ARM64_REG_X16);
+    gum_arm64_writer_put_instruction (cw, GUM_ADR_X16 |
+        (((((gint64) generated_return - (gint64) cw->pc) >> 2) &
+          GUM_INT19_MASK) << 5));
+    gum_arm64_writer_put_eor_reg_reg_reg (cw, ARM64_REG_X16, ARM64_REG_X16,
+        ARM64_REG_LR);
+    gum_arm64_writer_put_cbnz_reg_label (cw, ARM64_REG_X16, done);
+    gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_LR,
+        GUM_ADDRESS (ret_addr));
+    gum_arm64_writer_put_label (cw, done);
+    gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X16, ARM64_REG_X18,
+        spill_offset);
+    return;
+  }
+#endif
+
+  if (!ctx->stalker->signs_return_addresses)
+  {
+    gum_exec_ctx_write_end_call_bookkeeping (ctx, cw, ARM64_REG_LR);
+    gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_LR,
+        GUM_ADDRESS (ret_addr));
+    return;
+  }
+
+  for (bit = ctx->stalker->code_address_bits; bit != 64; bit++)
+  {
+    gum_arm64_writer_put_tbnz_reg_imm_label (cw, ARM64_REG_LR, bit,
+        signed_return);
+  }
+  gum_exec_ctx_write_end_call_bookkeeping (ctx, cw, ARM64_REG_LR);
+  gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_LR,
+      GUM_ADDRESS (ret_addr));
+  gum_arm64_writer_put_b_label (cw, done);
+
+  gum_arm64_writer_put_label (cw, signed_return);
+  gum_exec_ctx_write_end_call_bookkeeping (ctx, cw, ARM64_REG_LR);
+  gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_LR,
+      GUM_ADDRESS (ret_addr));
+  gum_arm64_writer_put_instruction (cw, GUM_PAC_RETURN_ADDRESS);
+
+  gum_arm64_writer_put_label (cw, done);
+}
+
+static void
+gum_exec_ctx_write_end_call_bookkeeping (GumExecCtx * ctx,
+                                         GumArm64Writer * cw,
+                                         arm64_reg ctx_reg)
+{
+  gum_exec_ctx_write_load_current_ctx (ctx, cw, ctx_reg);
+  gum_write_scratch_regs_to_shadow (cw, ctx_reg);
 
   /* ctx->pending_calls-- */
-  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X17, ARM64_REG_X16,
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X21, ctx_reg,
       G_STRUCT_OFFSET (GumExecCtx, pending_calls));
-  gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_X17, ARM64_REG_X17, 1);
-  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X17, ARM64_REG_X16,
+  gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_X21, ARM64_REG_X21, 1);
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X21, ctx_reg,
       G_STRUCT_OFFSET (GumExecCtx, pending_calls));
-
-  gum_arm64_writer_put_ldp_reg_reg_reg_offset (cw, ARM64_REG_X16,
-      ARM64_REG_X17, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
-  gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
-      GUM_RED_ZONE_SIZE + 16);
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X21, ctx_reg,
+      gum_scratch_shadow_offset (ARM64_REG_X21));
 }
 
 static void

@@ -115,6 +115,8 @@ struct _GumStalker
 
   gsize page_size;
   GumCpuFeatures cpu_features;
+  gboolean signs_return_addresses;
+  guint code_address_bits;
   GumCodeWriteMode code_write_mode;
   gboolean uses_thread_cells;
 
