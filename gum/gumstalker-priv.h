@@ -9,6 +9,12 @@
 
 #include "gumstalker.h"
 
+#ifdef HAVE_ARM
+# if (defined (HAVE_GLIBC) || defined (HAVE_ANDROID)) && __ARM_ARCH >= 7
+#  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
+# endif
+#endif
+
 #ifdef HAVE_ARM64
 # define GUM_STALKER_PRIVATE_BRANCH_TARGET_INDEX_BITS 14
 # define GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS  20

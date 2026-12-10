@@ -85,6 +85,9 @@ struct _GumExecCtxSlot
 
 G_END_DECLS
 
+#ifdef HAVE_ARM
+# define GUM_STALKER_BIONIC_TLS_SLOT_OFFSET (-4)
+#endif
 #ifdef HAVE_ARM64
 # include "backend-arm64/gumstalker-arm64-priv.h"
 #endif
