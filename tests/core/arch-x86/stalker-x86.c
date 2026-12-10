@@ -150,6 +150,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (sharers_should_run_inline_caches_being_filled)
   TESTENTRY (activation_should_complete_through_link_made_by_sharer)
   TESTENTRY (summons_should_unfollow_thread_spinning_in_linked_code)
+  TESTENTRY (unfollow_should_summon_thread_that_only_ran_linked_code)
   TESTENTRY (unfollow_me_with_calls_pending_should_take_effect)
   TESTENTRY (excluded_call_return_should_unfollow_thread_that_escaped_summons)
 #ifdef HAVE_LINUX
@@ -1742,6 +1743,8 @@ struct _SummonCode
   gsize size;
   SummonSpinFunc spin;
   gconstpointer leaf;
+  SummonSpinFunc hot_spin;
+  gconstpointer hot_leaf;
   SummonSpinFunc read_spin;
   gconstpointer read_leaf;
 };
@@ -1879,6 +1882,9 @@ static void summon_spinner_stop (SummonSpinner * self);
 static void summon_spinner_finish (SummonSpinner * self);
 static gpointer run_summon_spinner (gpointer data);
 static void park_summon_spinner (SummonSpinner * self);
+static void summon_hot_spinner_start (SummonSpinner * self,
+    GumStalker * stalker, GumStalkerTransformer * transformer,
+    SummonCode * code);
 #ifndef HAVE_WINDOWS
 static void summon_reader_escape (SummonSpinner * relinker,
     SummonSpinner * reader, GumStalker * stalker,
@@ -2378,6 +2384,38 @@ TESTCASE (summons_should_unfollow_thread_spinning_in_linked_code)
   summon_spinner_finish (&b);
   g_assert_false (a.followed_at_end);
   g_assert_true (b.followed_at_end);
+
+  g_object_unref (transformer);
+  summon_code_clear (&code);
+}
+
+TESTCASE (unfollow_should_summon_thread_that_only_ran_linked_code)
+{
+  SummonCode code;
+  GumStalkerTransformer * transformer;
+  SummonSpinner warmer, target;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  summon_code_init (&code, fixture->stalker);
+  transformer = make_stalked_counting_transformer (&code);
+
+  summon_hot_spinner_start (&warmer, fixture->stalker, transformer, &code);
+  summon_spinner_await_progress (&warmer);
+  summon_spinner_finish (&warmer);
+  g_assert_true (warmer.followed_at_end);
+
+  summon_hot_spinner_start (&target, fixture->stalker, transformer, &code);
+  summon_spinner_await_progress (&target);
+
+  gum_stalker_unfollow (fixture->stalker, target.thread_id);
+  g_assert_true (summon_spinner_await_departure (&target, NULL));
+
+  summon_spinner_finish (&target);
+  g_assert_false (target.followed_at_end);
 
   g_object_unref (transformer);
   summon_code_clear (&code);
@@ -3282,6 +3320,7 @@ summon_code_init (SummonCode * self,
   gpointer park;
   GumX86Writer cw;
   gconstpointer loop = "loop";
+  gconstpointer hot_loop = "hot_loop";
   gconstpointer read_loop = "read_loop";
 
   self->size = 2 * gum_query_page_size ();
@@ -3310,6 +3349,24 @@ summon_code_init (SummonCode * self,
       G_STRUCT_OFFSET (SummonSpinner, stopped));
   gum_x86_writer_put_test_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
   gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JE, loop, GUM_NO_HINT);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+
+  self->hot_spin = GUM_POINTER_TO_FUNCPTR (SummonSpinFunc,
+      gum_x86_writer_cur (&cw));
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  put_load_first_argument_after_push (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_label (&cw, hot_loop);
+  self->hot_leaf = gum_x86_writer_cur (&cw);
+  put_counter_increment (&cw, G_STRUCT_OFFSET (SummonSpinner, iterations));
+  gum_x86_writer_put_mov_reg_offset_ptr_u32 (&cw, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SummonSpinner, parked), TRUE);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (&cw, GUM_X86_EAX, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SummonSpinner, stop));
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (&cw, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SummonSpinner, stopped), GUM_X86_EAX);
+  gum_x86_writer_put_test_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JE, hot_loop, GUM_NO_HINT);
   gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
   gum_x86_writer_put_ret (&cw);
 
@@ -3429,6 +3486,7 @@ count_stalked_iterations (GumStalkerIterator * iterator,
   while (gum_stalker_iterator_next (iterator, &insn))
   {
     if (insn->address == GUM_ADDRESS (code->leaf) ||
+        insn->address == GUM_ADDRESS (code->hot_leaf) ||
         insn->address == GUM_ADDRESS (code->read_leaf))
     {
       put_counter_increment (output->writer.x86,
@@ -3574,6 +3632,23 @@ park_summon_spinner (SummonSpinner * self)
   while (!g_atomic_int_get (&self->released))
     g_usleep (1000);
 }
+
+static void
+summon_hot_spinner_start (SummonSpinner * self,
+                          GumStalker * stalker,
+                          GumStalkerTransformer * transformer,
+                          SummonCode * code)
+{
+  memset (self, 0, sizeof (SummonSpinner));
+  self->stalker = stalker;
+  self->transformer = transformer;
+  self->spin = code->hot_spin;
+
+  self->thread = g_thread_new ("stalker-test-hot", run_summon_spinner, self);
+  while (!g_atomic_int_get (&self->parked))
+    g_thread_yield ();
+}
+
 #ifndef HAVE_WINDOWS
 
 static void
