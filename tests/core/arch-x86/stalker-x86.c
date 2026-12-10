@@ -18,7 +18,17 @@
 # include <errno.h>
 # include <fcntl.h>
 # include <pthread.h>
+# include <sched.h>
+# include <linux/futex.h>
+# include <sys/syscall.h>
 # include <sys/wait.h>
+# if GLIB_SIZEOF_VOID_P == 4
+#  include <elf.h>
+#  include <asm/ldt.h>
+# endif
+# ifndef __NR_clone3
+#  define __NR_clone3 435
+# endif
 # ifndef F_SETPIPE_SZ
 #  define F_SETPIPE_SZ 1031
 # endif
@@ -112,6 +122,14 @@ TESTLIST_BEGIN (stalker)
 #ifdef HAVE_LINUX
   TESTENTRY (create_thread)
   TESTENTRY (fork_child_should_be_able_to_follow_after_garbage_collect)
+  TESTENTRY (clone_child_should_start_unfollowed)
+  TESTENTRY (clone3_child_should_start_unfollowed)
+  TESTENTRY (clone_fork_child_should_start_unfollowed)
+  TESTENTRY (clone_vfork_child_should_start_unfollowed)
+  TESTENTRY (vfork_child_should_leave_parent_intact)
+# if GLIB_SIZEOF_VOID_P == 4
+  TESTENTRY (sysenter_should_pass_arguments_intact)
+# endif
 #endif
   TESTENTRY (unfollow_should_handle_terminated_thread)
   TESTENTRY (unfollow_should_take_effect_in_chained_code)
@@ -152,6 +170,9 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (call_should_not_write_below_stack_pointer)
 #ifdef HAVE_LINUX
   TESTENTRY (syscall_should_not_write_below_stack_pointer)
+# if GLIB_SIZEOF_VOID_P == 4
+  TESTENTRY (sysenter_should_not_write_below_stack_pointer)
+# endif
 #endif
 
 #if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
@@ -277,6 +298,47 @@ enum _TestWaitKind
   TEST_WAIT_CONDITION
 };
 
+#ifdef HAVE_LINUX
+
+# define CHILD_EXIT_STATUS 42
+# define CLONE_THREAD_FLAGS (CLONE_VM | CLONE_FS | CLONE_FILES | \
+    CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | \
+    CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID)
+
+typedef glong (* CloneSpawnFunc) (gulong flags, gpointer child_stack,
+    volatile guint * child_ran, volatile gint * child_tid, gpointer tls);
+typedef struct _Clone3Args Clone3Args;
+typedef glong (* Clone3SpawnFunc) (Clone3Args * args,
+    volatile guint * child_ran);
+typedef glong (* VforkSpawnFunc) (volatile guint * child_ran);
+typedef struct _ChildTls ChildTls;
+# if GLIB_SIZEOF_VOID_P == 4
+typedef glong (* VsyscallInvokeFunc) (gpointer vsyscall, glong nr, glong a,
+    glong b, glong c);
+# endif
+
+struct _Clone3Args
+{
+  guint64 flags;
+  guint64 pidfd;
+  guint64 child_tid;
+  guint64 parent_tid;
+  guint64 exit_signal;
+  guint64 stack;
+  guint64 stack_size;
+  guint64 tls;
+};
+
+struct _ChildTls
+{
+  guint8 area[4096];
+# if GLIB_SIZEOF_VOID_P == 4
+  struct user_desc desc;
+# endif
+};
+
+#endif
+
 struct _WaitLoop
 {
   TestWaitKind kind;
@@ -296,6 +358,13 @@ static gpointer run_stalked_loop (gpointer data);
 #ifdef HAVE_LINUX
 static gpointer run_spawned_thread (gpointer data);
 static gint run_forked_child (GumStalker * stalker);
+static gpointer child_tls_init (ChildTls * tls);
+static void await_thread_exit (volatile gint * tid);
+static void assert_child_exited_with_status (glong pid, gint expected_status);
+static gboolean clone3_is_supported (void);
+# if GLIB_SIZEOF_VOID_P == 4
+static gpointer find_sysenter_vsyscall (void);
+# endif
 #endif
 static gpointer run_stalked_into_termination (gpointer data);
 static void test_unfollow_of_looping_thread (TestStalkerFixture * fixture,
@@ -639,6 +708,378 @@ run_forked_child (GumStalker * stalker)
 
   return 0;
 }
+
+static const guint8 clone_spawner_code[] = {
+#if GLIB_SIZEOF_VOID_P == 8
+  0x49, 0x89, 0xd1,                         /* mov r9, rdx           */
+  0x48, 0x89, 0xca,                         /* mov rdx, rcx          */
+  0x49, 0x89, 0xca,                         /* mov r10, rcx          */
+  0xb8, 0x38, 0x00, 0x00, 0x00,             /* mov eax, __NR_clone   */
+  0x0f, 0x05,                               /* syscall               */
+  0x48, 0x85, 0xc0,                         /* test rax, rax         */
+  0x75, 0x13,                               /* jnz parent            */
+  0x41, 0xc7, 0x01, 0x01, 0x00, 0x00, 0x00, /* mov dword [r9], 1     */
+  0xb8, 0x3c, 0x00, 0x00, 0x00,             /* mov eax, __NR_exit    */
+  0xbf, 0x2a, 0x00, 0x00, 0x00,             /* mov edi, 42           */
+  0x0f, 0x05,                               /* syscall               */
+  0xc3,                                     /* parent: ret           */
+#else
+  0x53,                                     /* push ebx              */
+  0x56,                                     /* push esi              */
+  0x57,                                     /* push edi              */
+  0x55,                                     /* push ebp              */
+  0x8b, 0x5c, 0x24, 0x14,                   /* mov ebx, [esp + 20]   */
+  0x8b, 0x4c, 0x24, 0x18,                   /* mov ecx, [esp + 24]   */
+  0x8b, 0x6c, 0x24, 0x1c,                   /* mov ebp, [esp + 28]   */
+  0x8b, 0x54, 0x24, 0x20,                   /* mov edx, [esp + 32]   */
+  0x89, 0xd7,                               /* mov edi, edx          */
+  0x8b, 0x74, 0x24, 0x24,                   /* mov esi, [esp + 36]   */
+  0xb8, 0x78, 0x00, 0x00, 0x00,             /* mov eax, __NR_clone   */
+  0xcd, 0x80,                               /* int 0x80              */
+  0x85, 0xc0,                               /* test eax, eax         */
+  0x75, 0x13,                               /* jnz parent            */
+  0xc7, 0x45, 0x00, 0x01, 0x00, 0x00, 0x00, /* mov dword [ebp], 1    */
+  0xb8, 0x01, 0x00, 0x00, 0x00,             /* mov eax, __NR_exit    */
+  0xbb, 0x2a, 0x00, 0x00, 0x00,             /* mov ebx, 42           */
+  0xcd, 0x80,                               /* int 0x80              */
+  0x5d,                                     /* parent: pop ebp       */
+  0x5f,                                     /* pop edi               */
+  0x5e,                                     /* pop esi               */
+  0x5b,                                     /* pop ebx               */
+  0xc3,                                     /* ret                   */
+#endif
+};
+
+static const guint8 clone3_spawner_code[] = {
+#if GLIB_SIZEOF_VOID_P == 8
+  0x49, 0x89, 0xf1,                         /* mov r9, rsi           */
+  0xbe, 0x40, 0x00, 0x00, 0x00,             /* mov esi, 64           */
+  0xb8, 0xb3, 0x01, 0x00, 0x00,             /* mov eax, __NR_clone3  */
+  0x0f, 0x05,                               /* syscall               */
+  0x48, 0x85, 0xc0,                         /* test rax, rax         */
+  0x75, 0x13,                               /* jnz parent            */
+  0x41, 0xc7, 0x01, 0x01, 0x00, 0x00, 0x00, /* mov dword [r9], 1     */
+  0xb8, 0x3c, 0x00, 0x00, 0x00,             /* mov eax, __NR_exit    */
+  0xbf, 0x2a, 0x00, 0x00, 0x00,             /* mov edi, 42           */
+  0x0f, 0x05,                               /* syscall               */
+  0xc3,                                     /* parent: ret           */
+#else
+  0x53,                                     /* push ebx              */
+  0x55,                                     /* push ebp              */
+  0x8b, 0x5c, 0x24, 0x0c,                   /* mov ebx, [esp + 12]   */
+  0x8b, 0x6c, 0x24, 0x10,                   /* mov ebp, [esp + 16]   */
+  0xb9, 0x40, 0x00, 0x00, 0x00,             /* mov ecx, 64           */
+  0xb8, 0xb3, 0x01, 0x00, 0x00,             /* mov eax, __NR_clone3  */
+  0xcd, 0x80,                               /* int 0x80              */
+  0x85, 0xc0,                               /* test eax, eax         */
+  0x75, 0x13,                               /* jnz parent            */
+  0xc7, 0x45, 0x00, 0x01, 0x00, 0x00, 0x00, /* mov dword [ebp], 1    */
+  0xb8, 0x01, 0x00, 0x00, 0x00,             /* mov eax, __NR_exit    */
+  0xbb, 0x2a, 0x00, 0x00, 0x00,             /* mov ebx, 42           */
+  0xcd, 0x80,                               /* int 0x80              */
+  0x5d,                                     /* parent: pop ebp       */
+  0x5b,                                     /* pop ebx               */
+  0xc3,                                     /* ret                   */
+#endif
+};
+
+static const guint8 vfork_spawner_code[] = {
+#if GLIB_SIZEOF_VOID_P == 8
+  0x49, 0x89, 0xf9,                         /* mov r9, rdi           */
+  0xb8, 0x3a, 0x00, 0x00, 0x00,             /* mov eax, __NR_vfork   */
+  0x0f, 0x05,                               /* syscall               */
+  0x48, 0x85, 0xc0,                         /* test rax, rax         */
+  0x75, 0x13,                               /* jnz parent            */
+  0x41, 0xc7, 0x01, 0x01, 0x00, 0x00, 0x00, /* mov dword [r9], 1     */
+  0xb8, 0x3c, 0x00, 0x00, 0x00,             /* mov eax, __NR_exit    */
+  0xbf, 0x2a, 0x00, 0x00, 0x00,             /* mov edi, 42           */
+  0x0f, 0x05,                               /* syscall               */
+  0xc3,                                     /* parent: ret           */
+#else
+  0x55,                                     /* push ebp              */
+  0x8b, 0x6c, 0x24, 0x08,                   /* mov ebp, [esp + 8]    */
+  0xb8, 0xbe, 0x00, 0x00, 0x00,             /* mov eax, __NR_vfork   */
+  0xcd, 0x80,                               /* int 0x80              */
+  0x85, 0xc0,                               /* test eax, eax         */
+  0x75, 0x13,                               /* jnz parent            */
+  0xc7, 0x45, 0x00, 0x01, 0x00, 0x00, 0x00, /* mov dword [ebp], 1    */
+  0xb8, 0x01, 0x00, 0x00, 0x00,             /* mov eax, __NR_exit    */
+  0xbb, 0x2a, 0x00, 0x00, 0x00,             /* mov ebx, 42           */
+  0xcd, 0x80,                               /* int 0x80              */
+  0x5d,                                     /* parent: pop ebp       */
+  0xc3,                                     /* ret                   */
+#endif
+};
+
+#if GLIB_SIZEOF_VOID_P == 4
+static const guint8 vsyscall_invoker_code[] = {
+  0x53,                                     /* push ebx              */
+  0x8b, 0x44, 0x24, 0x0c,                   /* mov eax, [esp + 12]   */
+  0x8b, 0x5c, 0x24, 0x10,                   /* mov ebx, [esp + 16]   */
+  0x8b, 0x4c, 0x24, 0x14,                   /* mov ecx, [esp + 20]   */
+  0x8b, 0x54, 0x24, 0x18,                   /* mov edx, [esp + 24]   */
+  0xff, 0x54, 0x24, 0x08,                   /* call [esp + 8]        */
+  0x5b,                                     /* pop ebx               */
+  0xc3,                                     /* ret                   */
+};
+#endif
+
+TESTCASE (clone_child_should_start_unfollowed)
+{
+  CloneSpawnFunc spawn;
+  const gsize stack_size = 64 * 1024;
+  guint8 * stack;
+  ChildTls * tls;
+  volatile gint child_tid = 0;
+  volatile guint child_ran = 0;
+  glong ret;
+
+  spawn = GUM_POINTER_TO_FUNCPTR (CloneSpawnFunc,
+      test_stalker_fixture_dup_code (fixture, clone_spawner_code,
+          sizeof (clone_spawner_code)));
+  stack = g_malloc (stack_size);
+  tls = g_new (ChildTls, 1);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  ret = spawn (CLONE_THREAD_FLAGS, stack + stack_size, &child_ran, &child_tid,
+      child_tls_init (tls));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (ret, >, 0);
+  await_thread_exit (&child_tid);
+  g_assert_cmpuint (child_ran, ==, 1);
+
+  g_free (tls);
+  g_free (stack);
+}
+
+TESTCASE (clone3_child_should_start_unfollowed)
+{
+  Clone3SpawnFunc spawn;
+  const gsize stack_size = 64 * 1024;
+  guint8 * stack;
+  ChildTls * tls;
+  volatile gint child_tid = 0;
+  volatile guint child_ran = 0;
+  Clone3Args args = { 0, };
+  glong ret;
+
+  if (!clone3_is_supported ())
+  {
+    g_print ("<skipping, clone3 not supported by kernel> ");
+    return;
+  }
+
+  spawn = GUM_POINTER_TO_FUNCPTR (Clone3SpawnFunc,
+      test_stalker_fixture_dup_code (fixture, clone3_spawner_code,
+          sizeof (clone3_spawner_code)));
+  stack = g_malloc (stack_size);
+  tls = g_new (ChildTls, 1);
+
+  args.flags = CLONE_THREAD_FLAGS;
+  args.child_tid = GPOINTER_TO_SIZE (&child_tid);
+  args.parent_tid = GPOINTER_TO_SIZE (&child_tid);
+  args.stack = GPOINTER_TO_SIZE (stack);
+  args.stack_size = stack_size;
+  args.tls = GPOINTER_TO_SIZE (child_tls_init (tls));
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  ret = spawn (&args, &child_ran);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (ret, >, 0);
+  await_thread_exit (&child_tid);
+  g_assert_cmpuint (child_ran, ==, 1);
+
+  g_free (tls);
+  g_free (stack);
+}
+
+TESTCASE (clone_fork_child_should_start_unfollowed)
+{
+  CloneSpawnFunc spawn;
+  volatile guint child_ran = 0;
+  glong ret;
+
+  spawn = GUM_POINTER_TO_FUNCPTR (CloneSpawnFunc,
+      test_stalker_fixture_dup_code (fixture, clone_spawner_code,
+          sizeof (clone_spawner_code)));
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  ret = spawn (SIGCHLD, NULL, &child_ran, NULL, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (ret, >, 0);
+  assert_child_exited_with_status (ret, CHILD_EXIT_STATUS);
+  g_assert_cmpuint (child_ran, ==, 0);
+}
+
+TESTCASE (clone_vfork_child_should_start_unfollowed)
+{
+  CloneSpawnFunc spawn;
+  volatile guint child_ran = 0;
+  glong ret;
+
+  spawn = GUM_POINTER_TO_FUNCPTR (CloneSpawnFunc,
+      test_stalker_fixture_dup_code (fixture, clone_spawner_code,
+          sizeof (clone_spawner_code)));
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  ret = spawn (CLONE_VM | CLONE_VFORK | SIGCHLD, NULL, &child_ran, NULL,
+      NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (ret, >, 0);
+  assert_child_exited_with_status (ret, CHILD_EXIT_STATUS);
+  g_assert_cmpuint (child_ran, ==, 1);
+}
+
+TESTCASE (vfork_child_should_leave_parent_intact)
+{
+  VforkSpawnFunc spawn;
+  volatile guint child_ran = 0;
+  glong ret;
+
+  spawn = GUM_POINTER_TO_FUNCPTR (VforkSpawnFunc,
+      test_stalker_fixture_dup_code (fixture, vfork_spawner_code,
+          sizeof (vfork_spawner_code)));
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  ret = spawn (&child_ran);
+  g_assert_true (gum_stalker_is_following_me (fixture->stalker));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (ret, >, 0);
+  assert_child_exited_with_status (ret, CHILD_EXIT_STATUS);
+  g_assert_cmpuint (child_ran, ==, 1);
+}
+
+#if GLIB_SIZEOF_VOID_P == 4
+
+TESTCASE (sysenter_should_pass_arguments_intact)
+{
+  gpointer vsyscall;
+  VsyscallInvokeFunc invoke;
+  const gchar message[] = "via sysenter";
+  gchar received[sizeof (message)];
+  gint fds[2];
+  glong ret;
+
+  vsyscall = find_sysenter_vsyscall ();
+  if (vsyscall == NULL)
+  {
+    g_print ("<skipping, vDSO does not use sysenter> ");
+    return;
+  }
+
+  invoke = GUM_POINTER_TO_FUNCPTR (VsyscallInvokeFunc,
+      test_stalker_fixture_dup_code (fixture, vsyscall_invoker_code,
+          sizeof (vsyscall_invoker_code)));
+  g_assert_cmpint (pipe (fds), ==, 0);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  ret = invoke (vsyscall, __NR_write, fds[1], GPOINTER_TO_SIZE (message),
+      sizeof (message));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (ret, ==, sizeof (message));
+  g_assert_cmpint (read (fds[0], received, sizeof (received)), ==,
+      sizeof (received));
+  g_assert_cmpmem (received, sizeof (received), message, sizeof (message));
+
+  close (fds[0]);
+  close (fds[1]);
+}
+
+#endif
+
+static gpointer
+child_tls_init (ChildTls * tls)
+{
+#if GLIB_SIZEOF_VOID_P == 4
+  guint16 selector;
+#endif
+
+  memset (tls, 0, sizeof (ChildTls));
+
+#if GLIB_SIZEOF_VOID_P == 8
+  return tls->area;
+#else
+  asm volatile ("movw %%gs, %0" : "=r" (selector));
+
+  tls->desc.entry_number = selector >> 3;
+  tls->desc.base_addr = GPOINTER_TO_SIZE (tls->area);
+  tls->desc.limit = 0xfffff;
+  tls->desc.seg_32bit = 1;
+  tls->desc.limit_in_pages = 1;
+  tls->desc.useable = 1;
+
+  return &tls->desc;
+#endif
+}
+
+static void
+await_thread_exit (volatile gint * tid)
+{
+  gint cur;
+
+  while ((cur = *tid) != 0)
+    syscall (SYS_futex, tid, FUTEX_WAIT, cur, NULL);
+}
+
+static void
+assert_child_exited_with_status (glong pid,
+                                 gint expected_status)
+{
+  int status;
+
+  g_assert_cmpint (waitpid (pid, &status, 0), ==, pid);
+  g_assert_true (WIFEXITED (status));
+  g_assert_cmpint (WEXITSTATUS (status), ==, expected_status);
+}
+
+static gboolean
+clone3_is_supported (void)
+{
+  return syscall (__NR_clone3, NULL, 0) == -1 && errno != ENOSYS;
+}
+
+#if GLIB_SIZEOF_VOID_P == 4
+
+static gpointer
+find_sysenter_vsyscall (void)
+{
+  const guint8 * vsyscall = NULL;
+  gchar * auxv;
+  gsize auxv_size, offset;
+  guint i;
+
+  g_assert_true (g_file_get_contents ("/proc/self/auxv", &auxv, &auxv_size,
+      NULL));
+  for (offset = 0; offset + 8 <= auxv_size; offset += 8)
+  {
+    const guint32 * entry = (const guint32 *) (auxv + offset);
+
+    if (entry[0] == AT_SYSINFO)
+      vsyscall = GSIZE_TO_POINTER (entry[1]);
+  }
+  g_free (auxv);
+
+  if (vsyscall == NULL)
+    return NULL;
+
+  for (i = 0; i != 32; i++)
+  {
+    if (vsyscall[i] == 0x0f && vsyscall[i + 1] == 0x34)
+      return (gpointer) vsyscall;
+    if (vsyscall[i] == 0xc3)
+      break;
+  }
+
+  return NULL;
+}
+
+#endif
 
 #endif
 
@@ -5177,6 +5618,9 @@ typedef enum
   STACK_PROBE_CALL,
 #ifdef HAVE_LINUX
   STACK_PROBE_SYSCALL,
+# if GLIB_SIZEOF_VOID_P == 4
+  STACK_PROBE_SYSENTER,
+# endif
 #endif
 } StackProbeKind;
 
@@ -5206,10 +5650,25 @@ TESTCASE (call_should_not_write_below_stack_pointer)
 }
 
 #ifdef HAVE_LINUX
+
 TESTCASE (syscall_should_not_write_below_stack_pointer)
 {
   run_stack_probe (STACK_PROBE_SYSCALL, fixture);
 }
+
+# if GLIB_SIZEOF_VOID_P == 4
+TESTCASE (sysenter_should_not_write_below_stack_pointer)
+{
+  if (find_sysenter_vsyscall () == NULL)
+  {
+    g_print ("<skipping, vDSO does not use sysenter> ");
+    return;
+  }
+
+  run_stack_probe (STACK_PROBE_SYSENTER, fixture);
+}
+# endif
+
 #endif
 
 static void
@@ -5352,6 +5811,24 @@ build_stack_probe (StackProbeKind kind)
       g_byte_array_append (code, epilogue, sizeof (epilogue));
       break;
     }
+# if GLIB_SIZEOF_VOID_P == 4
+    case STACK_PROBE_SYSENTER:
+    {
+      const guint8 mov_eax_getpid[] = { 0xb8, 0x14, 0x00, 0x00, 0x00 };
+      const guint8 mov_ecx_imm32[] = { 0xb9 };
+      const guint8 call_ecx[] = { 0xff, 0xd1 };
+      guint32 vsyscall = GPOINTER_TO_SIZE (find_sysenter_vsyscall ());
+
+      g_byte_array_append (code, mov_eax_getpid, sizeof (mov_eax_getpid));
+      g_byte_array_append (code, mov_ecx_imm32, sizeof (mov_ecx_imm32));
+      g_byte_array_append (code, (const guint8 *) &vsyscall,
+          sizeof (vsyscall));
+      g_byte_array_append (code, call_ecx, sizeof (call_ecx));
+      append_stack_window_copy (code);
+      g_byte_array_append (code, epilogue, sizeof (epilogue));
+      break;
+    }
+# endif
 #endif
   }
 

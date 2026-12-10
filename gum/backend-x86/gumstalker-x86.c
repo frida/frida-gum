@@ -84,9 +84,6 @@
 #define GUM_FULL_PROLOG_RETURN_OFFSET \
     (sizeof (GumCpuContext) + sizeof (gpointer))
 #define GUM_X86_THUNK_ARGLIST_STACK_RESERVE 64 /* x64 ABI compatibility */
-#define GUM_SYSCALL_WORD_END   0
-#define GUM_SYSCALL_WORD_FRAME 1
-#define GUM_SYSCALL_WORD_COUNT 2
 #define GUM_IC_PROLOG_APP_STACK_OFFSET (3 * sizeof (gpointer))
 #define GUM_MINIMAL_PROLOG_APP_STACK_OFFSET \
     (GUM_MINIMAL_PROLOG_RETURN_OFFSET + sizeof (gpointer))
@@ -95,10 +92,15 @@
 #define GUM_FRAME_SIZE 32
 #define GUM_FRAME_DEPTH_OFFSET (2 * sizeof (gpointer))
 #define GUM_FRAME_SCRATCH_OFFSET (3 * sizeof (gpointer))
+#ifdef GUM_HAVE_SYSENTER_VIRTUALIZATION
+# define GUM_FRAME_SAVED_RETURN_OFFSET (4 * sizeof (gpointer))
+#endif
 #if GLIB_SIZEOF_VOID_P == 8
 # define GUM_X86_CTX_ARG_REG GUM_X86_R10
+# define GUM_X86_INS_JXCXZ X86_INS_JRCXZ
 #else
 # define GUM_X86_CTX_ARG_REG GUM_X86_ECX
+# define GUM_X86_INS_JXCXZ X86_INS_JECXZ
 #endif
 
 #if (defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 4) || \
@@ -361,10 +363,6 @@ struct _GumExecCtx
   gint * depth;
 
 #ifdef HAVE_LINUX
-  gpointer last_int80;
-  gpointer last_syscall;
-  gpointer * last_int80_words;
-  gpointer * last_syscall_words;
   GumMetalHashTable * excluded_calls;
 #endif
 };
@@ -732,6 +730,10 @@ static void gum_exec_ctx_write_load_ctx_from_frame (GumPrologType type,
     GumX86Reg reg, GumX86Writer * cw);
 static void gum_exec_ctx_write_load_app_stack_from_frame (GumPrologType type,
     GumX86Reg reg, GumX86Writer * cw);
+#ifdef GUM_HAVE_SYSENTER_VIRTUALIZATION
+static void gum_exec_ctx_write_load_saved_return_from_frame (
+    GumPrologType type, GumX86Reg reg, GumX86Writer * cw);
+#endif
 static gsize gum_prolog_app_stack_offset (GumPrologType type);
 static void gum_exec_ctx_write_push_real_return_address_in_frame (
     GumPrologType type, GumX86Reg frame_reg, GumX86Reg scratch_reg,
@@ -836,6 +838,10 @@ static void gum_exec_block_write_adjust_depth (GumExecBlock * block,
     GumGeneratorContext * gc, gssize adj);
 static GumVirtualizationRequirements gum_exec_block_virtualize_sysenter_insn (
     GumExecBlock * block, GumGeneratorContext * gc);
+#if defined (GUM_HAVE_SYSENTER_VIRTUALIZATION) && !defined (HAVE_DARWIN)
+static void gum_exec_ctx_write_save_return_address (GumExecCtx * ctx,
+    GumX86Reg base, gssize offset, GumX86Writer * cw);
+#endif
 static GumVirtualizationRequirements gum_exec_block_virtualize_syscall_insn (
     GumExecBlock * block, GumGeneratorContext * gc);
 static GumVirtualizationRequirements gum_exec_block_virtualize_int_insn (
@@ -843,16 +849,12 @@ static GumVirtualizationRequirements gum_exec_block_virtualize_int_insn (
 #ifdef HAVE_LINUX
 static GumVirtualizationRequirements gum_exec_block_virtualize_linux_syscall (
     GumExecBlock * block, GumGeneratorContext * gc);
-static void gum_exec_ctx_write_int80_helper (GumExecCtx * ctx,
-    GumX86Writer * cw);
-static void gum_exec_ctx_write_syscall_helper (GumExecCtx * ctx,
-    GumX86Writer * cw);
-static gpointer * gum_exec_ctx_reserve_syscall_words (GumExecCtx * ctx);
-static void gum_exec_ctx_write_aligned_syscall (GumExecCtx * ctx,
-    GumX86Writer * cw, const guint8 * syscall_insn, gsize syscall_size,
-    gpointer * words);
-static void gum_write_cmp_xsp_near_ptr (GumX86Writer * cw,
-    gconstpointer address);
+static void gum_exec_block_put_clone_check (GumExecBlock * block,
+    GumGeneratorContext * gc, gconstpointer is_clone,
+    gconstpointer not_clone);
+static void gum_exec_block_put_aligned_syscall (GumExecBlock * block,
+    GumGeneratorContext * gc, const guint8 * syscall_insn,
+    gsize syscall_size, gconstpointer child_resume_at);
 #endif
 #if GLIB_SIZEOF_VOID_P == 4 && defined (HAVE_WINDOWS)
 static GumVirtualizationRequirements
@@ -882,7 +884,7 @@ static void gum_exec_block_write_single_step_transfer_code (
     GumExecBlock * block, GumGeneratorContext * gc);
 #ifdef GUM_HAVE_SYSENTER_VIRTUALIZATION
 static void gum_exec_block_write_sysenter_continuation_code (
-    GumExecBlock * block, GumGeneratorContext * gc, gpointer saved_ret_addr);
+    GumExecBlock * block, GumGeneratorContext * gc);
 #endif
 
 static void gum_exec_block_write_call_event_code (GumExecBlock * block,
@@ -985,8 +987,17 @@ static const guint8 gum_skip_red_zone_code[] = { 0x48, 0x8d, 0x64, 0x24, 0x80 };
 #ifdef HAVE_LINUX
 static const guint8 gum_int80_code[] = { 0xcd, 0x80 };
 static const guint8 gum_syscall_code[] = { 0x0f, 0x05 };
-static const guint8 gum_seto_al_code[] = { 0x0f, 0x90, 0xc0 };
-static const guint8 gum_add_al_7f_code[] = { 0x04, 0x7f };
+# if GLIB_SIZEOF_VOID_P == 8
+static const guint8 gum_xchg_xax_xcx_code[] = { 0x48, 0x91 };
+# else
+static const guint8 gum_xchg_xax_xcx_code[] = { 0x91 };
+# endif
+#endif
+#ifdef GUM_HAVE_SYSENTER_VIRTUALIZATION
+static const guint8 gum_sysenter_code[] = { 0x0f, 0x34 };
+#endif
+#if defined (GUM_HAVE_SYSENTER_VIRTUALIZATION) && defined (HAVE_LINUX)
+static const guint8 gum_vdso_sysenter_restart_code[] = { 0xcd, 0x80 };
 #endif
 
 gboolean
@@ -4325,6 +4336,19 @@ gum_exec_ctx_write_load_app_stack_from_frame (GumPrologType type,
       gum_prolog_app_stack_offset (type));
 }
 
+#ifdef GUM_HAVE_SYSENTER_VIRTUALIZATION
+
+static void
+gum_exec_ctx_write_load_saved_return_from_frame (GumPrologType type,
+                                                 GumX86Reg reg,
+                                                 GumX86Writer * cw)
+{
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, reg, GUM_X86_XBX,
+      gum_prolog_app_stack_offset (type) + GUM_FRAME_SAVED_RETURN_OFFSET);
+}
+
+#endif
+
 static gsize
 gum_prolog_app_stack_offset (GumPrologType type)
 {
@@ -4453,14 +4477,6 @@ gum_exec_ctx_ensure_inline_helpers_reachable (GumExecCtx * ctx)
   gum_exec_ctx_ensure_helper_reachable (ctx, &ctx->last_invalidator,
       gum_exec_ctx_write_invalidator);
   ctx->code_slab->invalidator = ctx->last_invalidator;
-
-#ifdef HAVE_LINUX
-  gum_exec_ctx_ensure_helper_reachable (ctx, &ctx->last_int80,
-      gum_exec_ctx_write_int80_helper);
-
-  gum_exec_ctx_ensure_helper_reachable (ctx, &ctx->last_syscall,
-      gum_exec_ctx_write_syscall_helper);
-#endif
 }
 
 static void
@@ -6097,64 +6113,94 @@ gum_exec_block_virtualize_sysenter_insn (GumExecBlock * block,
                                          GumGeneratorContext * gc)
 {
 #ifdef GUM_HAVE_SYSENTER_VIRTUALIZATION
+  GumExecCtx * ctx = gc->ctx;
   GumX86Writer * cw = gc->code_writer;
-#if defined (HAVE_WINDOWS)
-  guint8 code[] = {
-    /* 00 */ 0x50,                                /* push eax              */
-    /* 01 */ 0x8b, 0x02,                          /* mov eax, [edx]        */
-    /* 03 */ 0xa3, 0xaa, 0xaa, 0xaa, 0xaa,        /* mov [0xaaaaaaaa], eax */
-    /* 08 */ 0xc7, 0x02, 0xbb, 0xbb, 0xbb, 0xbb,  /* mov [edx], 0xbbbbbbbb */
-    /* 0e */ 0x58,                                /* pop eax               */
-    /* 0f */ 0x0f, 0x34,                          /* sysenter              */
-    /* 11 */ 0xcc, 0xcc, 0xcc, 0xcc               /* <saved ret-addr here> */
-  };
-  const gsize store_ret_addr_offset = 0x03 + 1;
-  const gsize load_continuation_addr_offset = 0x08 + 2;
-  const gsize saved_ret_addr_offset = 0x11;
-#elif defined (HAVE_DARWIN)
-  guint8 code[] = {
-    /* 00 */ 0x89, 0x15, 0xaa, 0xaa, 0xaa, 0xaa, /* mov [0xaaaaaaaa], edx */
-    /* 06 */ 0xba, 0xbb, 0xbb, 0xbb, 0xbb,       /* mov edx, 0xbbbbbbbb   */
-    /* 0b */ 0x0f, 0x34,                         /* sysenter              */
-    /* 0d */ 0xcc, 0xcc, 0xcc, 0xcc              /* <saved ret-addr here> */
-  };
-  const gsize store_ret_addr_offset = 0x00 + 2;
-  const gsize load_continuation_addr_offset = 0x06 + 1;
-  const gsize saved_ret_addr_offset = 0x0d;
-#elif defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
-  /* XXX: Not yet tested on FreeBSD. */
-  guint8 code[] = {
-    /* 00 */ 0x8b, 0x54, 0x24, 0x0c,             /* mov edx, [esp + 12]   */
-    /* 04 */ 0x89, 0x15, 0xaa, 0xaa, 0xaa, 0xaa, /* mov [0xaaaaaaaa], edx */
-    /* 0a */ 0xba, 0xbb, 0xbb, 0xbb, 0xbb,       /* mov edx, 0xbbbbbbbb   */
-    /* 0f */ 0x89, 0x54, 0x24, 0x0c,             /* mov [esp + 12], edx   */
-    /* 13 */ 0x8b, 0x54, 0x24, 0x04,             /* mov edx, [esp + 4]    */
-    /* 17 */ 0x0f, 0x34,                         /* sysenter              */
-    /* 19 */ 0xcc, 0xcc, 0xcc, 0xcc              /* <saved ret-addr here> */
-  };
-  const gsize store_ret_addr_offset = 0x04 + 2;
-  const gsize load_continuation_addr_offset = 0x0a + 1;
-  const gsize saved_ret_addr_offset = 0x19;
+  guint32 * continuation;
+#ifdef HAVE_LINUX
+  const guint8 * landing_pad = gc->instruction->end +
+      sizeof (gum_vdso_sysenter_restart_code);
+  gconstpointer perform_clone_syscall = cw->code + 1;
+  gconstpointer perform_sysenter = cw->code + 2;
 #endif
-  gpointer * saved_ret_addr;
-  gpointer continuation;
 
-  gum_exec_block_close_prolog (block, gc, gc->code_writer);
+  gum_exec_block_close_prolog (block, gc, cw);
 
-  saved_ret_addr = GSIZE_TO_POINTER (cw->pc + saved_ret_addr_offset);
-  continuation = GSIZE_TO_POINTER (cw->pc + saved_ret_addr_offset + 4);
-  *((gpointer *) (code + store_ret_addr_offset)) = saved_ret_addr;
-  *((gpointer *) (code + load_continuation_addr_offset)) = continuation;
+#ifdef HAVE_LINUX
+  if (memcmp (gc->instruction->end, gum_vdso_sysenter_restart_code,
+        sizeof (gum_vdso_sysenter_restart_code)) == 0)
+  {
+    GumBranchTarget target = { 0, };
 
-  gum_x86_writer_put_bytes (cw, code, sizeof (code));
+    gum_exec_block_put_clone_check (block, gc, perform_clone_syscall,
+        perform_sysenter);
+    gum_exec_block_put_aligned_syscall (block, gc,
+        gum_vdso_sysenter_restart_code,
+        sizeof (gum_vdso_sysenter_restart_code), landing_pad);
 
-  gum_exec_block_write_sysenter_continuation_code (block, gc, saved_ret_addr);
+    target.origin_ip = gc->instruction->end;
+    target.absolute_address = (gpointer) landing_pad;
+    target.is_indirect = FALSE;
+    target.pfx_seg = X86_REG_INVALID;
+    target.base = X86_REG_INVALID;
+    target.index = X86_REG_INVALID;
+    target.scale = 0;
+    gum_exec_block_write_jmp_transfer_code (block, &target,
+        GUM_ENTRYGATE (jmp_imm), gc, X86_INS_JMP, GUM_ADDRESS (0));
+    gum_exec_block_close_prolog (block, gc, cw);
+
+    gum_x86_writer_put_label (cw, perform_sysenter);
+  }
+#endif
+
+#if defined (HAVE_WINDOWS)
+  gum_exec_ctx_write_save_return_address (ctx, GUM_X86_EDX, 0, cw);
+  gum_x86_writer_put_mov_reg_ptr_u32 (cw, GUM_X86_EDX, 0);
+#elif defined (HAVE_DARWIN)
+  gum_exec_ctx_write_spill (ctx, GUM_X86_XAX, cw);
+  gum_exec_ctx_write_load_frame (ctx, GUM_X86_XAX, cw);
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_EAX,
+      GUM_FRAME_SAVED_RETURN_OFFSET, GUM_X86_EDX);
+  gum_exec_ctx_write_unspill (ctx, GUM_X86_XAX, cw);
+  gum_x86_writer_put_mov_reg_u32 (cw, GUM_X86_EDX, 0);
+#elif defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+  gum_exec_ctx_write_save_return_address (ctx, GUM_X86_ESP,
+      3 * sizeof (gpointer), cw);
+  gum_x86_writer_put_mov_reg_offset_ptr_u32 (cw, GUM_X86_ESP,
+      3 * sizeof (gpointer), 0);
+#endif
+  continuation = (guint32 *) (cw->code - sizeof (guint32));
+  gum_x86_writer_put_bytes (cw, gum_sysenter_code, sizeof (gum_sysenter_code));
+  *continuation = GUINT32_TO_LE (cw->pc);
+
+  gum_exec_block_write_sysenter_continuation_code (block, gc);
 
   return GUM_REQUIRE_NOTHING;
 #else
   return GUM_REQUIRE_RELOCATION;
 #endif
 }
+
+#if defined (GUM_HAVE_SYSENTER_VIRTUALIZATION) && !defined (HAVE_DARWIN)
+
+static void
+gum_exec_ctx_write_save_return_address (GumExecCtx * ctx,
+                                        GumX86Reg base,
+                                        gssize offset,
+                                        GumX86Writer * cw)
+{
+  gum_exec_ctx_write_spill (ctx, GUM_X86_XAX, cw);
+  gum_exec_ctx_write_load_frame (ctx, GUM_X86_XAX, cw);
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_EAX,
+      GUM_FRAME_SCRATCH_OFFSET, GUM_X86_EDX);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_EDX, base, offset);
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_EAX,
+      GUM_FRAME_SAVED_RETURN_OFFSET, GUM_X86_EDX);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_EDX, GUM_X86_EAX,
+      GUM_FRAME_SCRATCH_OFFSET);
+  gum_exec_ctx_write_unspill (ctx, GUM_X86_XAX, cw);
+}
+
+#endif
 
 static GumVirtualizationRequirements
 gum_exec_block_virtualize_syscall_insn (GumExecBlock * block,
@@ -6190,22 +6236,15 @@ gum_exec_block_virtualize_int_insn (GumExecBlock * block,
 
 #ifdef HAVE_LINUX
 
-/*
- * SYSCALL on x64 and INT 0x80 on x86 are synonymous and both result in a
- * mode switch, we can handle them both similarly.
- */
 static GumVirtualizationRequirements
 gum_exec_block_virtualize_linux_syscall (GumExecBlock * block,
                                          GumGeneratorContext * gc)
 {
-  GumExecCtx * ctx = gc->ctx;
   GumX86Writer * cw = gc->code_writer;
   const cs_insn * insn = gc->instruction->ci;
   gconstpointer perform_clone_syscall = cw->code + 1;
   gconstpointer perform_regular_syscall = cw->code + 2;
   gconstpointer perform_next_instruction = cw->code + 3;
-  gpointer helper;
-  gpointer * words;
 
   gum_x86_relocator_skip_one (gc->relocator);
 
@@ -6214,73 +6253,13 @@ gum_exec_block_virtualize_linux_syscall (GumExecBlock * block,
 
   g_assert (insn->size == 2);
 
-  if (memcmp (insn->bytes, gum_int80_code, sizeof (gum_int80_code)) == 0)
-  {
-    helper = ctx->last_int80;
-    words = ctx->last_int80_words;
-  }
-  else if (memcmp (insn->bytes, gum_syscall_code,
-        sizeof (gum_syscall_code)) == 0)
-  {
-    helper = ctx->last_syscall;
-    words = ctx->last_syscall_words;
-  }
-  else
-  {
-    g_assert_not_reached ();
-  }
-
-  gum_exec_ctx_write_stack_switch (ctx, GUM_STACK_SWITCH, cw);
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP,
-      GUM_X86_XSP, -GUM_RED_ZONE_SIZE);
-  gum_x86_writer_put_pushfx (cw);
-
-  gum_x86_writer_put_cmp_reg_i32 (cw, GUM_X86_XAX, __NR_clone);
-  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JE, perform_clone_syscall,
-      GUM_NO_HINT);
-  gum_x86_writer_put_cmp_reg_i32 (cw, GUM_X86_XAX, __NR_clone3);
-  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JNE, perform_regular_syscall,
-      GUM_NO_HINT);
-
-  gum_x86_writer_put_label (cw, perform_clone_syscall);
-
-  /*
-   * Store the return address. Note that we cannot use the stack to store this
-   * since the spawned child will be given its own copy of the stack. We cannot
-   * reasonably expect any value stored to be copied into the child stack unless
-   * we store it in a place which the target is expected to be using. We can't
-   * do this without interfering with the program state.
-   */
-  gum_x86_writer_put_push_reg (cw, GUM_X86_XAX);
-  gum_x86_writer_put_push_reg (cw, GUM_X86_XBX);
-  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XBX,
-      GUM_ADDRESS (gc->instruction->end));
-  gum_x86_writer_put_mov_near_ptr_reg (cw,
-      GUM_ADDRESS (&words[GUM_SYSCALL_WORD_END]), GUM_X86_XBX);
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XBX, GUM_X86_XSP,
-      (3 * sizeof (gpointer)) + GUM_RED_ZONE_SIZE);
-  gum_x86_writer_put_mov_near_ptr_reg (cw,
-      GUM_ADDRESS (&words[GUM_SYSCALL_WORD_FRAME]), GUM_X86_XBX);
-  gum_x86_writer_put_pop_reg (cw, GUM_X86_XBX);
-  gum_x86_writer_put_pop_reg (cw, GUM_X86_XAX);
-
-  /*
-   * If our syscall is a clone, then we must place the syscall instruction
-   * itself on a page of its own to prevent the parent thread from changing the
-   * protection of the page as it writes more code to the slab.
-   */
-  gum_x86_writer_put_call_address (cw, GUM_ADDRESS (helper));
-
-  gum_exec_ctx_write_stack_restore (GUM_STACK_SWITCH, cw);
-  gum_x86_writer_put_jmp_short_label (cw, perform_next_instruction);
+  gum_exec_block_put_clone_check (block, gc, perform_clone_syscall,
+      perform_regular_syscall);
+  gum_exec_block_put_aligned_syscall (block, gc, insn->bytes, insn->size,
+      gc->instruction->end);
+  gum_x86_writer_put_jmp_near_label (cw, perform_next_instruction);
 
   gum_x86_writer_put_label (cw, perform_regular_syscall);
-
-  gum_x86_writer_put_popfx (cw);
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP,
-      GUM_X86_XSP, GUM_RED_ZONE_SIZE);
-  gum_exec_ctx_write_stack_restore (GUM_STACK_SWITCH, cw);
-
   gum_x86_writer_put_bytes (cw, insn->bytes, insn->size);
 
   gum_x86_writer_put_label (cw, perform_next_instruction);
@@ -6289,162 +6268,73 @@ gum_exec_block_virtualize_linux_syscall (GumExecBlock * block,
 }
 
 static void
-gum_exec_ctx_write_int80_helper (GumExecCtx * ctx,
-                                 GumX86Writer * cw)
+gum_exec_block_put_clone_check (GumExecBlock * block,
+                                GumGeneratorContext * gc,
+                                gconstpointer is_clone,
+                                gconstpointer not_clone)
 {
-  ctx->last_int80_words = gum_exec_ctx_reserve_syscall_words (ctx);
+  GumExecCtx * ctx = gc->ctx;
+  GumX86Writer * cw = gc->code_writer;
 
-  gum_exec_ctx_write_aligned_syscall (ctx, cw, gum_int80_code,
-      sizeof (gum_int80_code), ctx->last_int80_words);
+  gum_exec_ctx_write_spill (ctx, GUM_X86_XCX, cw);
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XCX, GUM_X86_XAX,
+      -__NR_clone);
+  gum_x86_writer_put_jcc_short_label (cw, GUM_X86_INS_JXCXZ, is_clone,
+      GUM_NO_HINT);
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XCX, GUM_X86_XAX,
+      -__NR_clone3);
+  gum_x86_writer_put_jcc_short_label (cw, GUM_X86_INS_JXCXZ, is_clone,
+      GUM_NO_HINT);
+  gum_exec_ctx_write_unspill (ctx, GUM_X86_XCX, cw);
+  gum_x86_writer_put_jmp_near_label (cw, not_clone);
+
+  gum_x86_writer_put_label (cw, is_clone);
+  gum_exec_ctx_write_unspill (ctx, GUM_X86_XCX, cw);
 }
 
 static void
-gum_exec_ctx_write_syscall_helper (GumExecCtx * ctx,
-                                   GumX86Writer * cw)
-{
-  ctx->last_syscall_words = gum_exec_ctx_reserve_syscall_words (ctx);
-
-  gum_exec_ctx_write_aligned_syscall (ctx, cw, gum_syscall_code,
-      sizeof (gum_syscall_code), ctx->last_syscall_words);
-}
-
-static gpointer *
-gum_exec_ctx_reserve_syscall_words (GumExecCtx * ctx)
-{
-  return gum_slab_reserve (&ctx->data_slab->slab,
-      GUM_SYSCALL_WORD_COUNT * sizeof (gpointer));
-}
-
-static void
-gum_exec_ctx_write_aligned_syscall (GumExecCtx * ctx,
-                                    GumX86Writer * cw,
+gum_exec_block_put_aligned_syscall (GumExecBlock * block,
+                                    GumGeneratorContext * gc,
                                     const guint8 * syscall_insn,
                                     gsize syscall_size,
-                                    gpointer * words)
+                                    gconstpointer child_resume_at)
 {
-  gsize page_size, page_mask;
-  guint page_offset_start, pad_start, i;
-  guint page_offset_end, pad_end;
+  GumX86Writer * cw = gc->code_writer;
+  gsize page_mask;
+  guint pad, i;
   gconstpointer start = cw->code + 1;
-  gconstpointer parent = cw->code + 2;
+  gconstpointer child = cw->code + 2;
   gconstpointer end = cw->code + 3;
-  gconstpointer keep = cw->code + 4;
 
-  /*
-   * If we have reached this point, then we know that the syscall being
-   * performed was a clone. This means that both the calling thread and the
-   * newly spawned thread will begin execution from the point immediately after
-   * the syscall instruction. However, this causes a potential race condition,
-   * if the calling thread attempts to either compile a new block, or backpatch
-   * an existing one in the same page. During patching the block may be thawed
-   * leading to the target thread (which may be stalled at the mercy of the
-   * scheduler) attempting to execute a non-executable page.
-   */
+  page_mask = gum_query_page_size () - 1;
 
-  page_size = gum_query_page_size ();
-  page_mask = page_size - 1;
-
-  /* Insert padding until we reach a page boundary */
   gum_x86_writer_put_jmp_near_label (cw, start);
 
-  page_offset_start = GPOINTER_TO_SIZE (cw->code) & page_mask;
-  pad_start = page_size - page_offset_start;
-
-  for (i = 0; i != pad_start; i++)
+  pad = (page_mask + 1 - (cw->pc & page_mask)) & page_mask;
+  for (i = 0; i != pad; i++)
     gum_x86_writer_put_breakpoint (cw);
 
   gum_x86_writer_put_label (cw, start);
 
-  /* Pop the return address */
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP,
-      GUM_X86_XSP, GLIB_SIZEOF_VOID_P);
-
-  /* Restore state */
-  gum_x86_writer_put_popfx (cw);
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP,
-      GUM_X86_XSP, GUM_RED_ZONE_SIZE);
-
-  /* Put the original syscall instruction */
   gum_x86_writer_put_bytes (cw, syscall_insn, syscall_size);
-
-  /* Save state */
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP,
-      GUM_X86_XSP, -GUM_RED_ZONE_SIZE);
-  gum_x86_writer_put_pushfx (cw);
-
-  /* Compare the return value from the syscall to see if we are the parent */
-  gum_x86_writer_put_test_reg_reg (cw, GUM_X86_XAX, GUM_X86_XAX);
-  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JNE, parent, GUM_NO_HINT);
-
-  /* Restore state */
-  gum_x86_writer_put_popfx (cw);
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP,
-      GUM_X86_XSP, GUM_RED_ZONE_SIZE);
-
-  /*
-   * Direct the child back to the real address, otherwise it will continue
-   * running inside Stalker using the same GumExecCtx as the parent. This will
-   * result in re-entrancy issues (since by design each thread must have its
-   * own GumExecCtx) and in turn horrible corruption.
-   */
-  gum_x86_writer_put_lahf (cw);
-  gum_x86_writer_put_bytes (cw, gum_seto_al_code, sizeof (gum_seto_al_code));
-  gum_write_cmp_xsp_near_ptr (cw, &words[GUM_SYSCALL_WORD_FRAME]);
-  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JNE, keep, GUM_NO_HINT);
-  gum_x86_writer_put_mov_reg_reg_ptr (cw, GUM_X86_XSP, GUM_X86_XSP);
-  gum_x86_writer_put_label (cw, keep);
-  gum_x86_writer_put_bytes (cw, gum_add_al_7f_code,
-      sizeof (gum_add_al_7f_code));
-  gum_x86_writer_put_sahf (cw);
-  gum_x86_writer_put_mov_reg_u32 (cw, GUM_X86_EAX, 0);
-  gum_x86_writer_put_jmp_near_ptr (cw,
-      GUM_ADDRESS (&words[GUM_SYSCALL_WORD_END]));
-
-  gum_x86_writer_put_label (cw, parent);
-
-  /* Restore state */
-  gum_x86_writer_put_popfx (cw);
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP,
-      GUM_X86_XSP, GUM_RED_ZONE_SIZE);
-
+  gum_x86_writer_put_bytes (cw, gum_xchg_xax_xcx_code,
+      sizeof (gum_xchg_xax_xcx_code));
+  gum_x86_writer_put_jcc_short_label (cw, GUM_X86_INS_JXCXZ, child,
+      GUM_NO_HINT);
+  gum_x86_writer_put_bytes (cw, gum_xchg_xax_xcx_code,
+      sizeof (gum_xchg_xax_xcx_code));
   gum_x86_writer_put_jmp_near_label (cw, end);
 
-  page_offset_end = GPOINTER_TO_SIZE (cw->code) & page_mask;
-  pad_end = page_size - page_offset_end;
+  gum_x86_writer_put_label (cw, child);
+  gum_x86_writer_put_bytes (cw, gum_xchg_xax_xcx_code,
+      sizeof (gum_xchg_xax_xcx_code));
+  gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (child_resume_at));
 
-  for (i = 0; i != pad_end; i++)
+  pad = (page_mask + 1 - (cw->pc & page_mask)) & page_mask;
+  for (i = 0; i != pad; i++)
     gum_x86_writer_put_breakpoint (cw);
 
   gum_x86_writer_put_label (cw, end);
-  gum_x86_writer_put_jmp_reg_offset_ptr (cw, GUM_X86_XSP,
-      -(GUM_RED_ZONE_SIZE + (2 * GLIB_SIZEOF_VOID_P)));
-}
-
-static void
-gum_write_cmp_xsp_near_ptr (GumX86Writer * cw,
-                            gconstpointer address)
-{
-#if GLIB_SIZEOF_VOID_P == 8
-  const guint8 cmp_rsp_rip_relative[] = { 0x48, 0x3b, 0x25 };
-  const gint64 distance = (gssize) GPOINTER_TO_SIZE (address) -
-      (gssize) (cw->pc + sizeof (cmp_rsp_rip_relative) + sizeof (gint32));
-  gint32 displacement;
-
-  g_assert (distance >= G_MININT32 && distance <= G_MAXINT32);
-  displacement = GINT32_TO_LE ((gint32) distance);
-
-  gum_x86_writer_put_bytes (cw, cmp_rsp_rip_relative,
-      sizeof (cmp_rsp_rip_relative));
-  gum_x86_writer_put_bytes (cw, (const guint8 *) &displacement,
-      sizeof (displacement));
-#else
-  const guint8 cmp_esp_absolute[] = { 0x3b, 0x25 };
-  const guint32 absolute = GUINT32_TO_LE (GPOINTER_TO_SIZE (address));
-
-  gum_x86_writer_put_bytes (cw, cmp_esp_absolute, sizeof (cmp_esp_absolute));
-  gum_x86_writer_put_bytes (cw, (const guint8 *) &absolute,
-      sizeof (absolute));
-#endif
 }
 
 #endif
@@ -6457,35 +6347,17 @@ gum_exec_block_virtualize_wow64_transition (GumExecBlock * block,
                                             gpointer impl)
 {
   GumX86Writer * cw = gc->code_writer;
-  guint8 code[] = {
-    /* 00 */ 0x50,                        /* push eax */
-    /* 01 */ 0x8b, 0x44, 0x24, 0x04,      /* mov eax, dword [esp + 4] */
-    /* 05 */ 0x89, 0x05, 0xaa, 0xaa, 0xaa,
-             0xaa,                        /* mov dword [0xaaaaaaaa], eax */
-    /* 0b */ 0xc7, 0x44, 0x24, 0x04, 0xbb,
-             0xbb, 0xbb, 0xbb,            /* mov dword [esp + 4], 0xbbbbbbbb */
-    /* 13 */ 0x58,                        /* pop eax */
-    /* 14 */ 0xff, 0x25, 0xcc, 0xcc, 0xcc,
-             0xcc,                        /* jmp dword [0xcccccccc] */
-    /* 1a */ 0x90, 0x90, 0x90, 0x90       /* <saved ret-addr here> */
-  };
-  const gsize store_ret_addr_offset = 0x05 + 2;
-  const gsize load_continuation_addr_offset = 0x0b + 4;
-  const gsize wow64_transition_addr_offset = 0x14 + 2;
-  const gsize saved_ret_addr_offset = 0x1a;
+  guint32 * continuation;
 
-  gum_exec_block_close_prolog (block, gc, gc->code_writer);
+  gum_exec_block_close_prolog (block, gc, cw);
 
-  gpointer * saved_ret_addr = GSIZE_TO_POINTER (cw->pc + saved_ret_addr_offset);
-  gpointer continuation = GSIZE_TO_POINTER (cw->pc + saved_ret_addr_offset + 4);
+  gum_exec_ctx_write_save_return_address (gc->ctx, GUM_X86_ESP, 0, cw);
+  gum_x86_writer_put_mov_reg_ptr_u32 (cw, GUM_X86_ESP, 0);
+  continuation = (guint32 *) (cw->code - sizeof (guint32));
+  gum_x86_writer_put_jmp_near_ptr (cw, GUM_ADDRESS (impl));
+  *continuation = GUINT32_TO_LE (cw->pc);
 
-  *((gpointer *) (code + store_ret_addr_offset)) = saved_ret_addr;
-  *((gpointer *) (code + load_continuation_addr_offset)) = continuation;
-  *((gpointer *) (code + wow64_transition_addr_offset)) = impl;
-
-  gum_x86_writer_put_bytes (cw, code, sizeof (code));
-
-  gum_exec_block_write_sysenter_continuation_code (block, gc, saved_ret_addr);
+  gum_exec_block_write_sysenter_continuation_code (block, gc);
 
   return GUM_REQUIRE_NOTHING;
 }
@@ -6973,8 +6845,7 @@ gum_exec_block_write_single_step_transfer_code (GumExecBlock * block,
 
 static void
 gum_exec_block_write_sysenter_continuation_code (GumExecBlock * block,
-                                                 GumGeneratorContext * gc,
-                                                 gpointer saved_ret_addr)
+                                                 GumGeneratorContext * gc)
 {
   GumStalker * stalker = gc->ctx->stalker;
   const gint trust_threshold = stalker->trust_threshold;
@@ -7002,8 +6873,8 @@ gum_exec_block_write_sysenter_continuation_code (GumExecBlock * block,
         GUM_EXEC_CTX_UNFOLLOW_PENDING);
     gum_x86_writer_put_jcc_near (cw, X86_INS_JE, cws->code, GUM_UNLIKELY);
 
-    gum_x86_writer_put_mov_reg_near_ptr (cw, GUM_X86_EAX,
-        GUM_ADDRESS (saved_ret_addr));
+    gum_exec_ctx_write_load_saved_return_from_frame (gc->opened_prolog,
+        GUM_X86_EAX, cw);
 
     gum_exec_block_write_inline_cache_code (block, gc, cw, cws);
 
@@ -7024,8 +6895,8 @@ gum_exec_block_write_sysenter_continuation_code (GumExecBlock * block,
    */
   gum_exec_block_open_prolog (block, GUM_PROLOG_MINIMAL, gc, cws);
 
-  gum_x86_writer_put_mov_reg_near_ptr (cws, GUM_X86_THUNK_REG_ARG1,
-      GUM_ADDRESS (saved_ret_addr));
+  gum_exec_ctx_write_load_saved_return_from_frame (gc->opened_prolog,
+      GUM_X86_THUNK_REG_ARG1, cws);
   gum_exec_block_write_entry_gate_call (block,
       GUM_ENTRYGATE (sysenter_slow_path), GUM_X86_THUNK_REG_ARG1, gc, cws);
 
