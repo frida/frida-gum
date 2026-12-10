@@ -52,15 +52,19 @@ TESTLIST_BEGIN (thumbwriter)
   TESTENTRY (add_reg_reg_reg)
   TESTENTRY (add_reg_reg)
   TESTENTRY (add_reg_reg_imm)
+  TESTENTRY (addw_reg_reg_imm)
   TESTENTRY (sub_reg_imm)
   TESTENTRY (sub_reg_reg_reg)
   TESTENTRY (sub_reg_reg_imm)
+  TESTENTRY (subw_reg_reg_imm)
   TESTENTRY (and_reg_reg_imm)
   TESTENTRY (lsls_reg_reg_imm)
   TESTENTRY (lsrs_reg_reg_imm)
 
   TESTENTRY (mrs_reg_reg)
   TESTENTRY (msr_reg_reg)
+  TESTENTRY (mrc)
+  TESTENTRY (rev_reg_reg)
 
   TESTENTRY (nop)
 TESTLIST_END ()
@@ -855,6 +859,26 @@ TESTCASE (add_reg_reg_imm)
       ARM_REG_R8, ARM_REG_R0, 4));
 }
 
+TESTCASE (addw_reg_reg_imm)
+{
+  g_assert_true (gum_thumb_writer_put_addw_reg_reg_imm (&fixture->tw,
+      ARM_REG_R3, ARM_REG_R3, 1100));
+  assert_output_n_equals (0, 0xf203);
+  assert_output_n_equals (1, 0x434c);
+
+  g_assert_true (gum_thumb_writer_put_addw_reg_reg_imm (&fixture->tw,
+      ARM_REG_R0, ARM_REG_R1, 4095));
+  assert_output_n_equals (2, 0xf601);
+  assert_output_n_equals (3, 0x70ff);
+
+  g_assert_false (gum_thumb_writer_put_addw_reg_reg_imm (&fixture->tw,
+      ARM_REG_R0, ARM_REG_R1, 4096));
+  g_assert_false (gum_thumb_writer_put_addw_reg_reg_imm (&fixture->tw,
+      ARM_REG_R0, ARM_REG_PC, 4092));
+  g_assert_false (gum_thumb_writer_put_addw_reg_reg_imm (&fixture->tw,
+      ARM_REG_SP, ARM_REG_R1, 4));
+}
+
 TESTCASE (sub_reg_imm)
 {
   gum_thumb_writer_put_sub_reg_imm (&fixture->tw, ARM_REG_R0, 42);
@@ -893,6 +917,24 @@ TESTCASE (sub_reg_reg_imm)
       5);
   assert_output_n_equals (0, 0xbfe8);
   assert_output_n_equals (1, 0x1f79);
+}
+
+TESTCASE (subw_reg_reg_imm)
+{
+  g_assert_true (gum_thumb_writer_put_subw_reg_reg_imm (&fixture->tw,
+      ARM_REG_R3, ARM_REG_R3, 1108));
+  assert_output_n_equals (0, 0xf2a3);
+  assert_output_n_equals (1, 0x4354);
+
+  g_assert_true (gum_thumb_writer_put_subw_reg_reg_imm (&fixture->tw,
+      ARM_REG_R9, ARM_REG_R9, 4));
+  assert_output_n_equals (2, 0xf2a9);
+  assert_output_n_equals (3, 0x0904);
+
+  g_assert_true (gum_thumb_writer_put_subw_reg_reg_imm (&fixture->tw,
+      ARM_REG_SP, ARM_REG_SP, 1000));
+  assert_output_n_equals (4, 0xf2ad);
+  assert_output_n_equals (5, 0x3de8);
 }
 
 TESTCASE (and_reg_reg_imm)
@@ -967,6 +1009,39 @@ TESTCASE (msr_reg_reg)
       ARM_REG_R7);
   assert_output_n_equals (2, 0xf387);
   assert_output_n_equals (3, 0x8800);
+}
+
+TESTCASE (mrc)
+{
+  g_assert_true (gum_thumb_writer_put_mrc (&fixture->tw, 15, 0, ARM_REG_R3,
+      13, 0, 3));
+  assert_output_n_equals (0, 0xee1d);
+  assert_output_n_equals (1, 0x3f70);
+
+  g_assert_true (gum_thumb_writer_put_mrc (&fixture->tw, 15, 0, ARM_REG_R9,
+      13, 0, 3));
+  assert_output_n_equals (2, 0xee1d);
+  assert_output_n_equals (3, 0x9f70);
+
+  g_assert_false (gum_thumb_writer_put_mrc (&fixture->tw, 15, 0, ARM_REG_SP,
+      13, 0, 3));
+}
+
+TESTCASE (rev_reg_reg)
+{
+  gum_thumb_writer_put_rev_reg_reg (&fixture->tw, ARM_REG_R3, ARM_REG_R3);
+  assert_output_n_equals (0, 0xba1b);
+
+  gum_thumb_writer_put_rev_reg_reg (&fixture->tw, ARM_REG_R0, ARM_REG_R7);
+  assert_output_n_equals (1, 0xba38);
+
+  gum_thumb_writer_put_rev_reg_reg (&fixture->tw, ARM_REG_R9, ARM_REG_R9);
+  assert_output_n_equals (2, 0xfa99);
+  assert_output_n_equals (3, 0xf989);
+
+  gum_thumb_writer_put_rev_reg_reg (&fixture->tw, ARM_REG_R11, ARM_REG_R3);
+  assert_output_n_equals (4, 0xfa93);
+  assert_output_n_equals (5, 0xfb83);
 }
 
 TESTCASE (nop)

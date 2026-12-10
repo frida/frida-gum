@@ -906,6 +906,42 @@ gum_arm_writer_put_mov_cpsr_reg (GumArmWriter * self,
 }
 
 void
+gum_arm_writer_put_mrc (GumArmWriter * self,
+                        guint8 coproc,
+                        guint8 opc1,
+                        arm_reg dst_reg,
+                        guint8 crn,
+                        guint8 crm,
+                        guint8 opc2)
+{
+  GumArmRegInfo dst;
+
+  gum_arm_reg_describe (dst_reg, &dst);
+
+  gum_arm_writer_put_instruction (self, 0xee100010 |
+      ((opc1 & 7) << 21) |
+      ((crn & 15) << 16) |
+      (dst.index << 12) |
+      ((coproc & 15) << 8) |
+      ((opc2 & 7) << 5) |
+      (crm & 15));
+}
+
+void
+gum_arm_writer_put_rev_reg_reg (GumArmWriter * self,
+                                arm_reg dst_reg,
+                                arm_reg src_reg)
+{
+  GumArmRegInfo dst, src;
+
+  gum_arm_reg_describe (dst_reg, &dst);
+  gum_arm_reg_describe (src_reg, &src);
+
+  gum_arm_writer_put_instruction (self,
+      0xe6bf0f30 | (dst.index << 12) | src.index);
+}
+
+void
 gum_arm_writer_put_add_reg_u16 (GumArmWriter * self,
                                 arm_reg dst_reg,
                                 guint16 val)

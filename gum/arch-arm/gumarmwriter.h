@@ -129,6 +129,10 @@ GUM_API void gum_arm_writer_put_mov_reg_reg_shift (GumArmWriter * self,
     guint16 shift_value);
 GUM_API void gum_arm_writer_put_mov_reg_cpsr (GumArmWriter * self, arm_reg reg);
 GUM_API void gum_arm_writer_put_mov_cpsr_reg (GumArmWriter * self, arm_reg reg);
+GUM_API void gum_arm_writer_put_mrc (GumArmWriter * self, guint8 coproc,
+    guint8 opc1, arm_reg dst_reg, guint8 crn, guint8 crm, guint8 opc2);
+GUM_API void gum_arm_writer_put_rev_reg_reg (GumArmWriter * self,
+    arm_reg dst_reg, arm_reg src_reg);
 GUM_API void gum_arm_writer_put_add_reg_u16 (GumArmWriter * self,
     arm_reg dst_reg, guint16 val);
 GUM_API void gum_arm_writer_put_add_reg_u32 (GumArmWriter * self,
