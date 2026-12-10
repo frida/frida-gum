@@ -2602,6 +2602,8 @@ def generate_class_type_definitions(name, arch, flavor, api):
                 description = "Puts a raw instruction"
             elif method.name == "put_instruction_wide":
                 description = "Puts a raw Thumb-2 instruction"
+            elif method.name == "put_arm_instruction":
+                description = "Puts a raw ARM instruction, for code entered in ARM state"
             elif method.name == "put_u8":
                 description = "Puts a uint8"
             elif method.name == "put_s8":
@@ -2898,6 +2900,8 @@ def generate_class_api_reference(name, arch, flavor, api):
                 description = "put a raw instruction as a JavaScript Number"
             elif method.name == "put_instruction_wide":
                 description = "put a raw Thumb-2 instruction from\n    two JavaScript Number values"
+            elif method.name == "put_arm_instruction":
+                description = "put a raw ARM instruction, for code entered\n    in ARM state, as a JavaScript Number"
             elif method.name == "put_u8":
                 description = "put a uint8"
             elif method.name == "put_s8":

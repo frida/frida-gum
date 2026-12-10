@@ -80,6 +80,7 @@ TESTLIST_BEGIN (thumbwriter)
 
   TESTENTRY (nop)
   TESTENTRY (nop_without_thumb2)
+  TESTENTRY (arm_instruction)
 TESTLIST_END ()
 
 #ifdef HAVE_ARM
@@ -1273,4 +1274,11 @@ TESTCASE (nop_without_thumb2)
   fixture->tw.cpu_features = 0;
   gum_thumb_writer_put_nop (&fixture->tw);
   assert_output_equals (0x46c0);
+}
+
+TESTCASE (arm_instruction)
+{
+  gum_thumb_writer_put_arm_instruction (&fixture->tw, 0xe59ff004);
+  assert_output_word_n_equals (0, 0xe59ff004);
+  g_assert_cmpuint (gum_thumb_writer_offset (&fixture->tw), ==, 4);
 }

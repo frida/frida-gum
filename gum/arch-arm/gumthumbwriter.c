@@ -57,8 +57,6 @@ static void gum_thumb_writer_put_argument_list_setup_va (GumThumbWriter * self,
 static void gum_thumb_writer_put_argument_list_teardown (GumThumbWriter * self,
     guint n_args);
 static void gum_thumb_writer_put_arm_veneer_entry (GumThumbWriter * self);
-static void gum_thumb_writer_put_arm_instruction (GumThumbWriter * self,
-    guint32 insn);
 static void gum_thumb_writer_put_word (GumThumbWriter * self, guint32 word);
 static void gum_thumb_writer_put_branch_imm (GumThumbWriter * self,
     GumAddress target, gboolean link, gboolean thumb);
@@ -580,14 +578,6 @@ gum_thumb_writer_put_arm_veneer_entry (GumThumbWriter * self)
     gum_thumb_writer_put_nop (self);
   gum_thumb_writer_put_instruction (self, 0x4778); /* bx pc */
   gum_thumb_writer_put_nop (self);
-}
-
-static void
-gum_thumb_writer_put_arm_instruction (GumThumbWriter * self,
-                                      guint32 insn)
-{
-  gum_thumb_writer_put_instruction (self, insn & 0xffff);
-  gum_thumb_writer_put_instruction (self, insn >> 16);
 }
 
 static void
@@ -1765,6 +1755,15 @@ gum_thumb_writer_put_instruction_wide (GumThumbWriter * self,
   self->pc += 4;
 
   gum_thumb_writer_maybe_commit_literals (self);
+}
+
+void
+gum_thumb_writer_put_arm_instruction (GumThumbWriter * self,
+                                      guint32 insn)
+{
+  *self->code++ = GUINT16_TO_LE (insn & 0xffff);
+  *self->code++ = GUINT16_TO_LE (insn >> 16);
+  self->pc += 4;
 }
 
 gboolean
