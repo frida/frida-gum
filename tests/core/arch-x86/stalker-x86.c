@@ -70,6 +70,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (invalidation_for_specific_thread_should_be_supported)
   TESTENTRY (invalidation_should_allow_block_to_grow)
   TESTENTRY (invalidation_should_release_callouts_of_grown_block)
+  TESTENTRY (invalidation_should_apply_to_linked_block_repeatedly)
+  TESTENTRY (invalidation_should_allow_linked_block_to_grow)
   TESTENTRY (invalidation_should_leave_next_block_intact)
   TESTENTRY (invalidation_should_leave_pending_return_intact)
   TESTENTRY (entry_should_be_rerouted_while_executing)
@@ -431,6 +433,8 @@ static void put_n_callouts (GumStalkerIterator * iterator,
 static void count_callout_invocation (GumCpuContext * cpu_context,
     gpointer user_data);
 static void count_callout_release (gpointer data);
+static void add_n_to_return_value (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static void blocking_call_loop_start (BlockingCallLoop * self,
     TestStalkerFixture * fixture);
 static void blocking_call_loop_stop (BlockingCallLoop * self);
@@ -3326,6 +3330,123 @@ count_callout_release (gpointer data)
   CalloutInvalidationContext * ctx = data;
 
   ctx->num_callouts_released++;
+}
+
+#define SUM_MAGIC_NUMBERS_COUNT 10
+#define SUM_MAGIC_NUMBERS_TARGET_OFFSET 23
+
+static const guint8 sum_magic_numbers_code[] = {
+  0x53,                         /* push xbx            */
+  0x31, 0xdb,                   /* xor ebx, ebx        */
+  0xba, SUM_MAGIC_NUMBERS_COUNT,
+        0x00, 0x00, 0x00,       /* mov edx, count      */
+  0xe8, 0x0a, 0x00, 0x00, 0x00, /* call get_magic      */
+  0x01, 0xc3,                   /* add ebx, eax        */
+  0xff, 0xca,                   /* dec edx             */
+  0x75, 0xf5,                   /* jnz call get_magic  */
+  0x89, 0xd8,                   /* mov eax, ebx        */
+  0x5b,                         /* pop xbx             */
+  0xc3,                         /* ret                 */
+  0xb8, 0x2a, 0x00, 0x00, 0x00, /* get_magic: mov eax, 42 */
+  0xc3,                         /* ret                 */
+};
+
+TESTCASE (invalidation_should_apply_to_linked_block_repeatedly)
+{
+  guint8 * code;
+  GetMagicNumberFunc sum_magic_numbers;
+  InvalidationTransformContext ctx;
+  guint round;
+
+  code = test_stalker_fixture_dup_code (fixture, sum_magic_numbers_code,
+      sizeof (sum_magic_numbers_code));
+  sum_magic_numbers = GUM_POINTER_TO_FUNCPTR (GetMagicNumberFunc, code);
+
+  ctx.stalker = fixture->stalker;
+  ctx.target_function = code + SUM_MAGIC_NUMBERS_TARGET_OFFSET;
+  ctx.n = 0;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      add_n_to_return_value, &ctx, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+
+  g_assert_cmpint (sum_magic_numbers (), ==, SUM_MAGIC_NUMBERS_COUNT * 42);
+
+  for (round = 1; round != 20; round++)
+  {
+    ctx.n = round;
+    gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+    g_assert_cmpint (sum_magic_numbers (), ==,
+        SUM_MAGIC_NUMBERS_COUNT * (42 + round));
+  }
+
+  gum_stalker_unfollow_me (fixture->stalker);
+}
+
+static void
+add_n_to_return_value (GumStalkerIterator * iterator,
+                       GumStalkerOutput * output,
+                       gpointer user_data)
+{
+  InvalidationTransformContext * ctx = user_data;
+  guint i;
+  const cs_insn * insn;
+  gboolean in_target_function = FALSE;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0)
+    {
+      in_target_function =
+          insn->address == GPOINTER_TO_SIZE (ctx->target_function);
+    }
+
+    if (insn->id == X86_INS_RET && in_target_function)
+    {
+      gum_x86_writer_put_add_reg_imm (output->writer.x86, GUM_X86_EAX,
+          ctx->n);
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+TESTCASE (invalidation_should_allow_linked_block_to_grow)
+{
+  guint8 * code;
+  GetMagicNumberFunc sum_magic_numbers;
+  InvalidationTransformContext ctx;
+  guint n;
+
+  code = test_stalker_fixture_dup_code (fixture, sum_magic_numbers_code,
+      sizeof (sum_magic_numbers_code));
+  sum_magic_numbers = GUM_POINTER_TO_FUNCPTR (GetMagicNumberFunc, code);
+
+  ctx.stalker = fixture->stalker;
+  ctx.target_function = code + SUM_MAGIC_NUMBERS_TARGET_OFFSET;
+  ctx.n = 0;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      add_n_return_value_increments, &ctx, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+
+  g_assert_cmpint (sum_magic_numbers (), ==, SUM_MAGIC_NUMBERS_COUNT * 42);
+
+  for (n = 1; n != 5; n++)
+  {
+    ctx.n = n;
+    gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+    g_assert_cmpint (sum_magic_numbers (), ==,
+        SUM_MAGIC_NUMBERS_COUNT * (42 + n));
+    g_assert_cmpint (sum_magic_numbers (), ==,
+        SUM_MAGIC_NUMBERS_COUNT * (42 + n));
+  }
+
+  gum_stalker_unfollow_me (fixture->stalker);
 }
 
 TESTCASE (invalidation_should_leave_next_block_intact)
