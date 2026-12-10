@@ -389,6 +389,7 @@ enum _GumIteratorState
 
 struct _GumGeneratorContext
 {
+  GumExecCtx * ctx;
   GumInstruction * instruction;
   gboolean is_thumb;
 
@@ -729,11 +730,11 @@ static void gum_exec_block_set_last_callout_entry (GumExecBlock * block,
     GumCalloutEntry * entry);
 
 static void gum_exec_ctx_backpatch_arm_branch_to_current (GumExecBlock * block,
-    GumExecBlock * from, gpointer from_insn, gsize code_offset,
-    GumPrologState opened_prolog);
-static void gum_exec_ctx_backpatch_thumb_branch_to_current (
-    GumExecBlock * block, GumExecBlock * from, gpointer from_insn,
+    GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn,
     gsize code_offset, GumPrologState opened_prolog);
+static void gum_exec_ctx_backpatch_thumb_branch_to_current (
+    GumExecBlock * block, GumExecCtx * ctx, GumExecBlock * from,
+    gpointer from_insn, gsize code_offset, GumPrologState opened_prolog);
 
 static void gum_exec_block_virtualize_arm_branch_insn (GumExecBlock * block,
     const GumBranchTarget * target, arm_cc cc, GumWriteback * writeback,
@@ -826,7 +827,7 @@ static void gum_exec_block_write_arm_call_probe_code (GumExecBlock * block,
 static void gum_exec_block_write_thumb_call_probe_code (GumExecBlock * block,
     GumGeneratorContext * gc);
 static void gum_exec_block_invoke_call_probes (GumExecBlock * block,
-    GumCpuContext * cpu_context);
+    GumExecCtx * ctx, GumCpuContext * cpu_context);
 
 static gpointer gum_exec_block_write_arm_inline_data (GumArmWriter * cw,
     gconstpointer data, gsize size, GumAddress * address);
@@ -933,7 +934,7 @@ gum_generator_context_release_user_data_reg (GumExecBlock * block,
   if (reg == ARM_REG_INVALID)
     return;
 
-  gum_generator_context_put_load_frame (gc, block->ctx, reg);
+  gum_generator_context_put_load_frame (gc, gc->ctx, reg);
   gum_generator_context_put_ldr_offset (gc, reg, reg,
       gum_scratch_shadow_offset (reg));
   gc->user_data_reg = ARM_REG_INVALID;
@@ -982,7 +983,7 @@ gum_generator_context_write_through (GumExecBlock * block,
   base = gum_generator_context_pick_write_through_base (block, gc, written,
       num_written);
 
-  gum_generator_context_put_load_frame (gc, block->ctx, base);
+  gum_generator_context_put_load_frame (gc, gc->ctx, base);
   for (i = 0; i != num_written; i++)
   {
     gum_generator_context_put_str_offset (gc, written[i], base,
@@ -1036,7 +1037,7 @@ gum_generator_context_write_through_load_pre (GumGeneratorContext * gc,
     base_reg = candidates[1];
   }
 
-  gum_generator_context_put_load_frame (gc, block->ctx, base_reg);
+  gum_generator_context_put_load_frame (gc, gc->ctx, base_reg);
   for (i = 0; i != GUM_SCRATCH_REG_COUNT; i++)
   {
     arm_reg reg = gum_scratch_regs[i];
@@ -2160,13 +2161,13 @@ gum_stalker_prefetch_backpatch (GumStalker * self,
   {
     case GUM_BACKPATCH_ARM:
     {
-      gum_exec_ctx_backpatch_arm_branch_to_current (block_to, block_from,
+      gum_exec_ctx_backpatch_arm_branch_to_current (block_to, ctx, block_from,
           from_insn, backpatch->code_offset, backpatch->opened_prolog);
       break;
     }
     case GUM_BACKPATCH_THUMB:
     {
-      gum_exec_ctx_backpatch_thumb_branch_to_current (block_to, block_from,
+      gum_exec_ctx_backpatch_thumb_branch_to_current (block_to, ctx, block_from,
           from_insn, backpatch->code_offset, backpatch->opened_prolog);
       break;
     }
@@ -3434,6 +3435,7 @@ gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
 
   gum_ensure_code_readable (input_code, ctx->stalker->page_size);
 
+  gc.ctx = ctx;
   gc.instruction = NULL;
   gc.is_thumb = FALSE;
   gc.arm_relocator = rl;
@@ -3512,6 +3514,7 @@ gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
 
   gum_ensure_code_readable (input_code, ctx->stalker->page_size);
 
+  gc.ctx = ctx;
   gc.instruction = NULL;
   gc.is_thumb = TRUE;
   gc.thumb_relocator = rl;
@@ -3977,7 +3980,7 @@ gum_stalker_iterator_handle_thumb_it_insn (GumStalkerIterator * self)
    * labels as individual instructions may need to be replaced by multiple
    * instructions as a result of relocation.
    */
-  if ((block->ctx->sink_mask & GUM_EXEC) != 0)
+  if ((gc->ctx->sink_mask & GUM_EXEC) != 0)
   {
     gum_exec_block_thumb_open_prolog (block, gc);
     gum_exec_block_write_thumb_exec_event_code (block, gc);
@@ -4658,7 +4661,7 @@ gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self)
     return gc->user_data_reg;
 
   reg = gum_generator_context_pick_user_data_reg (gc);
-  gum_generator_context_put_load_frame (gc, self->exec_block->ctx, reg);
+  gum_generator_context_put_load_frame (gc, gc->ctx, reg);
   gum_generator_context_put_ldr_offset (gc, reg, reg,
       G_STRUCT_OFFSET (GumExecCtxFrame, user_data));
   gc->user_data_reg = reg;
@@ -5948,13 +5951,13 @@ gum_exec_block_set_last_callout_entry (GumExecBlock * block,
 
 static void
 gum_exec_ctx_backpatch_arm_branch_to_current (GumExecBlock * block,
+                                              GumExecCtx * ctx,
                                               GumExecBlock * from,
                                               gpointer from_insn,
                                               gsize code_offset,
                                               GumPrologState opened_prolog)
 {
   gboolean just_unfollowed;
-  GumExecCtx * ctx;
   gpointer target;
   guint8 * code_start = from->code_start + code_offset;
   const gsize code_max_size = from->code_size - code_offset;
@@ -5963,8 +5966,6 @@ gum_exec_ctx_backpatch_arm_branch_to_current (GumExecBlock * block,
   just_unfollowed = block == NULL;
   if (just_unfollowed)
     return;
-
-  ctx = block->ctx;
 
   if (!gum_exec_ctx_may_now_backpatch (ctx, block))
     return;
@@ -6008,13 +6009,13 @@ gum_exec_ctx_backpatch_arm_branch_to_current (GumExecBlock * block,
 
 static void
 gum_exec_ctx_backpatch_thumb_branch_to_current (GumExecBlock * block,
+                                                GumExecCtx * ctx,
                                                 GumExecBlock * from,
                                                 gpointer from_insn,
                                                 gsize code_offset,
                                                 GumPrologState opened_prolog)
 {
   gboolean just_unfollowed;
-  GumExecCtx * ctx;
   gpointer target;
   guint8 * code_start = from->code_start + code_offset;
   const gsize code_max_size = from->code_size - code_offset;
@@ -6023,8 +6024,6 @@ gum_exec_ctx_backpatch_thumb_branch_to_current (GumExecBlock * block,
   just_unfollowed = block == NULL;
   if (just_unfollowed)
     return;
-
-  ctx = block->ctx;
 
   if (!gum_exec_ctx_may_now_backpatch (ctx, block))
     return;
@@ -6073,7 +6072,7 @@ gum_exec_block_virtualize_arm_branch_insn (GumExecBlock * block,
                                            GumWriteback * writeback,
                                            GumGeneratorContext * gc)
 {
-  GumExecCtx * ec = block->ctx;
+  GumExecCtx * ec = gc->ctx;
   GumArmWriter * cw = gc->arm_writer;
   GumPrologState backpatch_prolog_state;
   GumAddress backpatch_code_start;
@@ -6109,13 +6108,14 @@ gum_exec_block_virtualize_arm_branch_insn (GumExecBlock * block,
       target->type == GUM_TARGET_DIRECT_ADDRESS &&
       !gum_is_thumb (target->value.direct_address.address))
   {
-    gum_exec_ctx_write_arm_load_ctx (cw, ARM_REG_R5);
-    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R5, ARM_REG_R5,
+    gum_exec_ctx_write_arm_load_ctx (cw, ARM_REG_R4);
+    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R5, ARM_REG_R4,
         G_STRUCT_OFFSET (GumExecCtx, current_block));
 
     gum_arm_writer_put_call_address_with_arguments (cw,
-        GUM_ADDRESS (gum_exec_ctx_backpatch_arm_branch_to_current), 5,
+        GUM_ADDRESS (gum_exec_ctx_backpatch_arm_branch_to_current), 6,
         GUM_ARG_REGISTER, ARM_REG_R5,
+        GUM_ARG_REGISTER, ARM_REG_R4,
         GUM_ARG_ADDRESS, GUM_ADDRESS (block),
         GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start),
         GUM_ARG_ADDRESS, backpatch_code_start - GUM_ADDRESS (block->code_start),
@@ -6135,7 +6135,7 @@ gum_exec_block_virtualize_thumb_branch_insn (GumExecBlock * block,
                                              GumWriteback * writeback,
                                              GumGeneratorContext * gc)
 {
-  GumExecCtx * ec = block->ctx;
+  GumExecCtx * ec = gc->ctx;
   GumThumbWriter * cw = gc->thumb_writer;
   GumPrologState backpatch_prolog_state;
   GumAddress backpatch_code_start;
@@ -6172,13 +6172,14 @@ gum_exec_block_virtualize_thumb_branch_insn (GumExecBlock * block,
       target->type == GUM_TARGET_DIRECT_ADDRESS &&
       gum_is_thumb (target->value.direct_address.address))
   {
-    gum_exec_ctx_write_thumb_load_ctx (cw, ARM_REG_R5);
-    gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R5, ARM_REG_R5,
+    gum_exec_ctx_write_thumb_load_ctx (cw, ARM_REG_R4);
+    gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R5, ARM_REG_R4,
         G_STRUCT_OFFSET (GumExecCtx, current_block));
 
     gum_thumb_writer_put_call_address_with_arguments (cw,
-        GUM_ADDRESS (gum_exec_ctx_backpatch_thumb_branch_to_current), 5,
+        GUM_ADDRESS (gum_exec_ctx_backpatch_thumb_branch_to_current), 6,
         GUM_ARG_REGISTER, ARM_REG_R5,
+        GUM_ARG_REGISTER, ARM_REG_R4,
         GUM_ARG_ADDRESS, GUM_ADDRESS (block),
         GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start),
         GUM_ARG_ADDRESS, backpatch_code_start - GUM_ADDRESS (block->code_start),
@@ -6204,7 +6205,7 @@ gum_exec_block_virtualize_arm_call_insn (GumExecBlock * block,
                                          arm_cc cc,
                                          GumGeneratorContext * gc)
 {
-  GumExecCtx * ec = block->ctx;
+  GumExecCtx * ec = gc->ctx;
   gpointer ret_real_address = gc->instruction->end;
 
   gum_exec_block_write_arm_handle_not_taken (block, target, cc, gc);
@@ -6233,7 +6234,7 @@ gum_exec_block_virtualize_thumb_call_insn (GumExecBlock * block,
                                            const GumBranchTarget * target,
                                            GumGeneratorContext * gc)
 {
-  GumExecCtx * ec = block->ctx;
+  GumExecCtx * ec = gc->ctx;
   gpointer ret_real_address = gc->instruction->end + 1;
 
   gum_exec_block_thumb_open_prolog (block, gc);
@@ -6287,7 +6288,7 @@ gum_exec_block_virtualize_arm_ret_insn (GumExecBlock * block,
                                         guint16 mask,
                                         GumGeneratorContext * gc)
 {
-  GumExecCtx * ec = block->ctx;
+  GumExecCtx * ec = gc->ctx;
 
   gum_exec_block_write_arm_handle_not_taken (block, target, cc, gc);
 
@@ -6325,7 +6326,7 @@ gum_exec_block_virtualize_thumb_ret_insn (GumExecBlock * block,
                                           guint16 mask,
                                           GumGeneratorContext * gc)
 {
-  GumExecCtx * ec = block->ctx;
+  GumExecCtx * ec = gc->ctx;
 
   gum_exec_block_thumb_open_prolog (block, gc);
 
@@ -6356,7 +6357,7 @@ gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
                                         GumGeneratorContext * gc)
 {
 #if defined (HAVE_LINUX) && __ARM_ARCH >= 7
-  GumExecCtx * ctx = block->ctx;
+  GumExecCtx * ctx = gc->ctx;
   GumArmWriter * cw = gc->arm_writer;
   const cs_insn * insn = gc->instruction->ci;
   arm_cc cc = insn->detail->arm.cc;
@@ -6404,7 +6405,7 @@ gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
 # ifdef HAVE_LINUX
   {
     GumArmWriter * cw = gc->arm_writer;
-    GumExecCtx * ctx = block->ctx;
+    GumExecCtx * ctx = gc->ctx;
     gconstpointer not_cloned_child = cw->code + 1;
     gconstpointer check_tid = cw->code + 2;
 
@@ -6460,7 +6461,7 @@ gum_exec_block_virtualize_thumb_svc_insn (GumExecBlock * block,
                                           GumGeneratorContext * gc)
 {
 #ifdef HAVE_LINUX
-  GumExecCtx * ctx = block->ctx;
+  GumExecCtx * ctx = gc->ctx;
   GumThumbWriter * cw = gc->thumb_writer;
   const cs_insn * insn = gc->instruction->ci;
   gconstpointer clone = cw->code + 1;
@@ -6505,7 +6506,7 @@ gum_exec_block_write_arm_handle_kuser_helper (GumExecBlock * block,
                                               GumGeneratorContext * gc)
 {
 #ifdef HAVE_LINUX
-  GumExecCtx * ctx = block->ctx;
+  GumExecCtx * ctx = gc->ctx;
   GumArmWriter * cw = gc->arm_writer;
   gconstpointer not_kuh = cw->code + 1;
   GumBranchTarget ret_target;
@@ -6549,7 +6550,7 @@ gum_exec_block_write_arm_handle_kuser_helper (GumExecBlock * block,
 
   if (target->type != GUM_TARGET_DIRECT_ADDRESS)
   {
-    gum_exec_ctx_write_arm_mov_branch_target (block->ctx, target, ARM_REG_R0,
+    gum_exec_ctx_write_arm_mov_branch_target (gc->ctx, target, ARM_REG_R0,
         gc);
     gum_arm_writer_put_call_address_with_arguments (cw,
         GUM_ADDRESS (gum_is_kuser_helper), 1,
@@ -6558,7 +6559,7 @@ gum_exec_block_write_arm_handle_kuser_helper (GumExecBlock * block,
     gum_arm_writer_put_b_cond_label (cw, ARM_CC_EQ, not_kuh);
   }
 
-  gum_exec_ctx_write_arm_mov_branch_target (block->ctx, target, ARM_REG_R0, gc);
+  gum_exec_ctx_write_arm_mov_branch_target (gc->ctx, target, ARM_REG_R0, gc);
   gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R10,
       GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
       G_STRUCT_OFFSET (GumExecCtxFrame, kuh_target));
@@ -6643,7 +6644,7 @@ gum_exec_block_write_thumb_handle_kuser_helper (GumExecBlock * block,
                                                 GumGeneratorContext * gc)
 {
 #ifdef HAVE_LINUX
-  GumExecCtx * ctx = block->ctx;
+  GumExecCtx * ctx = gc->ctx;
   GumThumbWriter * cw = gc->thumb_writer;
   gconstpointer kuh = cw->code + 1;
   gconstpointer not_kuh = cw->code + 2;
@@ -6657,7 +6658,7 @@ gum_exec_block_write_thumb_handle_kuser_helper (GumExecBlock * block,
 
   if (target->type != GUM_TARGET_DIRECT_ADDRESS)
   {
-    gum_exec_ctx_write_thumb_mov_branch_target (block->ctx,
+    gum_exec_ctx_write_thumb_mov_branch_target (gc->ctx,
         target, ARM_REG_R0, gc);
     gum_thumb_writer_put_call_address_with_arguments (cw,
         GUM_ADDRESS (gum_is_kuser_helper), 1,
@@ -6667,7 +6668,7 @@ gum_exec_block_write_thumb_handle_kuser_helper (GumExecBlock * block,
     gum_thumb_writer_put_label (cw, kuh);
   }
 
-  gum_exec_ctx_write_thumb_mov_branch_target (block->ctx, target, ARM_REG_R0,
+  gum_exec_ctx_write_thumb_mov_branch_target (gc->ctx, target, ARM_REG_R0,
       gc);
   gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R10,
       GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
@@ -6711,7 +6712,7 @@ gum_exec_block_write_arm_call_switch_block (GumExecBlock * block,
                                             const GumBranchTarget * target,
                                             GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_arm_mov_branch_target (block->ctx, target, ARM_REG_R2, gc);
+  gum_exec_ctx_write_arm_mov_branch_target (gc->ctx, target, ARM_REG_R2, gc);
   gum_exec_ctx_write_arm_load_ctx (gc->arm_writer, ARM_REG_R0);
   gum_arm_writer_put_call_address_with_arguments (gc->arm_writer,
       GUM_ADDRESS (gum_exec_ctx_switch_block), 4,
@@ -6726,7 +6727,7 @@ gum_exec_block_write_thumb_call_switch_block (GumExecBlock * block,
                                               const GumBranchTarget * target,
                                               GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_thumb_mov_branch_target (block->ctx, target, ARM_REG_R2,
+  gum_exec_ctx_write_thumb_mov_branch_target (gc->ctx, target, ARM_REG_R2,
       gc);
   gum_exec_ctx_write_thumb_load_ctx (gc->thumb_writer, ARM_REG_R0);
   gum_thumb_writer_put_call_address_with_arguments (gc->thumb_writer,
@@ -6741,7 +6742,7 @@ static void
 gum_exec_block_dont_virtualize_arm_insn (GumExecBlock * block,
                                          GumGeneratorContext * gc)
 {
-  GumExecCtx * ec = block->ctx;
+  GumExecCtx * ec = gc->ctx;
   gboolean pre_written;
 
   if ((ec->sink_mask & GUM_EXEC) != 0)
@@ -6763,7 +6764,7 @@ static void
 gum_exec_block_dont_virtualize_thumb_insn (GumExecBlock * block,
                                            GumGeneratorContext * gc)
 {
-  GumExecCtx * ec = block->ctx;
+  GumExecCtx * ec = gc->ctx;
   gboolean pre_written;
 
   if ((ec->sink_mask & GUM_EXEC) != 0)
@@ -6804,7 +6805,7 @@ gum_exec_block_write_arm_handle_excluded (GumExecBlock * block,
    */
   if (target->type == GUM_TARGET_DIRECT_ADDRESS)
   {
-    if (!check (block->ctx, target->value.direct_address.address))
+    if (!check (gc->ctx, target->value.direct_address.address))
     {
       gum_arm_relocator_skip_one (gc->arm_relocator);
       return;
@@ -6813,7 +6814,7 @@ gum_exec_block_write_arm_handle_excluded (GumExecBlock * block,
 
   if (target->type != GUM_TARGET_DIRECT_ADDRESS)
   {
-    gum_exec_ctx_write_arm_mov_branch_target (block->ctx, target, ARM_REG_R1,
+    gum_exec_ctx_write_arm_mov_branch_target (gc->ctx, target, ARM_REG_R1,
         gc);
     gum_exec_ctx_write_arm_load_ctx (cw, ARM_REG_R0);
     gum_arm_writer_put_call_address_with_arguments (cw,
@@ -6841,13 +6842,13 @@ gum_exec_block_write_arm_handle_excluded (GumExecBlock * block,
 #ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
   if (call)
   {
-    gum_metal_hash_table_insert (block->ctx->excluded_calls, cw->code,
+    gum_metal_hash_table_insert (gc->ctx->excluded_calls, cw->code,
         gc->instruction->end);
   }
 #endif
 
   if (call)
-    gum_exec_ctx_write_arm_sync_shadow_from_live_regs (block->ctx, cw);
+    gum_exec_ctx_write_arm_sync_shadow_from_live_regs (gc->ctx, cw);
 
   gum_exec_block_arm_open_prolog (block, gc);
 
@@ -6884,13 +6885,13 @@ gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
 
   if (target->type == GUM_TARGET_DIRECT_ADDRESS)
   {
-    if (!check (block->ctx, target->value.direct_address.address))
+    if (!check (gc->ctx, target->value.direct_address.address))
       return;
   }
 
   if (target->type != GUM_TARGET_DIRECT_ADDRESS)
   {
-    gum_exec_ctx_write_thumb_mov_branch_target (block->ctx, target, ARM_REG_R1,
+    gum_exec_ctx_write_thumb_mov_branch_target (gc->ctx, target, ARM_REG_R1,
         gc);
     gum_exec_ctx_write_thumb_load_ctx (cw, ARM_REG_R0);
     gum_thumb_writer_put_call_address_with_arguments (cw,
@@ -6918,13 +6919,13 @@ gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
 #ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
   if (call)
   {
-    gum_metal_hash_table_insert (block->ctx->excluded_calls, cw->code,
+    gum_metal_hash_table_insert (gc->ctx->excluded_calls, cw->code,
         gc->instruction->end);
   }
 #endif
 
   if (call)
-    gum_exec_ctx_write_thumb_sync_shadow_from_live_regs (block->ctx, cw);
+    gum_exec_ctx_write_thumb_sync_shadow_from_live_regs (gc->ctx, cw);
 
   gum_exec_block_thumb_open_prolog (block, gc);
 
@@ -6948,7 +6949,7 @@ gum_exec_block_write_arm_handle_not_taken (GumExecBlock * block,
                                            arm_cc cc,
                                            GumGeneratorContext * gc)
 {
-  GumExecCtx * ec = block->ctx;
+  GumExecCtx * ec = gc->ctx;
   GumArmWriter * cw = gc->arm_writer;
   gconstpointer taken = cw->code + 1;
   GumPrologState backpatch_prolog_state;
@@ -7011,13 +7012,14 @@ gum_exec_block_write_arm_handle_not_taken (GumExecBlock * block,
     for (i = 0; i != padding_size; i++)
       gum_arm_writer_put_nop (cw);
 
-    gum_exec_ctx_write_arm_load_ctx (cw, ARM_REG_R5);
-    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R5, ARM_REG_R5,
+    gum_exec_ctx_write_arm_load_ctx (cw, ARM_REG_R4);
+    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R5, ARM_REG_R4,
         G_STRUCT_OFFSET (GumExecCtx, current_block));
 
     gum_arm_writer_put_call_address_with_arguments (cw,
-        GUM_ADDRESS (gum_exec_ctx_backpatch_arm_branch_to_current), 5,
+        GUM_ADDRESS (gum_exec_ctx_backpatch_arm_branch_to_current), 6,
         GUM_ARG_REGISTER, ARM_REG_R5,
+        GUM_ARG_REGISTER, ARM_REG_R4,
         GUM_ARG_ADDRESS, GUM_ADDRESS (block),
         GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start),
         GUM_ARG_ADDRESS, backpatch_code_start - GUM_ADDRESS (block->code_start),
@@ -7036,7 +7038,7 @@ gum_exec_block_write_thumb_handle_not_taken (GumExecBlock * block,
                                              arm_reg cc_reg,
                                              GumGeneratorContext * gc)
 {
-  GumExecCtx * ec = block->ctx;
+  GumExecCtx * ec = gc->ctx;
   GumThumbWriter * cw = gc->thumb_writer;
   gconstpointer cb_not_taken = cw->code + 1;
   gconstpointer taken = cw->code + 2;
@@ -7102,13 +7104,14 @@ gum_exec_block_write_thumb_handle_not_taken (GumExecBlock * block,
       for (i = 0; i != padding_size; i++)
         gum_thumb_writer_put_nop (cw);
 
-      gum_exec_ctx_write_thumb_load_ctx (cw, ARM_REG_R5);
-      gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R5, ARM_REG_R5,
+      gum_exec_ctx_write_thumb_load_ctx (cw, ARM_REG_R4);
+      gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R5, ARM_REG_R4,
           G_STRUCT_OFFSET (GumExecCtx, current_block));
 
       gum_thumb_writer_put_call_address_with_arguments (cw,
-          GUM_ADDRESS (gum_exec_ctx_backpatch_thumb_branch_to_current), 5,
+          GUM_ADDRESS (gum_exec_ctx_backpatch_thumb_branch_to_current), 6,
           GUM_ARG_REGISTER, ARM_REG_R5,
+          GUM_ARG_REGISTER, ARM_REG_R4,
           GUM_ARG_ADDRESS, GUM_ADDRESS (block),
           GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start),
           GUM_ARG_ADDRESS,
@@ -7210,7 +7213,7 @@ gum_exec_block_write_arm_call_event_code (GumExecBlock * block,
                                           const GumBranchTarget * target,
                                           GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_arm_mov_branch_target (block->ctx, target, ARM_REG_R2, gc);
+  gum_exec_ctx_write_arm_mov_branch_target (gc->ctx, target, ARM_REG_R2, gc);
   gum_exec_ctx_write_arm_load_ctx (gc->arm_writer, ARM_REG_R0);
   gum_arm_writer_put_call_address_with_arguments (gc->arm_writer,
       GUM_ADDRESS (gum_exec_ctx_emit_call_event), 4,
@@ -7225,7 +7228,7 @@ gum_exec_block_write_thumb_call_event_code (GumExecBlock * block,
                                             const GumBranchTarget * target,
                                             GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_thumb_mov_branch_target (block->ctx, target, ARM_REG_R2,
+  gum_exec_ctx_write_thumb_mov_branch_target (gc->ctx, target, ARM_REG_R2,
       gc);
   gum_exec_ctx_write_thumb_load_ctx (gc->thumb_writer, ARM_REG_R0);
   gum_thumb_writer_put_call_address_with_arguments (gc->thumb_writer,
@@ -7241,7 +7244,7 @@ gum_exec_block_write_arm_ret_event_code (GumExecBlock * block,
                                          const GumBranchTarget * target,
                                          GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_arm_mov_branch_target (block->ctx, target, ARM_REG_R2, gc);
+  gum_exec_ctx_write_arm_mov_branch_target (gc->ctx, target, ARM_REG_R2, gc);
   gum_exec_ctx_write_arm_load_ctx (gc->arm_writer, ARM_REG_R0);
   gum_arm_writer_put_call_address_with_arguments (gc->arm_writer,
       GUM_ADDRESS (gum_exec_ctx_emit_ret_event), 4,
@@ -7256,7 +7259,7 @@ gum_exec_block_write_thumb_ret_event_code (GumExecBlock * block,
                                            const GumBranchTarget * target,
                                            GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_thumb_mov_branch_target (block->ctx, target, ARM_REG_R2,
+  gum_exec_ctx_write_thumb_mov_branch_target (gc->ctx, target, ARM_REG_R2,
       gc);
   gum_exec_ctx_write_thumb_load_ctx (gc->thumb_writer, ARM_REG_R0);
   gum_thumb_writer_put_call_address_with_arguments (gc->thumb_writer,
@@ -7361,7 +7364,7 @@ gum_exec_block_write_arm_pop_stack_frame (GumExecBlock * block,
                                           const GumBranchTarget * target,
                                           GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_arm_mov_branch_target (block->ctx, target, ARM_REG_R1, gc);
+  gum_exec_ctx_write_arm_mov_branch_target (gc->ctx, target, ARM_REG_R1, gc);
   gum_exec_ctx_write_arm_load_ctx (gc->arm_writer, ARM_REG_R0);
   gum_arm_writer_put_call_address_with_arguments (gc->arm_writer,
       GUM_ADDRESS (gum_exec_block_pop_stack_frame), 2,
@@ -7374,7 +7377,7 @@ gum_exec_block_write_thumb_pop_stack_frame (GumExecBlock * block,
                                             const GumBranchTarget * target,
                                             GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_thumb_mov_branch_target (block->ctx, target, ARM_REG_R1,
+  gum_exec_ctx_write_thumb_mov_branch_target (gc->ctx, target, ARM_REG_R1,
       gc);
   gum_exec_ctx_write_thumb_load_ctx (gc->thumb_writer, ARM_REG_R0);
   gum_thumb_writer_put_call_address_with_arguments (gc->thumb_writer,
@@ -7408,7 +7411,7 @@ static void
 gum_exec_block_maybe_write_call_probe_code (GumExecBlock * block,
                                             GumGeneratorContext * gc)
 {
-  GumStalker * stalker = block->ctx->stalker;
+  GumStalker * stalker = gc->ctx->stalker;
 
   if (!stalker->any_probes_attached)
     return;
@@ -7432,9 +7435,11 @@ gum_exec_block_write_arm_call_probe_code (GumExecBlock * block,
                                           GumGeneratorContext * gc)
 {
   gum_exec_block_arm_open_prolog (block, gc);
+  gum_exec_ctx_write_arm_load_ctx (gc->arm_writer, ARM_REG_R4);
   gum_arm_writer_put_call_address_with_arguments (gc->arm_writer,
-      GUM_ADDRESS (gum_exec_block_invoke_call_probes), 2,
+      GUM_ADDRESS (gum_exec_block_invoke_call_probes), 3,
       GUM_ARG_ADDRESS, GUM_ADDRESS (block),
+      GUM_ARG_REGISTER, ARM_REG_R4,
       GUM_ARG_REGISTER, ARM_REG_R10);
   gum_exec_block_arm_close_prolog (block, gc);
 }
@@ -7444,18 +7449,21 @@ gum_exec_block_write_thumb_call_probe_code (GumExecBlock * block,
                                             GumGeneratorContext * gc)
 {
   gum_exec_block_thumb_open_prolog (block, gc);
+  gum_exec_ctx_write_thumb_load_ctx (gc->thumb_writer, ARM_REG_R4);
   gum_thumb_writer_put_call_address_with_arguments (gc->thumb_writer,
-      GUM_ADDRESS (gum_exec_block_invoke_call_probes), 2,
+      GUM_ADDRESS (gum_exec_block_invoke_call_probes), 3,
       GUM_ARG_ADDRESS, GUM_ADDRESS (block),
+      GUM_ARG_REGISTER, ARM_REG_R4,
       GUM_ARG_REGISTER, ARM_REG_R10);
   gum_exec_block_thumb_close_prolog (block, gc);
 }
 
 static void
 gum_exec_block_invoke_call_probes (GumExecBlock * block,
+                                   GumExecCtx * ctx,
                                    GumCpuContext * cpu_context)
 {
-  GumStalker * stalker = block->ctx->stalker;
+  GumStalker * stalker = ctx->stalker;
   gpointer target_address;
   GumCallProbe ** probes_copy;
   guint num_probes, i;
@@ -7504,7 +7512,7 @@ gum_exec_block_invoke_call_probes (GumExecBlock * block,
     gum_call_probe_unref (probe);
   }
 
-  gum_exec_ctx_seed_scratch_shadow_from_cpu_context (block->ctx, cpu_context);
+  gum_exec_ctx_seed_scratch_shadow_from_cpu_context (ctx, cpu_context);
 }
 
 static gpointer
@@ -7560,7 +7568,7 @@ gum_exec_block_arm_open_prolog (GumExecBlock * block,
                                 GumGeneratorContext * gc)
 {
   gum_generator_context_release_user_data_reg (block, gc);
-  gum_exec_ctx_write_arm_prolog (block->ctx, gc->arm_writer,
+  gum_exec_ctx_write_arm_prolog (gc->ctx, gc->arm_writer,
       GUM_ARM_PROLOG_ATTACHED);
 }
 
@@ -7569,35 +7577,35 @@ gum_exec_block_thumb_open_prolog (GumExecBlock * block,
                                   GumGeneratorContext * gc)
 {
   gum_generator_context_release_user_data_reg (block, gc);
-  gum_exec_ctx_write_thumb_prolog (block->ctx, gc->thumb_writer);
+  gum_exec_ctx_write_thumb_prolog (gc->ctx, gc->thumb_writer);
 }
 
 static void
 gum_exec_block_arm_close_prolog (GumExecBlock * block,
                                  GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_arm_epilog (block->ctx, gc->arm_writer);
+  gum_exec_ctx_write_arm_epilog (gc->ctx, gc->arm_writer);
 }
 
 static void
 gum_exec_block_thumb_close_prolog (GumExecBlock * block,
                                    GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_thumb_epilog (block->ctx, gc->thumb_writer);
+  gum_exec_ctx_write_thumb_epilog (gc->ctx, gc->thumb_writer);
 }
 
 static void
 gum_exec_block_arm_close_prolog_and_resume (GumExecBlock * block,
                                             GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_arm_epilog_and_resume (block->ctx, gc->arm_writer);
+  gum_exec_ctx_write_arm_epilog_and_resume (gc->ctx, gc->arm_writer);
 }
 
 static void
 gum_exec_block_thumb_close_prolog_and_resume (GumExecBlock * block,
                                               GumGeneratorContext * gc)
 {
-  gum_exec_ctx_write_thumb_epilog_and_resume (block->ctx, gc->thumb_writer);
+  gum_exec_ctx_write_thumb_epilog_and_resume (gc->ctx, gc->thumb_writer);
 }
 
 static void
