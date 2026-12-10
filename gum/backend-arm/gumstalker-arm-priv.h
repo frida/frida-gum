@@ -143,7 +143,6 @@ struct _GumExecCtx
   GumExecFrame * frames;
 
   gconstpointer activation_target;
-  guint32 cpsr;
 
   gpointer departure_target;
 
