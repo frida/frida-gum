@@ -70,6 +70,17 @@ G_GNUC_INTERNAL void _gum_stalker_modify_to_run_on_thread (GumStalker * self,
 G_GNUC_INTERNAL gboolean gum_stalker_get_current_stack_range (GumStalker * self,
     gpointer * base, gpointer * top);
 
+#ifdef HAVE_ARM
+G_GNUC_INTERNAL void _gum_stalker_enumerate_code (GumStalker * self,
+    GumThreadId thread_id, cs_mode mode, GumFoundRangeFunc func,
+    gpointer user_data);
+G_GNUC_INTERNAL void _gum_stalker_enumerate_exec_ctx_memory (
+    GumStalker * self, GumThreadId thread_id, GumFoundRangeFunc func,
+    gpointer user_data);
+G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
+    void);
+#endif
+
 #ifdef HAVE_ARM64
 G_GNUC_INTERNAL void _gum_stalker_enumerate_current_code (
     GumFoundRangeFunc func, gpointer user_data);

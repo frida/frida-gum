@@ -2634,6 +2634,85 @@ gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
   return ctx;
 }
 
+void
+_gum_stalker_enumerate_code (GumStalker * self,
+                             GumThreadId thread_id,
+                             cs_mode mode,
+                             GumFoundRangeFunc func,
+                             gpointer user_data)
+{
+  GumExecCtx * ctx;
+  GumExecBlockFlags thumb_flag;
+  GumExecBlock * block;
+
+  ctx = gum_stalker_find_exec_ctx_by_thread_id (self, thread_id);
+
+  thumb_flag = (mode == CS_MODE_THUMB) ? GUM_EXEC_BLOCK_THUMB : 0;
+
+  gum_spinlock_acquire (&ctx->code_lock);
+
+  for (block = ctx->block_list; block != NULL; block = block->next)
+  {
+    GumMemoryRange range;
+    GumRangeDetails details;
+
+    if ((block->flags & GUM_EXEC_BLOCK_THUMB) != thumb_flag)
+      continue;
+
+    range.base_address = GUM_ADDRESS (block->code_start);
+    range.size = block->code_size;
+
+    details.range = &range;
+    details.protection = GUM_PAGE_RX;
+    details.file = NULL;
+
+    if (!func (&details, user_data))
+      break;
+  }
+
+  gum_spinlock_release (&ctx->code_lock);
+}
+
+void
+_gum_stalker_enumerate_exec_ctx_memory (GumStalker * self,
+                                        GumThreadId thread_id,
+                                        GumFoundRangeFunc func,
+                                        gpointer user_data)
+{
+  GumExecCtx * ctx;
+  GumMemoryRange ranges[3];
+  guint i;
+
+  ctx = gum_stalker_find_exec_ctx_by_thread_id (self, thread_id);
+
+  ranges[0].base_address = GUM_ADDRESS (ctx);
+  ranges[0].size = self->thunks_offset + self->thunks_size;
+
+  ranges[1].base_address = GUM_ADDRESS (ctx->scratch_slab);
+  ranges[1].size = self->scratch_slab_size;
+
+  ranges[2].base_address = GUM_ADDRESS (ctx->stack_base);
+  ranges[2].size = GUM_STALKER_STACK_SIZE;
+
+  for (i = 0; i != G_N_ELEMENTS (ranges); i++)
+  {
+    GumRangeDetails details;
+
+    details.range = &ranges[i];
+    details.protection = GUM_PAGE_RW;
+    details.file = NULL;
+
+    if (!func (&details, user_data))
+      return;
+  }
+}
+
+gboolean
+_gum_stalker_generated_code_is_thread_agnostic (void)
+{
+  return _gum_stalker_exec_ctx_slot.has_layout;
+}
+
 static gsize
 gum_stalker_snapshot_space_needed_for (GumStalker * self,
                                        gsize real_size)
