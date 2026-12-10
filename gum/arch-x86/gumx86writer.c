@@ -2391,7 +2391,7 @@ gum_x86_writer_put_mov_fs_reg_ptr_reg (GumX86Writer * self,
                                        GumX86Reg fs_offset,
                                        GumX86Reg src_reg)
 {
-  gum_x86_writer_put_u8 (self, 0x65);
+  gum_x86_writer_put_u8 (self, 0x64);
   gum_x86_writer_put_mov_reg_ptr_reg (self, fs_offset, src_reg);
 }
 
@@ -2400,7 +2400,7 @@ gum_x86_writer_put_mov_reg_fs_reg_ptr (GumX86Writer * self,
                                        GumX86Reg dst_reg,
                                        GumX86Reg fs_offset)
 {
-  gum_x86_writer_put_u8 (self, 0x65);
+  gum_x86_writer_put_u8 (self, 0x64);
   gum_x86_writer_put_mov_reg_reg_ptr (self, dst_reg, fs_offset);
 }
 
