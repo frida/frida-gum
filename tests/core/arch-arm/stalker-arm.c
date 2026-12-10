@@ -1469,6 +1469,7 @@ check_reference (ExecCtxReferenceScan * scan,
 
 TESTCASE (generated_code_should_only_rely_on_cells_outliving_follow)
 {
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
   gboolean can_unfollow_before_tls_teardown;
 
   can_unfollow_before_tls_teardown = gum_module_find_export_by_name (
@@ -1476,6 +1477,9 @@ TESTCASE (generated_code_should_only_rely_on_cells_outliving_follow)
 
   g_assert_cmpint (_gum_stalker_generated_code_is_thread_agnostic (), ==,
       can_unfollow_before_tls_teardown);
+#else
+  g_assert_false (_gum_stalker_generated_code_is_thread_agnostic ());
+#endif
 }
 
 #endif
