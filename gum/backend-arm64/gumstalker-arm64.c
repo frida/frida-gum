@@ -806,6 +806,7 @@ gum_stalker_init (GumStalker * self)
     self->code_write_mode = GUM_CODE_WRITE_VIA_ALIAS;
   else
     self->code_write_mode = GUM_CODE_WRITE_WHILE_THAWED;
+  self->uses_thread_cells = _gum_stalker_exec_ctx_slot.has_layout;
 
   g_mutex_init (&self->mutex);
   self->contexts = NULL;

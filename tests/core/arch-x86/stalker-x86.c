@@ -83,6 +83,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (store_should_run_code_across_ranges_with_embedded_cells)
   TESTENTRY (store_should_take_far_forms_beyond_jump_reach)
   TESTENTRY (store_should_take_far_forms_with_embedded_cells)
+  TESTENTRY (store_should_stay_private_with_embedded_cells)
   TESTENTRY (conditional_branch_can_be_forced)
 
   TESTENTRY (unconditional_jumps)
@@ -6871,6 +6872,12 @@ TESTCASE (store_should_take_far_forms_with_embedded_cells)
 {
   test_cross_range_workload (fixture,
       CROSS_RANGE_EMBEDDED_CELLS | CROSS_RANGE_BEYOND_REACH);
+}
+
+TESTCASE (store_should_stay_private_with_embedded_cells)
+{
+  _gum_stalker_force_embedded_cells (fixture->stalker);
+  invoke_flat (fixture, GUM_NOTHING);
 }
 
 static void
