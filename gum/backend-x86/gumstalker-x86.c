@@ -2428,6 +2428,31 @@ _gum_stalker_is_holding_departures (GumStalker * self)
   return holding;
 }
 
+guint
+_gum_stalker_get_pending_calls (GumStalker * self,
+                                GumThreadId thread_id)
+{
+  guint pending_calls = 0;
+  GSList * cur;
+
+  GUM_STALKER_LOCK (self);
+
+  for (cur = self->contexts; cur != NULL; cur = cur->next)
+  {
+    GumExecCtx * ctx = cur->data;
+
+    if (ctx->thread_id == thread_id)
+    {
+      pending_calls = ctx->pending_calls;
+      break;
+    }
+  }
+
+  GUM_STALKER_UNLOCK (self);
+
+  return pending_calls;
+}
+
 void
 _gum_stalker_acquire_code_lock (GumStalker * self,
                                 GumThreadId thread_id)

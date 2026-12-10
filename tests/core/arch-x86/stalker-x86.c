@@ -2939,6 +2939,11 @@ sharing_loop_unfollow (SharingLoop * self)
     gum_stalker_garbage_collect (self->stalker);
     g_usleep (1000);
   }
+  if (self->followed)
+  {
+    g_assert_cmpuint (_gum_stalker_get_pending_calls (self->stalker,
+        self->thread_id), ==, 0);
+  }
   g_assert_false (self->followed);
 }
 
