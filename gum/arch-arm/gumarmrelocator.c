@@ -28,6 +28,8 @@ static gboolean gum_reg_list_contains_pc (const cs_insn * insn,
 
 static gboolean gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
+static gboolean gum_arm_relocator_rewrite_vldr (GumArmRelocator * self,
+    GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_mov (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_add (GumArmRelocator * self,
@@ -271,6 +273,9 @@ gum_arm_relocator_write_one (GumArmRelocator * self)
     case ARM_INS_LDR:
       rewritten = gum_arm_relocator_rewrite_ldr (self, &ctx);
       break;
+    case ARM_INS_VLDR:
+      rewritten = gum_arm_relocator_rewrite_vldr (self, &ctx);
+      break;
     case ARM_INS_MOV:
       rewritten = gum_arm_relocator_rewrite_mov (self, &ctx);
       break;
@@ -494,6 +499,26 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
     gum_arm_writer_put_str_reg_reg_offset (ctx->output, target, ARM_REG_SP, 4);
     gum_arm_writer_put_pop_regs (ctx->output, 2, target, ARM_REG_PC);
   }
+
+  return TRUE;
+}
+
+static gboolean
+gum_arm_relocator_rewrite_vldr (GumArmRelocator * self,
+                                GumCodeGenCtx * ctx)
+{
+  const cs_arm_op * dst = &ctx->detail->operands[0];
+  const cs_arm_op * src = &ctx->detail->operands[1];
+
+  if (src->type != ARM_OP_MEM || src->mem.base != ARM_REG_PC)
+    return FALSE;
+
+  gum_arm_writer_put_push_regs (ctx->output, 1, ARM_REG_R0);
+  gum_arm_writer_put_ldr_reg_address (ctx->output, ARM_REG_R0,
+      ctx->pc + src->mem.disp);
+  gum_arm_writer_put_vldr_reg_reg_offset (ctx->output, dst->reg, ARM_REG_R0,
+      0);
+  gum_arm_writer_put_pop_regs (ctx->output, 1, ARM_REG_R0);
 
   return TRUE;
 }
