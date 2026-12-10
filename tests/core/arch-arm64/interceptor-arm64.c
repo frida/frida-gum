@@ -352,7 +352,7 @@ gum_emit_stub (gpointer mem,
     gum_arm64_writer_put_nop (&aw);
 
   slot = aw.pc;
-  *((GumAddress *) aw.code) = GUM_ADDRESS (ctx->code);
+  *((GumAddress *) aw.code) = GUM_ADDRESS (ctx->target);
   gum_arm64_writer_skip (&aw, sizeof (GumAddress));
   slot_page = slot & ~G_GUINT64_CONSTANT (0xfff);
   slot_offset = slot & 0xfff;

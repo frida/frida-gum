@@ -1758,7 +1758,7 @@ insert_blocking_call (GumStalkerIterator * iterator,
       gum_arm64_writer_put_stp_reg_reg_reg_offset (cw, ARM64_REG_X16,
           ARM64_REG_LR, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
       gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X16,
-          GUM_ADDRESS (self->blocker));
+          GUM_ADDRESS (gum_sign_code_pointer (self->blocker)));
       gum_arm64_writer_put_blr_reg (cw, ARM64_REG_X16);
       gum_arm64_writer_put_ldp_reg_reg_reg_offset (cw, ARM64_REG_X16,
           ARM64_REG_LR, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
@@ -2218,7 +2218,7 @@ test_call_through_stub (TestArm64StalkerFixture * fixture,
       break;
     case TEST_CALL_INDIRECT:
       gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X17,
-          GUM_ADDRESS (stub));
+          GUM_ADDRESS (gum_sign_code_pointer (stub)));
       gum_arm64_writer_put_blr_reg (&cw, ARM64_REG_X17);
       caller_insn_count = 5;
       break;
@@ -2230,7 +2230,7 @@ test_call_through_stub (TestArm64StalkerFixture * fixture,
   gum_memory_mark_code (code, gum_arm64_writer_offset (&cw));
   gum_arm64_writer_clear (&cw);
 
-  stub_slot = func_a;
+  stub_slot = gum_sign_code_pointer (func_a);
 
   func_a_range.base_address = GUM_ADDRESS (func_a);
   func_a_range.size = 2 * 4;
