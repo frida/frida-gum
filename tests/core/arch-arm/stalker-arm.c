@@ -60,6 +60,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_excluded_callee_registers_should_reach_caller)
   TESTENTRY (arm_excluded_callee_lr_and_r12_should_reach_caller)
   TESTENTRY (thumb_excluded_callee_lr_and_r12_should_reach_caller)
+  TESTENTRY (arm_unfollow_in_excluded_callee_should_keep_scratch_registers)
+  TESTENTRY (thumb_unfollow_in_excluded_callee_should_keep_scratch_registers)
 #ifdef HAVE_LINUX
   TESTENTRY (arm_kuser_helper_tail_call_should_return_to_caller)
   TESTENTRY (thumb_kuser_helper_tail_call_should_return_to_caller)
@@ -291,6 +293,8 @@ static void assert_scratch_registers_written (const guint32 * regs);
 static void test_excluded_callee_lr_and_r12 (TestArmStalkerFixture * fixture,
     GumAddress code, GumAddress func, guint callee_offset, guint callee_size,
     guint regs_offset);
+static void test_unfollow_in_excluded_callee (TestArmStalkerFixture * fixture,
+    GumAddress code, GumAddress func, guint callee_offset, guint callee_size);
 #ifdef HAVE_LINUX
 static void test_kuser_helper_tail_call (TestArmStalkerFixture * fixture,
     GumAddress func, GumAddress pop);
@@ -1478,6 +1482,104 @@ test_excluded_callee_lr_and_r12 (TestArmStalkerFixture * fixture,
 
   g_assert_cmphex (regs[0], ==, 0xcc);
   g_assert_cmphex (regs[1], ==, 0xee);
+}
+
+TESTCODE (arm_unfollow_in_excluded_callee,
+  0x40, 0x4a, 0x2d, 0xe9, /* push {r6, r9, r11, lr}  */
+  0x02, 0x00, 0x00, 0xeb, /* bl unfollow             */
+  0x30, 0x00, 0x9f, 0xe5, /* ldr r0, regs            */
+  0x48, 0x0a, 0x80, 0xe8, /* stm r0, {r3, r6, r9, r11} */
+  0x40, 0x8a, 0xbd, 0xe8, /* pop {r6, r9, r11, pc}   */
+
+  /* unfollow:                                       */
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}           */
+  0x18, 0x00, 0x9f, 0xe5, /* ldr r0, stalker         */
+  0x18, 0x10, 0x9f, 0xe5, /* ldr r1, unfollow_me     */
+  0x31, 0xff, 0x2f, 0xe1, /* blx r1                  */
+  0x33, 0x30, 0xa0, 0xe3, /* mov r3, 0x33            */
+  0x66, 0x60, 0xa0, 0xe3, /* mov r6, 0x66            */
+  0x99, 0x90, 0xa0, 0xe3, /* mov r9, 0x99            */
+  0xbb, 0xb0, 0xa0, 0xe3, /* mov r11, 0xbb           */
+  0x10, 0x80, 0xbd, 0xe8, /* pop {r4, pc}            */
+
+  /* stalker:                                        */
+  0x00, 0x00, 0x00, 0x00,
+
+  /* unfollow_me:                                    */
+  0x00, 0x00, 0x00, 0x00,
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCODE (thumb_unfollow_in_excluded_callee,
+  0x2d, 0xe9, 0x40, 0x4a, /* push.w {r6, r9, r11, lr} */
+  0x00, 0xf0, 0x06, 0xf8, /* bl unfollow             */
+  0x0a, 0x48,             /* ldr r0, regs            */
+  0x80, 0xe8, 0x48, 0x0a, /* stm.w r0, {r3, r6, r9, r11} */
+  0xbd, 0xe8, 0x40, 0x8a, /* pop.w {r6, r9, r11, pc} */
+  0x00, 0xbf,             /* nop                     */
+
+  /* unfollow:                                       */
+  0x10, 0xb5,             /* push {r4, lr}           */
+  0x05, 0x48,             /* ldr r0, stalker         */
+  0x05, 0x49,             /* ldr r1, unfollow_me     */
+  0x88, 0x47,             /* blx r1                  */
+  0x33, 0x23,             /* movs r3, 0x33           */
+  0x66, 0x26,             /* movs r6, 0x66           */
+  0x4f, 0xf0, 0x99, 0x09, /* mov.w r9, 0x99          */
+  0x4f, 0xf0, 0xbb, 0x0b, /* mov.w r11, 0xbb         */
+  0x10, 0xbd,             /* pop {r4, pc}            */
+  0x00, 0xbf,             /* nop                     */
+
+  /* stalker:                                        */
+  0x00, 0x00, 0x00, 0x00,
+
+  /* unfollow_me:                                    */
+  0x00, 0x00, 0x00, 0x00,
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCASE (arm_unfollow_in_excluded_callee_should_keep_scratch_registers)
+{
+  GumAddress code = DUP_TESTCODE (arm_unfollow_in_excluded_callee);
+
+  test_unfollow_in_excluded_callee (fixture, code, code, 20, 36);
+}
+
+TESTCASE (thumb_unfollow_in_excluded_callee_should_keep_scratch_registers)
+{
+  GumAddress code = DUP_TESTCODE (thumb_unfollow_in_excluded_callee);
+
+  test_unfollow_in_excluded_callee (fixture, code, code + 1, 20, 24);
+}
+
+static void
+test_unfollow_in_excluded_callee (TestArmStalkerFixture * fixture,
+                                  GumAddress code,
+                                  GumAddress func,
+                                  guint callee_offset,
+                                  guint callee_size)
+{
+  guint pointers_offset = callee_offset + callee_size;
+  guint32 regs[4] = { 0, };
+  GumMemoryRange callee;
+
+  patch_code_pointer (code, pointers_offset, GUM_ADDRESS (fixture->stalker));
+  patch_code_pointer (code, pointers_offset + 4,
+      GUM_ADDRESS (gum_stalker_unfollow_me));
+  patch_code_pointer (code, pointers_offset + 8, GUM_ADDRESS (regs));
+
+  callee.base_address = code + callee_offset;
+  callee.size = callee_size;
+  gum_stalker_exclude (fixture->stalker, &callee);
+
+  FOLLOW_AND_INVOKE (func);
+
+  g_assert_false (gum_stalker_is_following_me (fixture->stalker));
+  assert_scratch_registers_written (regs);
 }
 
 #ifdef HAVE_LINUX
