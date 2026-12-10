@@ -116,6 +116,8 @@ static void gum_generator_context_withhold_scratch_regs (
     GumGeneratorContext * gc);
 static void gum_generator_context_collect_clobbered_regs (
     GumGeneratorContext * gc);
+static void gum_generator_context_put_load_user_data (
+    GumGeneratorContext * gc, arm_reg reg);
 static void gum_generator_context_write_through_insn (GumExecBlock * block,
     GumGeneratorContext * gc);
 static void gum_generator_context_write_through_mask (GumExecBlock * block,
@@ -736,6 +738,12 @@ gum_generator_context_lend_scratch_regs (GumGeneratorContext * gc,
     }
   }
 
+  if (gc->user_data_reg != ARM_REG_INVALID &&
+      (withheld & (1 << (gc->user_data_reg - ARM_REG_R0))) == 0)
+  {
+    lent[n_lent++] = gc->user_data_reg;
+  }
+
   if (gc->is_thumb)
     gum_thumb_relocator_set_scratch_regs (gc->thumb_relocator, lent, n_lent);
   else
@@ -754,16 +762,30 @@ gum_generator_context_withhold_scratch_regs (GumGeneratorContext * gc)
 static void
 gum_generator_context_collect_clobbered_regs (GumGeneratorContext * gc)
 {
+  guint16 clobbered;
+  arm_reg user_data_reg = gc->user_data_reg;
+
   if (gc->is_thumb)
-  {
-    gc->borrowed_regs |=
-        gum_thumb_relocator_get_clobbered_regs (gc->thumb_relocator);
-  }
+    clobbered = gum_thumb_relocator_get_clobbered_regs (gc->thumb_relocator);
   else
+    clobbered = gum_arm_relocator_get_clobbered_regs (gc->arm_relocator);
+
+  gc->borrowed_regs |= clobbered;
+
+  if (user_data_reg != ARM_REG_INVALID &&
+      (clobbered & (1 << (user_data_reg - ARM_REG_R0))) != 0)
   {
-    gc->borrowed_regs |=
-        gum_arm_relocator_get_clobbered_regs (gc->arm_relocator);
+    gum_generator_context_put_load_user_data (gc, user_data_reg);
   }
+}
+
+static void
+gum_generator_context_put_load_user_data (GumGeneratorContext * gc,
+                                          arm_reg reg)
+{
+  gum_generator_context_put_load_frame (gc, gc->ctx, reg);
+  gum_generator_context_put_ldr_offset (gc, reg, reg,
+      G_STRUCT_OFFSET (GumExecCtxFrame, user_data));
 }
 
 static void
@@ -4479,9 +4501,7 @@ gum_stalker_iterator_get_user_data_reg (GumStalkerIterator * self)
     return gc->user_data_reg;
 
   reg = gum_generator_context_pick_user_data_reg (gc);
-  gum_generator_context_put_load_frame (gc, gc->ctx, reg);
-  gum_generator_context_put_ldr_offset (gc, reg, reg,
-      G_STRUCT_OFFSET (GumExecCtxFrame, user_data));
+  gum_generator_context_put_load_user_data (gc, reg);
   gc->user_data_reg = reg;
   gc->borrowed_regs |= 1 << (reg - ARM_REG_R0);
 

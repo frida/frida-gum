@@ -182,6 +182,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_lent_reg_should_be_restored_after_it_child_taken)
   TESTENTRY (thumb_lent_reg_should_be_restored_after_it_child_not_taken)
   TESTENTRY (arm_insn_touching_all_scratch_regs_should_relocate)
+  TESTENTRY (thumb_user_data_reg_should_be_lent_as_last_resort)
   TESTENTRY (arm_callout_should_see_target_regs_while_user_data_reg_is_held)
   TESTENTRY (arm_user_data_reg_should_hold_target_value_once_released)
   TESTENTRY (arm_callout)
@@ -7992,6 +7993,9 @@ static void run_thumb_stack_page_probe (TestArmStalkerFixture * fixture,
 static void run_stack_page_probe (TestArmStalkerFixture * fixture,
     GByteArray * code, guint thumb_bit);
 static void append_stack_page_arm_word (GByteArray * code, guint32 insn);
+static void hold_user_data_reg_over_pc_relative_add (
+    GumStalkerIterator * iterator, GumStalkerOutput * output,
+    gpointer user_data);
 static gboolean stack_probe_is_thumb (StackProbeKind kind);
 static GByteArray * build_stack_probe (StackProbeKind kind, guint * landmark);
 static GByteArray * build_thumb_stack_probe (StackProbeKind kind,
@@ -8159,6 +8163,79 @@ TESTCASE (thumb_vldr_literal_should_not_write_below_stack_pointer)
   }
 
   run_thumb_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
+}
+
+TESTCASE (thumb_user_data_reg_should_be_lent_as_last_resort)
+{
+  const guint16 insns[] = {
+    0xb5f0, /* push {r4, r5, r6, r7, lr} */
+    0x466d, /* mov r5, sp                */
+    0x4685, /* mov sp, r0                */
+    0x447e, /* add r6, pc                */
+    0x46ad, /* mov sp, r5                */
+    0xbdf0, /* pop {r4, r5, r6, r7, pc}  */
+  };
+  static gsize slots[2];
+  GByteArray * code;
+  GumAddress address;
+  StackPageProbeFunc probe;
+  GumStalkerTransformer * transformer;
+  guint8 * pages;
+  guint i;
+
+  code = g_byte_array_new ();
+  for (i = 0; i != G_N_ELEMENTS (insns); i++)
+    append_stack_page_thumb_halfword (code, insns[i]);
+  address = test_arm_stalker_fixture_dup_code (fixture,
+      (const guint32 *) code->data, code->len);
+  probe = GUM_POINTER_TO_FUNCPTR (StackPageProbeFunc, address + 1);
+  g_byte_array_free (code, TRUE);
+
+  transformer = gum_stalker_transformer_make_from_callback (
+      hold_user_data_reg_over_pc_relative_add, slots, NULL);
+  pages = stack_pages_new ();
+  stack_pages_guard (pages);
+
+  slots[1] = 0;
+  gum_stalker_follow_me (fixture->stalker, transformer, NULL);
+  probe (stack_pages_top (pages));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmphex (slots[1], ==, GPOINTER_TO_SIZE (slots));
+
+  stack_pages_free (pages);
+  g_object_unref (transformer);
+}
+
+static void
+hold_user_data_reg_over_pc_relative_add (GumStalkerIterator * iterator,
+                                         GumStalkerOutput * output,
+                                         gpointer user_data)
+{
+  const cs_insn * insn;
+
+  output->writer.thumb->cpu_features &= ~GUM_CPU_THUMB2;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    const cs_arm * arm = &insn->detail->arm;
+    gboolean is_pc_relative_add;
+    GumCpuReg reg = ARM_REG_INVALID;
+
+    is_pc_relative_add = insn->id == ARM_INS_ADD && arm->op_count == 2 &&
+        arm->operands[1].type == ARM_OP_REG &&
+        arm->operands[1].reg == ARM_REG_PC;
+    if (is_pc_relative_add)
+      reg = gum_stalker_iterator_get_user_data_reg (iterator);
+
+    gum_stalker_iterator_keep (iterator);
+
+    if (is_pc_relative_add)
+    {
+      gum_thumb_writer_put_str_reg_reg_offset (output->writer.thumb, reg, reg,
+          sizeof (gsize));
+    }
+  }
 }
 
 TESTCASE (arm_excluded_bl_should_only_use_four_bytes_of_stack)
