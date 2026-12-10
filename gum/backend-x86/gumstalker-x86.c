@@ -127,6 +127,9 @@ typedef struct _GumBackpatchCall GumBackpatchCall;
 typedef struct _GumBackpatchRet GumBackpatchRet;
 typedef struct _GumBackpatchJmp GumBackpatchJmp;
 typedef struct _GumBackpatchInlineCache GumBackpatchInlineCache;
+typedef struct _GumBackpatchJumpTarget GumBackpatchJumpTarget;
+typedef struct _GumBackpatchCallTarget GumBackpatchCallTarget;
+typedef guint GumInlineCacheFallback;
 
 typedef guint GumVirtualizationRequirements;
 typedef guint GumIteratorState;
@@ -271,6 +274,8 @@ enum _GumBackpatchType
   GUM_BACKPATCH_CALL,
   GUM_BACKPATCH_JMP,
   GUM_BACKPATCH_INLINE_CACHE,
+  GUM_BACKPATCH_JUMP_TARGET,
+  GUM_BACKPATCH_CALL_TARGET,
 };
 
 struct _GumBackpatchCall
@@ -298,6 +303,16 @@ struct _GumBackpatchInlineCache
   guint8 dummy;
 };
 
+struct _GumBackpatchJumpTarget
+{
+  guint8 dummy;
+};
+
+struct _GumBackpatchCallTarget
+{
+  guint8 dummy;
+};
+
 struct _GumBackpatch
 {
   GumBackpatchType type;
@@ -311,7 +326,15 @@ struct _GumBackpatch
     GumBackpatchRet ret;
     GumBackpatchJmp jmp;
     GumBackpatchInlineCache inline_cache;
+    GumBackpatchJumpTarget jump_target;
+    GumBackpatchCallTarget call_target;
   };
+};
+
+enum _GumInlineCacheFallback
+{
+  GUM_INLINE_CACHE_FALLBACK_JUMP_TARGETS,
+  GUM_INLINE_CACHE_FALLBACK_CALL_TARGETS,
 };
 
 enum _GumVirtualizationRequirements
@@ -398,6 +421,10 @@ static GumExecCtx * gum_exec_ctx_new (GumStalker * self, GumThreadId thread_id,
     GumStalkerTransformer * transformer, GumEventSink * sink);
 static void gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx);
 static void gum_exec_ctx_free (GumExecCtx * ctx);
+static void gum_exec_ctx_select_branch_targets (GumExecCtx * ctx);
+static gboolean gum_exec_ctx_consults_switch_callback (GumExecCtx * ctx);
+static void gum_exec_ctx_withhold_branch_targets (GumExecCtx * ctx);
+static gboolean gum_exec_ctx_uses_branch_targets (GumExecCtx * ctx);
 static void gum_exec_ctx_dispose (GumExecCtx * ctx);
 static void gum_exec_ctx_complete_activation (GumExecCtx * ctx);
 static gboolean gum_exec_ctx_maybe_unfollow (GumExecCtx * ctx,
@@ -524,6 +551,13 @@ static void gum_exec_block_backpatch_jmp (GumExecBlock * block,
     gsize code_offset, GumPrologType opened_prolog);
 static void gum_exec_block_backpatch_inline_cache (GumExecBlock * block,
     GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn);
+static void gum_exec_block_backpatch_jump_target (GumExecBlock * block,
+    GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn);
+static void gum_exec_block_backpatch_call_target (GumExecBlock * block,
+    GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn);
+static void gum_exec_block_backpatch_branch_target (GumExecBlock * block,
+    GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn,
+    GumIcEntry ** targets, GumBackpatchType type);
 
 static GumVirtualizationRequirements gum_exec_block_virtualize_branch_insn (
     GumExecBlock * block, GumGeneratorContext * gc);
@@ -579,7 +613,13 @@ static void gum_exec_block_write_ret_transfer_code (GumExecBlock * block,
 static void gum_exec_block_write_chaining_return_code (GumExecBlock * block,
     GumGeneratorContext * gc, guint16 npop);
 static void gum_exec_block_write_inline_cache_code (GumExecBlock * block,
-    GumGeneratorContext * gc, GumX86Writer * cw, GumX86Writer * cws);
+    GumInlineCacheFallback fallback, GumGeneratorContext * gc,
+    GumX86Writer * cw, GumX86Writer * cws);
+static void gum_write_branch_target_lookup (guint index_bits,
+    GumInlineCacheFallback fallback, gconstpointer hit, GumX86Writer * cw);
+static void gum_exec_block_write_branch_target_backpatch (
+    GumExecBlock * block, GumInlineCacheFallback fallback,
+    GumGeneratorContext * gc, GumX86Writer * cw);
 static void gum_exec_block_write_entry_gate_call (GumExecBlock * block,
     GumExecCtxReplaceCurrentBlockFunc gate, GumX86Reg start_address_reg,
     GumGeneratorContext * gc, GumX86Writer * cw);
@@ -671,6 +711,7 @@ G_DEFINE_TYPE_WITH_CODE (GumStalker, gum_stalker, G_TYPE_OBJECT,
                          G_IMPLEMENT_INTERFACE (GUM_TYPE_UNWIND_PC_TRANSLATOR,
                              gum_stalker_unwind_translator_iface_init))
 
+static GumIcEntry ** gum_no_branch_targets;
 static gpointer gum_departure_gate;
 static gsize gum_jump_reach = GUM_REL32_REACH;
 
@@ -719,6 +760,10 @@ gum_stalker_class_init (GumStalkerClass * klass)
       G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS));
 
   _gum_thread_exit_impl = gum_find_thread_exit_implementation ();
+  gum_no_branch_targets = gum_memory_allocate (NULL,
+      _gum_code_store_compute_branch_targets_size (
+        GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS),
+      gum_query_page_size (), GUM_PAGE_READ);
 
   _gum_exec_ctx_slot_claim (&_gum_stalker_exec_ctx_slot, GUM_EXEC_CTX_N_CELLS);
 }
@@ -1551,6 +1596,8 @@ gum_stalker_set_observer (GumStalker * self,
   if (ctx->observer != NULL)
     g_object_unref (ctx->observer);
   ctx->observer = observer;
+
+  gum_exec_ctx_withhold_branch_targets (ctx);
 }
 
 void
@@ -1615,6 +1662,18 @@ gum_stalker_prefetch_backpatch (GumStalker * self,
     case GUM_BACKPATCH_INLINE_CACHE:
     {
       gum_exec_block_backpatch_inline_cache (block_to, ctx, block_from,
+          from_insn);
+      break;
+    }
+    case GUM_BACKPATCH_JUMP_TARGET:
+    {
+      gum_exec_block_backpatch_jump_target (block_to, ctx, block_from,
+          from_insn);
+      break;
+    }
+    case GUM_BACKPATCH_CALL_TARGET:
+    {
+      gum_exec_block_backpatch_call_target (block_to, ctx, block_from,
           from_insn);
       break;
     }
@@ -2271,6 +2330,29 @@ _gum_stalker_count_code_ranges (GumStalker * self,
   return n;
 }
 
+guint
+_gum_stalker_get_current_entry_gate_visits (void)
+{
+  return gum_stalker_get_exec_ctx ()->entry_gate_visits;
+}
+
+void
+_gum_stalker_acquire_code_lock (GumStalker * self,
+                                GumThreadId thread_id)
+{
+  gum_spinlock_acquire (
+      &gum_stalker_find_exec_ctx_by_thread_id (self, thread_id)->store
+          ->code_lock);
+}
+
+void
+_gum_stalker_release_code_lock (GumStalker * self,
+                                GumThreadId thread_id)
+{
+  _gum_code_store_unlock (
+      gum_stalker_find_exec_ctx_by_thread_id (self, thread_id)->store);
+}
+
 gboolean
 _gum_stalker_generated_code_is_thread_agnostic (void)
 {
@@ -2583,6 +2665,7 @@ gum_exec_ctx_new (GumStalker * stalker,
   ctx->transformer = g_object_ref (key.transformer);
   ctx->user_data = key.user_data;
   _gum_code_store_join (stalker, ctx, &key);
+  gum_exec_ctx_select_branch_targets (ctx);
 
   gum_exec_ctx_write_departure_thunk (ctx);
 
@@ -2658,6 +2741,41 @@ gum_exec_ctx_free (GumExecCtx * ctx)
   gum_memory_free (ctx, stalker->ctx_size);
 
   g_object_unref (stalker);
+}
+
+static void
+gum_exec_ctx_select_branch_targets (GumExecCtx * ctx)
+{
+  GumIcEntry ** targets;
+
+  targets = gum_exec_ctx_consults_switch_callback (ctx)
+      ? gum_no_branch_targets
+      : ctx->store->branch_targets;
+
+  ctx->jump_targets = targets;
+  ctx->call_targets = targets + 1;
+  ctx->branch_targets_pending = FALSE;
+}
+
+static gboolean
+gum_exec_ctx_consults_switch_callback (GumExecCtx * ctx)
+{
+  return ctx->observer != NULL &&
+      GUM_STALKER_OBSERVER_GET_IFACE (ctx->observer)->switch_callback != NULL;
+}
+
+static void
+gum_exec_ctx_withhold_branch_targets (GumExecCtx * ctx)
+{
+  ctx->jump_targets = gum_no_branch_targets;
+  ctx->call_targets = gum_no_branch_targets + 1;
+  ctx->branch_targets_pending = TRUE;
+}
+
+static gboolean
+gum_exec_ctx_uses_branch_targets (GumExecCtx * ctx)
+{
+  return ctx->jump_targets != gum_no_branch_targets;
 }
 
 static void
@@ -2746,6 +2864,8 @@ gum_exec_ctx_may_now_backpatch (GumExecCtx * ctx,
         gpointer start_address, \
         gpointer from_insn) \
     { \
+      ctx->entry_gate_visits++; \
+      \
       if (ctx->observer != NULL) \
         gum_stalker_observer_increment_##name (ctx->observer); \
       \
@@ -2780,6 +2900,9 @@ gum_exec_ctx_switch_block (GumExecCtx * ctx,
                            gpointer from_insn)
 {
   gpointer * target;
+
+  if (ctx->branch_targets_pending)
+    gum_exec_ctx_select_branch_targets (ctx);
 
   if (ctx->observer != NULL)
     gum_stalker_observer_increment_total (ctx->observer);
@@ -2886,6 +3009,8 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
   GumCodeStore * store = block->store;
   const gpointer start_address = block->real_start;
   gboolean compiled;
+
+  ctx->entry_gate_visits++;
 
   if (gum_exec_ctx_maybe_unfollow (ctx, start_address))
     return;
@@ -4997,6 +5122,78 @@ gum_exec_block_backpatch_inline_cache (GumExecBlock * block,
   }
 }
 
+static void
+gum_exec_block_backpatch_jump_target (GumExecBlock * block,
+                                      GumExecCtx * ctx,
+                                      GumExecBlock * from,
+                                      gpointer from_insn)
+{
+  gum_exec_block_backpatch_branch_target (block, ctx, from, from_insn,
+      ctx->jump_targets, GUM_BACKPATCH_JUMP_TARGET);
+}
+
+static void
+gum_exec_block_backpatch_call_target (GumExecBlock * block,
+                                      GumExecCtx * ctx,
+                                      GumExecBlock * from,
+                                      gpointer from_insn)
+{
+  gboolean exclusions_suspended;
+
+  exclusions_suspended = ctx->activation_target != NULL;
+  if (exclusions_suspended)
+    return;
+
+  gum_exec_block_backpatch_branch_target (block, ctx, from, from_insn,
+      ctx->call_targets, GUM_BACKPATCH_CALL_TARGET);
+}
+
+static void
+gum_exec_block_backpatch_branch_target (GumExecBlock * block,
+                                        GumExecCtx * ctx,
+                                        GumExecBlock * from,
+                                        gpointer from_insn,
+                                        GumIcEntry ** targets,
+                                        GumBackpatchType type)
+{
+  gboolean just_unfollowed;
+  gpointer target;
+
+  just_unfollowed = block == NULL;
+  if (just_unfollowed)
+    return;
+
+  if (!gum_exec_ctx_uses_branch_targets (ctx))
+    return;
+
+  if (!gum_exec_ctx_may_now_backpatch (ctx, block))
+    return;
+
+  if (!gum_exec_ctx_query_link_target (ctx, from, block, from_insn, &target))
+    return;
+
+  if (target != block->code_start)
+    return;
+
+  if (!_gum_code_store_publish_branch_target (ctx->store, targets,
+      _gum_exec_block_get_ic_entry (block)))
+  {
+    return;
+  }
+
+  if (ctx->observer != NULL)
+  {
+    GumBackpatch p;
+
+    p.type = type;
+    p.to = block->real_start;
+    p.from = from->real_start;
+    p.from_insn = from_insn;
+
+    gum_stalker_observer_notify_backpatch (ctx->observer, &p, sizeof (p));
+  }
+}
+
 static GumVirtualizationRequirements
 gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
                                        GumGeneratorContext * gc)
@@ -5761,7 +5958,8 @@ gum_exec_block_write_call_invoke_code (GumExecBlock * block,
     gum_exec_ctx_get_branch_target_address (gc->ctx, target, gc,
         gc->code_writer);
 
-    gum_exec_block_write_inline_cache_code (block, gc, cw, cws);
+    gum_exec_block_write_inline_cache_code (block,
+        GUM_INLINE_CACHE_FALLBACK_CALL_TARGETS, gc, cw, cws);
 
     /* Push the real return address */
     gum_exec_ctx_write_push_real_return_address_in_frame (GUM_PROLOG_IC,
@@ -5833,6 +6031,9 @@ gum_exec_block_write_call_invoke_code (GumExecBlock * block,
         GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG,
         GUM_ARG_ADDRESS, GUM_ADDRESS (block),
         GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
+
+    gum_exec_block_write_branch_target_backpatch (block,
+        GUM_INLINE_CACHE_FALLBACK_CALL_TARGETS, gc, cws);
   }
 
   if (!can_backpatch_statically)
@@ -5885,7 +6086,8 @@ gum_exec_block_write_jmp_transfer_code (GumExecBlock * block,
     gum_exec_block_open_prolog (block, GUM_PROLOG_IC, gc, gc->code_writer);
     gum_exec_ctx_get_branch_target_address (gc->ctx, target, gc,
         gc->code_writer);
-    gum_exec_block_write_inline_cache_code (block, gc, cw, cws);
+    gum_exec_block_write_inline_cache_code (block,
+        GUM_INLINE_CACHE_FALLBACK_JUMP_TARGETS, gc, cw, cws);
 
     gum_exec_ctx_write_epilog (gc->ctx, GUM_PROLOG_IC, GUM_STACK_SWITCH,
         cw);
@@ -5949,6 +6151,9 @@ gum_exec_block_write_jmp_transfer_code (GumExecBlock * block,
         GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG,
         GUM_ARG_ADDRESS, GUM_ADDRESS (block),
         GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
+
+    gum_exec_block_write_branch_target_backpatch (block,
+        GUM_INLINE_CACHE_FALLBACK_JUMP_TARGETS, gc, cws);
   }
 
   gum_exec_block_write_resume (block, gc, cws);
@@ -6000,7 +6205,8 @@ gum_exec_block_write_chaining_return_code (GumExecBlock * block,
         cw);
     gum_x86_writer_put_mov_reg_reg_ptr (cw, GUM_X86_XAX, GUM_X86_XAX);
 
-    gum_exec_block_write_inline_cache_code (block, gc, cw, cws);
+    gum_exec_block_write_inline_cache_code (block,
+        GUM_INLINE_CACHE_FALLBACK_JUMP_TARGETS, gc, cw, cws);
 
     gum_exec_ctx_write_epilog (gc->ctx, GUM_PROLOG_IC, GUM_STACK_SWITCH,
         cw);
@@ -6070,6 +6276,9 @@ gum_exec_block_write_chaining_return_code (GumExecBlock * block,
         GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG,
         GUM_ARG_ADDRESS, GUM_ADDRESS (block),
         GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
+
+    gum_exec_block_write_branch_target_backpatch (block,
+        GUM_INLINE_CACHE_FALLBACK_JUMP_TARGETS, gc, cws);
   }
 
   gum_exec_block_write_resume (block, gc, cws);
@@ -6080,6 +6289,7 @@ gum_exec_block_write_chaining_return_code (GumExecBlock * block,
 
 static void
 gum_exec_block_write_inline_cache_code (GumExecBlock * block,
+                                        GumInlineCacheFallback fallback,
                                         GumGeneratorContext * gc,
                                         GumX86Writer * cw,
                                         GumX86Writer * cws)
@@ -6104,6 +6314,8 @@ gum_exec_block_write_inline_cache_code (GumExecBlock * block,
   }
 
   gum_x86_writer_put_label (cw, miss);
+  gum_write_branch_target_lookup (ctx->store->branch_target_index_bits,
+      fallback, hit, cw);
   gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (cws->code));
 
   gum_x86_writer_put_label (cw, hit);
@@ -6111,6 +6323,66 @@ gum_exec_block_write_inline_cache_code (GumExecBlock * block,
   gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XAX, GUM_X86_XBX,
       G_STRUCT_OFFSET (GumIcEntry, code_start));
   gum_exec_ctx_write_spill (gc->ctx, GUM_X86_XAX, cw);
+}
+
+static void
+gum_write_branch_target_lookup (guint index_bits,
+                                GumInlineCacheFallback fallback,
+                                gconstpointer hit,
+                                GumX86Writer * cw)
+{
+  gconstpointer miss = cw->code + 1;
+  const gssize frame_offset = GUM_IC_PROLOG_APP_STACK_OFFSET;
+  const gssize scratch_offset = frame_offset + GUM_FRAME_SCRATCH_OFFSET;
+  gsize targets_offset;
+
+  targets_offset = (fallback == GUM_INLINE_CACHE_FALLBACK_CALL_TARGETS)
+      ? G_STRUCT_OFFSET (GumExecCtx, call_targets)
+      : G_STRUCT_OFFSET (GumExecCtx, jump_targets);
+
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XSP, scratch_offset,
+      GUM_X86_XAX);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XBX, GUM_X86_XSP,
+      frame_offset + sizeof (gpointer));
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XBX, GUM_X86_XBX,
+      targets_offset);
+  gum_x86_writer_put_and_reg_u32 (cw, GUM_X86_EAX,
+      ((guint32) 1 << index_bits) - 1);
+  gum_x86_writer_put_mov_reg_base_index_scale_offset_ptr (cw, GUM_X86_XBX,
+      GUM_X86_XBX, GUM_X86_XAX, sizeof (gpointer), 0);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XAX, GUM_X86_XSP,
+      scratch_offset);
+  gum_x86_writer_put_test_reg_reg (cw, GUM_X86_XBX, GUM_X86_XBX);
+  gum_x86_writer_put_jcc_short_label (cw, X86_INS_JE, miss, GUM_NO_HINT);
+  gum_x86_writer_put_cmp_reg_offset_ptr_reg (cw, GUM_X86_XBX,
+      G_STRUCT_OFFSET (GumIcEntry, real_start), GUM_X86_XAX);
+  gum_x86_writer_put_jcc_short_label (cw, X86_INS_JE, hit, GUM_NO_HINT);
+  gum_x86_writer_put_label (cw, miss);
+}
+
+static void
+gum_exec_block_write_branch_target_backpatch (
+    GumExecBlock * block,
+    GumInlineCacheFallback fallback,
+    GumGeneratorContext * gc,
+    GumX86Writer * cw)
+{
+  GumAddress backpatch;
+
+  backpatch = (fallback == GUM_INLINE_CACHE_FALLBACK_CALL_TARGETS)
+      ? GUM_ADDRESS (gum_exec_block_backpatch_call_target)
+      : GUM_ADDRESS (gum_exec_block_backpatch_jump_target);
+
+  gum_exec_ctx_write_load_ctx_from_frame (gc->opened_prolog,
+      GUM_X86_CTX_ARG_REG, cw);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XAX,
+      GUM_X86_CTX_ARG_REG, G_STRUCT_OFFSET (GumExecCtx, current_block));
+  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
+      backpatch, 4,
+      GUM_ARG_REGISTER, GUM_X86_XAX,
+      GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (block),
+      GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
 }
 
 static void
@@ -6238,7 +6510,8 @@ gum_exec_block_write_native_return_continuation_code (
     gum_exec_ctx_write_load_native_return_from_frame (gc->opened_prolog,
         GUM_X86_XAX, cw);
 
-    gum_exec_block_write_inline_cache_code (block, gc, cw, cws);
+    gum_exec_block_write_inline_cache_code (block,
+        GUM_INLINE_CACHE_FALLBACK_JUMP_TARGETS, gc, cw, cws);
 
     gum_exec_ctx_write_epilog (gc->ctx, gc->opened_prolog,
         GUM_STACK_SWITCH, cw);
@@ -6272,6 +6545,9 @@ gum_exec_block_write_native_return_continuation_code (
         GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG,
         GUM_ARG_ADDRESS, GUM_ADDRESS (block),
         GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
+
+    gum_exec_block_write_branch_target_backpatch (block,
+        GUM_INLINE_CACHE_FALLBACK_JUMP_TARGETS, gc, cws);
   }
 
   gum_exec_block_write_resume (block, gc, cws);
