@@ -8,6 +8,10 @@
 #include "stalker-x86-fixture.c"
 
 #include "gumstalker-priv.h"
+#include "gumx86reader.h"
+#ifdef HAVE_LINUX
+# include "gumelfmodule.h"
+#endif
 
 #ifndef HAVE_WINDOWS
 # include <lzma.h>
@@ -75,6 +79,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (invalidation_should_leave_next_block_intact)
   TESTENTRY (invalidation_should_leave_pending_return_intact)
   TESTENTRY (entry_should_be_rerouted_while_executing)
+  TESTENTRY (store_should_run_code_across_ranges)
+  TESTENTRY (store_should_run_code_across_ranges_with_embedded_cells)
+  TESTENTRY (store_should_take_far_forms_beyond_jump_reach)
+  TESTENTRY (store_should_take_far_forms_with_embedded_cells)
   TESTENTRY (conditional_branch_can_be_forced)
 
   TESTENTRY (unconditional_jumps)
@@ -240,6 +248,12 @@ typedef enum _BlockingCallPhase BlockingCallPhase;
 typedef struct _BlockingCallLoop BlockingCallLoop;
 typedef struct _RerouteSpinner RerouteSpinner;
 typedef gint (* RerouteFunc) (void);
+typedef enum _CrossRangeFlags CrossRangeFlags;
+typedef struct _CrossRangeWorkload CrossRangeWorkload;
+typedef gint (* CrossRangeFunc) (void);
+#ifdef HAVE_LINUX
+typedef struct _PltSearch PltSearch;
+#endif
 typedef enum _TestWaitKind TestWaitKind;
 typedef struct _WaitLoop WaitLoop;
 typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
@@ -306,6 +320,56 @@ struct _RerouteSpinner
   volatile gint seen_replacement;
   volatile gint seen_other;
 };
+
+enum _CrossRangeFlags
+{
+  CROSS_RANGE_EMBEDDED_CELLS  = 1 << 0,
+  CROSS_RANGE_BEYOND_REACH    = 1 << 1,
+};
+
+struct _CrossRangeWorkload
+{
+  guint64 slots[4];
+  guint8 * code;
+  gsize code_size;
+  gpointer call_slot;
+  CrossRangeFunc first_leaf;
+  CrossRangeFunc second_leaf;
+  CrossRangeFunc reroutable;
+  CrossRangeFunc replacement;
+  CrossRangeFunc linked_callee;
+  CrossRangeFunc excluded;
+  CrossRangeFunc indirect_caller;
+  CrossRangeFunc linking_caller;
+  CrossRangeFunc excluding_caller;
+  CrossRangeFunc user_data_func;
+  CrossRangeFunc filler;
+  GumAddress user_data_start;
+  GumAddress user_data_end;
+  GumAddress filler_start;
+  GumAddress filler_end;
+#ifdef HAVE_LINUX
+  gboolean plt_slots_present;
+  gpointer plt_entry;
+  gpointer plt_target;
+  gint plt_expected;
+  guint8 plt_buffer[64];
+  CrossRangeFunc plt_caller;
+  gboolean plt_entry_compiled;
+#endif
+};
+
+#ifdef HAVE_LINUX
+struct _PltSearch
+{
+  GArray * sections;
+  GArray * slots;
+  GumAddress anchor;
+  GumAddress bias;
+  gboolean slots_present;
+  gpointer entry;
+};
+#endif
 
 enum _TestWaitKind
 {
@@ -449,6 +513,28 @@ static void blocking_call_target (BlockingCallLoop * self);
 static void insert_blocking_call (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static gpointer run_reroute_spinner (gpointer data);
+static void test_cross_range_workload (TestStalkerFixture * fixture,
+    CrossRangeFlags flags);
+static void cross_range_workload_init (CrossRangeWorkload * self);
+static void cross_range_workload_clear (CrossRangeWorkload * self);
+static CrossRangeFunc put_constant_func (GumX86Writer * cw, guint32 value);
+static CrossRangeFunc put_incrementing_caller (GumX86Writer * cw,
+    CrossRangeFunc callee);
+#ifdef HAVE_LINUX
+static void find_plt_candidate (CrossRangeWorkload * self);
+static gboolean find_plt_candidate_in_module (GumModule * module,
+    gpointer user_data);
+static gboolean collect_plt_section (const GumSectionDetails * details,
+    gpointer user_data);
+static gboolean compute_plt_section_bias (const GumElfSectionDetails * details,
+    gpointer user_data);
+static gboolean collect_plt_candidate_slot (
+    const GumElfRelocationDetails * details, gpointer user_data);
+static void find_plt_candidate_in_section (PltSearch * search,
+    const GumMemoryRange * section);
+#endif
+static void pad_filler_and_hold_user_data (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static void test_forced_branch (TestStalkerFixture * fixture, guint8 jcc_opcode,
     gboolean taken_naturally);
 static void force_branch (GumStalkerIterator * iterator,
@@ -3751,6 +3837,583 @@ run_reroute_spinner (gpointer data)
   gum_stalker_unfollow_me (self->stalker);
 
   return NULL;
+}
+
+#define CROSS_RANGE_CODE_SIZE ((8 * 1024 * 1024) + (128 * 1024))
+#define CROSS_RANGE_SHORT_REACH (256 * 1024)
+#define CROSS_RANGE_FULL_REACH ((gsize) G_MAXINT32)
+#define CROSS_RANGE_FILLER_BLOCKS 96
+#define CROSS_RANGE_FILLER_PADDING 2048
+#define CROSS_RANGE_LINK_ROUNDS 100
+
+#define TEST_TYPE_LINK_OBSERVER (test_link_observer_get_type ())
+G_DECLARE_FINAL_TYPE (TestLinkObserver, test_link_observer, TEST,
+                      LINK_OBSERVER, GObject)
+
+struct _TestLinkObserver
+{
+  GObject parent;
+
+  gconstpointer from;
+  gconstpointer to;
+  guint64 gate_visits;
+  guint links;
+};
+
+static void test_link_observer_iface_init (gpointer g_iface,
+    gpointer iface_data);
+static void test_link_observer_increment_total (GumStalkerObserver * observer);
+static void test_link_observer_notify_backpatch (GumStalkerObserver * observer,
+    const GumBackpatch * backpatch, gsize size);
+
+G_DEFINE_TYPE_EXTENDED (TestLinkObserver,
+                        test_link_observer,
+                        G_TYPE_OBJECT,
+                        0,
+                        G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_OBSERVER,
+                            test_link_observer_iface_init))
+
+TESTCASE (store_should_run_code_across_ranges)
+{
+  test_cross_range_workload (fixture, 0);
+}
+
+TESTCASE (store_should_run_code_across_ranges_with_embedded_cells)
+{
+  test_cross_range_workload (fixture, CROSS_RANGE_EMBEDDED_CELLS);
+}
+
+TESTCASE (store_should_take_far_forms_beyond_jump_reach)
+{
+  test_cross_range_workload (fixture, CROSS_RANGE_BEYOND_REACH);
+}
+
+TESTCASE (store_should_take_far_forms_with_embedded_cells)
+{
+  test_cross_range_workload (fixture,
+      CROSS_RANGE_EMBEDDED_CELLS | CROSS_RANGE_BEYOND_REACH);
+}
+
+static void
+test_cross_range_workload (TestStalkerFixture * fixture,
+                           CrossRangeFlags flags)
+{
+  GumStalker * stalker = fixture->stalker;
+  CrossRangeWorkload w;
+  GumMemoryRange excluded_range;
+  TestLinkObserver * observer;
+  GumThreadId thread_id;
+  gint first, original, replacement, second, second_hit, rerouted, restored,
+      excluded, user_data, after_invalidation, reroutable_after_invalidation,
+      leaf_after_invalidation;
+  guint ranges_before, ranges_after, i, linked;
+  guint64 gate_visits_before, link_gate_visits;
+#ifdef HAVE_LINUX
+  gint plt_result = 0;
+#endif
+
+  cross_range_workload_init (&w);
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      pad_filler_and_hold_user_data, &w, NULL);
+  _gum_stalker_set_code_range_size (stalker, CROSS_RANGE_CODE_SIZE);
+  if ((flags & CROSS_RANGE_EMBEDDED_CELLS) != 0)
+    _gum_stalker_force_embedded_cells (stalker);
+  if ((flags & CROSS_RANGE_BEYOND_REACH) != 0)
+    _gum_stalker_set_jump_reach (CROSS_RANGE_SHORT_REACH);
+  gum_stalker_set_trust_threshold (stalker, 0);
+
+  excluded_range.base_address = GUM_ADDRESS (w.excluded);
+  excluded_range.size = 1;
+  gum_stalker_exclude (stalker, &excluded_range);
+#ifdef HAVE_LINUX
+  if (w.plt_caller != NULL)
+  {
+    excluded_range.base_address = GUM_ADDRESS (w.plt_target);
+    gum_stalker_exclude (stalker, &excluded_range);
+  }
+#endif
+
+  observer = g_object_new (TEST_TYPE_LINK_OBSERVER, NULL);
+  observer->from = w.linking_caller;
+  observer->to = w.linked_callee;
+  thread_id = gum_process_get_current_thread_id ();
+
+  gum_stalker_follow_me (stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (stalker, GUM_STALKER_OBSERVER (observer));
+
+  w.call_slot = w.first_leaf;
+  first = w.indirect_caller ();
+  original = w.reroutable ();
+  gum_stalker_prefetch (stalker, w.linking_caller, 0);
+  ranges_before = _gum_stalker_count_code_ranges (stalker, thread_id);
+
+  w.filler ();
+  ranges_after = _gum_stalker_count_code_ranges (stalker, thread_id);
+
+  replacement = w.replacement ();
+  w.call_slot = w.second_leaf;
+  second = w.indirect_caller ();
+  second_hit = w.indirect_caller ();
+
+  linked = 0;
+  gate_visits_before = observer->gate_visits;
+  for (i = 0; i != CROSS_RANGE_LINK_ROUNDS; i++)
+    linked += w.linking_caller ();
+  link_gate_visits = observer->gate_visits - gate_visits_before;
+
+  excluded = w.excluding_caller ();
+  user_data = w.user_data_func ();
+
+  _gum_stalker_route_entry (stalker, thread_id, w.reroutable, w.replacement);
+  rerouted = w.reroutable ();
+  _gum_stalker_route_entry (stalker, thread_id, w.reroutable, w.reroutable);
+  restored = w.reroutable ();
+
+  gum_stalker_invalidate (stalker, w.indirect_caller);
+  gum_stalker_invalidate (stalker, w.second_leaf);
+  gum_stalker_invalidate (stalker, w.reroutable);
+  after_invalidation = w.indirect_caller ();
+  reroutable_after_invalidation = w.reroutable ();
+  reroutable_after_invalidation += w.reroutable ();
+  leaf_after_invalidation = w.second_leaf ();
+
+#ifdef HAVE_LINUX
+  if (w.plt_caller != NULL)
+    plt_result = w.plt_caller ();
+#endif
+
+  gum_stalker_unfollow_me (stalker);
+
+  _gum_stalker_set_jump_reach (CROSS_RANGE_FULL_REACH);
+
+  g_assert_cmpuint (ranges_before, ==, 1);
+  g_assert_cmpuint (ranges_after, ==, 2);
+  g_assert_cmpint (first, ==, 8);
+  g_assert_cmpint (original, ==, 3);
+  g_assert_cmpint (replacement, ==, 4);
+  g_assert_cmpint (second, ==, 10);
+  g_assert_cmpint (second_hit, ==, 10);
+  g_assert_cmpuint (linked, ==, 12 * CROSS_RANGE_LINK_ROUNDS);
+  g_assert_cmpuint (observer->links, ==, 1);
+  g_assert_cmpuint (link_gate_visits, <, CROSS_RANGE_LINK_ROUNDS / 2);
+  g_assert_cmpint (excluded, ==, 6);
+  g_assert_cmpint (user_data, ==, 42);
+  g_assert_cmphex (w.slots[1], ==, GPOINTER_TO_SIZE (&w));
+  g_assert_cmphex (w.slots[2], ==, 42);
+  g_assert_cmphex (w.slots[3], !=, GPOINTER_TO_SIZE (&w));
+  g_assert_cmpint (rerouted, ==, 4);
+  g_assert_cmpint (restored, ==, 3);
+  g_assert_cmpint (after_invalidation, ==, 10);
+  g_assert_cmpint (reroutable_after_invalidation, ==, 6);
+  g_assert_cmpint (leaf_after_invalidation, ==, 9);
+#ifdef HAVE_LINUX
+  if (w.plt_caller != NULL)
+  {
+    g_assert_cmpint (plt_result, ==, w.plt_expected);
+    g_assert_false (w.plt_entry_compiled);
+  }
+  else
+  {
+    g_assert_false (w.plt_slots_present);
+    g_print ("<no resolvable .plt.got/.plt.sec slots, skipping PLT slot> ");
+  }
+#endif
+
+  g_object_unref (observer);
+  cross_range_workload_clear (&w);
+}
+
+static void
+cross_range_workload_init (CrossRangeWorkload * self)
+{
+  GumAddressSpec spec;
+  GumX86Writer cw;
+  guint i;
+#ifdef HAVE_LINUX
+  const gchar * plt_stub_lbl = "plt_stub";
+#endif
+
+  memset (self, 0, sizeof (CrossRangeWorkload));
+
+#ifdef HAVE_LINUX
+  find_plt_candidate (self);
+#endif
+
+  spec.near_address = gum_stalker_follow_me;
+#ifdef HAVE_LINUX
+  if (self->plt_entry != NULL)
+    spec.near_address = self->plt_entry;
+#endif
+  spec.max_distance = G_MAXINT32 / 2;
+  self->code_size = gum_query_page_size ();
+  self->code = gum_memory_allocate_near (&spec, self->code_size,
+      self->code_size, GUM_PAGE_RW);
+  gum_x86_writer_init (&cw, self->code);
+
+  self->first_leaf = put_constant_func (&cw, 7);
+  self->second_leaf = put_constant_func (&cw, 9);
+  self->reroutable = put_constant_func (&cw, 3);
+  self->replacement = put_constant_func (&cw, 4);
+  self->linked_callee = put_constant_func (&cw, 11);
+  self->excluded = put_constant_func (&cw, 5);
+
+  self->indirect_caller = GUM_POINTER_TO_FUNCPTR (CrossRangeFunc,
+      gum_x86_writer_cur (&cw));
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX,
+      GUM_ADDRESS (&self->call_slot));
+  gum_x86_writer_put_call_reg_offset_ptr (&cw, GUM_X86_XAX, 0);
+  gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX, 1);
+  gum_x86_writer_put_ret (&cw);
+
+  self->linking_caller = put_incrementing_caller (&cw, self->linked_callee);
+  self->excluding_caller = put_incrementing_caller (&cw, self->excluded);
+
+  self->user_data_func = GUM_POINTER_TO_FUNCPTR (CrossRangeFunc,
+      gum_x86_writer_cur (&cw));
+  self->user_data_start = cw.pc;
+  gum_x86_writer_put_bytes (&cw, user_data_reg_code,
+      sizeof (user_data_reg_code));
+  self->user_data_end = cw.pc;
+
+  self->filler = GUM_POINTER_TO_FUNCPTR (CrossRangeFunc,
+      gum_x86_writer_cur (&cw));
+  self->filler_start = cw.pc;
+  for (i = 0; i != CROSS_RANGE_FILLER_BLOCKS; i++)
+  {
+    const guint8 jmp_to_next[] = { 0xeb, 0x00 };
+
+    gum_x86_writer_put_nop (&cw);
+    gum_x86_writer_put_bytes (&cw, jmp_to_next, sizeof (jmp_to_next));
+  }
+  gum_x86_writer_put_ret (&cw);
+  self->filler_end = cw.pc;
+
+#ifdef HAVE_LINUX
+  if (self->plt_entry != NULL)
+  {
+    self->plt_caller = GUM_POINTER_TO_FUNCPTR (CrossRangeFunc,
+        gum_x86_writer_cur (&cw));
+# if GLIB_SIZEOF_VOID_P == 8
+    gum_x86_writer_put_sub_reg_imm (&cw, GUM_X86_RSP, 8);
+    gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_RDI,
+        GUM_ADDRESS (self->plt_buffer));
+    gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_RSI,
+        GUM_ADDRESS (self->plt_buffer));
+    gum_x86_writer_put_xor_reg_reg (&cw, GUM_X86_EDX, GUM_X86_EDX);
+    gum_x86_writer_put_call_near_label (&cw, plt_stub_lbl);
+    gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_RSP, 8);
+# else
+    gum_x86_writer_put_sub_reg_imm (&cw, GUM_X86_ESP, 4);
+    gum_x86_writer_put_push_u32 (&cw, 0);
+    gum_x86_writer_put_push_u32 (&cw, GPOINTER_TO_SIZE (self->plt_buffer));
+    gum_x86_writer_put_push_u32 (&cw, GPOINTER_TO_SIZE (self->plt_buffer));
+    gum_x86_writer_put_call_near_label (&cw, plt_stub_lbl);
+    gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_ESP, 16);
+# endif
+    gum_x86_writer_put_ret (&cw);
+
+    gum_x86_writer_put_label (&cw, plt_stub_lbl);
+    gum_x86_writer_put_jmp_address (&cw, GUM_ADDRESS (self->plt_entry));
+    g_assert_cmphex (*((guint8 *) gum_x86_writer_cur (&cw) - 5), ==, 0xe9);
+  }
+#endif
+
+  gum_x86_writer_flush (&cw);
+  g_assert_cmpuint (gum_x86_writer_offset (&cw), <=, self->code_size);
+  gum_memory_mark_code (self->code, gum_x86_writer_offset (&cw));
+  gum_x86_writer_clear (&cw);
+}
+
+static void
+cross_range_workload_clear (CrossRangeWorkload * self)
+{
+  gum_memory_free (self->code, self->code_size);
+}
+
+static CrossRangeFunc
+put_constant_func (GumX86Writer * cw,
+                   guint32 value)
+{
+  CrossRangeFunc func;
+
+  func = GUM_POINTER_TO_FUNCPTR (CrossRangeFunc, gum_x86_writer_cur (cw));
+  gum_x86_writer_put_mov_reg_u32 (cw, GUM_X86_EAX, value);
+  gum_x86_writer_put_ret (cw);
+
+  return func;
+}
+
+static CrossRangeFunc
+put_incrementing_caller (GumX86Writer * cw,
+                         CrossRangeFunc callee)
+{
+  CrossRangeFunc func;
+
+  func = GUM_POINTER_TO_FUNCPTR (CrossRangeFunc, gum_x86_writer_cur (cw));
+  gum_x86_writer_put_call_address (cw, GUM_ADDRESS (callee));
+  gum_x86_writer_put_add_reg_imm (cw, GUM_X86_EAX, 1);
+  gum_x86_writer_put_ret (cw);
+
+  return func;
+}
+
+#ifdef HAVE_LINUX
+
+static const gchar * plt_candidate_names[] =
+{
+  "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp",
+  "strspn", "strcspn", "strpbrk", "strstr", "strchr", "strrchr", "memcmp",
+  "bcmp", "memchr", "memset", "memcpy", "memmove", "wcslen", "getpid",
+  "getppid", "getuid", "geteuid", "getgid", "getegid", "sched_yield",
+  "pthread_self",
+};
+
+typedef gsize (* PltCandidateFunc) (gpointer a, gpointer b, gsize n);
+
+static void
+find_plt_candidate (CrossRangeWorkload * self)
+{
+  PltSearch search;
+
+  search.sections = g_array_new (FALSE, FALSE, sizeof (GumMemoryRange));
+  search.slots = g_array_new (FALSE, FALSE, sizeof (gpointer *));
+  search.slots_present = FALSE;
+  search.entry = NULL;
+
+  gum_process_enumerate_modules (find_plt_candidate_in_module, &search);
+
+  self->plt_slots_present = search.slots_present;
+  self->plt_entry = search.entry;
+  if (search.entry != NULL)
+  {
+    PltCandidateFunc func =
+        GUM_POINTER_TO_FUNCPTR (PltCandidateFunc, search.entry);
+
+    self->plt_expected = (gint) func (self->plt_buffer, self->plt_buffer, 0);
+    self->plt_target =
+        gum_x86_reader_try_get_indirect_jump_target (search.entry);
+  }
+
+  g_array_free (search.slots, TRUE);
+  g_array_free (search.sections, TRUE);
+}
+
+static gboolean
+find_plt_candidate_in_module (GumModule * module,
+                              gpointer user_data)
+{
+  PltSearch * search = user_data;
+  GumElfModule * elf;
+  guint i;
+
+  g_array_set_size (search->sections, 0);
+  gum_module_enumerate_sections (module, collect_plt_section,
+      search->sections);
+  if (search->sections->len == 0)
+    return TRUE;
+
+  elf = gum_elf_module_new_from_file (gum_module_get_path (module), NULL);
+  g_assert_nonnull (elf);
+
+  g_array_set_size (search->slots, 0);
+  search->anchor = g_array_index (search->sections, GumMemoryRange, 0)
+      .base_address;
+  gum_elf_module_enumerate_sections (elf, compute_plt_section_bias, search);
+  gum_elf_module_enumerate_relocations (elf, collect_plt_candidate_slot,
+      search);
+  g_object_unref (elf);
+
+  for (i = 0; i != search->sections->len && search->entry == NULL; i++)
+  {
+    find_plt_candidate_in_section (search,
+        &g_array_index (search->sections, GumMemoryRange, i));
+  }
+
+  return search->entry == NULL;
+}
+
+static gboolean
+collect_plt_section (const GumSectionDetails * details,
+                     gpointer user_data)
+{
+  GArray * sections = user_data;
+  GumMemoryRange range;
+
+  if (strcmp (details->name, ".plt.got") != 0 &&
+      strcmp (details->name, ".plt.sec") != 0)
+  {
+    return TRUE;
+  }
+
+  range.base_address = details->address;
+  range.size = details->size;
+  g_array_append_val (sections, range);
+
+  return TRUE;
+}
+
+static gboolean
+compute_plt_section_bias (const GumElfSectionDetails * details,
+                          gpointer user_data)
+{
+  PltSearch * search = user_data;
+
+  if (strcmp (details->name, ".plt.got") != 0 &&
+      strcmp (details->name, ".plt.sec") != 0)
+  {
+    return TRUE;
+  }
+
+  search->bias = search->anchor - details->address;
+
+  return FALSE;
+}
+
+static gboolean
+collect_plt_candidate_slot (const GumElfRelocationDetails * details,
+                            gpointer user_data)
+{
+  PltSearch * search = user_data;
+  guint i;
+
+  if (details->symbol == NULL || details->symbol->name == NULL)
+    return TRUE;
+
+  for (i = 0; i != G_N_ELEMENTS (plt_candidate_names); i++)
+  {
+    if (strcmp (details->symbol->name, plt_candidate_names[i]) == 0)
+    {
+      gpointer * slot =
+          GSIZE_TO_POINTER (details->address + search->bias);
+
+      g_array_append_val (search->slots, slot);
+      break;
+    }
+  }
+
+  return TRUE;
+}
+
+static void
+find_plt_candidate_in_section (PltSearch * search,
+                               const GumMemoryRange * section)
+{
+  guint8 * cur = GSIZE_TO_POINTER (section->base_address);
+  guint8 * end = cur + section->size;
+
+  while (cur < end)
+  {
+    gpointer target;
+    guint length;
+
+    target = gum_x86_reader_try_get_indirect_jump_target (cur);
+    if (target != NULL)
+    {
+      guint i;
+
+      search->slots_present = TRUE;
+
+      for (i = 0; i != search->slots->len; i++)
+      {
+        if (*g_array_index (search->slots, gpointer *, i) == target)
+        {
+          search->entry = cur;
+          return;
+        }
+      }
+    }
+
+    length = gum_x86_reader_insn_length (cur);
+    if (length == 0)
+      return;
+    cur += length;
+  }
+}
+
+#endif
+
+static void
+pad_filler_and_hold_user_data (GumStalkerIterator * iterator,
+                               GumStalkerOutput * output,
+                               gpointer user_data)
+{
+  CrossRangeWorkload * self = user_data;
+  GumX86Writer * cw = output->writer.x86;
+  const cs_insn * insn;
+  guint n = 0;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->address >= self->filler_start &&
+        insn->address < self->filler_end &&
+        insn->id == X86_INS_NOP)
+    {
+      gum_x86_writer_put_nop_padding (cw, CROSS_RANGE_FILLER_PADDING);
+    }
+
+    if (insn->address >= self->user_data_start &&
+        insn->address < self->user_data_end)
+    {
+      GumX86Reg reg = gum_x86_reg_from_capstone (
+          gum_stalker_iterator_get_user_data_reg (iterator));
+
+      gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, reg, 8, reg);
+      if (n == 4)
+      {
+        gum_stalker_iterator_put_callout (iterator, store_r12_and_r13,
+            self->slots, NULL);
+      }
+      n++;
+    }
+
+#ifdef HAVE_LINUX
+    if (insn->address == GUM_ADDRESS (self->plt_entry))
+      self->plt_entry_compiled = TRUE;
+#endif
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+test_link_observer_class_init (TestLinkObserverClass * klass)
+{
+}
+
+static void
+test_link_observer_iface_init (gpointer g_iface,
+                               gpointer iface_data)
+{
+  GumStalkerObserverInterface * iface = g_iface;
+
+  iface->increment_total = test_link_observer_increment_total;
+  iface->notify_backpatch = test_link_observer_notify_backpatch;
+}
+
+static void
+test_link_observer_init (TestLinkObserver * self)
+{
+}
+
+static void
+test_link_observer_increment_total (GumStalkerObserver * observer)
+{
+  TEST_LINK_OBSERVER (observer)->gate_visits++;
+}
+
+static void
+test_link_observer_notify_backpatch (GumStalkerObserver * observer,
+                                     const GumBackpatch * backpatch,
+                                     gsize size)
+{
+  TestLinkObserver * self = TEST_LINK_OBSERVER (observer);
+
+  if (gum_stalker_backpatch_get_from (backpatch) == self->from &&
+      gum_stalker_backpatch_get_to (backpatch) == self->to)
+  {
+    self->links++;
+  }
 }
 
 TESTCASE (conditional_branch_can_be_forced)

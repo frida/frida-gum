@@ -31,6 +31,9 @@
 #endif
 
 #ifdef HAVE_I386
+# define GUM_STALKER_PRIVATE_BRANCH_TARGET_INDEX_BITS 0
+# define GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS  0
+
 # if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_GLIBC)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
@@ -103,6 +106,12 @@ G_GNUC_INTERNAL void _gum_stalker_enumerate_exec_ctx_memory (
     gpointer user_data);
 G_GNUC_INTERNAL void _gum_stalker_route_entry (GumStalker * self,
     GumThreadId thread_id, gconstpointer address, gconstpointer target);
+G_GNUC_INTERNAL void _gum_stalker_set_code_range_size (GumStalker * self,
+    gsize size);
+G_GNUC_INTERNAL void _gum_stalker_set_jump_reach (gsize reach);
+G_GNUC_INTERNAL void _gum_stalker_force_embedded_cells (GumStalker * self);
+G_GNUC_INTERNAL guint _gum_stalker_count_code_ranges (GumStalker * self,
+    GumThreadId thread_id);
 G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
     void);
 #endif
