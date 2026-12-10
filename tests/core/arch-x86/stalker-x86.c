@@ -6782,6 +6782,7 @@ insert_blocking_call (GumStalkerIterator * iterator,
 }
 
 #define REROUTE_ROUNDS 1000
+#define REROUTE_STORM_FLIPS 1000000
 #define REROUTE_DEADLINE_SECONDS 60
 
 static const guint8 reroute_code[] = {
@@ -6797,8 +6798,9 @@ TESTCASE (entry_should_be_rerouted_while_executing)
   RerouteSpinner spinner = { 0, };
   guint8 * code;
   GThread * thread;
-  guint round;
+  guint round, flip;
   gint64 deadline;
+  gint sightings;
 
   if (!gum_query_is_rwx_supported ())
   {
@@ -6830,10 +6832,23 @@ TESTCASE (entry_should_be_rerouted_while_executing)
     }
   }
 
+  sightings = g_atomic_int_get (&spinner.seen_original) +
+      g_atomic_int_get (&spinner.seen_replacement);
+  for (flip = 0; flip != REROUTE_STORM_FLIPS; flip++)
+  {
+    _gum_stalker_route_entry (spinner.stalker, spinner.thread_id,
+        GUM_FUNCPTR_TO_POINTER (spinner.original),
+        GUM_FUNCPTR_TO_POINTER (((flip % 2) == 0)
+          ? spinner.replacement
+          : spinner.original));
+  }
+
   g_atomic_int_set (&spinner.stop, TRUE);
   g_thread_join (thread);
 
   g_assert_cmpuint (round, ==, REROUTE_ROUNDS);
+  g_assert_cmpint (spinner.seen_original + spinner.seen_replacement, >,
+      sightings);
   g_assert_cmpint (spinner.seen_other, ==, 0);
 }
 
