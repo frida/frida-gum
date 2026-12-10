@@ -989,6 +989,7 @@ struct _ExecCtxReferenceScan
   gsize callout_data;
   guint n_literal_loads;
   guint n_callout_entry_loads;
+  guint n_inline_callout_entry_loads;
 };
 
 static void instrument_first_blocks (GumStalkerIterator * iterator,
@@ -1027,6 +1028,7 @@ TESTCASE (generated_code_should_not_reference_exec_ctx)
   scan.callout_data = GPOINTER_TO_SIZE (&stats);
   scan.n_literal_loads = 0;
   scan.n_callout_entry_loads = 0;
+  scan.n_inline_callout_entry_loads = 0;
 
   gum_stalker_follow_me (fixture->stalker, fixture->transformer,
       GUM_EVENT_SINK (fixture->sink));
@@ -1041,6 +1043,7 @@ TESTCASE (generated_code_should_not_reference_exec_ctx)
   g_assert_cmpuint (scan.n_code_bytes, !=, 0);
   g_assert_cmpuint (scan.n_literal_loads, !=, 0);
   g_assert_cmpuint (scan.n_callout_entry_loads, !=, 0);
+  g_assert_cmpuint (scan.n_inline_callout_entry_loads, ==, 0);
   if (scan.expects_references)
     g_assert_cmpuint (scan.n_references, !=, 0);
   else
@@ -1229,6 +1232,7 @@ check_literal_load (ExecCtxReferenceScan * scan,
 {
   gsize value;
   const gsize * entry;
+  gboolean is_inline;
 
   if (literal < range->base_address ||
       literal + sizeof (gsize) > range->base_address + range->size)
@@ -1239,14 +1243,21 @@ check_literal_load (ExecCtxReferenceScan * scan,
   scan->n_literal_loads++;
   check_reference (scan, insn->address, value);
 
-  if (value >= range->base_address &&
-      value + 2 * sizeof (gsize) <= range->base_address + range->size &&
-      value % sizeof (gsize) == 0)
+  entry = GSIZE_TO_POINTER (value);
+  if (value % sizeof (gsize) != 0 ||
+      !gum_memory_is_readable (entry, 2 * sizeof (gsize)) ||
+      entry[0] != scan->callout_address ||
+      entry[1] != scan->callout_data)
   {
-    entry = GSIZE_TO_POINTER (value);
-    if (entry[0] == scan->callout_address && entry[1] == scan->callout_data)
-      scan->n_callout_entry_loads++;
+    return;
   }
+
+  is_inline = value >= range->base_address &&
+      value < range->base_address + range->size;
+  if (is_inline)
+    scan->n_inline_callout_entry_loads++;
+  else
+    scan->n_callout_entry_loads++;
 }
 
 static void
