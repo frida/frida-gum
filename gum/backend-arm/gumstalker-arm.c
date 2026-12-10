@@ -520,6 +520,8 @@ static void gum_exec_ctx_thumb_load_real_register_into (GumExecCtx * ctx,
 
 static void gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
     GumThumbWriter * cw);
+static void gum_exec_block_write_thumb_invalidate_stub_in_arm (
+    GumExecBlock * block, GumThumbWriter * cw);
 static void gum_exec_block_write_arm_invalidate_stub (GumExecBlock * block,
     GumArmWriter * cw);
 static gpointer gum_exec_block_encode_instruction_pointer (
@@ -5545,12 +5547,46 @@ gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
   }
 #endif
 
+  if ((cw->cpu_features & GUM_CPU_THUMB2) == 0)
+  {
+    gum_exec_block_write_thumb_invalidate_stub_in_arm (block, cw);
+    return;
+  }
+
   gum_thumb_writer_put_nop (cw);
   gum_thumb_writer_put_instruction (cw, 0x4b03); /* ldr r3, [pc, #12] */
   gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_R3,
       G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
   gum_thumb_writer_put_bl_imm (cw, GUM_ADDRESS (
       block->code_slab->invalidators[GUM_HELPER_THUMB_INVALIDATOR]));
+  gum_thumb_writer_put_bytes (cw, (guint8 *) &block, sizeof (GumExecBlock *));
+  gum_thumb_writer_put_bytes (cw, (guint8 *) &frame, sizeof (gpointer));
+  while (gum_thumb_writer_offset (cw) != GUM_INVALIDATE_STUB_SIZE)
+    gum_thumb_writer_put_nop (cw);
+}
+
+static void
+gum_exec_block_write_thumb_invalidate_stub_in_arm (GumExecBlock * block,
+                                                   GumThumbWriter * cw)
+{
+  GumExecCtxFrame * frame = block->store->owner->frame;
+  GumAddress invalidator = GUM_ADDRESS (gum_strip_thumb_bit (
+      block->code_slab->invalidators[GUM_HELPER_THUMB_INVALIDATOR]));
+  gssize distance;
+
+  g_assert ((cw->pc & 3) == 0);
+
+  gum_thumb_writer_put_instruction (cw, 0x4778); /* bx pc      */
+  gum_thumb_writer_put_instruction (cw, 0x46c0); /* mov r8, r8 */
+
+  gum_thumb_writer_put_arm_instruction (cw,
+      0xe59f3008); /* ldr r3, [pc, #8] */
+  gum_thumb_writer_put_arm_instruction (cw,
+      0xe583e000 | G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
+  distance = (gssize) (invalidator - (cw->pc + 8));
+  gum_thumb_writer_put_arm_instruction (cw,
+      0xfa000000 | (((distance >> 1) & 1) << 24) |
+      ((distance >> 2) & 0xffffff));
   gum_thumb_writer_put_bytes (cw, (guint8 *) &block, sizeof (GumExecBlock *));
   gum_thumb_writer_put_bytes (cw, (guint8 *) &frame, sizeof (gpointer));
   while (gum_thumb_writer_offset (cw) != GUM_INVALIDATE_STUB_SIZE)
