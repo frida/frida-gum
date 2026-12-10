@@ -9,6 +9,8 @@
 TESTLIST_BEGIN (armwriter)
   TESTENTRY (ldr_u32)
   TESTENTRY (ldr_pc_u32)
+  TESTENTRY (commit_literals_should_branch_over_pool)
+  TESTENTRY (commit_literals_without_literals_should_be_noop)
   TESTENTRY (far_branch_should_not_touch_stack)
   TESTENTRY (far_call_should_not_touch_stack)
 #ifdef HAVE_ARM
@@ -44,6 +46,31 @@ TESTCASE (ldr_pc_u32)
   gum_arm_writer_flush (&fixture->aw);
   assert_output_n_equals (0, 0xe51ff004);
   g_assert_cmphex (fixture->output[1 + 0], ==, 0xdeadbeef);
+}
+
+TESTCASE (commit_literals_should_branch_over_pool)
+{
+  gum_arm_writer_put_ldr_reg_u32 (&fixture->aw, ARM_REG_R0, 0x1337);
+  gum_arm_writer_commit_literals (&fixture->aw);
+  gum_arm_writer_put_nop (&fixture->aw);
+  g_assert_true (gum_arm_writer_flush (&fixture->aw));
+
+  g_assert_cmpuint (gum_arm_writer_offset (&fixture->aw), ==, 16);
+  assert_output_n_equals (0, 0xe59f0000);
+  assert_output_n_equals (1, 0xea000000);
+  g_assert_cmphex (fixture->output[2], ==, 0x1337);
+  assert_output_n_equals (3, 0xe1a00000);
+}
+
+TESTCASE (commit_literals_without_literals_should_be_noop)
+{
+  gum_arm_writer_commit_literals (&fixture->aw);
+  g_assert_cmpuint (gum_arm_writer_offset (&fixture->aw), ==, 0);
+
+  gum_arm_writer_put_ldr_reg_u32 (&fixture->aw, ARM_REG_R0, 0x1337);
+  g_assert_true (gum_arm_writer_flush (&fixture->aw));
+  gum_arm_writer_commit_literals (&fixture->aw);
+  g_assert_cmpuint (gum_arm_writer_offset (&fixture->aw), ==, 8);
 }
 
 TESTCASE (far_branch_should_not_touch_stack)

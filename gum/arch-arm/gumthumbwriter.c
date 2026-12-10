@@ -78,7 +78,7 @@ static gboolean gum_thumb_writer_do_commit_label (GumThumbLabelRef * r,
 static void gum_thumb_writer_maybe_commit_literals (GumThumbWriter * self);
 static gboolean gum_thumb_writer_has_unresolved_short_branches (
     GumThumbWriter * self);
-static void gum_thumb_writer_commit_literals (GumThumbWriter * self);
+static void gum_thumb_writer_write_literals (GumThumbWriter * self);
 
 static gboolean gum_instruction_is_t1_load (guint16 instruction);
 
@@ -222,7 +222,7 @@ gum_thumb_writer_flush (GumThumbWriter * self)
   if (!gum_thumb_writer_try_commit_label_refs (self))
     goto error;
 
-  gum_thumb_writer_commit_literals (self);
+  gum_thumb_writer_write_literals (self);
 
   return TRUE;
 
@@ -232,6 +232,22 @@ error:
 
     return FALSE;
   }
+}
+
+void
+gum_thumb_writer_commit_literals (GumThumbWriter * self)
+{
+  guint16 * branch;
+
+  if (self->earliest_literal_insn == NULL)
+    return;
+
+  self->earliest_literal_insn = NULL;
+
+  branch = self->code;
+  gum_thumb_writer_put_instruction (self, 0xe000);
+  gum_thumb_writer_write_literals (self);
+  *branch = GUINT16_TO_LE (0xe000 | (self->code - branch - 2));
 }
 
 gboolean
@@ -1722,7 +1738,6 @@ static void
 gum_thumb_writer_maybe_commit_literals (GumThumbWriter * self)
 {
   gsize space_used;
-  guint16 * branch;
 
   if (self->earliest_literal_insn == NULL)
     return;
@@ -1735,12 +1750,7 @@ gum_thumb_writer_maybe_commit_literals (GumThumbWriter * self)
   if (gum_thumb_writer_has_unresolved_short_branches (self))
     return;
 
-  self->earliest_literal_insn = NULL;
-
-  branch = self->code;
-  gum_thumb_writer_put_instruction (self, 0xe000);
   gum_thumb_writer_commit_literals (self);
-  *branch = GUINT16_TO_LE (0xe000 | (self->code - branch - 2));
 }
 
 static gboolean
@@ -1770,7 +1780,7 @@ gum_thumb_writer_has_unresolved_short_branches (GumThumbWriter * self)
 }
 
 static void
-gum_thumb_writer_commit_literals (GumThumbWriter * self)
+gum_thumb_writer_write_literals (GumThumbWriter * self)
 {
   guint num_refs, ref_index;
   gboolean need_alignment_padding;

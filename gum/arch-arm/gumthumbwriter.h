@@ -52,6 +52,7 @@ GUM_API guint gum_thumb_writer_offset (GumThumbWriter * self);
 GUM_API void gum_thumb_writer_skip (GumThumbWriter * self, guint n_bytes);
 
 GUM_API gboolean gum_thumb_writer_flush (GumThumbWriter * self);
+GUM_API void gum_thumb_writer_commit_literals (GumThumbWriter * self);
 
 GUM_API gboolean gum_thumb_writer_put_label (GumThumbWriter * self,
     gconstpointer id);

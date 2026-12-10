@@ -34,6 +34,8 @@ TESTLIST_BEGIN (thumbwriter)
   TESTENTRY (literals_do_not_separate_short_branch_from_label)
   TESTENTRY (literals_do_not_hijack_label)
   TESTENTRY (flush_does_not_commit_literals_twice)
+  TESTENTRY (commit_literals_should_branch_over_pool)
+  TESTENTRY (commit_literals_without_literals_should_be_noop)
 #ifdef HAVE_ARM
   TESTENTRY (ldr_in_large_block)
 #endif
@@ -472,6 +474,31 @@ TESTCASE (flush_does_not_commit_literals_twice)
 
   literal = (const guint8 *) fixture->output + 4 + ((ldr & 0xff) * 4);
   g_assert_cmphex (*((guint32 *) literal), ==, 0x1337);
+}
+
+TESTCASE (commit_literals_should_branch_over_pool)
+{
+  gum_thumb_writer_put_ldr_reg_u32 (&fixture->tw, ARM_REG_R0, 0x1337);
+  gum_thumb_writer_commit_literals (&fixture->tw);
+  gum_thumb_writer_put_nop (&fixture->tw);
+  g_assert_true (gum_thumb_writer_flush (&fixture->tw));
+
+  g_assert_cmpuint (gum_thumb_writer_offset (&fixture->tw), ==, 10);
+  assert_output_n_equals (0, 0x4800);
+  assert_output_n_equals (1, 0xe001);
+  g_assert_cmphex (((guint32 *) fixture->output)[1], ==, 0x1337);
+  assert_output_n_equals (4, 0xbf00);
+}
+
+TESTCASE (commit_literals_without_literals_should_be_noop)
+{
+  gum_thumb_writer_commit_literals (&fixture->tw);
+  g_assert_cmpuint (gum_thumb_writer_offset (&fixture->tw), ==, 0);
+
+  gum_thumb_writer_put_ldr_reg_u32 (&fixture->tw, ARM_REG_R0, 0x1337);
+  g_assert_true (gum_thumb_writer_flush (&fixture->tw));
+  gum_thumb_writer_commit_literals (&fixture->tw);
+  g_assert_cmpuint (gum_thumb_writer_offset (&fixture->tw), ==, 8);
 }
 
 #ifdef HAVE_ARM

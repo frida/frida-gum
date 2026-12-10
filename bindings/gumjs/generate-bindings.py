@@ -2658,6 +2658,9 @@ def generate_class_type_definitions(name, arch, flavor, api):
             description = """Commits the first pending reference to the given label, returning
      * `true` on success. Returns `false` if the given label hasn't been
      * defined yet, or there are no more pending references to it"""
+        elif method.name == "commit_literals":
+            description = """Commits pending literals right here, behind a branch
+     * that skips over them. Does nothing if no literals are pending"""
         elif method.name == "sign":
             description = "Signs the given pointer value"
         elif method.name == "set_scratch_reg":
@@ -2951,6 +2954,9 @@ def generate_class_api_reference(name, arch, flavor, api):
             description = """commit the first pending reference to the given label,
     returning `true` on success. Returns `false` if the given label hasn't been
     defined yet, or there are no more pending references to it."""
+        elif method.name == "commit_literals":
+            description = """commit pending literals right here, behind a
+    branch that skips over them. Does nothing if no literals are pending."""
         elif method.name == "sign":
             description = "sign the given pointer value"
         elif method.name == "set_scratch_reg":
