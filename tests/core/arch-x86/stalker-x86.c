@@ -47,6 +47,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (call_through_stub_into_excluded_range_should_run_natively)
   TESTENTRY (call_through_ibt_plt_into_excluded_range_should_run_natively)
   TESTENTRY (call_depth)
+  TESTENTRY (excluded_calls_should_leave_call_depth_unchanged)
   TESTENTRY (call_probe)
   TESTENTRY (call_probe_should_support_unfollow_from_excluded_code)
   TESTENTRY (custom_transformer)
@@ -4815,6 +4816,67 @@ TESTCASE (call_depth)
   g_assert_cmpint (NTH_EVENT_AS_RET (11)->depth, ==, 3);
   g_assert_cmpint (NTH_EVENT_AS_RET (12)->depth, ==, 2);
   g_assert_cmpint (NTH_EVENT_AS_RET (13)->depth, ==, 1);
+}
+
+TESTCASE (excluded_calls_should_leave_call_depth_unchanged)
+{
+  const guint8 code[] =
+  {
+    0xe8, 0x15, 0x00, 0x00, 0x00, /* call leaf     */
+    0xe8, 0x11, 0x00, 0x00, 0x00, /* call excluded */
+    0xe8, 0x0c, 0x00, 0x00, 0x00, /* call excluded */
+    0xe8, 0x07, 0x00, 0x00, 0x00, /* call excluded */
+    0xe8, 0x01, 0x00, 0x00, 0x00, /* call leaf     */
+    0xc3,                         /* ret           */
+
+    /* leaf: */
+    0xc3,                         /* ret           */
+
+    /* excluded: */
+    0xc3,                         /* ret           */
+  };
+  const gsize leaf_offset = 26;
+  const gsize excluded_offset = 27;
+  guint8 * func_code;
+  StalkerTestFunc func;
+  GumMemoryRange excluded;
+  gint depth = -1;
+  guint n_calls = 0;
+  guint n_leaf_returns = 0;
+  guint i;
+
+  func_code = test_stalker_fixture_dup_code (fixture, code, sizeof (code));
+  func = GUM_POINTER_TO_FUNCPTR (StalkerTestFunc, func_code);
+
+  excluded.base_address = GUM_ADDRESS (func_code + excluded_offset);
+  excluded.size = 1;
+  gum_stalker_exclude (fixture->stalker, &excluded);
+
+  fixture->sink->mask = GUM_CALL | GUM_RET;
+  test_stalker_fixture_follow_and_invoke (fixture, func, 0);
+
+  for (i = 0; i != fixture->sink->events->length; i++)
+  {
+    const GumEvent * ev = gum_metal_array_element_at (fixture->sink->events,
+        i);
+
+    if (ev->type == GUM_CALL && (guint8 *) ev->call.location >= func_code &&
+        (guint8 *) ev->call.location < func_code + leaf_offset)
+    {
+      if (depth == -1)
+        depth = ev->call.depth;
+      g_assert_cmpint (ev->call.depth, ==, depth);
+      n_calls++;
+    }
+    else if (ev->type == GUM_RET &&
+        ev->ret.location == func_code + leaf_offset)
+    {
+      g_assert_cmpint (ev->ret.depth, ==, depth + 1);
+      n_leaf_returns++;
+    }
+  }
+  g_assert_cmpuint (n_calls, ==, 5);
+  g_assert_cmpuint (n_leaf_returns, ==, 2);
 }
 
 typedef struct _CallProbeContext CallProbeContext;
