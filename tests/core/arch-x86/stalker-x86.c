@@ -11716,7 +11716,8 @@ run_stack_probe_sharer (gpointer data)
   gum_stalker_follow_me (self->stalker, NULL, NULL);
   g_atomic_int_set (&self->running, TRUE);
   while (!g_atomic_int_get (&self->stop))
-    g_thread_yield ();
+  {
+  }
   if (gum_stalker_is_following_me (self->stalker))
     gum_stalker_unfollow_me (self->stalker);
 
