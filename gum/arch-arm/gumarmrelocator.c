@@ -704,7 +704,8 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
   const cs_arm_op * dst = &operands[0];
   const cs_arm_op * left = &operands[1];
   const cs_arm_op * right = &operands[2];
-  arm_reg target;
+  arm_reg target, right_reg;
+  guint32 pushed_size;
 
   if (right->type == ARM_OP_REG && right->reg == ARM_REG_PC)
   {
@@ -716,7 +717,7 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
   if (left->reg != ARM_REG_PC)
     return FALSE;
 
-  if (dst->reg == ARM_REG_PC)
+  if (dst->reg == ARM_REG_PC || dst->reg == ARM_REG_SP)
   {
     /*
      * When choosing a scratch register, we favor Rm since it is often this
@@ -725,13 +726,26 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
      *
      * If however Rm is an immediate, we choose an arbitrary register.
      */
-    target = (right->type == ARM_OP_REG) ? right->reg : ARM_REG_R0;
+    target = (right->type == ARM_OP_REG && right->reg != ARM_REG_SP &&
+        right->reg != ARM_REG_PC) ? right->reg : ARM_REG_R0;
 
     gum_arm_writer_put_push_regs (ctx->output, 2, target, ARM_REG_PC);
+    pushed_size = 2 * sizeof (guint32);
   }
   else
   {
     target = dst->reg;
+    pushed_size = 0;
+  }
+
+  right_reg = right->reg;
+  if (right->type == ARM_OP_REG &&
+      (right->reg == ARM_REG_PC ||
+       (right->reg == ARM_REG_SP && pushed_size != 0)))
+  {
+    gum_arm_relocator_put_original_value (ctx, target, right->reg,
+        ARM_SFT_INVALID, 0, pushed_size);
+    right_reg = target;
   }
 
   if (right->shift.value == 0 && ctx->detail->op_count < 4)
@@ -747,7 +761,7 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
       gum_arm_writer_put_ldr_reg_address (ctx->output, target, ctx->pc);
       gum_arm_writer_put_add_reg_u32 (ctx->output, target, right->imm);
     }
-    else if (right->reg == dst->reg)
+    else if (right_reg == target)
     {
       /*
        * Handle 'ADD Rd, Rn, Rd'. This is a special case since we cannot load PC
@@ -762,7 +776,7 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
       /* Handle 'ADD Rd, Rn, Rm' */
       gum_arm_writer_put_ldr_reg_address (ctx->output, target, ctx->pc);
       gum_arm_writer_put_add_reg_reg_reg (ctx->output, target, target,
-          right->reg);
+          right_reg);
     }
   }
   else
@@ -784,7 +798,7 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
     else
     {
       /* Handle 'ADD Rd, Rn, Rm, lsl #n' */
-      gum_arm_writer_put_mov_reg_reg (ctx->output, target, right->reg);
+      gum_arm_writer_put_mov_reg_reg (ctx->output, target, right_reg);
     }
 
     if (ctx->detail->op_count < 4)
@@ -809,6 +823,13 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
   {
     gum_arm_writer_put_str_reg_reg_offset (ctx->output, target, ARM_REG_SP, 4);
     gum_arm_writer_put_pop_regs (ctx->output, 2, target, ARM_REG_PC);
+  }
+  else if (dst->reg == ARM_REG_SP)
+  {
+    gum_arm_writer_put_str_reg_reg_offset (ctx->output, target, ARM_REG_SP, 4);
+    gum_arm_writer_put_pop_regs (ctx->output, 1, target);
+    gum_arm_writer_put_ldr_reg_reg_offset (ctx->output, ARM_REG_SP, ARM_REG_SP,
+        0);
   }
 
   return TRUE;
