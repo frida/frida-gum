@@ -8,6 +8,7 @@
 
 TESTLIST_BEGIN (armrelocator)
   TESTENTRY (one_to_one)
+  TESTENTRY (copied_instruction_should_clobber_no_lent_regs)
   TESTENTRY (pc_relative_ldr_positive_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_negative_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_reg_should_be_rewritten)
@@ -120,6 +121,26 @@ TESTCASE (one_to_one)
   assert_outbuf_still_zeroed_from_offset (8);
 
   g_assert_false (gum_arm_relocator_write_one (&fixture->rl));
+}
+
+TESTCASE (copied_instruction_should_clobber_no_lent_regs)
+{
+  const guint32 input[] = {
+    GUINT32_TO_LE (0xe1a0c00d), /* mov ip, sp */
+  };
+  const arm_reg lent[] = { ARM_REG_R3, ARM_REG_R6 };
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_arm_relocator_set_scratch_regs (&fixture->rl, lent,
+      G_N_ELEMENTS (lent));
+
+  g_assert_cmpuint (gum_arm_relocator_read_one (&fixture->rl, NULL), ==,
+      4);
+  g_assert_true (gum_arm_relocator_write_one (&fixture->rl));
+  g_assert_cmpint (memcmp (fixture->output, input, 4), ==, 0);
+  g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
+      0);
 }
 
 typedef struct _BranchScenario BranchScenario;

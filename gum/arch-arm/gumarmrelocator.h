@@ -32,6 +32,10 @@ struct _GumArmRelocator
 
   gboolean eob;
   gboolean eoi;
+
+  arm_reg scratch_regs[16];
+  guint n_scratch_regs;
+  guint16 clobbered_regs;
 };
 
 GUM_API GumArmRelocator * gum_arm_relocator_new (gconstpointer input_code,
@@ -45,6 +49,9 @@ GUM_API void gum_arm_relocator_clear (GumArmRelocator * relocator);
 
 GUM_API void gum_arm_relocator_reset (GumArmRelocator * relocator,
     gconstpointer input_code, GumArmWriter * output);
+GUM_API void gum_arm_relocator_set_scratch_regs (GumArmRelocator * self,
+    const arm_reg * regs, guint n_regs);
+GUM_API guint16 gum_arm_relocator_get_clobbered_regs (GumArmRelocator * self);
 
 GUM_API guint gum_arm_relocator_read_one (GumArmRelocator * self,
     const cs_insn ** instruction);
