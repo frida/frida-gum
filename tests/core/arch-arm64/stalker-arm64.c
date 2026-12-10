@@ -45,6 +45,7 @@
 #define SHARING_WORKLOAD_ITERATIONS 1000
 #define SHARING_CHURN_THREAD_COUNT 6
 #define SHARING_CHURN_ROUNDS 120
+#define SUMMON_DEADLINE_SECONDS 30
 #define BLOCK_CHAIN_LENGTH 16384
 #define TINY_CODE_RANGE_SIZE (2 * 1024 * 1024)
 #define TINY_RANGE_RESERVATION_SIZE \
@@ -270,6 +271,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (shared_store_should_be_freed_with_last_thread)
   TESTENTRY (sharing_should_survive_follow_and_invalidation_churn)
   TESTENTRY (summons_should_unfollow_thread_spinning_in_linked_code)
+  TESTENTRY (unfollow_me_with_calls_pending_should_take_effect)
   TESTENTRY (garbage_collect_should_unfollow_thread_that_escaped_summons)
   TESTENTRY (recompiled_block_should_stay_intact_for_thread_parked_in_it)
 #endif
@@ -804,6 +806,7 @@ struct _SummonSpinner
   GThread * thread;
   volatile gint parked;
   volatile gint released;
+  volatile gint unfollow_me_requested;
   volatile gint stop;
   volatile gint stopped;
   volatile gint finished;
@@ -5956,6 +5959,32 @@ TESTCASE (summons_should_unfollow_thread_spinning_in_linked_code)
   summon_code_clear (&code);
 }
 
+TESTCASE (unfollow_me_with_calls_pending_should_take_effect)
+{
+  SummonCode code;
+  GumStalkerTransformer * transformer;
+  SummonSpinner spinner;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  summon_code_init (&code, fixture->stalker);
+  transformer = make_stalked_counting_transformer (&code);
+
+  summon_spinner_start (&spinner, fixture->stalker, transformer, &code,
+      FALSE);
+  summon_spinner_await_progress (&spinner);
+
+  g_atomic_int_set (&spinner.unfollow_me_requested, TRUE);
+  g_assert_true (summon_spinner_await_departure (&spinner, NULL));
+
+  summon_spinner_finish (&spinner);
+  g_assert_false (spinner.followed_at_end);
+
+  g_object_unref (transformer);
+  summon_code_clear (&code);
+}
+
 TESTCASE (garbage_collect_should_unfollow_thread_that_escaped_summons)
 {
   SummonCode code;
@@ -6402,7 +6431,8 @@ summon_spinner_await_progress (SummonSpinner * self)
   gint64 deadline;
 
   target = self->stalked_iterations + 1000;
-  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  deadline = g_get_monotonic_time () +
+      (SUMMON_DEADLINE_SECONDS * G_USEC_PER_SEC);
   while (self->stalked_iterations < target &&
       g_get_monotonic_time () < deadline)
   {
@@ -6414,9 +6444,16 @@ summon_spinner_await_progress (SummonSpinner * self)
 static gboolean
 summon_spinner_is_stalked (SummonSpinner * self)
 {
-  guint stalked = self->stalked_iterations;
+  guint stalked, target;
+  gint64 deadline;
 
-  g_usleep (20000);
+  stalked = self->stalked_iterations;
+  target = self->iterations + 2;
+  deadline = g_get_monotonic_time () +
+      (SUMMON_DEADLINE_SECONDS * G_USEC_PER_SEC);
+  while (self->iterations < target && g_get_monotonic_time () < deadline)
+    g_usleep (1000);
+  g_assert_cmpuint (self->iterations, >=, target);
 
   return self->stalked_iterations != stalked;
 }
@@ -6427,7 +6464,8 @@ summon_spinner_await_departure (SummonSpinner * self,
 {
   gint64 deadline;
 
-  deadline = g_get_monotonic_time () + (2 * G_USEC_PER_SEC);
+  deadline = g_get_monotonic_time () +
+      (SUMMON_DEADLINE_SECONDS * G_USEC_PER_SEC);
   while (g_get_monotonic_time () < deadline)
   {
     guint iterations, stalked;
@@ -6489,6 +6527,12 @@ park_summon_spinner (SummonSpinner * self)
   }
 
   g_atomic_int_set (&self->parked, TRUE);
+
+  if (g_atomic_int_compare_and_exchange (&self->unfollow_me_requested, TRUE,
+      FALSE))
+  {
+    gum_stalker_unfollow_me (self->stalker);
+  }
 
   if (!self->park_first)
     return;

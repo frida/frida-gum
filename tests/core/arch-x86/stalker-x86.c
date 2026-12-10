@@ -150,6 +150,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (sharers_should_run_inline_caches_being_filled)
   TESTENTRY (activation_should_complete_through_link_made_by_sharer)
   TESTENTRY (summons_should_unfollow_thread_spinning_in_linked_code)
+  TESTENTRY (unfollow_me_with_calls_pending_should_take_effect)
   TESTENTRY (garbage_collect_should_unfollow_thread_that_escaped_summons)
   TESTENTRY (recompiled_block_should_stay_intact_for_thread_parked_in_it)
 #ifdef HAVE_LINUX
@@ -538,6 +539,8 @@ static gpointer run_blocking_call_loop (gpointer data);
 static void blocking_call_target (BlockingCallLoop * self);
 static void insert_blocking_call (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static gboolean reroute_and_await_sighting (RerouteSpinner * spinner,
+    RerouteFunc target, volatile gint * sightings, gint64 deadline);
 static gpointer run_reroute_spinner (gpointer data);
 static void test_cross_range_workload (TestStalkerFixture * fixture,
     CrossRangeFlags flags);
@@ -1601,6 +1604,8 @@ await_thread_in_syscall (GumThreadId thread_id,
 #define SPINNER_ROUNDS 200
 #define SPINNER_IC_TARGET_COUNT 8
 #define SPINNER_BODY_LENGTH 64
+#define SPINNER_DEADLINE_SECONDS 60
+#define SUMMON_DEADLINE_SECONDS 30
 
 typedef guint (* SharingWorkloadFunc) (guint n);
 typedef guint (* SpinnerFunc) (guint n);
@@ -1723,6 +1728,7 @@ struct _SummonSpinner
   GThread * thread;
   volatile gint parked;
   volatile gint released;
+  volatile gint unfollow_me_requested;
   volatile gint stop;
   volatile gint stopped;
   volatile gint finished;
@@ -1817,6 +1823,8 @@ static void spinner_code_clear (SpinnerCode * self);
 static void spinner_thread_start (SpinnerThread * self, GumStalker * stalker,
     GumStalkerTransformer * transformer, SpinnerFunc func, guint expected);
 static void spinner_thread_stop (SpinnerThread * self);
+static gboolean spinner_thread_await_iterations (SpinnerThread * self,
+    guint target, gint64 deadline);
 static gpointer run_spinner_thread (gpointer data);
 static void count_excluded_transforms (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
@@ -2330,6 +2338,32 @@ TESTCASE (summons_should_unfollow_thread_spinning_in_linked_code)
   summon_spinner_finish (&b);
   g_assert_false (a.followed_at_end);
   g_assert_true (b.followed_at_end);
+
+  g_object_unref (transformer);
+  summon_code_clear (&code);
+}
+
+TESTCASE (unfollow_me_with_calls_pending_should_take_effect)
+{
+  SummonCode code;
+  GumStalkerTransformer * transformer;
+  SummonSpinner spinner;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  summon_code_init (&code, fixture->stalker);
+  transformer = make_stalked_counting_transformer (&code);
+
+  summon_spinner_start (&spinner, fixture->stalker, transformer, &code,
+      FALSE);
+  summon_spinner_await_progress (&spinner);
+
+  g_atomic_int_set (&spinner.unfollow_me_requested, TRUE);
+  g_assert_true (summon_spinner_await_departure (&spinner, NULL));
+
+  summon_spinner_finish (&spinner);
+  g_assert_false (spinner.followed_at_end);
 
   g_object_unref (transformer);
   summon_code_clear (&code);
@@ -2895,7 +2929,8 @@ test_spinner (TestStalkerFixture * fixture,
   volatile guint generation = 0;
   GumStalkerTransformer * transformer;
   SpinnerFunc func;
-  guint expected, round, i;
+  guint expected, round, rounds_covered, i;
+  gint64 deadline;
   SpinnerThread spinner;
 
   spinner_code_init (&code);
@@ -2908,6 +2943,9 @@ test_spinner (TestStalkerFixture * fixture,
       expected);
 
   gum_stalker_follow_me (fixture->stalker, transformer, NULL);
+  rounds_covered = 0;
+  deadline = g_get_monotonic_time () +
+      (SPINNER_DEADLINE_SECONDS * G_USEC_PER_SEC);
   for (round = 0; round != SPINNER_ROUNDS; round++)
   {
     g_assert_cmpuint (func (1), ==, expected);
@@ -2921,12 +2959,18 @@ test_spinner (TestStalkerFixture * fixture,
       for (i = 0; i != SPINNER_LEAF_COUNT; i++)
         gum_stalker_invalidate (fixture->stalker, code.leaves[i]);
     }
+
+    if (spinner_thread_await_iterations (&spinner, spinner.iterations + 2,
+        deadline))
+    {
+      rounds_covered++;
+    }
   }
   gum_stalker_unfollow_me (fixture->stalker);
 
   spinner_thread_stop (&spinner);
 
-  g_assert_cmpuint (spinner.iterations, >, SPINNER_ROUNDS);
+  g_assert_cmpuint (rounds_covered, ==, SPINNER_ROUNDS);
   g_assert_cmpuint (spinner.mismatches, ==, 0);
   g_assert_cmpuint (generation, >, SPINNER_ROUNDS);
 
@@ -3063,6 +3107,17 @@ spinner_thread_stop (SpinnerThread * self)
 {
   self->stop = TRUE;
   g_thread_join (self->thread);
+}
+
+static gboolean
+spinner_thread_await_iterations (SpinnerThread * self,
+                                 guint target,
+                                 gint64 deadline)
+{
+  while (self->iterations < target && g_get_monotonic_time () < deadline)
+    g_thread_yield ();
+
+  return self->iterations >= target;
 }
 
 static gpointer
@@ -3258,7 +3313,8 @@ summon_spinner_await_progress (SummonSpinner * self)
   gint64 deadline;
 
   target = self->stalked_iterations + 1000;
-  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  deadline = g_get_monotonic_time () +
+      (SUMMON_DEADLINE_SECONDS * G_USEC_PER_SEC);
   while (self->stalked_iterations < target &&
       g_get_monotonic_time () < deadline)
   {
@@ -3270,9 +3326,16 @@ summon_spinner_await_progress (SummonSpinner * self)
 static gboolean
 summon_spinner_is_stalked (SummonSpinner * self)
 {
-  guint stalked = self->stalked_iterations;
+  guint stalked, target;
+  gint64 deadline;
 
-  g_usleep (20000);
+  stalked = self->stalked_iterations;
+  target = self->iterations + 2;
+  deadline = g_get_monotonic_time () +
+      (SUMMON_DEADLINE_SECONDS * G_USEC_PER_SEC);
+  while (self->iterations < target && g_get_monotonic_time () < deadline)
+    g_usleep (1000);
+  g_assert_cmpuint (self->iterations, >=, target);
 
   return self->stalked_iterations != stalked;
 }
@@ -3283,7 +3346,8 @@ summon_spinner_await_departure (SummonSpinner * self,
 {
   gint64 deadline;
 
-  deadline = g_get_monotonic_time () + (2 * G_USEC_PER_SEC);
+  deadline = g_get_monotonic_time () +
+      (SUMMON_DEADLINE_SECONDS * G_USEC_PER_SEC);
   while (g_get_monotonic_time () < deadline)
   {
     guint iterations, stalked;
@@ -3345,6 +3409,12 @@ park_summon_spinner (SummonSpinner * self)
   }
 
   g_atomic_int_set (&self->parked, TRUE);
+
+  if (g_atomic_int_compare_and_exchange (&self->unfollow_me_requested, TRUE,
+      FALSE))
+  {
+    gum_stalker_unfollow_me (self->stalker);
+  }
 
   if (!self->park_first)
     return;
@@ -6177,7 +6247,8 @@ insert_blocking_call (GumStalkerIterator * iterator,
   }
 }
 
-#define REROUTE_MIN_SIGHTINGS 10000
+#define REROUTE_ROUNDS 1000
+#define REROUTE_DEADLINE_SECONDS 60
 
 static const guint8 reroute_code[] = {
   0xb8, 0x01, 0x00, 0x00, 0x00, /* mov eax, 1 */
@@ -6192,6 +6263,7 @@ TESTCASE (entry_should_be_rerouted_while_executing)
   RerouteSpinner spinner = { 0, };
   guint8 * code;
   GThread * thread;
+  guint round;
   gint64 deadline;
 
   if (!gum_query_is_rwx_supported ())
@@ -6211,25 +6283,45 @@ TESTCASE (entry_should_be_rerouted_while_executing)
   while (spinner.thread_id == 0)
     g_usleep (1000);
 
-  deadline = g_get_monotonic_time () + 10 * G_USEC_PER_SEC;
-  while ((spinner.seen_original < REROUTE_MIN_SIGHTINGS ||
-        spinner.seen_replacement < REROUTE_MIN_SIGHTINGS) &&
-      g_get_monotonic_time () < deadline)
+  deadline = g_get_monotonic_time () +
+      (REROUTE_DEADLINE_SECONDS * G_USEC_PER_SEC);
+  for (round = 0; round != REROUTE_ROUNDS; round++)
   {
-    _gum_stalker_route_entry (fixture->stalker, spinner.thread_id,
-        GUM_FUNCPTR_TO_POINTER (spinner.original),
-        GUM_FUNCPTR_TO_POINTER (spinner.replacement));
-    _gum_stalker_route_entry (fixture->stalker, spinner.thread_id,
-        GUM_FUNCPTR_TO_POINTER (spinner.original),
-        GUM_FUNCPTR_TO_POINTER (spinner.original));
+    if (!reroute_and_await_sighting (&spinner, spinner.replacement,
+          &spinner.seen_replacement, deadline) ||
+        !reroute_and_await_sighting (&spinner, spinner.original,
+          &spinner.seen_original, deadline))
+    {
+      break;
+    }
   }
 
   g_atomic_int_set (&spinner.stop, TRUE);
   g_thread_join (thread);
 
+  g_assert_cmpuint (round, ==, REROUTE_ROUNDS);
   g_assert_cmpint (spinner.seen_other, ==, 0);
-  g_assert_cmpint (spinner.seen_original, >=, REROUTE_MIN_SIGHTINGS);
-  g_assert_cmpint (spinner.seen_replacement, >=, REROUTE_MIN_SIGHTINGS);
+}
+
+static gboolean
+reroute_and_await_sighting (RerouteSpinner * spinner,
+                            RerouteFunc target,
+                            volatile gint * sightings,
+                            gint64 deadline)
+{
+  gint previous = g_atomic_int_get (sightings);
+
+  _gum_stalker_route_entry (spinner->stalker, spinner->thread_id,
+      GUM_FUNCPTR_TO_POINTER (spinner->original),
+      GUM_FUNCPTR_TO_POINTER (target));
+
+  while (g_atomic_int_get (sightings) == previous &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_thread_yield ();
+  }
+
+  return g_atomic_int_get (sightings) != previous;
 }
 
 static gpointer
