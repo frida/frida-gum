@@ -27,6 +27,9 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (jmp_r8)
   TESTENTRY (jmp_rsp_ptr)
   TESTENTRY (jmp_r8_ptr)
+  TESTENTRY (jmp_r12_ptr)
+  TESTENTRY (jmp_r13_ptr)
+  TESTENTRY (jmp_rbp_ptr)
   TESTENTRY (jmp_near_ptr_for_ia32)
   TESTENTRY (jmp_near_ptr_for_amd64)
 
@@ -37,10 +40,14 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (inc_rcx)
   TESTENTRY (dec_ecx)
   TESTENTRY (dec_rcx)
+  TESTENTRY (inc_dword_r12_ptr)
+  TESTENTRY (dec_qword_r13_ptr)
 
   TESTENTRY (lock_xadd_rcx_ptr_eax)
   TESTENTRY (lock_xadd_rcx_ptr_rax)
   TESTENTRY (lock_xadd_r15_ptr_eax)
+  TESTENTRY (lock_xadd_r12_ptr_eax)
+  TESTENTRY (lock_xadd_r13_ptr_rcx)
   TESTENTRY (lock_inc_dec_imm32_ptr)
 
   TESTENTRY (and_ecx_edx)
@@ -64,6 +71,12 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (mov_ecx_r11_offset_ptr)
   TESTENTRY (mov_r11_offset_ptr_ecx)
   TESTENTRY (mov_rcx_offset_ptr_r15)
+  TESTENTRY (mov_r13_ptr_eax)
+  TESTENTRY (mov_r12_ptr_u32)
+  TESTENTRY (mov_r13_ptr_u32)
+  TESTENTRY (mov_r9_offset_ptr_u32)
+  TESTENTRY (xchg_rax_r12_ptr)
+  TESTENTRY (xchg_rax_r13_ptr)
   TESTENTRY (mov_reg_near_ptr_for_ia32)
   TESTENTRY (mov_reg_near_ptr_for_amd64)
   TESTENTRY (mov_near_ptr_reg_for_ia32)
@@ -89,6 +102,10 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (fxrstor_xsp)
   TESTENTRY (fxrstor_r11)
   TESTENTRY (fxrstor_r12)
+  TESTENTRY (fxsave_r13)
+  TESTENTRY (fxrstor_rbp)
+  TESTENTRY (vmovdqu64_zmm0_r13_ptr)
+  TESTENTRY (kmovq_k1_r13_ptr)
 
   TESTENTRY (endbr_for_ia32)
   TESTENTRY (endbr_for_amd64)
@@ -426,6 +443,27 @@ TESTCASE (jmp_r8_ptr)
   assert_output_equals (expected_code);
 }
 
+TESTCASE (jmp_r12_ptr)
+{
+  const guint8 expected_code[] = { 0x41, 0xff, 0x24, 0x24, 0x0f, 0x0b };
+  gum_x86_writer_put_jmp_reg_ptr (&fixture->cw, GUM_X86_R12);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (jmp_r13_ptr)
+{
+  const guint8 expected_code[] = { 0x41, 0xff, 0x65, 0x00, 0x0f, 0x0b };
+  gum_x86_writer_put_jmp_reg_ptr (&fixture->cw, GUM_X86_R13);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (jmp_rbp_ptr)
+{
+  const guint8 expected_code[] = { 0xff, 0x65, 0x00, 0x0f, 0x0b };
+  gum_x86_writer_put_jmp_reg_ptr (&fixture->cw, GUM_X86_RBP);
+  assert_output_equals (expected_code);
+}
+
 TESTCASE (jmp_near_ptr_for_ia32)
 {
   /* jmp qword ptr [rip + 0x12345678]; ud2 */
@@ -496,6 +534,22 @@ TESTCASE (dec_rcx)
   assert_output_equals (expected_code);
 }
 
+TESTCASE (inc_dword_r12_ptr)
+{
+  const guint8 expected_code[] = { 0x41, 0xff, 0x04, 0x24 };
+  gum_x86_writer_put_inc_reg_ptr (&fixture->cw, GUM_X86_PTR_DWORD,
+      GUM_X86_R12);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (dec_qword_r13_ptr)
+{
+  const guint8 expected_code[] = { 0x49, 0xff, 0x4d, 0x00 };
+  gum_x86_writer_put_dec_reg_ptr (&fixture->cw, GUM_X86_PTR_QWORD,
+      GUM_X86_R13);
+  assert_output_equals (expected_code);
+}
+
 TESTCASE (lock_xadd_rcx_ptr_eax)
 {
   const guint8 expected_code[] = { 0xf0, 0x0f, 0xc1, 0x01 };
@@ -517,6 +571,22 @@ TESTCASE (lock_xadd_r15_ptr_eax)
   const guint8 expected_code[] = { 0xf0, 0x41, 0x0f, 0xc1, 0x07 };
   gum_x86_writer_put_lock_xadd_reg_ptr_reg (&fixture->cw, GUM_X86_R15,
       GUM_X86_EAX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (lock_xadd_r12_ptr_eax)
+{
+  const guint8 expected_code[] = { 0xf0, 0x41, 0x0f, 0xc1, 0x04, 0x24 };
+  gum_x86_writer_put_lock_xadd_reg_ptr_reg (&fixture->cw, GUM_X86_R12,
+      GUM_X86_EAX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (lock_xadd_r13_ptr_rcx)
+{
+  const guint8 expected_code[] = { 0xf0, 0x49, 0x0f, 0xc1, 0x4d, 0x00 };
+  gum_x86_writer_put_lock_xadd_reg_ptr_reg (&fixture->cw, GUM_X86_R13,
+      GUM_X86_RCX);
   assert_output_equals (expected_code);
 }
 
@@ -696,6 +766,57 @@ TESTCASE (mov_rcx_offset_ptr_r15)
   const guint8 expected_code[] = { 0x4c, 0x89, 0xb9, 0x37, 0x13, 0x00, 0x00 };
   gum_x86_writer_put_mov_reg_offset_ptr_reg (&fixture->cw, GUM_X86_RCX, 0x1337,
       GUM_X86_R15);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r13_ptr_eax)
+{
+  const guint8 expected_code[] = { 0x41, 0x89, 0x45, 0x00 };
+  gum_x86_writer_put_mov_reg_ptr_reg (&fixture->cw, GUM_X86_R13, GUM_X86_EAX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r12_ptr_u32)
+{
+  const guint8 expected_code[] = {
+    0x41, 0xc7, 0x04, 0x24, 0x78, 0x56, 0x34, 0x12
+  };
+  gum_x86_writer_put_mov_reg_ptr_u32 (&fixture->cw, GUM_X86_R12, 0x12345678);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r13_ptr_u32)
+{
+  const guint8 expected_code[] = {
+    0x41, 0xc7, 0x45, 0x00, 0x78, 0x56, 0x34, 0x12
+  };
+  gum_x86_writer_put_mov_reg_ptr_u32 (&fixture->cw, GUM_X86_R13, 0x12345678);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r9_offset_ptr_u32)
+{
+  const guint8 expected_code[] = {
+    0x41, 0xc7, 0x41, 0x08, 0x78, 0x56, 0x34, 0x12
+  };
+  gum_x86_writer_put_mov_reg_offset_ptr_u32 (&fixture->cw, GUM_X86_R9, 8,
+      0x12345678);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (xchg_rax_r12_ptr)
+{
+  const guint8 expected_code[] = { 0x49, 0x87, 0x04, 0x24 };
+  gum_x86_writer_put_xchg_reg_reg_ptr (&fixture->cw, GUM_X86_RAX,
+      GUM_X86_R12);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (xchg_rax_r13_ptr)
+{
+  const guint8 expected_code[] = { 0x49, 0x87, 0x45, 0x00 };
+  gum_x86_writer_put_xchg_reg_reg_ptr (&fixture->cw, GUM_X86_RAX,
+      GUM_X86_R13);
   assert_output_equals (expected_code);
 }
 
@@ -958,6 +1079,36 @@ TESTCASE (fxrstor_r12)
   const guint8 expected_code[] = { 0x41, 0x0f, 0xae, 0x0c, 0x24 };
   gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
   gum_x86_writer_put_fxrstor_reg_ptr (&fixture->cw, GUM_X86_R12);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (fxsave_r13)
+{
+  const guint8 expected_code[] = { 0x41, 0x0f, 0xae, 0x45, 0x00 };
+  gum_x86_writer_put_fxsave_reg_ptr (&fixture->cw, GUM_X86_R13);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (fxrstor_rbp)
+{
+  const guint8 expected_code[] = { 0x0f, 0xae, 0x4d, 0x00 };
+  gum_x86_writer_put_fxrstor_reg_ptr (&fixture->cw, GUM_X86_RBP);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (vmovdqu64_zmm0_r13_ptr)
+{
+  const guint8 expected_code[] = { 0x62, 0xd1, 0xfe, 0x48, 0x6f, 0x45, 0x00 };
+  gum_x86_writer_put_vmovdqu64_zmm_reg_offset_ptr (&fixture->cw, 0,
+      GUM_X86_R13, 0);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (kmovq_k1_r13_ptr)
+{
+  const guint8 expected_code[] = { 0xc4, 0xc1, 0xf8, 0x90, 0x4d, 0x00 };
+  gum_x86_writer_put_kmovq_kreg_reg_offset_ptr (&fixture->cw, 1,
+      GUM_X86_R13, 0);
   assert_output_equals (expected_code);
 }
 
