@@ -291,6 +291,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (invalidation_should_reach_all_sharers)
   TESTENTRY (shared_store_should_be_freed_with_last_thread)
   TESTENTRY (sharing_should_survive_follow_and_invalidation_churn)
+  TESTENTRY (excluded_indirect_call_should_stay_excluded_after_activation)
+  TESTENTRY (activation_window_should_link_its_own_blocks)
   TESTENTRY (summons_should_unfollow_thread_spinning_in_linked_code)
   TESTENTRY (unfollow_should_summon_thread_that_only_ran_linked_code)
   TESTENTRY (summons_should_unfollow_thread_spinning_among_sharers)
@@ -570,6 +572,7 @@ typedef enum _EdgeSiteKind EdgeSiteKind;
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
 typedef struct _SharingThread SharingThread;
 typedef guint (* SharingWorkloadFunc) (guint n);
+typedef guint (* ActivationLoopFunc) (guint n);
 typedef struct _SharingLoop SharingLoop;
 typedef struct _VersioningState VersioningState;
 typedef struct _VersionedCallout VersionedCallout;
@@ -1521,6 +1524,13 @@ static GumStalkerTransformer * make_counting_transformer (
     guint * n_transforms, gboolean cacheable);
 static void count_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static guint count_execs_at (GumFakeEventSink * sink, gconstpointer location);
+static guint64 run_activation_window (GumStalker * stalker,
+    ActivationLoopFunc loop, guint n, const volatile guint64 * slow_paths);
+static guint activation_caller (guint x);
+static guint activation_indirect_caller (guint x);
+static guint activation_target (guint x);
+static guint activation_excluded (guint x);
 static void summon_code_init (SummonCode * self, GumStalker * stalker);
 static void summon_code_clear (SummonCode * self);
 static gpointer write_excluded_trampoline (gpointer page, gpointer target,
@@ -6241,6 +6251,102 @@ TESTCASE (sharing_should_survive_follow_and_invalidation_churn)
     sharing_loop_stop (&loops[i]);
 }
 
+TESTCASE (excluded_indirect_call_should_stay_excluded_after_activation)
+{
+  gconstpointer excluded_start = GUM_FUNCPTR_TO_POINTER (activation_excluded);
+  GumMemoryRange excluded;
+  GumStalkerTransformer * transformer;
+  SharingThread sharer;
+  GumFakeEventSink * sink;
+  guint result;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  excluded.base_address = GUM_ADDRESS (excluded_start);
+  excluded.size = 1;
+  gum_stalker_exclude (fixture->stalker, &excluded);
+
+  transformer = make_keyed_transformer ("activation");
+
+  sharing_thread_start (&sharer, fixture->stalker, transformer, GUM_EXEC,
+      activation_target, activation_indirect_caller);
+  sdc_await_run_confirmation (&sharer.channel);
+
+  sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
+  sink->mask = GUM_EXEC;
+
+  gum_stalker_follow_me (fixture->stalker, transformer, GUM_EVENT_SINK (sink));
+  gum_stalker_deactivate (fixture->stalker);
+  gum_stalker_activate (fixture->stalker,
+      GUM_FUNCPTR_TO_POINTER (activation_target));
+  activation_indirect_caller (3);
+  result = activation_caller (1);
+  activation_indirect_caller (5);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  sharing_thread_run_late (&sharer);
+  sharing_thread_finish (&sharer);
+
+  g_assert_cmpuint (result, ==, activation_target (1));
+  g_assert_cmpuint (count_execs_at (sink, excluded_start), ==, 3);
+  g_assert_cmpuint (count_execs_at (sharer.sink, excluded_start), ==, 0);
+
+  g_object_unref (sink);
+  g_object_unref (transformer);
+}
+
+TESTCASE (activation_window_should_link_its_own_blocks)
+{
+  const gsize page_size = gum_query_page_size ();
+  gpointer code;
+  GumArm64Writer cw;
+  gconstpointer loop = "loop";
+  GumMemoryRange excluded;
+  ActivationLoopFunc window_loop;
+  GumTestStalkerObserver * observer;
+  guint64 few_slow_paths, many_slow_paths;
+
+  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+
+  gum_arm64_writer_init (&cw, code);
+  gum_arm64_writer_put_label (&cw, loop);
+  gum_arm64_writer_put_sub_reg_reg_imm (&cw, ARM64_REG_W0, ARM64_REG_W0, 1);
+  gum_arm64_writer_put_cbnz_reg_label (&cw, ARM64_REG_W0, loop);
+  gum_arm64_writer_put_ret (&cw);
+  gum_arm64_writer_flush (&cw);
+  gum_arm64_writer_clear (&cw);
+  gum_memory_mark_code (code, page_size);
+
+  window_loop = GUM_POINTER_TO_FUNCPTR (ActivationLoopFunc,
+      gum_sign_code_pointer (code));
+
+  excluded.base_address = GUM_ADDRESS (code);
+  excluded.size = page_size;
+  gum_stalker_exclude (fixture->stalker, &excluded);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
+  run_activation_window (fixture->stalker, window_loop, 3, &observer->total);
+  few_slow_paths = run_activation_window (fixture->stalker, window_loop, 3,
+      &observer->total);
+  many_slow_paths = run_activation_window (fixture->stalker, window_loop, 1000,
+      &observer->total);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_object_unref (observer);
+
+  g_assert_cmpuint (many_slow_paths, ==, few_slow_paths);
+
+  gum_memory_free (code, page_size);
+}
+
 TESTCASE (summons_should_unfollow_thread_spinning_in_linked_code)
 {
   SummonCode code;
@@ -6875,6 +6981,81 @@ count_and_keep (GumStalkerIterator * iterator,
 
   while (gum_stalker_iterator_next (iterator, NULL))
     gum_stalker_iterator_keep (iterator);
+}
+
+static guint
+count_execs_at (GumFakeEventSink * sink,
+                gconstpointer location)
+{
+  guint n, i;
+
+  n = 0;
+  for (i = 0; i != sink->events->length; i++)
+  {
+    const GumEvent * ev = gum_metal_array_element_at (sink->events, i);
+
+    if (ev->type == GUM_EXEC && ev->exec.location == location)
+      n++;
+  }
+
+  return n;
+}
+
+STALKED_CODE static guint64
+run_activation_window (GumStalker * stalker,
+                       ActivationLoopFunc loop,
+                       guint n,
+                       const volatile guint64 * slow_paths)
+{
+  guint64 slow_paths_before;
+
+  slow_paths_before = *slow_paths;
+
+  gum_stalker_deactivate (stalker);
+  gum_stalker_activate (stalker, GUM_FUNCPTR_TO_POINTER (activation_target));
+  loop (n);
+  activation_caller (1);
+
+  return *slow_paths - slow_paths_before;
+}
+
+STALKED_CODE static guint
+activation_caller (guint x)
+{
+  volatile guint acc = x;
+  guint i;
+
+  for (i = 0; i != x; i++)
+    acc = activation_target (acc);
+
+  return acc;
+}
+
+static guint (* volatile activation_indirect_callee) (guint x) =
+    activation_excluded;
+
+STALKED_CODE static guint
+activation_indirect_caller (guint x)
+{
+  volatile guint acc = x;
+  guint i;
+
+  for (i = 0; i != x; i++)
+    acc = activation_indirect_callee (acc);
+
+  return acc;
+}
+
+STALKED_CODE static guint
+activation_target (guint x)
+{
+  return (x * 7) + 1;
+}
+
+STALKED_CODE static guint
+activation_excluded (guint x)
+{
+  return x ^ 0x1234;
 }
 
 static guint8 summon_read_buffer;
