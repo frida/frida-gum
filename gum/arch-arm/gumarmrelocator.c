@@ -34,12 +34,17 @@ static gboolean gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_vldr (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
+static gboolean gum_arm_relocator_rewrite_str (GumArmRelocator * self,
+    GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_mov (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_add (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_sub (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
+static void gum_arm_relocator_put_original_value (GumCodeGenCtx * ctx,
+    arm_reg dst_reg, arm_reg src_reg, arm_shifter shift, guint16 shift_value,
+    guint32 pushed_size);
 static gboolean gum_arm_relocator_rewrite_b (GumArmRelocator * self,
     cs_mode target_mode, GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_b_cond (GumArmRelocator * self,
@@ -285,6 +290,9 @@ gum_arm_relocator_write_one (GumArmRelocator * self)
     case ARM_INS_VLDR:
       rewritten = gum_arm_relocator_rewrite_vldr (self, &ctx);
       break;
+    case ARM_INS_STR:
+      rewritten = gum_arm_relocator_rewrite_str (self, &ctx);
+      break;
     case ARM_INS_MOV:
       rewritten = gum_arm_relocator_rewrite_mov (self, &ctx);
       break;
@@ -436,6 +444,7 @@ gum_arm_insn_is_conditional_and_pc_relative (const cs_insn * insn)
     case ARM_INS_LDR:
     case ARM_INS_LDRH:
     case ARM_INS_VLDR:
+    case ARM_INS_STR:
     case ARM_INS_MOV:
     case ARM_INS_ADD:
     case ARM_INS_SUB:
@@ -588,6 +597,76 @@ gum_arm_relocator_rewrite_vldr (GumArmRelocator * self,
   gum_arm_writer_put_vldr_reg_reg_offset (ctx->output, dst->reg, ARM_REG_R0,
       0);
   gum_arm_writer_put_pop_regs (ctx->output, 1, ARM_REG_R0);
+
+  return TRUE;
+}
+
+static gboolean
+gum_arm_relocator_rewrite_str (GumArmRelocator * self,
+                               GumCodeGenCtx * ctx)
+{
+  const cs_arm_op * src = &ctx->detail->operands[0];
+  const cs_arm_op * dst = &ctx->detail->operands[1];
+  arm_reg address_reg, value_reg;
+  guint32 pushed_size;
+
+  if (dst->type != ARM_OP_MEM || dst->mem.base != ARM_REG_PC ||
+      dst->mem.index == ARM_REG_PC || ctx->detail->writeback)
+  {
+    return FALSE;
+  }
+
+  address_reg = ARM_REG_R0;
+  while (address_reg == src->reg || address_reg == dst->mem.index)
+    address_reg++;
+
+  if (src->reg == ARM_REG_SP || src->reg == ARM_REG_PC)
+  {
+    value_reg = address_reg + 1;
+    while (value_reg == dst->mem.index)
+      value_reg++;
+
+    gum_arm_writer_put_push_regs (ctx->output, 2, address_reg, value_reg);
+    pushed_size = 2 * sizeof (guint32);
+  }
+  else
+  {
+    value_reg = src->reg;
+
+    gum_arm_writer_put_push_regs (ctx->output, 1, address_reg);
+    pushed_size = sizeof (guint32);
+  }
+
+  if (dst->mem.index == ARM_REG_INVALID)
+  {
+    gum_arm_writer_put_ldr_reg_address (ctx->output, address_reg,
+        ctx->pc + dst->mem.disp);
+  }
+  else
+  {
+    gum_arm_relocator_put_original_value (ctx, address_reg, dst->mem.index,
+        dst->shift.type, dst->shift.value, pushed_size);
+    if (dst->subtracted)
+    {
+      gum_arm_writer_put_rsb_reg_reg_imm (ctx->output, address_reg,
+          address_reg, 0);
+    }
+    gum_arm_writer_put_add_reg_u32 (ctx->output, address_reg, ctx->pc);
+  }
+
+  if (value_reg != src->reg)
+  {
+    gum_arm_relocator_put_original_value (ctx, value_reg, src->reg,
+        ARM_SFT_INVALID, 0, pushed_size);
+  }
+
+  gum_arm_writer_put_str_reg_reg_offset (ctx->output, value_reg, address_reg,
+      0);
+
+  if (value_reg != src->reg)
+    gum_arm_writer_put_pop_regs (ctx->output, 2, address_reg, value_reg);
+  else
+    gum_arm_writer_put_pop_regs (ctx->output, 1, address_reg);
 
   return TRUE;
 }
@@ -866,6 +945,30 @@ gum_arm_relocator_rewrite_sub (GumArmRelocator * self,
   }
 
   return TRUE;
+}
+
+static void
+gum_arm_relocator_put_original_value (GumCodeGenCtx * ctx,
+                                      arm_reg dst_reg,
+                                      arm_reg src_reg,
+                                      arm_shifter shift,
+                                      guint16 shift_value,
+                                      guint32 pushed_size)
+{
+  if (src_reg == ARM_REG_PC)
+  {
+    gum_arm_writer_put_ldr_reg_address (ctx->output, dst_reg, ctx->pc);
+    src_reg = dst_reg;
+  }
+  else if (src_reg == ARM_REG_SP)
+  {
+    gum_arm_writer_put_add_reg_reg_imm (ctx->output, dst_reg, ARM_REG_SP,
+        pushed_size);
+    src_reg = dst_reg;
+  }
+
+  gum_arm_writer_put_mov_reg_reg_shift (ctx->output, dst_reg, src_reg, shift,
+      shift_value);
 }
 
 static gboolean
