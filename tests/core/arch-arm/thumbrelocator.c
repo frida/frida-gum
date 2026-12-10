@@ -17,6 +17,8 @@ TESTLIST_BEGIN (thumbrelocator)
   TESTENTRY (adr_should_be_rewritten)
   TESTENTRY (adr_unaligned_should_be_rewritten)
   TESTENTRY (addh_should_be_rewritten_if_pc_relative)
+  TESTENTRY (addw_pc_should_be_rewritten)
+  TESTENTRY (subw_pc_should_be_rewritten)
   TESTENTRY (bl_sequence_should_be_rewritten)
   TESTENTRY (b_imm_t2_positive_should_be_rewritten)
   TESTENTRY (b_imm_t2_negative_should_be_rewritten)
@@ -30,6 +32,7 @@ TESTLIST_BEGIN (thumbrelocator)
   TESTENTRY (cbnz_should_be_rewritten)
   TESTENTRY (b_cond_should_be_rewritten)
   TESTENTRY (it_block_with_pc_relative_load_should_be_rewritten)
+  TESTENTRY (it_block_with_addw_pc_should_be_rewritten)
   TESTENTRY (it_block_with_b_should_be_rewritten)
   TESTENTRY (it_block_should_be_rewritten_as_a_whole)
   TESTENTRY (it_block_with_eoi_insn_should_be_rewritten)
@@ -344,6 +347,70 @@ TESTCASE (addh_should_be_rewritten_if_pc_relative)
 
   g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
   g_assert_cmpint (insn->id, ==, ARM_INS_ADD);
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  gum_thumb_writer_flush (&fixture->tw);
+  check_output (input, sizeof (input), fixture->output,
+      (guint16 *) expected_output, sizeof (expected_output));
+}
+
+TESTCASE (addw_pc_should_be_rewritten)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0xf20f),
+    GUINT16_TO_LE (0x080c),   /* addw r8, pc, #12 */
+  };
+  const guint16 expected_output_instructions[] = {
+    GUINT16_TO_LE (0xf8df),
+    GUINT16_TO_LE (0x8000),   /* ldr.w r8, [pc]     */
+    GUINT16_TO_LE (0xffff),   /* <calculated        */
+    GUINT16_TO_LE (0xffff),   /*  address goes here> */
+  };
+  gchar expected_output[4 * sizeof (guint16)];
+
+  guint32 calculated_address;
+  const cs_insn * insn = NULL;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  memcpy (expected_output, expected_output_instructions,
+      sizeof (expected_output_instructions));
+  calculated_address = ((fixture->rl.input_pc + 4) & ~(4 - 1)) + 12;
+  *((guint32 *) (expected_output + 4)) = calculated_address;
+
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 4);
+  g_assert_cmpint (insn->id, ==, ARM_INS_ADD);
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  gum_thumb_writer_flush (&fixture->tw);
+  check_output (input, sizeof (input), fixture->output,
+      (guint16 *) expected_output, sizeof (expected_output));
+}
+
+TESTCASE (subw_pc_should_be_rewritten)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0xf2af),
+    GUINT16_TO_LE (0x080c),   /* subw r8, pc, #12 */
+  };
+  const guint16 expected_output_instructions[] = {
+    GUINT16_TO_LE (0xf8df),
+    GUINT16_TO_LE (0x8000),   /* ldr.w r8, [pc]     */
+    GUINT16_TO_LE (0xffff),   /* <calculated        */
+    GUINT16_TO_LE (0xffff),   /*  address goes here> */
+  };
+  gchar expected_output[4 * sizeof (guint16)];
+
+  guint32 calculated_address;
+  const cs_insn * insn = NULL;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  memcpy (expected_output, expected_output_instructions,
+      sizeof (expected_output_instructions));
+  calculated_address = ((fixture->rl.input_pc + 4) & ~(4 - 1)) - 12;
+  *((guint32 *) (expected_output + 4)) = calculated_address;
+
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 4);
+  g_assert_cmpint (insn->id, ==, ARM_INS_SUB);
   g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
   gum_thumb_writer_flush (&fixture->tw);
   check_output (input, sizeof (input), fixture->output,
@@ -768,6 +835,48 @@ TESTCASE (it_block_with_pc_relative_load_should_be_rewritten)
   g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
   g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
   g_assert_false (gum_thumb_relocator_write_one (&fixture->rl));
+
+  check_output (input, sizeof (input), fixture->output, expected_output,
+      sizeof (expected_output));
+}
+
+TESTCASE (it_block_with_addw_pc_should_be_rewritten)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0x2800),      /* cmp r0, #0             */
+    GUINT16_TO_LE (0xbf08),      /* it eq                  */
+    GUINT16_TO_LE (0xf20f),
+    GUINT16_TO_LE (0x080c),      /* addweq r8, pc, #12     */
+  };
+  guint16 expected_output[] = {
+    GUINT16_TO_LE (0x2800),      /* cmp r0, #0             */
+    GUINT16_TO_LE (0xd000),      /* beq if_true            */
+    GUINT16_TO_LE (0xe001),      /* b next_instruction     */
+    /* if_true:                                            */
+    GUINT16_TO_LE (0xf8df),
+    GUINT16_TO_LE (0x8004),      /* ldr.w r8, [pc, #4]     */
+    /* next_instruction:                                   */
+    GUINT16_TO_LE (0xbf00),      /* nop                    */
+    GUINT16_TO_LE (0xffff),      /* <calculated            */
+    GUINT16_TO_LE (0xffff),      /*  address goes here>    */
+  };
+  guint32 calculated_address;
+  const cs_insn * insn;
+
+  SETUP_RELOCATOR_WITH (input);
+  insn = NULL;
+
+  calculated_address = ((fixture->rl.input_pc + 4 + 4) & ~(4 - 1)) + 12;
+  *((guint32 *) (expected_output + 6)) = calculated_address;
+
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 8);
+
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  g_assert_false (gum_thumb_relocator_write_one (&fixture->rl));
+  gum_thumb_writer_flush (&fixture->tw);
 
   check_output (input, sizeof (input), fixture->output, expected_output,
       sizeof (expected_output));

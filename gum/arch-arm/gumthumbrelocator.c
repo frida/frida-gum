@@ -41,6 +41,10 @@ static gboolean gum_thumb_relocator_rewrite_adr (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_add (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
+static gboolean gum_thumb_relocator_rewrite_sub (GumThumbRelocator * self,
+    GumCodeGenCtx * ctx);
+static gboolean gum_thumb_relocator_rewrite_pc_offset (
+    GumThumbRelocator * self, GumCodeGenCtx * ctx, gint sign);
 static gboolean gum_thumb_relocator_rewrite_b (GumThumbRelocator * self,
     cs_mode target_mode, GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_b_cond (GumThumbRelocator * self,
@@ -408,6 +412,9 @@ gum_thumb_relocator_write_instruction (GumThumbRelocator * self,
       break;
     case ARM_INS_ADD:
       rewritten = gum_thumb_relocator_rewrite_add (self, &ctx);
+      break;
+    case ARM_INS_SUB:
+      rewritten = gum_thumb_relocator_rewrite_sub (self, &ctx);
       break;
     case ARM_INS_B:
       if (self->it_block.active || gum_arm_branch_is_unconditional (ctx.insn))
@@ -784,6 +791,9 @@ gum_thumb_relocator_rewrite_add (GumThumbRelocator * self,
     return FALSE;
   }
 
+  if (ctx->detail->op_count == 3)
+    return gum_thumb_relocator_rewrite_pc_offset (self, ctx, 1);
+
   if (ctx->detail->op_count != 2)
     return FALSE;
   else if (src->type != ARM_OP_REG || src->reg != ARM_REG_PC)
@@ -795,6 +805,40 @@ gum_thumb_relocator_rewrite_add (GumThumbRelocator * self,
   gum_thumb_writer_put_ldr_reg_address (ctx->output, temp_reg, ctx->pc);
   gum_thumb_writer_put_add_reg_reg (ctx->output, dst->reg, temp_reg);
   gum_thumb_writer_put_pop_regs (ctx->output, 1, temp_reg);
+
+  return TRUE;
+}
+
+static gboolean
+gum_thumb_relocator_rewrite_sub (GumThumbRelocator * self,
+                                 GumCodeGenCtx * ctx)
+{
+  if (ctx->detail->op_count != 3)
+    return FALSE;
+
+  return gum_thumb_relocator_rewrite_pc_offset (self, ctx, -1);
+}
+
+static gboolean
+gum_thumb_relocator_rewrite_pc_offset (GumThumbRelocator * self,
+                                       GumCodeGenCtx * ctx,
+                                       gint sign)
+{
+  const cs_arm_op * dst = &ctx->detail->operands[0];
+  const cs_arm_op * src = &ctx->detail->operands[1];
+  const cs_arm_op * offset = &ctx->detail->operands[2];
+  GumAddress absolute_pc;
+
+  if (src->type != ARM_OP_REG || src->reg != ARM_REG_PC ||
+      offset->type != ARM_OP_IMM)
+  {
+    return FALSE;
+  }
+
+  absolute_pc = ctx->pc & ~((GumAddress) (4 - 1));
+
+  gum_thumb_writer_put_ldr_reg_address (ctx->output, dst->reg,
+      absolute_pc + (sign * offset->imm));
 
   return TRUE;
 }
