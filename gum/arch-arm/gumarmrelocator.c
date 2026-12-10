@@ -22,10 +22,14 @@ struct _GumCodeGenCtx
 };
 
 static gboolean gum_arm_branch_is_unconditional (const cs_insn * insn);
+static gboolean gum_arm_insn_is_conditional_and_pc_relative (
+    const cs_insn * insn);
 static gboolean gum_reg_dest_is_pc (const cs_insn * insn);
 static gboolean gum_reg_list_contains_pc (const cs_insn * insn,
     guint8 start_index);
 
+static gconstpointer gum_arm_relocator_put_skip_unless_condition (
+    GumArmRelocator * self, GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_vldr (GumArmRelocator * self,
@@ -258,6 +262,7 @@ gum_arm_relocator_write_one (GumArmRelocator * self)
 {
   const cs_insn * insn;
   GumCodeGenCtx ctx;
+  gconstpointer not_taken = NULL;
   gboolean rewritten;
 
   if ((insn = gum_arm_relocator_peek_next_write_insn (self)) == NULL)
@@ -267,6 +272,9 @@ gum_arm_relocator_write_one (GumArmRelocator * self)
   ctx.detail = &ctx.insn->detail->arm;
   ctx.pc = insn->address + 8;
   ctx.output = self->output;
+
+  if (gum_arm_insn_is_conditional_and_pc_relative (insn))
+    not_taken = gum_arm_relocator_put_skip_unless_condition (self, &ctx);
 
   switch (insn->id)
   {
@@ -307,6 +315,9 @@ gum_arm_relocator_write_one (GumArmRelocator * self)
 
   if (!rewritten)
     gum_arm_writer_put_bytes (ctx.output, insn->bytes, insn->size);
+
+  if (not_taken != NULL)
+    gum_arm_writer_put_label (ctx.output, not_taken);
 
   return TRUE;
 }
@@ -414,6 +425,44 @@ gum_arm_branch_is_unconditional (const cs_insn * insn)
 }
 
 static gboolean
+gum_arm_insn_is_conditional_and_pc_relative (const cs_insn * insn)
+{
+  const cs_arm * arm = &insn->detail->arm;
+  guint8 i;
+
+  switch (insn->id)
+  {
+    case ARM_INS_LDR:
+    case ARM_INS_VLDR:
+    case ARM_INS_MOV:
+    case ARM_INS_ADD:
+    case ARM_INS_SUB:
+      break;
+    default:
+      return FALSE;
+  }
+
+  if (arm->cc == ARM_CC_INVALID || arm->cc == ARM_CC_AL)
+    return FALSE;
+
+  for (i = 1; i != arm->op_count; i++)
+  {
+    const cs_arm_op * op = &arm->operands[i];
+
+    if (op->type == ARM_OP_REG && op->reg == ARM_REG_PC)
+      return TRUE;
+
+    if (op->type == ARM_OP_MEM &&
+        (op->mem.base == ARM_REG_PC || op->mem.index == ARM_REG_PC))
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+static gboolean
 gum_reg_dest_is_pc (const cs_insn * insn)
 {
   return insn->detail->arm.operands[0].reg == ARM_REG_PC;
@@ -432,6 +481,21 @@ gum_reg_list_contains_pc (const cs_insn * insn,
   }
 
   return FALSE;
+}
+
+static gconstpointer
+gum_arm_relocator_put_skip_unless_condition (GumArmRelocator * self,
+                                             GumCodeGenCtx * ctx)
+{
+  gsize unique_id = GPOINTER_TO_SIZE (ctx->output->code) << 1;
+  gconstpointer taken = GSIZE_TO_POINTER (unique_id | 1);
+  gconstpointer not_taken = GSIZE_TO_POINTER (unique_id | 0);
+
+  gum_arm_writer_put_b_cond_label (ctx->output, ctx->detail->cc, taken);
+  gum_arm_writer_put_b_label (ctx->output, not_taken);
+  gum_arm_writer_put_label (ctx->output, taken);
+
+  return not_taken;
 }
 
 static gboolean
