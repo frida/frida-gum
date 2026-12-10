@@ -721,15 +721,15 @@ gum_thumb_relocator_rewrite_ldr (GumThumbRelocator * self,
     return FALSE;
   }
 
-  if (dst->reg == ARM_REG_PC)
+  if (dst->reg == ARM_REG_PC || dst->reg == ARM_REG_SP)
   {
     target = ARM_REG_R0;
 
     /*
-     * Push the current PC onto the stack to make space. This will be
-     * overwritten with the correct address before it is popped.
+     * Push R1 onto the stack to make space. This will be overwritten with the
+     * correct address before it is popped.
      */
-    gum_thumb_writer_put_push_regs (ctx->output, 2, target, ARM_REG_PC);
+    gum_thumb_writer_put_push_regs (ctx->output, 2, target, ARM_REG_R1);
   }
   else
   {
@@ -745,6 +745,14 @@ gum_thumb_relocator_rewrite_ldr (GumThumbRelocator * self,
         4);
 
     gum_thumb_writer_put_pop_regs (ctx->output, 2, target, ARM_REG_PC);
+  }
+  else if (dst->reg == ARM_REG_SP)
+  {
+    gum_thumb_writer_put_str_reg_reg_offset (ctx->output, target, ARM_REG_SP,
+        4);
+    gum_thumb_writer_put_pop_regs (ctx->output, 1, target);
+    gum_thumb_writer_put_ldr_reg_reg_offset (ctx->output, ARM_REG_SP,
+        ARM_REG_SP, 0);
   }
 
   return TRUE;
