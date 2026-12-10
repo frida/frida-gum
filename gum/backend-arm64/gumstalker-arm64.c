@@ -88,7 +88,9 @@
 #define GUM_ADR_X16                     0x10000010
 #define GUM_PACIASP                     0xd503233f
 #define GUM_PACIBSP                     0xd503237f
-#ifdef HAVE_DARWIN
+#define GUM_PACIB_X16_SP                0xdac107f0
+#define GUM_XPACLRI                     0xd50320ff
+#if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN)
 # define GUM_PAC_RETURN_ADDRESS         GUM_PACIBSP
 # define GUM_PAC_RETURN_ADDRESS_ASM     "hint #27"
 #else
@@ -361,10 +363,11 @@ enum _GumArm64FixupForm
 
 static void gum_stalker_unwind_translator_iface_init (gpointer iface,
     gpointer iface_data);
-#ifndef HAVE_WINDOWS
 static gboolean gum_query_return_addresses_are_signed (void);
 static guint64 gum_sign_return_address (guint64 address);
 static guint gum_query_code_address_bits (void);
+#ifdef HAVE_WINDOWS
+static guint64 gum_apply_to_link_register (guint32 insn, guint64 value);
 #endif
 static void gum_stalker_dispose (GObject * object);
 static void gum_stalker_finalize (GObject * object);
@@ -634,6 +637,9 @@ static void gum_exec_ctx_write_end_call (GumExecCtx * ctx,
     GumArm64Writer * cw, gpointer ret_addr);
 static void gum_exec_ctx_write_end_call_bookkeeping (GumExecCtx * ctx,
     GumArm64Writer * cw, arm64_reg ctx_reg);
+#ifdef HAVE_WINDOWS
+static void gum_write_adr_x16 (GumArm64Writer * cw, GumAddress target);
+#endif
 static void gum_write_scratch_regs_to_shadow (GumArm64Writer * cw,
     arm64_reg ctx_reg);
 static void gum_exec_block_write_departure_check (GumExecBlock * block,
@@ -833,11 +839,11 @@ gum_stalker_init (GumStalker * self)
   self->cpu_features = gum_query_cpu_features ();
 #ifndef HAVE_WINDOWS
   if ((self->cpu_features & GUM_CPU_PTRAUTH) != 0)
+#endif
   {
     self->signs_return_addresses = gum_query_return_addresses_are_signed ();
     self->code_address_bits = gum_query_code_address_bits ();
   }
-#endif
   if (gum_query_rwx_support () != GUM_RWX_NONE)
     self->code_write_mode = GUM_CODE_WRITE_IN_PLACE;
   else if (gum_memory_can_alias_writable ())
@@ -853,8 +859,6 @@ gum_stalker_init (GumStalker * self)
   gum_unwind_broker_add_pc_translator (self->unwind_broker,
       GUM_UNWIND_PC_TRANSLATOR (self));
 }
-
-#ifndef HAVE_WINDOWS
 
 static gboolean
 gum_query_return_addresses_are_signed (void)
@@ -874,21 +878,64 @@ gum_query_return_addresses_are_signed (void)
 static guint64
 gum_sign_return_address (guint64 address)
 {
+#ifdef HAVE_WINDOWS
+  return gum_apply_to_link_register (GUM_PAC_RETURN_ADDRESS, address);
+#else
   register guint64 lr asm ("x30") = address;
 
   asm volatile (GUM_PAC_RETURN_ADDRESS_ASM : "+r" (lr));
 
   return lr;
+#endif
 }
 
 static guint
 gum_query_code_address_bits (void)
 {
+#ifdef HAVE_WINDOWS
+  return g_bit_storage (gum_apply_to_link_register (GUM_XPACLRI,
+      G_MAXUINT64 >> 9));
+#else
   register guint64 lr asm ("x30") = G_MAXUINT64 >> 9;
 
   asm volatile ("hint #7" : "+r" (lr));
 
   return g_bit_storage (lr);
+#endif
+}
+
+#ifdef HAVE_WINDOWS
+
+static guint64
+gum_apply_to_link_register (guint32 insn,
+                            guint64 value)
+{
+  gsize page_size;
+  gpointer code;
+  GumArm64Writer cw;
+  guint64 (* apply) (guint64 value);
+  guint64 result;
+
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+
+  gum_arm64_writer_init (&cw, code);
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_X16, ARM64_REG_LR);
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_LR, ARM64_REG_X0);
+  gum_arm64_writer_put_instruction (&cw, insn);
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_X0, ARM64_REG_LR);
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_LR, ARM64_REG_X16);
+  gum_arm64_writer_put_ret (&cw);
+  gum_arm64_writer_flush (&cw);
+  gum_memory_mark_code (code, gum_arm64_writer_offset (&cw));
+  gum_arm64_writer_clear (&cw);
+
+  apply = GUM_POINTER_TO_FUNCPTR (guint64 (*) (guint64), code);
+  result = apply (value);
+
+  gum_memory_free (code, page_size);
+
+  return result;
 }
 
 #endif
@@ -6065,16 +6112,32 @@ gum_exec_ctx_write_end_call (GumExecCtx * ctx,
         ctx->store->ctx_slot->cells[GUM_EXEC_CTX_CELL_SPILL].layout
         .value_offset;
     const GumAddress generated_return = cw->pc;
+    gconstpointer plain_return = cw->code + 3;
 
     gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X16, ARM64_REG_X18,
         spill_offset);
     gum_exec_ctx_write_end_call_bookkeeping (ctx, cw, ARM64_REG_X16);
-    gum_arm64_writer_put_instruction (cw, GUM_ADR_X16 |
-        (((((gint64) generated_return - (gint64) cw->pc) >> 2) &
-          GUM_INT19_MASK) << 5));
+    gum_write_adr_x16 (cw, generated_return);
     gum_arm64_writer_put_eor_reg_reg_reg (cw, ARM64_REG_X16, ARM64_REG_X16,
         ARM64_REG_LR);
-    gum_arm64_writer_put_cbnz_reg_label (cw, ARM64_REG_X16, done);
+    if (ctx->stalker->signs_return_addresses)
+    {
+      gum_arm64_writer_put_cbz_reg_label (cw, ARM64_REG_X16, plain_return);
+      gum_write_adr_x16 (cw, generated_return);
+      gum_arm64_writer_put_instruction (cw, GUM_PACIB_X16_SP);
+      gum_arm64_writer_put_eor_reg_reg_reg (cw, ARM64_REG_X16, ARM64_REG_X16,
+          ARM64_REG_LR);
+      gum_arm64_writer_put_cbnz_reg_label (cw, ARM64_REG_X16, done);
+      gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_LR,
+          GUM_ADDRESS (ret_addr));
+      gum_arm64_writer_put_instruction (cw, GUM_PAC_RETURN_ADDRESS);
+      gum_arm64_writer_put_b_label (cw, done);
+    }
+    else
+    {
+      gum_arm64_writer_put_cbnz_reg_label (cw, ARM64_REG_X16, done);
+    }
+    gum_arm64_writer_put_label (cw, plain_return);
     gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_LR,
         GUM_ADDRESS (ret_addr));
     gum_arm64_writer_put_label (cw, done);
@@ -6128,6 +6191,20 @@ gum_exec_ctx_write_end_call_bookkeeping (GumExecCtx * ctx,
   gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X21, ctx_reg,
       gum_scratch_shadow_offset (ARM64_REG_X21));
 }
+
+#ifdef HAVE_WINDOWS
+
+static void
+gum_write_adr_x16 (GumArm64Writer * cw,
+                   GumAddress target)
+{
+  gint64 distance = (gint64) target - (gint64) cw->pc;
+
+  gum_arm64_writer_put_instruction (cw, GUM_ADR_X16 |
+      (((distance >> 2) & GUM_INT19_MASK) << 5));
+}
+
+#endif
 
 static void
 gum_write_scratch_regs_to_shadow (GumArm64Writer * cw,

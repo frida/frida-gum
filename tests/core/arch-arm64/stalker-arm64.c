@@ -44,7 +44,7 @@
 #define GUARDED_STACK_PROBE_RUNNING 0
 #define GUARDED_STACK_PROBE_GO 1
 #define GUARDED_STACK_PROBE_N_FLAGS 2
-#ifdef HAVE_DARWIN
+#if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN)
 # define TEST_PAC_RETURN_ADDRESS 0xd503237f
 # define TEST_AUTHENTICATED_RET 0xd65f0fff
 #else
@@ -1448,6 +1448,7 @@ static void test_excluded_call_return (TestArm64StalkerFixture * fixture,
     TestCallKind call_kind, ExcludedCalleeKind callee_kind);
 static gsize put_excluded_call (GumArm64Writer * cw, TestCallKind call_kind,
     ExcludedCalleeKind callee_kind, guint64 callee, gsize * return_offset);
+static guint64 sign_return_address (guint64 address);
 static void test_call_through_stub (TestArm64StalkerFixture * fixture,
     TestStubKind stub_kind, TestCallKind call_kind);
 static gpointer run_stalked_briefly (gpointer data);
@@ -4399,9 +4400,11 @@ test_excluded_call_return (TestArm64StalkerFixture * fixture,
   guint64 stalked_regs[11] = { 0, };
 
   if (callee_kind == EXCLUDED_CALLEE_SIGNING &&
-      (gum_query_cpu_features () & GUM_CPU_PTRAUTH) == 0)
+      sign_return_address (0x10000) == 0x10000 &&
+      sign_return_address (0x20000) == 0x20000)
   {
-    g_test_skip ("Pointer authentication not supported by this CPU");
+    g_test_skip ("Return addresses are not signed here: signing 0x10000 and "
+        "0x20000 left both unchanged");
     return;
   }
 
@@ -4520,6 +4523,38 @@ put_excluded_call (GumArm64Writer * cw,
   }
 
   return callee_offset;
+}
+
+static guint64
+sign_return_address (guint64 address)
+{
+  gsize page_size;
+  guint8 * code;
+  GumArm64Writer cw;
+  guint64 (* sign) (guint64 address);
+  guint64 result;
+
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+
+  gum_arm64_writer_init (&cw, code);
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_X16, ARM64_REG_X30);
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_X30, ARM64_REG_X0);
+  gum_arm64_writer_put_instruction (&cw, TEST_PAC_RETURN_ADDRESS);
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_X0, ARM64_REG_X30);
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_X30, ARM64_REG_X16);
+  gum_arm64_writer_put_ret (&cw);
+  gum_arm64_writer_flush (&cw);
+  gum_memory_mark_code (code, gum_arm64_writer_offset (&cw));
+  gum_arm64_writer_clear (&cw);
+
+  sign = GUM_POINTER_TO_FUNCPTR (guint64 (*) (guint64),
+      gum_sign_code_pointer (code));
+  result = sign (address);
+
+  gum_memory_free (code, page_size);
+
+  return result;
 }
 
 TESTCASE (exclusions_can_be_given_per_follow)
