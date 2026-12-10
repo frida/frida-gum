@@ -31,6 +31,9 @@
 
 #define GUM_ARM64_LOGICAL_PAGE_SIZE 4096
 
+#define GUM_BTI_C 0xd503245f
+#define GUM_STP_X16_X30_SP_PRE_DEC_16 0xa9bf7bf0
+
 #define GUM_FRAME_OFFSET_CPU_CONTEXT 0
 #define GUM_FRAME_OFFSET_NEXT_HOP \
     (GUM_FRAME_OFFSET_CPU_CONTEXT + sizeof (GumCpuContext))
@@ -82,6 +85,8 @@ static gboolean gum_find_code_range (gconstpointer address,
     GumMemoryRange * range);
 static gboolean gum_interceptor_backend_write_custom_redirect (
     GumInterceptorBackend * self, GumFunctionContext * ctx, gpointer target);
+
+static gboolean gum_is_plt_header (gconstpointer address);
 
 static GumThunkSet * gum_interceptor_backend_get_thunks (
     GumInterceptorBackend * self, arm64_reg scratch_reg);
@@ -1316,7 +1321,11 @@ _gum_interceptor_backend_resolve_redirect (GumInterceptorBackend * self,
 
   target = gum_arm64_reader_try_get_relative_jump_target (address);
   if (target == NULL)
+  {
     target = gum_arm64_reader_try_get_indirect_jump_target (address);
+    if (target != NULL && gum_is_plt_header (gum_strip_code_pointer (target)))
+      target = NULL;
+  }
 
   return target;
 }
@@ -1378,6 +1387,17 @@ _gum_interceptor_backend_detect_hook_size (gconstpointer code,
   }
 
   return 0;
+}
+
+static gboolean
+gum_is_plt_header (gconstpointer address)
+{
+  const guint32 * code = address;
+
+  if (GUINT32_FROM_LE (code[0]) == GUM_BTI_C)
+    code++;
+
+  return GUINT32_FROM_LE (code[0]) == GUM_STP_X16_X30_SP_PRE_DEC_16;
 }
 
 static GumThunkSet *
