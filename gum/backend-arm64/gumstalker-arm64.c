@@ -84,6 +84,7 @@
 #define GUM_B_IMM                       0x14000000
 #define GUM_NOP                         0xd503201f
 #define GUM_STLR_W17_X16                0x889ffe11
+#define GUM_STLR_WZR_X17                0x889ffe3f
 #define GUM_ADR_X16                     0x10000010
 #define GUM_PACIASP                     0xd503233f
 #define GUM_PACIBSP                     0xd503237f
@@ -175,10 +176,10 @@ struct _GumCallProbe
 
 enum _GumExecCtxState
 {
+  GUM_EXEC_CTX_DEPARTED,
   GUM_EXEC_CTX_ACTIVE,
   GUM_EXEC_CTX_UNFOLLOW_PENDING,
   GUM_EXEC_CTX_DESTROY_PENDING,
-  GUM_EXEC_CTX_DEPARTED
 };
 
 enum _GumPrologType
@@ -413,6 +414,7 @@ static void gum_stalker_invalidate_block (GumExecCtx * ctx,
     GumExecBlock * block, GumActivation * activation);
 static void gum_stalker_invalidate_block_owned_by_thread (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
+static gboolean gum_exec_ctx_is_following (GumExecCtx * ctx);
 
 static GumCallProbe * gum_call_probe_ref (GumCallProbe * probe);
 static void gum_call_probe_unref (GumCallProbe * probe);
@@ -431,6 +433,10 @@ static GumExecCtx * gum_stalker_find_exec_ctx_by_stack_address (
 
 static gpointer gum_stalker_obtain_departure_gate (GumStalker * self);
 static gpointer gum_stalker_create_departure_gate (GumStalker * self);
+static void gum_write_stack_departure_gate (GumArm64Writer * cw);
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+static void gum_write_cell_departure_gate (GumArm64Writer * cw);
+#endif
 static void gum_stalker_deinit_departure_gate (void);
 
 static GumAddress gum_stalker_translate_unwind_pc (
@@ -518,6 +524,8 @@ static void gum_exec_ctx_write_load_current_ctx (GumExecCtx * ctx,
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
 static void gum_write_load_ctx_from_slot (const GumThreadCellLayout * layout,
     GumArm64Writer * cw, arm64_reg reg);
+static arm64_reg gum_write_load_thread_cells_base (
+    const GumThreadCellLayout * layout, GumArm64Writer * cw, arm64_reg reg);
 #endif
 static void gum_write_load_ctx_from_prolog_frame (GumArm64Writer * cw,
     arm64_reg reg);
@@ -707,6 +715,9 @@ static gpointer gum_thread_exit_address;
 
 static GumIcEntry ** gum_no_branch_targets;
 static gpointer gum_departure_gate;
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+static gpointer gum_cell_departure_gate;
+#endif
 
 gboolean
 gum_stalker_is_supported (void)
@@ -1841,7 +1852,7 @@ gum_stalker_invalidate_block (GumExecCtx * ctx,
   {
     _gum_exec_block_invalidate (block);
   }
-  else if (g_atomic_int_get (&ctx->state) < GUM_EXEC_CTX_DESTROY_PENDING)
+  else if (gum_exec_ctx_is_following (ctx))
   {
     gum_process_modify_thread (ctx->thread_id,
         gum_stalker_invalidate_block_owned_by_thread, block,
@@ -1857,6 +1868,14 @@ gum_stalker_invalidate_block_owned_by_thread (GumThreadId thread_id,
   GumExecBlock * block = user_data;
 
   _gum_exec_block_invalidate (block);
+}
+
+static gboolean
+gum_exec_ctx_is_following (GumExecCtx * ctx)
+{
+  gint state = g_atomic_int_get (&ctx->state);
+
+  return state == GUM_EXEC_CTX_ACTIVE || state == GUM_EXEC_CTX_UNFOLLOW_PENDING;
 }
 
 GumProbeId
@@ -2229,6 +2248,12 @@ _gum_stalker_set_code_range_size (GumStalker * self,
 }
 
 void
+_gum_stalker_force_embedded_cells (GumStalker * self)
+{
+  self->uses_thread_cells = FALSE;
+}
+
+void
 _gum_stalker_set_entry_reach (GumStalker * self,
                               gsize reach)
 {
@@ -2285,7 +2310,7 @@ gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
     GumExecCtx * candidate = cur->data;
 
     if (candidate->thread_id == thread_id &&
-        g_atomic_int_get (&candidate->state) < GUM_EXEC_CTX_DESTROY_PENDING)
+        gum_exec_ctx_is_following (candidate))
     {
       ctx = candidate;
       break;
@@ -2373,13 +2398,14 @@ gum_stalker_create_departure_gate (GumStalker * self)
   gum_arm64_writer_init (&cw, NULL);
   gum_reset_code_writer (&cw, gate, writable_delta, NULL);
 
-  gum_arm64_writer_put_ldr_reg_u32 (&cw, ARM64_REG_W17, GUM_EXEC_CTX_DEPARTED);
-  gum_arm64_writer_put_instruction (&cw, GUM_STLR_W17_X16);
-  gum_arm64_writer_put_ldp_reg_reg_reg_offset (&cw, ARM64_REG_X16,
-      ARM64_REG_X17, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
-  gum_arm64_writer_put_add_reg_reg_imm (&cw, ARM64_REG_SP, ARM64_REG_SP,
-      GUM_RED_ZONE_SIZE + 16);
-  gum_arm64_writer_put_br_reg_no_auth (&cw, ARM64_REG_X17);
+  gum_write_stack_departure_gate (&cw);
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+  if (_gum_stalker_exec_ctx_slot.has_layout)
+  {
+    gum_cell_departure_gate = GSIZE_TO_POINTER (cw.pc);
+    gum_write_cell_departure_gate (&cw);
+  }
+#endif
 
   gum_arm64_writer_flush (&cw);
   _gum_stalker_freeze (self, gate, gum_arm64_writer_offset (&cw));
@@ -2389,6 +2415,40 @@ gum_stalker_create_departure_gate (GumStalker * self)
 
   return gate;
 }
+
+static void
+gum_write_stack_departure_gate (GumArm64Writer * cw)
+{
+  gum_arm64_writer_put_ldr_reg_u32 (cw, ARM64_REG_W17, GUM_EXEC_CTX_DEPARTED);
+  gum_arm64_writer_put_instruction (cw, GUM_STLR_W17_X16);
+  gum_arm64_writer_put_ldp_reg_reg_reg_offset (cw, ARM64_REG_X16,
+      ARM64_REG_X17, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
+  gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
+      GUM_RED_ZONE_SIZE + 16);
+  gum_arm64_writer_put_br_reg_no_auth (cw, ARM64_REG_X17);
+}
+
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+
+static void
+gum_write_cell_departure_gate (GumArm64Writer * cw)
+{
+  const GumThreadCellLayout * spill =
+      &_gum_stalker_exec_ctx_slot.cells[GUM_EXEC_CTX_CELL_SPILL].layout;
+  arm64_reg base;
+
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X16, ARM64_REG_X17,
+      G_STRUCT_OFFSET (GumExecCtx, departure_target) -
+      G_STRUCT_OFFSET (GumExecCtx, state));
+  gum_arm64_writer_put_instruction (cw, GUM_STLR_WZR_X17);
+  gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X17, ARM64_REG_X16);
+  base = gum_write_load_thread_cells_base (spill, cw, ARM64_REG_X16);
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X16, base,
+      spill->value_offset);
+  gum_arm64_writer_put_br_reg_no_auth (cw, ARM64_REG_X17);
+}
+
+#endif
 
 static void
 gum_stalker_deinit_departure_gate (void)
@@ -2683,7 +2743,30 @@ static void
 gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx,
                                     GumArm64Writer * cw)
 {
+  gpointer stack_gate;
+
   ctx->departure_thunk = GSIZE_TO_POINTER (cw->pc);
+
+  stack_gate = gum_stalker_obtain_departure_gate (ctx->stalker);
+
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+  if (ctx->stalker->uses_thread_cells)
+  {
+    const GumThreadCellLayout * spill =
+        &_gum_stalker_exec_ctx_slot.cells[GUM_EXEC_CTX_CELL_SPILL].layout;
+    arm64_reg base;
+
+    base = gum_write_load_thread_cells_base (spill, cw, ARM64_REG_X17);
+    gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X16, base,
+        spill->value_offset);
+    gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X17,
+        GUM_ADDRESS (&ctx->state));
+    gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X16,
+        GUM_ADDRESS (gum_cell_departure_gate));
+    gum_arm64_writer_put_br_reg_no_auth (cw, ARM64_REG_X16);
+    return;
+  }
+#endif
 
   gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
       GUM_RED_ZONE_SIZE + 16);
@@ -2698,7 +2781,7 @@ gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx,
   gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X16,
       GUM_ADDRESS (&ctx->state));
   gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X17,
-      GUM_ADDRESS (gum_stalker_obtain_departure_gate (ctx->stalker)));
+      GUM_ADDRESS (stack_gate));
   gum_arm64_writer_put_br_reg_no_auth (cw, ARM64_REG_X17);
 }
 
@@ -3933,28 +4016,36 @@ gum_write_load_ctx_from_slot (const GumThreadCellLayout * layout,
                               GumArm64Writer * cw,
                               arm64_reg reg)
 {
-#if defined (HAVE_WINDOWS)
-  gum_arm64_writer_put_ldr_reg_reg_offset (cw, reg, ARM64_REG_X18,
+  arm64_reg base;
+
+  base = gum_write_load_thread_cells_base (layout, cw, reg);
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, reg, base,
       layout->value_offset);
-#elif defined (HAVE_DARWIN)
+  gum_arm64_writer_put_eor_reg_reg_imm (cw, reg, reg, GUM_EXEC_CTX_COOKIE);
+}
+
+static arm64_reg
+gum_write_load_thread_cells_base (const GumThreadCellLayout * layout,
+                                  GumArm64Writer * cw,
+                                  arm64_reg reg)
+{
+#if defined (HAVE_WINDOWS)
+  return ARM64_REG_X18;
+#else
+# if defined (HAVE_DARWIN)
   gum_arm64_writer_put_mrs (cw, reg, GUM_ARM64_SYSREG_TPIDRRO_EL0);
   gum_arm64_writer_put_and_reg_reg_imm (cw, reg, reg, (guint64) -8);
-  gum_arm64_writer_put_ldr_reg_reg_offset (cw, reg, reg,
-      layout->value_offset);
-#elif defined (HAVE_GLIBC)
+# elif defined (HAVE_GLIBC)
   gum_arm64_writer_put_mrs (cw, reg, GUM_ARM64_SYSREG_TPIDR_EL0);
   gum_arm64_writer_put_sub_reg_reg_imm (cw, reg, reg,
       -layout->thread_pointer_bias);
-  gum_arm64_writer_put_ldr_reg_reg_offset (cw, reg, reg,
-      layout->value_offset);
-#elif defined (HAVE_ANDROID)
+# elif defined (HAVE_ANDROID)
   gum_arm64_writer_put_mrs (cw, reg, GUM_ARM64_SYSREG_TPIDR_EL0);
   gum_arm64_writer_put_ldur_reg_reg_offset (cw, reg, reg,
       GUM_STALKER_BIONIC_TLS_SLOT_OFFSET);
-  gum_arm64_writer_put_ldr_reg_reg_offset (cw, reg, reg,
-      layout->value_offset);
+# endif
+  return reg;
 #endif
-  gum_arm64_writer_put_eor_reg_reg_imm (cw, reg, reg, GUM_EXEC_CTX_COOKIE);
 }
 #endif
 

@@ -103,6 +103,7 @@ G_GNUC_INTERNAL void _gum_stalker_enumerate_current_code (
 G_GNUC_INTERNAL guint _gum_stalker_get_current_branch_target_index_bits (void);
 G_GNUC_INTERNAL void _gum_stalker_set_code_range_size (GumStalker * self,
     gsize size);
+G_GNUC_INTERNAL void _gum_stalker_force_embedded_cells (GumStalker * self);
 G_GNUC_INTERNAL void _gum_stalker_set_entry_reach (GumStalker * self,
     gsize reach);
 G_GNUC_INTERNAL guint _gum_stalker_get_entry_gate_visits (GumStalker * self);
