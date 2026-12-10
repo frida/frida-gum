@@ -24,6 +24,7 @@ struct _GumThumbWriter
   gboolean flush_on_destroy;
 
   GumOS target_os;
+  GumCpuFeatures cpu_features;
 
   guint16 * base;
   guint16 * code;
@@ -72,6 +73,8 @@ GUM_API void gum_thumb_writer_put_call_reg_with_arguments_array (
 GUM_API void gum_thumb_writer_put_branch_address (GumThumbWriter * self,
     GumAddress address);
 
+GUM_API void gum_thumb_writer_put_branch_link_address (GumThumbWriter * self,
+    GumAddress address);
 GUM_API gboolean gum_thumb_writer_can_branch_directly_between (
     GumThumbWriter * self, GumAddress from, GumAddress to);
 GUM_API void gum_thumb_writer_put_b_imm (GumThumbWriter * self,

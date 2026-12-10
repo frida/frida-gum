@@ -13,6 +13,14 @@ TESTLIST_BEGIN (thumbwriter)
   TESTENTRY (b_cond_label_wide)
   TESTENTRY (cbz_reg_label)
   TESTENTRY (far_branch_should_not_touch_stack)
+  TESTENTRY (far_branch_should_not_touch_stack_without_thumb2)
+  TESTENTRY (far_branch_at_unaligned_pc_without_thumb2)
+  TESTENTRY (near_branch_without_thumb2)
+  TESTENTRY (far_call_should_not_touch_stack)
+  TESTENTRY (far_call_should_not_touch_stack_without_thumb2)
+  TESTENTRY (far_call_at_unaligned_pc_without_thumb2)
+  TESTENTRY (near_call_without_thumb2)
+  TESTENTRY (near_call_to_arm_at_unaligned_pc)
   TESTENTRY (cbz_reg_label_too_short)
   TESTENTRY (cbz_reg_label_minimum)
   TESTENTRY (cbz_reg_label_maximum)
@@ -38,6 +46,10 @@ TESTLIST_BEGIN (thumbwriter)
   TESTENTRY (commit_literals_without_literals_should_be_noop)
 #ifdef HAVE_ARM
   TESTENTRY (ldr_in_large_block)
+  TESTENTRY (far_branch_should_reach_target)
+  TESTENTRY (far_branch_should_reach_target_without_thumb2)
+  TESTENTRY (far_call_should_return_from_target)
+  TESTENTRY (far_call_should_return_from_target_without_thumb2)
 #endif
   TESTENTRY (ldr_reg_reg_offset)
   TESTENTRY (ldr_reg_reg)
@@ -67,10 +79,21 @@ TESTLIST_BEGIN (thumbwriter)
   TESTENTRY (rev_reg_reg)
 
   TESTENTRY (nop)
+  TESTENTRY (nop_without_thumb2)
 TESTLIST_END ()
 
 #ifdef HAVE_ARM
+typedef enum _FarTransfer FarTransfer;
+
+enum _FarTransfer
+{
+  FAR_TRANSFER_BRANCH,
+  FAR_TRANSFER_CALL,
+};
+
 static void gum_emit_ldr_in_large_block (gpointer mem, gpointer user_data);
+static void assert_far_transfer_reaches_target (FarTransfer transfer,
+    GumCpuFeatures cpu_features);
 #endif
 
 TESTCASE (cmp_reg_imm)
@@ -145,6 +168,113 @@ TESTCASE (far_branch_should_not_touch_stack)
   gum_thumb_writer_flush (&fixture->tw);
   assert_output_n_equals (0, 0xf8df);
   assert_output_n_equals (1, 0xf000);
+}
+
+TESTCASE (far_branch_should_not_touch_stack_without_thumb2)
+{
+  GumAddress target = fixture->tw.pc + 0x4000000;
+
+  fixture->tw.cpu_features = 0;
+  gum_thumb_writer_put_branch_address (&fixture->tw, target | 1);
+  gum_thumb_writer_flush (&fixture->tw);
+  assert_output_n_equals (0, 0x4778); /* bx pc */
+  assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
+  assert_output_word_n_equals (2, 0xe51ff004); /* ldr pc, [pc, #-4] */
+  assert_output_word_n_equals (4, target | 1);
+}
+
+TESTCASE (far_branch_at_unaligned_pc_without_thumb2)
+{
+  GumAddress target = fixture->tw.pc + 0x4000000;
+
+  fixture->tw.cpu_features = 0;
+  gum_thumb_writer_put_nop (&fixture->tw);
+  gum_thumb_writer_put_branch_address (&fixture->tw, target | 1);
+  gum_thumb_writer_flush (&fixture->tw);
+  assert_output_n_equals (0, 0x46c0); /* mov r8, r8 */
+  assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
+  assert_output_n_equals (2, 0x4778); /* bx pc */
+  assert_output_n_equals (3, 0x46c0); /* mov r8, r8 */
+  assert_output_word_n_equals (4, 0xe51ff004); /* ldr pc, [pc, #-4] */
+  assert_output_word_n_equals (6, target | 1);
+}
+
+TESTCASE (near_branch_without_thumb2)
+{
+  fixture->tw.cpu_features = 0;
+  gum_thumb_writer_put_branch_address (&fixture->tw,
+      (fixture->tw.pc + 0x100) | 1);
+  assert_output_n_equals (0, 0xe07e); /* b pc + 0x100 */
+}
+
+TESTCASE (far_call_should_not_touch_stack)
+{
+  GumAddress start = fixture->tw.pc;
+  GumAddress target = start + 0x4000000;
+
+  gum_thumb_writer_put_branch_link_address (&fixture->tw, target | 1);
+  gum_thumb_writer_flush (&fixture->tw);
+  assert_output_n_equals (0, 0xf8df); /* ldr.w lr, [pc, #4] */
+  assert_output_n_equals (1, 0xe004);
+  assert_output_n_equals (2, 0xf8df); /* ldr.w pc, [pc, #4] */
+  assert_output_n_equals (3, 0xf004);
+  assert_output_word_n_equals (4, (start + 8) | 1);
+  assert_output_word_n_equals (6, target | 1);
+}
+
+TESTCASE (far_call_should_not_touch_stack_without_thumb2)
+{
+  GumAddress start = fixture->tw.pc;
+  GumAddress target = start + 0x4000000;
+
+  fixture->tw.cpu_features = 0;
+  gum_thumb_writer_put_branch_link_address (&fixture->tw, target | 1);
+  gum_thumb_writer_flush (&fixture->tw);
+  assert_output_n_equals (0, 0x4778); /* bx pc */
+  assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
+  assert_output_word_n_equals (2, 0xe59fe000); /* ldr lr, [pc] */
+  assert_output_word_n_equals (4, 0xe59ff000); /* ldr pc, [pc] */
+  assert_output_word_n_equals (6, (start + 20) | 1);
+  assert_output_word_n_equals (8, target | 1);
+}
+
+TESTCASE (far_call_at_unaligned_pc_without_thumb2)
+{
+  GumAddress start = fixture->tw.pc;
+  GumAddress target = start + 0x4000000;
+
+  fixture->tw.cpu_features = 0;
+  gum_thumb_writer_put_nop (&fixture->tw);
+  gum_thumb_writer_put_branch_link_address (&fixture->tw, target);
+  gum_thumb_writer_flush (&fixture->tw);
+  assert_output_n_equals (0, 0x46c0); /* mov r8, r8 */
+  assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
+  assert_output_n_equals (2, 0x4778); /* bx pc */
+  assert_output_n_equals (3, 0x46c0); /* mov r8, r8 */
+  assert_output_word_n_equals (4, 0xe59fe000); /* ldr lr, [pc] */
+  assert_output_word_n_equals (6, 0xe59ff000); /* ldr pc, [pc] */
+  assert_output_word_n_equals (8, (start + 24) | 1);
+  assert_output_word_n_equals (10, target);
+}
+
+TESTCASE (near_call_without_thumb2)
+{
+  fixture->tw.cpu_features = 0;
+  gum_thumb_writer_put_branch_link_address (&fixture->tw,
+      (fixture->tw.pc + 0x100) | 1);
+  assert_output_n_equals (0, 0xf000); /* bl pc + 0x100 */
+  assert_output_n_equals (1, 0xf87e);
+}
+
+TESTCASE (near_call_to_arm_at_unaligned_pc)
+{
+  gum_thumb_writer_put_nop (&fixture->tw);
+  gum_thumb_writer_put_branch_link_address (&fixture->tw,
+      fixture->tw.pc + 0x102);
+  assert_output_n_equals (0, 0xbf00); /* nop */
+  assert_output_n_equals (1, 0xbf00); /* nop */
+  assert_output_n_equals (2, 0xf000); /* blx pc + 0xfc */
+  assert_output_n_equals (3, 0xe87e);
 }
 
 TESTCASE (cbz_reg_label)
@@ -542,6 +672,94 @@ gum_emit_ldr_in_large_block (gpointer mem,
   gum_thumb_writer_put_bx_reg (&tw, ARM_REG_LR);
 
   gum_thumb_writer_clear (&tw);
+}
+
+TESTCASE (far_branch_should_reach_target)
+{
+  if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
+  {
+    g_test_skip ("CPU does not support Thumb-2");
+    return;
+  }
+
+  assert_far_transfer_reaches_target (FAR_TRANSFER_BRANCH, GUM_CPU_THUMB2);
+}
+
+TESTCASE (far_branch_should_reach_target_without_thumb2)
+{
+  assert_far_transfer_reaches_target (FAR_TRANSFER_BRANCH, 0);
+}
+
+TESTCASE (far_call_should_return_from_target)
+{
+  if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
+  {
+    g_test_skip ("CPU does not support Thumb-2");
+    return;
+  }
+
+  assert_far_transfer_reaches_target (FAR_TRANSFER_CALL, GUM_CPU_THUMB2);
+}
+
+TESTCASE (far_call_should_return_from_target_without_thumb2)
+{
+  assert_far_transfer_reaches_target (FAR_TRANSFER_CALL, 0);
+}
+
+static void
+assert_far_transfer_reaches_target (FarTransfer transfer,
+                                    GumCpuFeatures cpu_features)
+{
+  const gsize distance = 32 * 1024 * 1024;
+  const gsize caller_offsets[] = { 0, 64 + 2 };
+  gsize page_size, size, i;
+  guint8 * region;
+  guint16 * target;
+
+  page_size = gum_query_page_size ();
+  size = distance + page_size;
+  region = gum_memory_allocate (NULL, size, page_size, GUM_PAGE_RW);
+
+  target = (guint16 *) (region + distance);
+  target[0] = GUINT16_TO_LE (0x202a); /* movs r0, #42 */
+  target[1] = GUINT16_TO_LE (0x4770); /* bx lr        */
+  gum_memory_mark_code (target, 2 * sizeof (guint16));
+
+  for (i = 0; i != G_N_ELEMENTS (caller_offsets); i++)
+  {
+    GumThumbWriter tw;
+
+    gum_thumb_writer_init (&tw, region + caller_offsets[i]);
+    tw.cpu_features = cpu_features;
+
+    if (transfer == FAR_TRANSFER_BRANCH)
+    {
+      gum_thumb_writer_put_branch_address (&tw, GUM_ADDRESS (target) | 1);
+    }
+    else
+    {
+      gum_thumb_writer_put_push_regs (&tw, 2, ARM_REG_R4, ARM_REG_LR);
+      gum_thumb_writer_put_branch_link_address (&tw,
+          GUM_ADDRESS (target) | 1);
+      gum_thumb_writer_put_pop_regs (&tw, 2, ARM_REG_R4, ARM_REG_PC);
+    }
+
+    gum_thumb_writer_flush (&tw);
+    g_assert_cmpuint (gum_thumb_writer_offset (&tw), <=, 64);
+    gum_thumb_writer_clear (&tw);
+  }
+  gum_memory_mark_code (region, page_size);
+
+  for (i = 0; i != G_N_ELEMENTS (caller_offsets); i++)
+  {
+    gint (* caller) (void);
+
+    caller = GUM_POINTER_TO_FUNCPTR (gint (*) (void),
+        GPOINTER_TO_SIZE (region + caller_offsets[i]) | 1);
+    g_assert_cmpint (caller (), ==, 42);
+  }
+
+  gum_memory_free (region, size);
 }
 
 #endif
@@ -1048,4 +1266,11 @@ TESTCASE (nop)
 {
   gum_thumb_writer_put_nop (&fixture->tw);
   assert_output_equals (0xbf00);
+}
+
+TESTCASE (nop_without_thumb2)
+{
+  fixture->tw.cpu_features = 0;
+  gum_thumb_writer_put_nop (&fixture->tw);
+  assert_output_equals (0x46c0);
 }
