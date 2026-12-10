@@ -26,7 +26,6 @@
 #ifdef GUM_HAVE_STALKER_CACHE
 # include "gumstalkercache-priv.h"
 #endif
-#include "gumtls.h"
 #include "gumunwindbroker.h"
 
 #ifdef HAVE_PTRAUTH
@@ -42,12 +41,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#ifdef HAVE_WINDOWS
-# include <windows.h>
-#endif
-#if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
-# include <pthread.h>
-#endif
 #ifdef HAVE_LINUX
 # include <unwind.h>
 # include <sys/syscall.h>
@@ -75,18 +68,10 @@
 #define GUM_PRIVATE_CODE_RANGE_SIZE (32 * 1024 * 1024)
 #define GUM_EXEC_BLOCK_MIN_CAPACITY 2048
 
-#ifdef HAVE_ANDROID
-# define GUM_TLS_KEY_INDEX(k)              ((guint) ((k) & 0x7fffffff))
-#else
-# define GUM_TLS_KEY_INDEX(k)              ((guint) (k))
-#endif
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-# define GUM_TLS_KEY_DATA_STRIDE     16
-# define GUM_TLS_KEY_SENTINEL        G_GUINT64_CONSTANT (0x5e17e1a1c0de0001)
-# define GUM_TLS_HELPER_KEY_SENTINEL G_GUINT64_CONSTANT (0x5e17e1a1c0de0002)
-#endif
-
-#define GUM_EXEC_CTX_COOKIE                G_GUINT64_CONSTANT (0xffffffffff0000)
+#define GUM_EXEC_CTX_CELL           0
+#define GUM_EXEC_CTX_COOKIE         G_GUINT64_CONSTANT (0xffffffffff0000)
+#define GUM_SUB_IMM_LIMIT           4096
+#define GUM_LDR_OFFSET_LIMIT        (4096 * 8)
 
 #define GUM_INSTRUCTION_OFFSET_NONE (-1)
 
@@ -104,9 +89,6 @@ typedef struct _GumDisinfectContext GumDisinfectContext;
 typedef struct _GumActivation GumActivation;
 typedef struct _GumCallProbe GumCallProbe;
 
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-typedef struct _GumTlsKeyData GumTlsKeyData;
-#endif
 typedef void (* GumExecHelperWriteFunc) (GumExecCtx * ctx, GumArm64Writer * cw);
 typedef gpointer (* GumExecCtxReplaceCurrentBlockFunc) (GumExecCtx * ctx,
     GumExecBlock * block, gpointer start_address, gpointer from_insn);
@@ -178,14 +160,6 @@ struct _GumCallProbe
   gpointer user_data;
   GDestroyNotify user_notify;
 };
-
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-struct _GumTlsKeyData
-{
-  gsize sequence;
-  gpointer value;
-};
-#endif
 
 enum _GumExecCtxState
 {
@@ -428,17 +402,6 @@ static void gum_stalker_destroy_exec_ctx (GumStalker * self, GumExecCtx * ctx);
 static void gum_stalker_attach_exec_ctx (GumExecCtx * ctx);
 static void gum_stalker_detach_exec_ctx (GumExecCtx * ctx);
 static GumExecCtx * gum_stalker_get_exec_ctx (void);
-static void gum_exec_ctx_slot_claim (GumExecCtxSlot * self);
-static void gum_exec_ctx_slot_set_value (const GumExecCtxSlot * self,
-    GumExecCtx * ctx);
-static GumExecCtx * gum_exec_ctx_slot_get_value (const GumExecCtxSlot * self);
-static gpointer gum_exec_ctx_slot_get_masked_value (
-    const GumExecCtxSlot * self);
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-static const GumTlsKeyData * gum_tls_key_data_from_layout (
-    const GumExecCtxSlotLayout * layout);
-#endif
-static gpointer gum_mask_exec_ctx (gpointer ctx);
 static GumExecCtx * gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
     GumThreadId thread_id);
 static GumExecCtx * gum_stalker_find_exec_ctx_by_stack_address (
@@ -530,7 +493,7 @@ static void gum_exec_ctx_write_restore_scratch_reg (GumExecCtx * ctx,
 static void gum_exec_ctx_write_load_current_ctx (GumExecCtx * ctx,
     GumArm64Writer * cw, arm64_reg reg);
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-static void gum_write_load_ctx_from_slot (const GumExecCtxSlotLayout * layout,
+static void gum_write_load_ctx_from_slot (const GumThreadCellLayout * layout,
     GumArm64Writer * cw, arm64_reg reg);
 #endif
 static void gum_write_load_ctx_from_prolog_frame (GumArm64Writer * cw,
@@ -701,17 +664,6 @@ static void gum_exec_block_close_prolog_loading_resume_at (
     GumExecBlock * block, GumGeneratorContext * gc, GumArm64Writer * cw);
 
 static gpointer gum_find_thread_exit_implementation (void);
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-static GumTlsKey gum_claim_exec_ctx_key (void);
-static gboolean gum_try_create_tls_key (GumTlsKey * key);
-static gboolean gum_discover_exec_ctx_slot_layout (GumExecCtxSlot * slot);
-#endif
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-static gboolean gum_locate_tls_key_value (GumTlsKey key, GumTlsKey helper,
-    GumExecCtxSlotLayout * layout);
-static const guint8 * gum_find_tls_key_value (const guint8 * start,
-    gsize size, GumTlsKey key, GumTlsKey helper);
-#endif
 static void gum_reset_code_writer (GumArm64Writer * cw, gpointer code,
     gssize writable_delta, GumDataSlab * pool);
 static void gum_sync_literal_pool (GumArm64Writer * cw, GumDataSlab * pool);
@@ -721,8 +673,6 @@ static gpointer gum_reserve_literal_pool_data (GumArm64Writer * cw, gsize size,
 G_DEFINE_TYPE_WITH_CODE (GumStalker, gum_stalker, G_TYPE_OBJECT,
                          G_IMPLEMENT_INTERFACE (GUM_TYPE_UNWIND_PC_TRANSLATOR,
                              gum_stalker_unwind_translator_iface_init))
-
-GumExecCtxSlot _gum_stalker_exec_ctx_slot;
 
 static gpointer gum_unfollow_me_address;
 static gpointer gum_deactivate_address;
@@ -760,7 +710,7 @@ gum_stalker_class_init (GumStalkerClass * klass)
         GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS),
       gum_query_page_size (), GUM_PAGE_READ);
 
-  gum_exec_ctx_slot_claim (&_gum_stalker_exec_ctx_slot);
+  _gum_exec_ctx_slot_claim (&_gum_stalker_exec_ctx_slot, 1);
 }
 
 static void
@@ -2039,9 +1989,10 @@ gum_stalker_attach_exec_ctx (GumExecCtx * ctx)
 {
   const GumExecCtxSlot * slot = ctx->store->ctx_slot;
 
-  gum_exec_ctx_slot_set_value (&_gum_stalker_exec_ctx_slot, ctx);
+  _gum_exec_ctx_slot_set_value (&_gum_stalker_exec_ctx_slot, GUM_EXEC_CTX_CELL,
+      ctx);
   if (slot != &_gum_stalker_exec_ctx_slot)
-    gum_exec_ctx_slot_set_value (slot, ctx);
+    _gum_exec_ctx_slot_set_value (slot, GUM_EXEC_CTX_CELL, ctx);
 }
 
 static void
@@ -2050,91 +2001,43 @@ gum_stalker_detach_exec_ctx (GumExecCtx * ctx)
   const GumExecCtxSlot * slot = ctx->store->ctx_slot;
 
   if (slot != &_gum_stalker_exec_ctx_slot)
-    gum_exec_ctx_slot_set_value (slot, NULL);
-  gum_exec_ctx_slot_set_value (&_gum_stalker_exec_ctx_slot, NULL);
+    _gum_exec_ctx_slot_set_value (slot, GUM_EXEC_CTX_CELL, NULL);
+  _gum_exec_ctx_slot_set_value (&_gum_stalker_exec_ctx_slot, GUM_EXEC_CTX_CELL,
+      NULL);
 }
 
 static GumExecCtx *
 gum_stalker_get_exec_ctx (void)
 {
-  return gum_exec_ctx_slot_get_value (&_gum_stalker_exec_ctx_slot);
+  return _gum_exec_ctx_slot_get_value (&_gum_stalker_exec_ctx_slot,
+      GUM_EXEC_CTX_CELL);
 }
 
-static void
-gum_exec_ctx_slot_claim (GumExecCtxSlot * self)
+#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
+const guint8 *
+_gum_stalker_get_thread_pointer (void)
 {
+  return __builtin_thread_pointer ();
+}
+#endif
+
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-  self->key = gum_claim_exec_ctx_key ();
-  self->layout.cookie = GUM_EXEC_CTX_COOKIE;
-  self->has_layout =
-      GUM_TLS_KEY_INDEX (self->key) < GUM_EXEC_CTX_KEY_LIMIT &&
-      gum_discover_exec_ctx_slot_layout (self);
-#else
-  self->key = gum_tls_key_new ();
-#endif
-}
-
-static void
-gum_exec_ctx_slot_set_value (const GumExecCtxSlot * self,
-                             GumExecCtx * ctx)
+gboolean
+_gum_stalker_can_use_thread_cell (const GumThreadCellLayout * layout)
 {
-  gpointer masked_ctx;
+  gssize base_offset = -(gssize) layout->thread_pointer_bias;
 
-  masked_ctx = (ctx != NULL) ? gum_mask_exec_ctx (ctx) : NULL;
-
-  gum_tls_key_set_value (self->key, masked_ctx);
-}
-
-static GumExecCtx *
-gum_exec_ctx_slot_get_value (const GumExecCtxSlot * self)
-{
-  gpointer masked_ctx;
-
-  masked_ctx = gum_exec_ctx_slot_get_masked_value (self);
-  if (masked_ctx == NULL)
-    return NULL;
-
-  return gum_mask_exec_ctx (masked_ctx);
-}
-
-static gpointer
-gum_exec_ctx_slot_get_masked_value (const GumExecCtxSlot * self)
-{
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-  if (self->has_layout)
-  {
-    const GumTlsKeyData * data = gum_tls_key_data_from_layout (&self->layout);
-
-    return (data->sequence == self->key_sequence) ? data->value : NULL;
-  }
-#endif
-
-  return gum_tls_key_get_value (self->key);
-}
-
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-static const GumTlsKeyData *
-gum_tls_key_data_from_layout (const GumExecCtxSlotLayout * layout)
-{
-  const guint8 * thread_pointer, * value;
-
-  thread_pointer = __builtin_thread_pointer ();
-#if defined (HAVE_GLIBC)
-  value = thread_pointer - layout->base_offset + layout->value_offset;
-#else
-  value = *((const guint8 * const *)
-      (thread_pointer + GUM_BIONIC_TLS_SLOT_OFFSET)) + layout->value_offset;
-#endif
-
-  return (const GumTlsKeyData *) (value - G_STRUCT_OFFSET (GumTlsKeyData,
-      value));
+  return gum_thread_exit_address != NULL &&
+      base_offset >= 0 && base_offset < GUM_SUB_IMM_LIMIT &&
+      layout->value_offset % sizeof (gpointer) == 0 &&
+      layout->value_offset < GUM_LDR_OFFSET_LIMIT;
 }
 #endif
 
-static gpointer
-gum_mask_exec_ctx (gpointer ctx)
+gpointer
+_gum_stalker_toggle_thread_cell_mask (gpointer value)
 {
-  return GSIZE_TO_POINTER (GPOINTER_TO_SIZE (ctx) ^ GUM_EXEC_CTX_COOKIE);
+  return GSIZE_TO_POINTER (GPOINTER_TO_SIZE (value) ^ GUM_EXEC_CTX_COOKIE);
 }
 
 gboolean
@@ -3859,7 +3762,8 @@ gum_exec_ctx_write_load_current_ctx (GumExecCtx * ctx,
 
   if (_gum_code_store_is_thread_agnostic (store))
   {
-    gum_write_load_ctx_from_slot (&store->ctx_slot->layout, cw, reg);
+    gum_write_load_ctx_from_slot (
+        &store->ctx_slot->cells[GUM_EXEC_CTX_CELL].layout, cw, reg);
     return;
   }
 #endif
@@ -3869,7 +3773,7 @@ gum_exec_ctx_write_load_current_ctx (GumExecCtx * ctx,
 
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
 static void
-gum_write_load_ctx_from_slot (const GumExecCtxSlotLayout * layout,
+gum_write_load_ctx_from_slot (const GumThreadCellLayout * layout,
                               GumArm64Writer * cw,
                               arm64_reg reg)
 {
@@ -3883,17 +3787,18 @@ gum_write_load_ctx_from_slot (const GumExecCtxSlotLayout * layout,
       layout->value_offset);
 #elif defined (HAVE_GLIBC)
   gum_arm64_writer_put_mrs (cw, reg, GUM_ARM64_SYSREG_TPIDR_EL0);
-  gum_arm64_writer_put_sub_reg_reg_imm (cw, reg, reg, layout->base_offset);
+  gum_arm64_writer_put_sub_reg_reg_imm (cw, reg, reg,
+      -layout->thread_pointer_bias);
   gum_arm64_writer_put_ldr_reg_reg_offset (cw, reg, reg,
       layout->value_offset);
 #elif defined (HAVE_ANDROID)
   gum_arm64_writer_put_mrs (cw, reg, GUM_ARM64_SYSREG_TPIDR_EL0);
   gum_arm64_writer_put_ldur_reg_reg_offset (cw, reg, reg,
-      GUM_BIONIC_TLS_SLOT_OFFSET);
+      GUM_STALKER_BIONIC_TLS_SLOT_OFFSET);
   gum_arm64_writer_put_ldr_reg_reg_offset (cw, reg, reg,
       layout->value_offset);
 #endif
-  gum_arm64_writer_put_eor_reg_reg_imm (cw, reg, reg, layout->cookie);
+  gum_arm64_writer_put_eor_reg_reg_imm (cw, reg, reg, GUM_EXEC_CTX_COOKIE);
 }
 #endif
 
@@ -4600,7 +4505,8 @@ gum_cache_image_write_invalidator (const GumCacheRecipe * recipe,
                                    const GumCacheImageTemplates * templates,
                                    GumArm64Writer * cw)
 {
-  const GumExecCtxSlotLayout * layout = &recipe->exec_ctx_slot_layout;
+  const GumThreadCellLayout * layout =
+      &recipe->exec_ctx_cells[GUM_EXEC_CTX_CELL];
 
   gum_write_far_entry (cw);
 
@@ -4640,7 +4546,8 @@ static void
 gum_cache_image_write_far_link_stub (const GumCacheRecipe * recipe,
                                      GumCacheImageTemplates * templates)
 {
-  const GumExecCtxSlotLayout * layout = &recipe->exec_ctx_slot_layout;
+  const GumThreadCellLayout * layout =
+      &recipe->exec_ctx_cells[GUM_EXEC_CTX_CELL];
   GumCacheImageStubTemplates * stubs = &templates->stubs;
   GumArm64Writer cw;
 
@@ -4672,7 +4579,8 @@ static void
 gum_cache_image_write_late_link_stub (const GumCacheRecipe * recipe,
                                       GumCacheImageTemplates * templates)
 {
-  const GumExecCtxSlotLayout * layout = &recipe->exec_ctx_slot_layout;
+  const GumThreadCellLayout * layout =
+      &recipe->exec_ctx_cells[GUM_EXEC_CTX_CELL];
   GumCacheImageStubTemplates * stubs = &templates->stubs;
   GumArm64Writer cw;
   gconstpointer unresolved;
@@ -6794,207 +6702,6 @@ gum_find_thread_exit_implementation (void)
   return NULL;
 #endif
 }
-
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-static GumTlsKey
-gum_claim_exec_ctx_key (void)
-{
-  GumTlsKey key;
-  GArray * skipped;
-  GumTlsKey candidate;
-  gboolean claimed;
-  guint i;
-
-  skipped = g_array_new (FALSE, FALSE, sizeof (GumTlsKey));
-
-  while ((claimed = gum_try_create_tls_key (&candidate)) &&
-      GUM_TLS_KEY_INDEX (candidate) < GUM_PREFERRED_EXEC_CTX_KEY)
-  {
-    g_array_append_val (skipped, candidate);
-  }
-
-  if (claimed && GUM_TLS_KEY_INDEX (candidate) < GUM_EXEC_CTX_KEY_LIMIT)
-  {
-    key = candidate;
-  }
-  else if (skipped->len != 0)
-  {
-    key = g_array_index (skipped, GumTlsKey, skipped->len - 1);
-    g_array_set_size (skipped, skipped->len - 1);
-
-    if (claimed)
-      gum_tls_key_free (candidate);
-  }
-  else
-  {
-    key = claimed ? candidate : gum_tls_key_new ();
-  }
-
-  for (i = 0; i != skipped->len; i++)
-    gum_tls_key_free (g_array_index (skipped, GumTlsKey, i));
-  g_array_free (skipped, TRUE);
-
-  return key;
-}
-
-static gboolean
-gum_try_create_tls_key (GumTlsKey * key)
-{
-#ifdef HAVE_WINDOWS
-  *key = TlsAlloc ();
-
-  return *key != TLS_OUT_OF_INDEXES;
-#else
-  pthread_key_t candidate;
-
-  if (pthread_key_create (&candidate, NULL) != 0)
-    return FALSE;
-
-  *key = candidate;
-
-  return TRUE;
-#endif
-}
-#endif
-
-#if defined (HAVE_WINDOWS)
-static gboolean
-gum_discover_exec_ctx_slot_layout (GumExecCtxSlot * slot)
-{
-  slot->layout.base_offset = 0;
-  slot->layout.value_offset =
-      GUM_TEB_TLS_SLOTS_OFFSET + (slot->key * sizeof (gpointer));
-
-  return TRUE;
-}
-
-#elif defined (HAVE_DARWIN)
-
-static gboolean
-gum_discover_exec_ctx_slot_layout (GumExecCtxSlot * slot)
-{
-  slot->layout.base_offset = 0;
-  slot->layout.value_offset = slot->key * sizeof (gpointer);
-
-  return TRUE;
-}
-
-#elif defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-
-static gboolean
-gum_discover_exec_ctx_slot_layout (GumExecCtxSlot * slot)
-{
-  gboolean found;
-  GumTlsKey helper;
-
-  if (!gum_try_create_tls_key (&helper))
-    return FALSE;
-
-  gum_tls_key_set_value (slot->key, GSIZE_TO_POINTER (GUM_TLS_KEY_SENTINEL));
-  gum_tls_key_set_value (helper,
-      GSIZE_TO_POINTER (GUM_TLS_HELPER_KEY_SENTINEL));
-
-  found = gum_locate_tls_key_value (slot->key, helper, &slot->layout);
-  if (found)
-  {
-    slot->key_sequence =
-        gum_tls_key_data_from_layout (&slot->layout)->sequence;
-  }
-
-  gum_tls_key_set_value (helper, NULL);
-  gum_tls_key_set_value (slot->key, NULL);
-  gum_tls_key_free (helper);
-
-  return found;
-}
-#endif
-
-#if defined (HAVE_GLIBC)
-static gboolean
-gum_locate_tls_key_value (GumTlsKey key,
-                          GumTlsKey helper,
-                          GumExecCtxSlotLayout * layout)
-{
-  const guint8 * thread_pointer, * descriptor, * value;
-
-  thread_pointer = __builtin_thread_pointer ();
-  descriptor = (const guint8 *) pthread_self ();
-
-  value = gum_find_tls_key_value (descriptor, thread_pointer - descriptor, key,
-      helper);
-  if (value == NULL)
-    return FALSE;
-
-  layout->value_offset = GUM_TLS_KEY_INDEX (key) * GUM_TLS_KEY_DATA_STRIDE;
-  layout->base_offset = (thread_pointer - value) + layout->value_offset;
-
-  return layout->base_offset < GUM_SUB_IMM_LIMIT;
-}
-
-#elif defined (HAVE_ANDROID)
-
-static gboolean
-gum_locate_tls_key_value (GumTlsKey key,
-                          GumTlsKey helper,
-                          GumExecCtxSlotLayout * layout)
-{
-  const guint8 * thread_pointer, * bionic_tls, * value;
-
-  thread_pointer = __builtin_thread_pointer ();
-  bionic_tls = *((const guint8 * const *)
-      (thread_pointer + GUM_BIONIC_TLS_SLOT_OFFSET));
-
-  value = gum_find_tls_key_value (bionic_tls, GUM_BIONIC_TLS_SEARCH_SIZE, key,
-      helper);
-  if (value == NULL)
-    return FALSE;
-
-  layout->base_offset = 0;
-  layout->value_offset = value - bionic_tls;
-
-  return TRUE;
-}
-#endif
-
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-static const guint8 *
-gum_find_tls_key_value (const guint8 * start,
-                        gsize size,
-                        GumTlsKey key,
-                        GumTlsKey helper)
-{
-  const guint8 * value = NULL;
-  gssize helper_delta;
-  guint8 * copy;
-  gsize n_bytes_read, offset;
-
-  helper_delta = ((gssize) GUM_TLS_KEY_INDEX (helper) -
-      (gssize) GUM_TLS_KEY_INDEX (key)) * GUM_TLS_KEY_DATA_STRIDE;
-
-  copy = gum_memory_read (start, size, &n_bytes_read);
-  if (copy == NULL)
-    return NULL;
-
-  for (offset = 0;
-      value == NULL && offset + sizeof (guint64) <= n_bytes_read;
-      offset += sizeof (guint64))
-  {
-    gssize helper_offset = offset + helper_delta;
-
-    if (*((guint64 *) (copy + offset)) == GUM_TLS_KEY_SENTINEL &&
-        helper_offset >= 0 &&
-        helper_offset + sizeof (guint64) <= n_bytes_read &&
-        *((guint64 *) (copy + helper_offset)) == GUM_TLS_HELPER_KEY_SENTINEL)
-    {
-      value = start + offset;
-    }
-  }
-
-  g_free (copy);
-
-  return value;
-}
-#endif
 
 static void
 gum_reset_code_writer (GumArm64Writer * cw,

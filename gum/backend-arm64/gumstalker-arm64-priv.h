@@ -35,6 +35,7 @@
 #define GUM_STALKER_FAR_LINK_STUB_MAX_SIZE         64
 #define GUM_STALKER_BODY_OFFSET                    GUM_RESTORATION_PROLOG_SIZE
 #define GUM_STALKER_ENTRY_FIELD_OFFSET             GUM_RESTORATION_PROLOG_SIZE
+#define GUM_STALKER_BIONIC_TLS_SLOT_OFFSET         (-8)
 
 #define GUM_SCRATCH_SPILL_COUNT (ARM64_REG_X28 - ARM64_REG_X0 + 1)
 #define GUM_SCRATCH_REG_BOTTOM ARM64_REG_X21
@@ -44,24 +45,8 @@
 
 #if defined (HAVE_WINDOWS)
 # define GUM_LOAD_CURRENT_CTX_SIZE         8
-# define GUM_PREFERRED_EXEC_CTX_KEY        63
-# define GUM_EXEC_CTX_KEY_LIMIT            TLS_MINIMUM_AVAILABLE
-# define GUM_TEB_TLS_SLOTS_OFFSET          0x1480
-#elif defined (HAVE_DARWIN)
+#elif defined (HAVE_DARWIN) || defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
 # define GUM_LOAD_CURRENT_CTX_SIZE         16
-# define GUM_PREFERRED_EXEC_CTX_KEY        700
-# define GUM_EXEC_CTX_KEY_LIMIT            G_MAXUINT
-#elif defined (HAVE_GLIBC)
-# define GUM_LOAD_CURRENT_CTX_SIZE         16
-# define GUM_PREFERRED_EXEC_CTX_KEY        31
-# define GUM_EXEC_CTX_KEY_LIMIT            32
-# define GUM_SUB_IMM_LIMIT                 4096
-#elif defined (HAVE_ANDROID)
-# define GUM_LOAD_CURRENT_CTX_SIZE         16
-# define GUM_PREFERRED_EXEC_CTX_KEY        128
-# define GUM_EXEC_CTX_KEY_LIMIT            G_MAXUINT
-# define GUM_BIONIC_TLS_SLOT_OFFSET        (-8)
-# define GUM_BIONIC_TLS_SEARCH_SIZE        4096
 #else
 # define GUM_LOAD_CURRENT_CTX_SIZE         4
 #endif
@@ -70,7 +55,6 @@
 
 G_BEGIN_DECLS
 
-typedef struct _GumCodeStoreWriters GumCodeStoreWriters;
 #ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _GumCacheImageStubTemplates GumCacheImageStubTemplates;
 #endif

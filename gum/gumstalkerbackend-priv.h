@@ -16,6 +16,8 @@
 #define GUM_STALKER_LOCK(o) g_mutex_lock (&(o)->mutex)
 #define GUM_STALKER_UNLOCK(o) g_mutex_unlock (&(o)->mutex)
 
+#define GUM_EXEC_CTX_SLOT_MAX_CELLS 3
+
 G_BEGIN_DECLS
 
 typedef guint GumCodeWriteMode;
@@ -24,9 +26,11 @@ typedef struct _GumCodeReference GumCodeReference;
 typedef guint GumCodeReferenceKind;
 #endif
 typedef struct _GumExecCtx GumExecCtx;
-typedef struct _GumExecCtxSlotLayout GumExecCtxSlotLayout;
+typedef struct _GumThreadCellLayout GumThreadCellLayout;
+typedef struct _GumThreadCell GumThreadCell;
 typedef struct _GumExecCtxSlot GumExecCtxSlot;
 typedef struct _GumCodeStore GumCodeStore;
+typedef struct _GumCodeStoreWriters GumCodeStoreWriters;
 typedef struct _GumExecBlock GumExecBlock;
 typedef guint GumFieldWriteMode;
 typedef struct _GumCodeWriteBatch GumCodeWriteBatch;
@@ -57,21 +61,26 @@ enum _GumCodeReferenceKind
 
 #endif
 
-struct _GumExecCtxSlotLayout
+struct _GumThreadCellLayout
 {
-  guint64 cookie;
-  guint32 base_offset;
+  gint32 thread_pointer_bias;
   guint32 value_offset;
+};
+
+struct _GumThreadCell
+{
+  GumTlsKey key;
+  GumThreadCellLayout layout;
+#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
+  gsize key_sequence;
+#endif
 };
 
 struct _GumExecCtxSlot
 {
-  GumTlsKey key;
+  guint n_cells;
   gboolean has_layout;
-  GumExecCtxSlotLayout layout;
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-  gsize key_sequence;
-#endif
+  GumThreadCell cells[GUM_EXEC_CTX_SLOT_MAX_CELLS];
 };
 
 G_END_DECLS
@@ -83,6 +92,13 @@ G_END_DECLS
 G_BEGIN_DECLS
 
 G_GNUC_INTERNAL extern GumExecCtxSlot _gum_stalker_exec_ctx_slot;
+
+G_GNUC_INTERNAL void _gum_exec_ctx_slot_claim (GumExecCtxSlot * self,
+    guint n_cells);
+G_GNUC_INTERNAL void _gum_exec_ctx_slot_set_value (const GumExecCtxSlot * self,
+    guint cell, gpointer value);
+G_GNUC_INTERNAL gpointer _gum_exec_ctx_slot_get_value (
+    const GumExecCtxSlot * self, guint cell);
 
 G_GNUC_INTERNAL void _gum_stalker_thaw (GumStalker * self, gpointer code,
     gsize size);
@@ -122,6 +138,15 @@ G_GNUC_INTERNAL gboolean _gum_stalker_is_excluding (GumStalker * self,
     gconstpointer address);
 G_GNUC_INTERNAL gpointer _gum_stalker_resolve_indirect_jump (
     gconstpointer code);
+
+#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
+G_GNUC_INTERNAL const guint8 * _gum_stalker_get_thread_pointer (void);
+#endif
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+G_GNUC_INTERNAL gboolean _gum_stalker_can_use_thread_cell (
+    const GumThreadCellLayout * layout);
+#endif
+G_GNUC_INTERNAL gpointer _gum_stalker_toggle_thread_cell_mask (gpointer value);
 
 #ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL GumCpuFeatures _gum_stalker_query_code_features (
