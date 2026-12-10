@@ -53,7 +53,7 @@ test_thumb_writer_fixture_teardown (TestThumbWriterFixture * fixture,
 #define assert_output_equals(v) \
     assert_output_n_equals (0, v)
 #define assert_output_word_n_equals(n, v) \
-    g_assert_cmphex (read_output_word (fixture, n), ==, v)
+    g_assert_cmphex (read_output_word (fixture, n), ==, (guint32) (v))
 
 static guint32
 read_output_word (TestThumbWriterFixture * fixture,
