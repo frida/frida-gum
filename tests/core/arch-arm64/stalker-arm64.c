@@ -9,7 +9,7 @@
 
 #include "stalker-arm64-fixture.c"
 
-#include "backend-arm64/gumstalker-arm64-priv.h"
+#include "gumstalker-priv.h"
 #include "gumstalkercache-priv.h"
 #ifdef HAVE_DARWIN
 # include "gummachomodule-priv.h"

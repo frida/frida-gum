@@ -7,77 +7,243 @@
 #ifndef __GUM_STALKER_ARM64_PRIV_H__
 #define __GUM_STALKER_ARM64_PRIV_H__
 
-#include "gumstalker.h"
+#include "gumarm64relocator.h"
+#include "gumarm64writer.h"
+#include "gummetalarray.h"
+#include "gumspinlock.h"
+#include "gumunwindbroker.h"
 
-#define GUM_STALKER_PRIVATE_BRANCH_TARGET_INDEX_BITS 14
-#define GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS  20
+#if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+# define GUM_HAVE_UNWIND_PC_TRANSLATION 1
+#endif
 
-#if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-# define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
+#define GUM_STALKER_CODE_SLAB_SIZE_DYNAMIC         (320 * 1024)
+#define GUM_STALKER_POOL_SLAB_SIZE_DYNAMIC         (256 * 1024)
+#define GUM_STALKER_SLOW_SLAB_SIZE_DYNAMIC         (768 * 1024)
+#define GUM_STALKER_BLOCK_WORST_CASE_CAPACITY      (64 * 1024)
+#define GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY (32 * 1024)
+#define GUM_STALKER_CODE_ALIGNMENT                 4
+#define GUM_STALKER_BRANCH_TARGET_SHIFT            2
+#define GUM_STALKER_SLOT_ALIGNMENT                 8
+#define GUM_STALKER_TAG_EXCLUDED_CALL(t)           ((guint8 *) (t) + 1)
+#define GUM_STALKER_CPU_TYPE                       GUM_CPU_ARM64
+#define GUM_STALKER_CODE_VERSION                   1
+#define GUM_STALKER_N_HELPERS                      5
+#define GUM_STALKER_N_INVALIDATORS                 1
+#define GUM_STALKER_FIRST_INVALIDATOR              GUM_HELPER_INVALIDATOR
+#define GUM_STALKER_TRAMPOLINE_SIZE                16
+#define GUM_STALKER_FAR_LINK_STUB_MAX_SIZE         64
+#define GUM_STALKER_BODY_OFFSET                    GUM_RESTORATION_PROLOG_SIZE
+#define GUM_STALKER_ENTRY_FIELD_OFFSET             GUM_RESTORATION_PROLOG_SIZE
+
+#define GUM_SCRATCH_SPILL_COUNT (ARM64_REG_X28 - ARM64_REG_X0 + 1)
+#define GUM_SCRATCH_REG_BOTTOM ARM64_REG_X21
+#define GUM_SCRATCH_REG_TOP ARM64_REG_X28
+#define GUM_SCRATCH_REG_COUNT \
+    (GUM_SCRATCH_REG_TOP - GUM_SCRATCH_REG_BOTTOM + 1)
+
+#if defined (HAVE_WINDOWS)
+# define GUM_LOAD_CURRENT_CTX_SIZE         8
+# define GUM_PREFERRED_EXEC_CTX_KEY        63
+# define GUM_EXEC_CTX_KEY_LIMIT            TLS_MINIMUM_AVAILABLE
+# define GUM_TEB_TLS_SLOTS_OFFSET          0x1480
+#elif defined (HAVE_DARWIN)
+# define GUM_LOAD_CURRENT_CTX_SIZE         16
+# define GUM_PREFERRED_EXEC_CTX_KEY        700
+# define GUM_EXEC_CTX_KEY_LIMIT            G_MAXUINT
+#elif defined (HAVE_GLIBC)
+# define GUM_LOAD_CURRENT_CTX_SIZE         16
+# define GUM_PREFERRED_EXEC_CTX_KEY        31
+# define GUM_EXEC_CTX_KEY_LIMIT            32
+# define GUM_SUB_IMM_LIMIT                 4096
+#elif defined (HAVE_ANDROID)
+# define GUM_LOAD_CURRENT_CTX_SIZE         16
+# define GUM_PREFERRED_EXEC_CTX_KEY        128
+# define GUM_EXEC_CTX_KEY_LIMIT            G_MAXUINT
+# define GUM_BIONIC_TLS_SLOT_OFFSET        (-8)
+# define GUM_BIONIC_TLS_SEARCH_SIZE        4096
+#else
+# define GUM_LOAD_CURRENT_CTX_SIZE         4
 #endif
-#if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
-# define GUM_HAVE_STALKER_CACHE 1
-#endif
+#define GUM_RESTORATION_PROLOG_SIZE        (GUM_LOAD_CURRENT_CTX_SIZE + 8)
+#define GUM_LATE_LINK_STUB_MAX_SIZE        64
 
 G_BEGIN_DECLS
 
+typedef struct _GumCodeStoreWriters GumCodeStoreWriters;
 #ifdef GUM_HAVE_STALKER_CACHE
-typedef enum _GumStalkerCacheLoadMode GumStalkerCacheLoadMode;
-typedef enum _GumStalkerCacheObstacle GumStalkerCacheObstacle;
-typedef struct _GumStalkerCacheSpanDetails GumStalkerCacheSpanDetails;
-typedef gboolean (* GumFoundStalkerCacheSpanFunc) (
-    const GumStalkerCacheSpanDetails * details, gpointer user_data);
-
-enum _GumStalkerCacheLoadMode
-{
-  GUM_STALKER_CACHE_LOAD_AUTOMATIC,
-  GUM_STALKER_CACHE_LOAD_COPY,
-};
-
-enum _GumStalkerCacheObstacle
-{
-  GUM_STALKER_CACHE_OBSTACLE_NONE,
-  GUM_STALKER_CACHE_OBSTACLE_EXEC_CTX_SLOT_LAYOUT,
-  GUM_STALKER_CACHE_OBSTACLE_OWN_UNIT,
-};
-
-struct _GumStalkerCacheSpanDetails
-{
-  GumAddress unit_base;
-  gconstpointer code;
-  guint32 code_offset;
-  guint32 size;
-  gboolean mapped;
-};
+typedef struct _GumCacheImageStubTemplates GumCacheImageStubTemplates;
 #endif
 
-G_GNUC_INTERNAL void _gum_stalker_enumerate_current_code (
-    GumFoundRangeFunc func, gpointer user_data);
-G_GNUC_INTERNAL guint _gum_stalker_get_current_branch_target_index_bits (void);
-G_GNUC_INTERNAL void _gum_stalker_set_code_range_size (GumStalker * self,
-    gsize size);
-G_GNUC_INTERNAL void _gum_stalker_set_entry_reach (GumStalker * self,
-    gsize reach);
-G_GNUC_INTERNAL guint _gum_stalker_get_entry_gate_visits (GumStalker * self);
+struct _GumStalker
+{
+  GObject parent;
+
+  guint ic_entries;
+
+  gsize ctx_size;
+  gsize ctx_header_size;
+
+  goffset thunks_offset;
+  gsize thunks_size;
+
+  gsize shared_code_range_size;
+  gsize private_code_range_size;
+  gsize entry_reach;
+  gsize range_header_size;
+
+  gsize store_size;
+  gsize store_header_size;
+
+  goffset code_slab_offset;
+  gsize code_slab_size_initial;
+  gsize code_slab_size_dynamic;
+
+  goffset pool_slab_offset;
+  gsize pool_slab_size_initial;
+  gsize pool_slab_size_dynamic;
+
+  /*
+   * The instrumented code which Stalker generates is split into two parts.
+   * There is the part which is always run (the fast path) and the part which
+   * is run only when attempting to find the next block and call the backpatcher
+   * (the slow path). Backpatching is applied to the fast path so that
+   * subsequent executions no longer need to transit the slow path.
+   *
+   * By separating the code in this way, we can improve the locality of the code
+   * executing in the fast path. This has a performance benefit as well as
+   * making the backpatched code much easier to read when working in the
+   * debugger.
+   *
+   * The slow path makes use of its own slab and its own code writer.
+   */
+  goffset slow_slab_offset;
+  gsize slow_slab_size_initial;
+  gsize slow_slab_size_dynamic;
+
+  gsize data_slab_size_initial;
+  gsize data_slab_size_dynamic;
+
+  goffset scratch_slab_offset;
+  gsize scratch_slab_size;
+
+  gsize unit_size;
+
+  gsize page_size;
+  GumCpuFeatures cpu_features;
+  GumCodeWriteMode code_write_mode;
+
+  GMutex mutex;
+  GSList * contexts;
+  GSList * shared_stores;
+
+  GArray * exclusions;
+  gint trust_threshold;
+  gchar * cache_dir;
 #ifdef GUM_HAVE_STALKER_CACHE
-G_GNUC_INTERNAL void _gum_stalker_set_cache_image_span_size (
-    GumStalker * self, gsize size);
-G_GNUC_INTERNAL void _gum_stalker_set_cache_journal_threshold (
-    GumStalker * self, gsize size);
-G_GNUC_INTERNAL void _gum_stalker_set_cache_load_mode (GumStalker * self,
-    GumStalkerCacheLoadMode mode);
-G_GNUC_INTERNAL void _gum_stalker_set_cache_obstacle (GumStalker * self,
-    GumStalkerCacheObstacle obstacle);
-G_GNUC_INTERNAL guint _gum_stalker_get_cached_block_loads (GumStalker * self);
-G_GNUC_INTERNAL guint _gum_stalker_count_summoned_image_blocks (
-    GumStalker * self, GumThreadId thread_id, guint * n_blocks);
-G_GNUC_INTERNAL void _gum_stalker_enumerate_current_cache_spans (
-    GumFoundStalkerCacheSpanFunc func, gpointer user_data);
+  GumStalkerCache * cache;
+  gsize cache_image_span_size;
+  gsize cache_journal_threshold;
+  GumStalkerCacheLoadMode cache_load_mode;
+  GumStalkerCacheObstacle cache_obstacle;
+  volatile gint cached_block_loads;
 #endif
-G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
-    void);
+  volatile gboolean any_probes_attached;
+  volatile gint last_probe_id;
+  volatile gint entry_gate_visits;
+  GumSpinlock probe_lock;
+  GHashTable * probe_target_by_id;
+  GHashTable * probe_array_by_address;
+
+  GumUnwindBroker * unwind_broker;
+};
+
+struct _GumExecCtx
+{
+  volatile gint state;
+  GumExecCtx * successor;
+
+  GumStalker * stalker;
+  GumThreadId thread_id;
+
+  GumStalkerTransformer * transformer;
+  GumCodeStore * store;
+  GumIcEntry ** jump_targets;
+  GumIcEntry ** call_targets;
+
+  gpointer user_data;
+  guint64 scratch_shadow[GUM_SCRATCH_REG_COUNT];
+  gpointer follow_return_address;
+  guint64 scratch_spill[GUM_SCRATCH_SPILL_COUNT];
+  gpointer stack_base;
+  gpointer stack_top;
+  gpointer prolog_sp;
+  GumEventSink * sink;
+  GumEventType sink_mask;
+  gboolean sink_started;
+  void (* sink_process_impl) (GumEventSink * self, const GumEvent * event,
+      GumCpuContext * cpu_context);
+  GumStalkerObserver * observer;
+  gboolean branch_targets_pending;
+
+  gboolean unfollow_called_while_still_following;
+  GumExecBlock * current_block;
+  gpointer pending_return_location;
+  gsize pending_calls;
+
+  gpointer resume_at;
+  gpointer departure_target;
+  gpointer return_at;
+  gconstpointer activation_target;
+
+  gpointer thunks;
+  gssize thunks_writable_delta;
+  gpointer thunk_prolog;
+  gpointer thunk_epilog;
+  gpointer departure_thunk;
+  gpointer infect_thunk;
+  GumAddress infect_body;
+
+  /*
+   * Stalker for AArch64 no longer makes use of a shadow stack for handling
+   * CALL/RET instructions, so we instead keep a count of the depth of the stack
+   * here when GUM_CALL or GUM_RET events are enabled.
+   */
+  gsize depth;
+};
+
+struct _GumCodeStoreWriters
+{
+  GumArm64Writer code_writer;
+  GumArm64Writer slow_writer;
+  GumArm64Relocator relocator;
+#ifdef GUM_HAVE_STALKER_CACHE
+  GumMetalArray code_references;
+  GumMetalArray slow_references;
+#endif
+};
+
+enum
+{
+  GUM_HELPER_PROLOG_MINIMAL,
+  GUM_HELPER_EPILOG_MINIMAL,
+  GUM_HELPER_PROLOG_FULL,
+  GUM_HELPER_EPILOG_FULL,
+  GUM_HELPER_INVALIDATOR,
+};
+
+#ifdef GUM_HAVE_STALKER_CACHE
+
+struct _GumCacheImageStubTemplates
+{
+  guint8 far_link_stub[GUM_STALKER_FAR_LINK_STUB_MAX_SIZE];
+  guint32 far_link_stub_reference;
+  guint8 late_link_stub[GUM_LATE_LINK_STUB_MAX_SIZE];
+  guint32 late_link_stub_cell_load;
+  guint32 late_link_stub_miss;
+};
+
+#endif
 
 G_END_DECLS
 

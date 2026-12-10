@@ -16,9 +16,7 @@
 
 #include "script-fixture.c"
 
-#ifdef HAVE_ARM64
-# include "backend-arm64/gumstalker-arm64-priv.h"
-#endif
+#include "gumstalker-priv.h"
 
 TESTLIST_BEGIN (script)
   TESTENTRY (invalid_script_should_return_null)
