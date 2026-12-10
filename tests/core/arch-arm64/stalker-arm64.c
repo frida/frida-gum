@@ -41,6 +41,14 @@
 #define STACK_CANARY G_GUINT64_CONSTANT (0xdeadbeefcafebabe)
 #define STACK_PROBE_OFFSET 0x90
 #define STACK_WINDOW_SIZE 0x100
+#ifdef HAVE_DARWIN
+# define TEST_PAC_RETURN_ADDRESS 0xd503237f
+# define TEST_AUTHENTICATED_RET 0xd65f0fff
+#else
+# define TEST_PAC_RETURN_ADDRESS 0xd503233f
+# define TEST_AUTHENTICATED_RET 0xd65f0bff
+#endif
+#define EXCLUDED_CALLEE_LEFTOVER G_GUINT64_CONSTANT (0x1234567890)
 #define USER_DATA_WORKLOAD_ITERATIONS 1000
 #define USER_DATA_PROBE_FRAME_SIZE (128 + 16)
 #define SHARING_WORKLOAD_ITERATIONS 1000
@@ -87,6 +95,8 @@
 #endif
 
 typedef void (* StackProbeFunc) (guint64 * slots);
+typedef void (* RegisterDumpFunc) (guint64 * regs);
+typedef enum _ExcludedCalleeKind ExcludedCalleeKind;
 typedef void (* ScratchProbeFunc) (guint64 * table);
 
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -230,6 +240,12 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (exclude_blr_with_unfollow)
   TESTENTRY (excluded_callee_may_write_callee_saved_registers)
   TESTENTRY (excluded_callee_registers_should_reach_caller)
+  TESTENTRY (excluded_bl_should_return_like_native_call)
+  TESTENTRY (excluded_blr_should_return_like_native_call)
+  TESTENTRY (excluded_bl_into_signing_callee_should_return_like_native_call)
+  TESTENTRY (excluded_blr_into_signing_callee_should_return_like_native_call)
+  TESTENTRY (excluded_bl_into_callee_returning_through_x9_should_set_x30)
+  TESTENTRY (excluded_blr_into_callee_returning_through_x9_should_set_x30)
   TESTENTRY (exclusions_can_be_given_per_follow)
   TESTENTRY (call_through_stub_into_excluded_range_should_run_natively)
   TESTENTRY (call_through_plt_into_excluded_range_should_run_natively)
@@ -322,6 +338,8 @@ TESTLIST_BEGIN (stalker)
 #ifdef HAVE_LINUX
   TESTENTRY (svc_should_not_write_below_stack_pointer)
 #endif
+  TESTENTRY (excluded_bl_should_not_write_below_stack_pointer)
+  TESTENTRY (excluded_blr_should_not_write_below_stack_pointer)
   TESTENTRY (performance)
   TESTENTRY (compile_performance)
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -632,6 +650,13 @@ enum _TestCallKind
 {
   TEST_CALL_DIRECT,
   TEST_CALL_INDIRECT
+};
+
+enum _ExcludedCalleeKind
+{
+  EXCLUDED_CALLEE_PLAIN,
+  EXCLUDED_CALLEE_SIGNING,
+  EXCLUDED_CALLEE_RETURNING_THROUGH_X9,
 };
 
 struct _BlockChain
@@ -1414,6 +1439,10 @@ static void test_forced_branch (TestArm64StalkerFixture * fixture,
     guint32 setup_insn, guint32 branch_insn, gboolean taken_naturally);
 static void force_branch (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static void test_excluded_call_return (TestArm64StalkerFixture * fixture,
+    TestCallKind call_kind, ExcludedCalleeKind callee_kind);
+static gsize put_excluded_call (GumArm64Writer * cw, TestCallKind call_kind,
+    ExcludedCalleeKind callee_kind, guint64 callee, gsize * return_offset);
 static void test_call_through_stub (TestArm64StalkerFixture * fixture,
     TestStubKind stub_kind, TestCallKind call_kind);
 static gpointer run_stalked_briefly (gpointer data);
@@ -4314,6 +4343,178 @@ TESTCASE (excluded_callee_registers_should_reach_caller)
   test_arm64_stalker_fixture_follow_and_invoke (fixture, func, 0);
 
   assert_registers_written (regs);
+}
+
+TESTCASE (excluded_bl_should_return_like_native_call)
+{
+  test_excluded_call_return (fixture, TEST_CALL_DIRECT, EXCLUDED_CALLEE_PLAIN);
+}
+
+TESTCASE (excluded_blr_should_return_like_native_call)
+{
+  test_excluded_call_return (fixture, TEST_CALL_INDIRECT,
+      EXCLUDED_CALLEE_PLAIN);
+}
+
+TESTCASE (excluded_bl_into_signing_callee_should_return_like_native_call)
+{
+  test_excluded_call_return (fixture, TEST_CALL_DIRECT,
+      EXCLUDED_CALLEE_SIGNING);
+}
+
+TESTCASE (excluded_blr_into_signing_callee_should_return_like_native_call)
+{
+  test_excluded_call_return (fixture, TEST_CALL_INDIRECT,
+      EXCLUDED_CALLEE_SIGNING);
+}
+
+TESTCASE (excluded_bl_into_callee_returning_through_x9_should_set_x30)
+{
+  test_excluded_call_return (fixture, TEST_CALL_DIRECT,
+      EXCLUDED_CALLEE_RETURNING_THROUGH_X9);
+}
+
+TESTCASE (excluded_blr_into_callee_returning_through_x9_should_set_x30)
+{
+  test_excluded_call_return (fixture, TEST_CALL_INDIRECT,
+      EXCLUDED_CALLEE_RETURNING_THROUGH_X9);
+}
+
+static void
+test_excluded_call_return (TestArm64StalkerFixture * fixture,
+                           TestCallKind call_kind,
+                           ExcludedCalleeKind callee_kind)
+{
+  gsize page_size, callee_offset, return_offset;
+  guint8 * code;
+  GumArm64Writer cw;
+  GumMemoryRange callee_range;
+  RegisterDumpFunc func;
+  guint64 native_regs[11] = { 0, };
+  guint64 stalked_regs[11] = { 0, };
+
+  if (callee_kind == EXCLUDED_CALLEE_SIGNING &&
+      (gum_query_cpu_features () & GUM_CPU_PTRAUTH) == 0)
+  {
+    g_test_skip ("Pointer authentication not supported by this CPU");
+    return;
+  }
+
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+
+  gum_arm64_writer_init (&cw, code);
+  callee_offset = put_excluded_call (&cw, call_kind, callee_kind, 0,
+      &return_offset);
+  gum_arm64_writer_clear (&cw);
+
+  gum_arm64_writer_init (&cw, code);
+  g_assert_cmpuint (put_excluded_call (&cw, call_kind, callee_kind,
+      GPOINTER_TO_SIZE (code) + callee_offset, &return_offset), ==,
+      callee_offset);
+  gum_arm64_writer_flush (&cw);
+  callee_range.base_address = GUM_ADDRESS (code + callee_offset);
+  callee_range.size = gum_arm64_writer_offset (&cw) - callee_offset;
+  gum_memory_mark_code (code, gum_arm64_writer_offset (&cw));
+  gum_arm64_writer_clear (&cw);
+
+  gum_stalker_exclude (fixture->stalker, &callee_range);
+
+  func = GUM_POINTER_TO_FUNCPTR (RegisterDumpFunc,
+      gum_sign_code_pointer (code));
+
+  func (native_regs);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  func (stalked_regs);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  assert_registers_written (stalked_regs);
+#ifndef HAVE_WINDOWS
+  if (callee_kind == EXCLUDED_CALLEE_RETURNING_THROUGH_X9)
+  {
+    g_assert_cmphex (native_regs[10], ==, EXCLUDED_CALLEE_LEFTOVER);
+    g_assert_cmphex (stalked_regs[10], ==,
+        GPOINTER_TO_SIZE (code) + return_offset);
+  }
+  else
+#endif
+  {
+    g_assert_cmphex (stalked_regs[10], ==, native_regs[10]);
+  }
+
+  gum_memory_free (code, page_size);
+}
+
+static gsize
+put_excluded_call (GumArm64Writer * cw,
+                   TestCallKind call_kind,
+                   ExcludedCalleeKind callee_kind,
+                   guint64 callee,
+                   gsize * return_offset)
+{
+  gsize callee_offset;
+  arm64_reg reg;
+
+  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
+  for (reg = ARM64_REG_X21; reg <= ARM64_REG_X27; reg += 2)
+    gum_arm64_writer_put_push_reg_reg (cw, reg, reg + 1);
+  gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X0);
+
+  if (call_kind == TEST_CALL_DIRECT)
+  {
+    gum_arm64_writer_put_bl_imm (cw, (callee != 0) ? callee : cw->pc);
+  }
+  else
+  {
+    gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X9, callee);
+    gum_arm64_writer_put_blr_reg_no_auth (cw, ARM64_REG_X9);
+  }
+  *return_offset = gum_arm64_writer_offset (cw);
+
+  gum_arm64_writer_put_stp_reg_reg_reg_offset (cw, ARM64_REG_X16,
+      ARM64_REG_X17, ARM64_REG_X19, 0, GUM_INDEX_SIGNED_OFFSET);
+  for (reg = ARM64_REG_X21; reg <= ARM64_REG_X27; reg += 2)
+  {
+    gum_arm64_writer_put_stp_reg_reg_reg_offset (cw, reg, reg + 1,
+        ARM64_REG_X19, (2 + reg - ARM64_REG_X21) * sizeof (guint64),
+        GUM_INDEX_SIGNED_OFFSET);
+  }
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X30, ARM64_REG_X19,
+      10 * sizeof (guint64));
+
+  for (reg = ARM64_REG_X27; reg >= ARM64_REG_X21; reg -= 2)
+    gum_arm64_writer_put_pop_reg_reg (cw, reg, reg + 1);
+  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
+  gum_arm64_writer_put_ret (cw);
+
+  callee_offset = gum_arm64_writer_offset (cw);
+  if (callee_kind == EXCLUDED_CALLEE_SIGNING)
+    gum_arm64_writer_put_instruction (cw, TEST_PAC_RETURN_ADDRESS);
+  gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X16, 0x16);
+  gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X17, 0x17);
+  for (reg = ARM64_REG_X21; reg <= ARM64_REG_X28; reg++)
+  {
+    gum_arm64_writer_put_ldr_reg_u64 (cw, reg,
+        0x21 + (reg - ARM64_REG_X21));
+  }
+  switch (callee_kind)
+  {
+    case EXCLUDED_CALLEE_PLAIN:
+      gum_arm64_writer_put_ret (cw);
+      break;
+    case EXCLUDED_CALLEE_SIGNING:
+      gum_arm64_writer_put_instruction (cw, TEST_AUTHENTICATED_RET);
+      break;
+    case EXCLUDED_CALLEE_RETURNING_THROUGH_X9:
+      gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X9, ARM64_REG_X30);
+      gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X30,
+          EXCLUDED_CALLEE_LEFTOVER);
+      gum_arm64_writer_put_ret_reg (cw, ARM64_REG_X9);
+      break;
+  }
+
+  return callee_offset;
 }
 
 TESTCASE (exclusions_can_be_given_per_follow)
@@ -8339,11 +8540,19 @@ typedef enum
   STACK_PROBE_BR,
   STACK_PROBE_BLR,
   STACK_PROBE_SVC,
+  STACK_PROBE_EXCLUDED_BL,
+  STACK_PROBE_EXCLUDED_BLR,
 } StackProbeKind;
 
 static gsize put_stack_probe (GumArm64Writer * cw, StackProbeKind kind,
     guint64 target);
 static void run_stack_probe (StackProbeKind kind, GumStalker * stalker);
+static void run_guarded_stack_probe (StackProbeKind kind);
+static void run_guarded_stack_probe_once (StackProbeFunc probe,
+    const GumMemoryRange * excluded, guint64 * guard_page, gsize page_size,
+    GumPageProtection guard_protection);
+static gsize put_guarded_stack_probe (GumArm64Writer * cw,
+    StackProbeKind kind, guint64 target, guint64 stack_top);
 
 TESTCASE (br_should_not_write_below_stack_pointer)
 {
@@ -8361,6 +8570,16 @@ TESTCASE (svc_should_not_write_below_stack_pointer)
   run_stack_probe (STACK_PROBE_SVC, fixture->stalker);
 }
 #endif
+
+TESTCASE (excluded_bl_should_not_write_below_stack_pointer)
+{
+  run_guarded_stack_probe (STACK_PROBE_EXCLUDED_BL);
+}
+
+TESTCASE (excluded_blr_should_not_write_below_stack_pointer)
+{
+  run_guarded_stack_probe (STACK_PROBE_EXCLUDED_BLR);
+}
 
 static void
 run_stack_probe (StackProbeKind kind,
@@ -8432,6 +8651,8 @@ put_stack_probe (GumArm64Writer * cw,
       gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X8, 172);
       gum_arm64_writer_put_svc_imm (cw, 0);
       break;
+    default:
+      g_assert_not_reached ();
   }
 
   gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_X9, ARM64_REG_SP,
@@ -8452,6 +8673,123 @@ put_stack_probe (GumArm64Writer * cw,
     target_offset = gum_arm64_writer_offset (cw);
     gum_arm64_writer_put_ret (cw);
   }
+
+  return target_offset;
+}
+
+static void
+run_guarded_stack_probe (StackProbeKind kind)
+{
+  gsize page_size, target_offset;
+  guint64 * stack;
+  guint8 * code;
+  guint64 stack_top;
+  GumArm64Writer cw;
+  GumMemoryRange excluded;
+  StackProbeFunc probe;
+
+  page_size = gum_query_page_size ();
+  stack = gum_memory_allocate (NULL, 2 * page_size, page_size, GUM_PAGE_RW);
+  stack_top = GPOINTER_TO_SIZE (stack) + page_size;
+  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+
+  gum_arm64_writer_init (&cw, code);
+  target_offset = put_guarded_stack_probe (&cw, kind, 0, stack_top);
+  gum_arm64_writer_clear (&cw);
+
+  gum_arm64_writer_init (&cw, code);
+  g_assert_cmpuint (put_guarded_stack_probe (&cw, kind,
+      GPOINTER_TO_SIZE (code) + target_offset, stack_top), ==, target_offset);
+  gum_arm64_writer_flush (&cw);
+  gum_memory_mark_code (code, gum_arm64_writer_offset (&cw));
+  gum_arm64_writer_clear (&cw);
+
+  excluded.base_address = GUM_ADDRESS (code + target_offset);
+  excluded.size = 4;
+  probe = GUM_POINTER_TO_FUNCPTR (StackProbeFunc, gum_sign_code_pointer (code));
+
+  run_guarded_stack_probe_once (probe, &excluded, stack, page_size,
+      GUM_PAGE_RW);
+  run_guarded_stack_probe_once (probe, &excluded, stack, page_size,
+      GUM_PAGE_READ);
+
+  gum_memory_free (code, page_size);
+  gum_memory_free (stack, 2 * page_size);
+}
+
+static void
+run_guarded_stack_probe_once (StackProbeFunc probe,
+                              const GumMemoryRange * excluded,
+                              guint64 * guard_page,
+                              gsize page_size,
+                              GumPageProtection guard_protection)
+{
+  const guint n_slots = page_size / sizeof (guint64);
+  GumStalker * stalker;
+  guint i;
+  gboolean intact;
+
+  gum_mprotect (guard_page, page_size, GUM_PAGE_RW);
+  for (i = 0; i != n_slots; i++)
+    guard_page[i] = STACK_CANARY;
+  gum_mprotect (guard_page, page_size, guard_protection);
+
+  stalker = gum_stalker_new ();
+  gum_stalker_exclude (stalker, excluded);
+  gum_stalker_follow_me (stalker, NULL, NULL);
+  probe (NULL);
+  gum_stalker_unfollow_me (stalker);
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (1000);
+  g_object_unref (stalker);
+
+  gum_mprotect (guard_page, page_size, GUM_PAGE_RW);
+
+  intact = TRUE;
+  for (i = 0; i != n_slots; i++)
+  {
+    if (guard_page[i] == STACK_CANARY)
+      continue;
+
+    g_printerr ("SP-0x%x holds 0x%" G_GINT64_MODIFIER "x\n",
+        (guint) ((n_slots - i) * sizeof (guint64)), guard_page[i]);
+    intact = FALSE;
+  }
+  g_assert_true (intact);
+}
+
+static gsize
+put_guarded_stack_probe (GumArm64Writer * cw,
+                         StackProbeKind kind,
+                         guint64 target,
+                         guint64 stack_top)
+{
+  gsize target_offset;
+
+  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
+  gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X19, ARM64_REG_SP);
+  gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X9, stack_top);
+  gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_SP, ARM64_REG_X9);
+
+  switch (kind)
+  {
+    case STACK_PROBE_EXCLUDED_BL:
+      gum_arm64_writer_put_bl_imm (cw, (target != 0) ? target : cw->pc);
+      break;
+    case STACK_PROBE_EXCLUDED_BLR:
+      gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X11, target);
+      gum_arm64_writer_put_blr_reg_no_auth (cw, ARM64_REG_X11);
+      break;
+    default:
+      g_assert_not_reached ();
+  }
+
+  gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_SP, ARM64_REG_X19);
+  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
+  gum_arm64_writer_put_ret (cw);
+
+  target_offset = gum_arm64_writer_offset (cw);
+  gum_arm64_writer_put_ret (cw);
 
   return target_offset;
 }
