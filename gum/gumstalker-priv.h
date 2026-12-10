@@ -82,6 +82,8 @@ G_GNUC_INTERNAL void _gum_stalker_enumerate_code (GumStalker * self,
 G_GNUC_INTERNAL void _gum_stalker_enumerate_exec_ctx_memory (
     GumStalker * self, GumThreadId thread_id, GumFoundRangeFunc func,
     gpointer user_data);
+G_GNUC_INTERNAL void _gum_stalker_route_entry (GumStalker * self,
+    GumThreadId thread_id, gconstpointer address, gconstpointer target);
 G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
     void);
 #endif
