@@ -563,12 +563,8 @@ G_GNUC_INTERNAL guint _gum_cached_fixup_measure (const GumCachedFixup * self);
 #endif
 
 #ifdef GUM_HAVE_STALKER_CACHE
-G_GNUC_INTERNAL void _gum_block_recorder_finish (GumBlockRecorder * self,
-    GumExecBlock * block);
 G_GNUC_INTERNAL void _gum_block_recorder_start (GumBlockRecorder * self,
     const GumStalkerCacheUnit * unit);
-G_GNUC_INTERNAL void _gum_block_recorder_maybe_store (GumBlockRecorder * self,
-    GumExecBlock * block);
 G_GNUC_INTERNAL void _gum_block_recorder_note_callout (GumBlockRecorder * self,
     GumAddress location, const GumCalloutEntry * entry);
 G_GNUC_INTERNAL void _gum_block_recorder_note_call_check (
@@ -577,6 +573,10 @@ G_GNUC_INTERNAL void _gum_block_recorder_note_link (GumBlockRecorder * self,
     GumExecBlock * block, GumAddress field, gconstpointer target);
 G_GNUC_INTERNAL void _gum_block_recorder_note_ic_table (GumBlockRecorder * self,
     GumIcEntry ** table);
+G_GNUC_INTERNAL void _gum_block_recorder_finish (GumBlockRecorder * self,
+    GumExecBlock * block);
+G_GNUC_INTERNAL void _gum_block_recorder_maybe_store (GumBlockRecorder * self,
+    GumExecBlock * block);
 #endif
 
 #ifdef GUM_HAVE_STALKER_CACHE
