@@ -13257,7 +13257,7 @@ run_judged_itrace_workload (const gchar * cache_dir,
 
 static void
 run_itrace_workload_rejecting_request (const gchar * cache_dir,
-                                        CacheTestState * state)
+                                       CacheTestState * state)
 {
   static const GumStalkerRestoreResult acceptance[] = {
     GUM_STALKER_RESTORE_ACCEPTED,
@@ -13527,9 +13527,9 @@ restore_itrace_blocks (const GumStalkerCachedBlock * available_blocks,
 
 static void
 note_itrace_requested_block (CacheTestState * state,
-                            const GumStalkerCachedBlock * available_blocks,
-                            guint n_blocks,
-                            const GumStalkerCachedBlock * requested_block)
+                             const GumStalkerCachedBlock * available_blocks,
+                             guint n_blocks,
+                             const GumStalkerCachedBlock * requested_block)
 {
   if (requested_block == NULL)
     return;
