@@ -105,6 +105,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (indirect_call_with_esp_and_dword_immediate)
   TESTENTRY (indirect_jump_with_immediate)
   TESTENTRY (indirect_jump_with_immediate_and_scaled_register)
+  TESTENTRY (indirect_call_should_reach_targets_beyond_inline_cache)
   TESTENTRY (direct_call_with_register)
 #if GLIB_SIZEOF_VOID_P == 8
   TESTENTRY (direct_call_with_extended_register)
@@ -4796,6 +4797,87 @@ TESTCASE (indirect_jump_with_immediate_and_scaled_register)
 #endif
 
   invoke_jump (fixture, &jump_template);
+}
+
+typedef gint (* IndirectTargetFunc) (void);
+
+static gint call_round_robin (const IndirectTargetFunc * targets,
+    guint n_targets, guint n_calls);
+static gint return_one (void);
+static gint return_ten (void);
+static gint return_hundred (void);
+static gint return_thousand (void);
+static gint return_ten_thousand (void);
+
+TESTCASE (indirect_call_should_reach_targets_beyond_inline_cache)
+{
+  const IndirectTargetFunc targets[] = {
+    return_one,
+    return_ten,
+    return_hundred,
+    return_thousand,
+    return_ten_thousand,
+  };
+  guint ic_entries;
+
+  g_object_get (fixture->stalker, "ic-entries", &ic_entries, NULL);
+  g_assert_cmpuint (ic_entries, <, G_N_ELEMENTS (targets));
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+
+  g_assert_cmpint (call_round_robin (targets, G_N_ELEMENTS (targets), 100),
+      ==, 20 * 11111);
+  g_assert_cmpint (call_round_robin (targets, 1, 10), ==, 10);
+  g_assert_cmpint (call_round_robin (targets, G_N_ELEMENTS (targets), 100),
+      ==, 20 * 11111);
+  g_assert_cmpint (call_round_robin (targets, 1, 10), ==, 10);
+
+  gum_stalker_unfollow_me (fixture->stalker);
+}
+
+STALKED_CODE static gint
+call_round_robin (const IndirectTargetFunc * targets,
+                  guint n_targets,
+                  guint n_calls)
+{
+  gint sum = 0;
+  guint i;
+
+  for (i = 0; i != n_calls; i++)
+    sum += targets[i % n_targets] ();
+
+  return sum;
+}
+
+STALKED_CODE static gint
+return_one (void)
+{
+  return 1;
+}
+
+STALKED_CODE static gint
+return_ten (void)
+{
+  return 10;
+}
+
+STALKED_CODE static gint
+return_hundred (void)
+{
+  return 100;
+}
+
+STALKED_CODE static gint
+return_thousand (void)
+{
+  return 1000;
+}
+
+STALKED_CODE static gint
+return_ten_thousand (void)
+{
+  return 10000;
 }
 
 #if GLIB_SIZEOF_VOID_P == 4
