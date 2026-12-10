@@ -207,6 +207,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (unfollow_should_take_effect_after_sleep)
   TESTENTRY (unfollow_should_take_effect_after_condition_wait)
   TESTENTRY (unfollow_should_take_effect_after_call_from_transform)
+  TESTENTRY (unfollow_should_not_recompile_summoned_blocks)
   TESTENTRY (pthread_create)
 #ifdef HAVE_LINUX
   TESTENTRY (fork_child_should_be_able_to_follow_after_garbage_collect)
@@ -483,6 +484,8 @@ static gpointer run_stalked_briefly (gpointer data);
 static gpointer run_stalked_into_termination (gpointer data);
 static void test_unfollow_of_looping_thread (TestArmStalkerFixture * fixture,
     TestWaitKind kind);
+static void count_compile_event (const GumEvent * event,
+    GumCpuContext * cpu_context, gpointer user_data);
 static void wait_loop_init (WaitLoop * self, TestWaitKind kind);
 static void wait_loop_clear (WaitLoop * self);
 static void wait_loop_step (WaitLoop * self);
@@ -6179,6 +6182,63 @@ test_unfollow_of_looping_thread (TestArmStalkerFixture * fixture,
   g_thread_join (thread);
 
   wait_loop_clear (&loop);
+}
+
+TESTCASE (unfollow_should_not_recompile_summoned_blocks)
+{
+  WaitLoop loop;
+  GThread * thread;
+  GumEventSink * sink;
+  volatile gint n_compiles = 0;
+  gint n_compiles_before_unfollow;
+  guint i;
+  gint64 deadline;
+
+  wait_loop_init (&loop, TEST_WAIT_NONE);
+
+  thread = g_thread_new ("stalker-test-loop", run_wait_loop, &loop);
+  while (loop.thread_id == 0)
+    g_thread_yield ();
+
+  sink = gum_event_sink_make_from_callback (GUM_COMPILE, count_compile_event,
+      (gpointer) &n_compiles, NULL);
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL, sink);
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+  g_usleep (10000);
+
+  n_compiles_before_unfollow = g_atomic_int_get (&n_compiles);
+  g_assert_cmpint (n_compiles_before_unfollow, !=, 0);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (fixture->stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    wait_loop_step (&loop);
+  }
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+
+  g_assert_cmpint (g_atomic_int_get (&n_compiles), ==,
+      n_compiles_before_unfollow);
+
+  loop.stop = TRUE;
+  wait_loop_wake (&loop);
+  g_thread_join (thread);
+
+  g_object_unref (sink);
+  wait_loop_clear (&loop);
+}
+
+static void
+count_compile_event (const GumEvent * event,
+                     GumCpuContext * cpu_context,
+                     gpointer user_data)
+{
+  volatile gint * n_compiles = user_data;
+
+  g_atomic_int_inc (n_compiles);
 }
 
 static void
