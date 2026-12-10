@@ -96,6 +96,8 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (cmp_r12_i8_offset_ptr_rcx)
   TESTENTRY (cmp_rsp_i8_offset_ptr_rcx)
   TESTENTRY (cmp_rsp_i32_offset_ptr_rcx)
+  TESTENTRY (cmp_rax_i8_offset_ptr_ecx)
+  TESTENTRY (cmp_r12_i8_offset_ptr_r9d)
 
   TESTENTRY (fxsave_xsp)
   TESTENTRY (fxsave_xcx)
@@ -1044,6 +1046,22 @@ TESTCASE (cmp_rsp_i32_offset_ptr_rcx)
   };
   gum_x86_writer_put_cmp_reg_offset_ptr_reg (&fixture->cw, GUM_X86_RSP, 0xaa,
       GUM_X86_RCX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (cmp_rax_i8_offset_ptr_ecx)
+{
+  const guint8 expected_code[] = { 0x39, 0x48, 0x0a };
+  gum_x86_writer_put_cmp_reg_offset_ptr_reg (&fixture->cw, GUM_X86_RAX, 0x0a,
+      GUM_X86_ECX);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (cmp_r12_i8_offset_ptr_r9d)
+{
+  const guint8 expected_code[] = { 0x45, 0x39, 0x4c, 0x24, 0x0a };
+  gum_x86_writer_put_cmp_reg_offset_ptr_reg (&fixture->cw, GUM_X86_R12, 0x0a,
+      GUM_X86_R9D);
   assert_output_equals (expected_code);
 }
 
