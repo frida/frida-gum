@@ -5407,8 +5407,6 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
           GUM_CODE_INTERRUPTIBLE);
     }
 
-    gum_exec_block_write_adjust_depth (block, gc, 1);
-
     if (!target.is_indirect && target.base == X86_REG_INVALID)
     {
       gboolean call_is_excluded = _gum_code_store_is_excluding_call (
@@ -5493,6 +5491,8 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
 
       return GUM_REQUIRE_NOTHING;
     }
+
+    gum_exec_block_write_adjust_depth (block, gc, 1);
 
     gum_x86_relocator_skip_one_no_label (gc->relocator);
     gum_exec_block_write_call_invoke_code (block, &target, gc);
