@@ -666,12 +666,8 @@ gum_interceptor_backend_emit_thumb_trampolines (GumInterceptorBackend * self,
 
   if (is_branch_back_needed)
   {
-    gum_thumb_writer_put_push_regs (tw, 2, ARM_REG_R0, ARM_REG_R1);
-    gum_thumb_writer_put_ldr_reg_address (tw, ARM_REG_R0,
+    gum_thumb_writer_put_branch_address (tw,
         GUM_ADDRESS (function_address + reloc_bytes + 1));
-    gum_thumb_writer_put_str_reg_reg_offset (tw, ARM_REG_R0,
-        ARM_REG_SP, 4);
-    gum_thumb_writer_put_pop_regs (tw, 2, ARM_REG_R0, ARM_REG_PC);
   }
 
   gum_thumb_writer_flush (tw);
