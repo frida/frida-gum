@@ -405,7 +405,7 @@ struct _GumExecBlock
   guint code_size;
   guint slow_size;
   guint capacity;
-  guint last_callout_offset;
+  GumCalloutEntry * last_callout;
 
   GumExecBlockFlags flags;
   gint recycle_count;
@@ -673,6 +673,7 @@ static GumCodeSlab * gum_exec_ctx_add_code_slab (GumExecCtx * ctx,
     GumCodeSlab * code_slab);
 static GumSlowSlab * gum_exec_ctx_add_slow_slab (GumExecCtx * ctx,
     GumSlowSlab * code_slab);
+static gpointer gum_exec_ctx_reserve_data (GumExecCtx * ctx, gsize size);
 static GumDataSlab * gum_exec_ctx_add_data_slab (GumExecCtx * ctx,
     GumDataSlab * data_slab);
 static void gum_exec_ctx_compute_code_address_spec (GumExecCtx * ctx,
@@ -786,15 +787,10 @@ static void gum_exec_ctx_load_real_register_from_ic_frame_into (
 
 static GumExecBlock * gum_exec_block_new (GumExecCtx * ctx);
 static void gum_exec_block_clear (GumExecBlock * block);
-static void gum_exec_block_release_callouts (GumExecBlock * block,
-    const guint8 * code);
+static void gum_exec_block_release_callouts (GumExecBlock * block);
 static void gum_exec_block_commit (GumExecBlock * block);
 static void gum_exec_block_invalidate (GumExecBlock * block);
 static gpointer gum_exec_block_get_snapshot_start (GumExecBlock * block);
-static GumCalloutEntry * gum_exec_block_get_last_callout_entry (
-    const GumExecBlock * block);
-static void gum_exec_block_set_last_callout_entry (GumExecBlock * block,
-    GumCalloutEntry * entry);
 
 static void gum_exec_block_backpatch_call (GumExecBlock * block,
     GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn,
@@ -905,9 +901,6 @@ static void gum_exec_block_write_call_probe_code (GumExecBlock * block,
     GumGeneratorContext * gc);
 static void gum_exec_block_invoke_call_probes (GumExecBlock * block,
     GumExecCtx * ctx, GumCpuContext * cpu_context);
-
-static gpointer gum_exec_block_write_inline_data (GumX86Writer * cw,
-    gconstpointer data, gsize size, GumAddress * address);
 
 static gboolean gum_instruction_touches_reg (GumGeneratorContext * gc,
     GumX86Reg reg);
@@ -3060,6 +3053,23 @@ gum_exec_ctx_add_slow_slab (GumExecCtx * ctx,
   return slow_slab;
 }
 
+static gpointer
+gum_exec_ctx_reserve_data (GumExecCtx * ctx,
+                           gsize size)
+{
+  gpointer data;
+
+  data = gum_slab_try_reserve (&ctx->data_slab->slab, size);
+  if (data == NULL)
+  {
+    data = gum_slab_reserve (
+        &gum_exec_ctx_add_data_slab (ctx, gum_data_slab_new (ctx))->slab,
+        size);
+  }
+
+  return data;
+}
+
 static GumDataSlab *
 gum_exec_ctx_add_data_slab (GumExecCtx * ctx,
                             GumDataSlab * data_slab)
@@ -3488,7 +3498,7 @@ gum_exec_ctx_recompile_block (GumExecCtx * ctx,
     GumExecBlock * storage_block;
     GumX86Writer * cw = &ctx->code_writer;
 
-    gum_exec_block_release_callouts (block, scratch_base);
+    gum_exec_block_release_callouts (block);
 
     storage_block = gum_exec_block_new (ctx);
     storage_block->real_start = block->real_start;
@@ -3887,18 +3897,16 @@ gum_stalker_iterator_put_callout (GumStalkerIterator * self,
   GumExecBlock * block = self->exec_block;
   GumGeneratorContext * gc = self->generator_context;
   GumX86Writer * cw = gc->code_writer;
-  GumCalloutEntry entry;
-  GumAddress entry_address;
+  GumCalloutEntry * entry;
 
-  entry.callout = callout;
-  entry.data = data;
-  entry.data_destroy = data_destroy;
-  entry.pc = gc->instruction->start;
-  entry.next = gum_exec_block_get_last_callout_entry (block);
-  gum_exec_block_write_inline_data (cw, &entry, sizeof (entry), &entry_address);
+  entry = gum_exec_ctx_reserve_data (gc->ctx, sizeof (GumCalloutEntry));
+  entry->callout = callout;
+  entry->data = data;
+  entry->data_destroy = data_destroy;
+  entry->pc = gc->instruction->start;
+  entry->next = block->last_callout;
 
-  gum_exec_block_set_last_callout_entry (block,
-      GSIZE_TO_POINTER (entry_address));
+  block->last_callout = entry;
 
   gum_exec_block_open_prolog (block, GUM_PROLOG_FULL, gc, gc->code_writer);
   gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_FULL, GUM_X86_CTX_ARG_REG,
@@ -3906,7 +3914,7 @@ gum_stalker_iterator_put_callout (GumStalkerIterator * self,
   gum_x86_writer_put_call_address_with_aligned_arguments (cw,
       GUM_CALL_CAPI, GUM_ADDRESS (gum_stalker_invoke_callout), 3,
       GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG,
-      GUM_ARG_ADDRESS, entry_address,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (entry),
       GUM_ARG_REGISTER, GUM_X86_XBX);
   gum_exec_block_close_prolog (block, gc, gc->code_writer);
 }
@@ -5134,29 +5142,22 @@ gum_exec_block_new (GumExecCtx * ctx)
 static void
 gum_exec_block_clear (GumExecBlock * block)
 {
-  gum_exec_block_release_callouts (block, block->code_start);
+  gum_exec_block_release_callouts (block);
 
   block->storage_block = NULL;
 }
 
 static void
-gum_exec_block_release_callouts (GumExecBlock * block,
-                                 const guint8 * code)
+gum_exec_block_release_callouts (GumExecBlock * block)
 {
-  guint offset = block->last_callout_offset;
+  const GumCalloutEntry * entry;
 
-  while (offset != 0)
+  for (entry = block->last_callout; entry != NULL; entry = entry->next)
   {
-    const GumCalloutEntry * entry = (const GumCalloutEntry *) (code + offset);
-
     if (entry->data_destroy != NULL)
       entry->data_destroy (entry->data);
-
-    offset = (entry->next != NULL)
-        ? (guint8 *) entry->next - block->code_start
-        : 0;
   }
-  block->last_callout_offset = 0;
+  block->last_callout = NULL;
 }
 
 static void
@@ -5214,24 +5215,6 @@ static gpointer
 gum_exec_block_get_snapshot_start (GumExecBlock * block)
 {
   return block->code_start + block->code_size;
-}
-
-static GumCalloutEntry *
-gum_exec_block_get_last_callout_entry (const GumExecBlock * block)
-{
-  const guint last_callout_offset = block->last_callout_offset;
-
-  if (last_callout_offset == 0)
-    return NULL;
-
-  return (GumCalloutEntry *) (block->code_start + last_callout_offset);
-}
-
-static void
-gum_exec_block_set_last_callout_entry (GumExecBlock * block,
-                                       GumCalloutEntry * entry)
-{
-  block->last_callout_offset = (guint8 *) entry - block->code_start;
 }
 
 static void
@@ -7119,30 +7102,6 @@ gum_exec_block_invoke_call_probes (GumExecBlock * block,
 
     gum_call_probe_unref (probe);
   }
-}
-
-static gpointer
-gum_exec_block_write_inline_data (GumX86Writer * cw,
-                                  gconstpointer data,
-                                  gsize size,
-                                  GumAddress * address)
-{
-  gpointer location;
-  gconstpointer after_data = cw->code + 1;
-
-  if (GUM_IS_WITHIN_UINT8_RANGE (size))
-    gum_x86_writer_put_jmp_short_label (cw, after_data);
-  else
-    gum_x86_writer_put_jmp_near_label (cw, after_data);
-
-  location = gum_x86_writer_cur (cw);
-  if (address != NULL)
-    *address = cw->pc;
-  gum_x86_writer_put_bytes (cw, data, size);
-
-  gum_x86_writer_put_label (cw, after_data);
-
-  return location;
 }
 
 static void
