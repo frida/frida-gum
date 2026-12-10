@@ -42,6 +42,8 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (dec_rcx)
   TESTENTRY (inc_dword_r12_ptr)
   TESTENTRY (dec_qword_r13_ptr)
+  TESTENTRY (inc_dword_ecx_ptr_for_ia32)
+  TESTENTRY (inc_dec_extended_reg_ptr_for_ia32)
 
   TESTENTRY (lock_xadd_rcx_ptr_eax)
   TESTENTRY (lock_xadd_rcx_ptr_rax)
@@ -552,6 +554,25 @@ TESTCASE (dec_qword_r13_ptr)
   gum_x86_writer_put_dec_reg_ptr (&fixture->cw, GUM_X86_PTR_QWORD,
       GUM_X86_R13);
   assert_output_equals (expected_code);
+}
+
+TESTCASE (inc_dword_ecx_ptr_for_ia32)
+{
+  const guint8 expected_code[] = { 0xff, 0x01 };
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_IA32);
+  g_assert_true (gum_x86_writer_put_inc_reg_ptr (&fixture->cw,
+      GUM_X86_PTR_DWORD, GUM_X86_ECX));
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (inc_dec_extended_reg_ptr_for_ia32)
+{
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_IA32);
+  g_assert_false (gum_x86_writer_put_inc_reg_ptr (&fixture->cw,
+      GUM_X86_PTR_DWORD, GUM_X86_R12));
+  g_assert_false (gum_x86_writer_put_dec_reg_ptr (&fixture->cw,
+      GUM_X86_PTR_DWORD, GUM_X86_R13));
+  g_assert_cmpuint (gum_x86_writer_offset (&fixture->cw), ==, 0);
 }
 
 TESTCASE (lock_xadd_rcx_ptr_eax)

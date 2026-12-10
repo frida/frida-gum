@@ -1618,7 +1618,12 @@ gum_x86_writer_put_inc_or_dec_reg_ptr (GumX86Writer * self,
 
   gum_x86_writer_describe_cpu_reg (self, reg, &ri);
 
-  if (self->target_cpu == GUM_CPU_AMD64)
+  if (self->target_cpu == GUM_CPU_IA32)
+  {
+    if (ri.width != 32 || ri.index_is_extended)
+      return FALSE;
+  }
+  else
   {
     if (target == GUM_X86_PTR_QWORD)
       gum_x86_writer_put_u8 (self, 0x48 | (ri.index_is_extended ? 0x01 : 0x00));
