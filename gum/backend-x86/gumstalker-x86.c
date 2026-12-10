@@ -4007,10 +4007,13 @@ gum_exec_ctx_write_prolog (GumExecCtx * ctx,
     }
     case GUM_PROLOG_IC:
     {
+      const guint8 seto_al[] = { 0x0f, 0x90, 0xc0 };
+
       gum_exec_ctx_write_stack_switch (ctx, policy, cw);
 
       gum_x86_writer_put_push_reg (cw, GUM_X86_XAX);
       gum_x86_writer_put_lahf (cw);
+      gum_x86_writer_put_bytes (cw, seto_al, sizeof (seto_al));
       gum_x86_writer_put_push_reg (cw, GUM_X86_XAX);
 
       gum_x86_writer_put_push_reg (cw, GUM_X86_XBX);
@@ -4049,9 +4052,12 @@ gum_exec_ctx_write_epilog (GumExecCtx * ctx,
     }
     case GUM_PROLOG_IC:
     {
+      const guint8 add_al_0x7f[] = { 0x04, 0x7f };
+
       gum_x86_writer_put_pop_reg (cw, GUM_X86_XBX);
 
       gum_x86_writer_put_pop_reg (cw, GUM_X86_XAX);
+      gum_x86_writer_put_bytes (cw, add_al_0x7f, sizeof (add_al_0x7f));
       gum_x86_writer_put_sahf (cw);
       gum_x86_writer_put_pop_reg (cw, GUM_X86_XAX);
 
