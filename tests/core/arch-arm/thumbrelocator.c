@@ -27,13 +27,26 @@ TESTLIST_BEGIN (thumbrelocator)
   TESTENTRY (b_imm_t2_negative_should_be_rewritten)
   TESTENTRY (b_imm_t4_positive_should_be_rewritten)
   TESTENTRY (b_imm_t4_negative_should_be_rewritten)
+  TESTENTRY (b_imm_near_should_be_rewritten)
+  TESTENTRY (b_imm_should_be_rewritten_without_thumb2)
+  TESTENTRY (b_imm_unaligned_should_be_rewritten_without_thumb2)
+  TESTENTRY (b_imm_near_should_be_rewritten_without_thumb2)
   TESTENTRY (bl_imm_t1_positive_should_be_rewritten)
   TESTENTRY (bl_imm_t1_negative_should_be_rewritten)
+  TESTENTRY (bl_imm_near_should_be_rewritten)
+  TESTENTRY (bl_imm_should_be_rewritten_without_thumb2)
+  TESTENTRY (bl_imm_unaligned_should_be_rewritten_without_thumb2)
+  TESTENTRY (bl_imm_near_should_be_rewritten_without_thumb2)
   TESTENTRY (blx_imm_t2_positive_should_be_rewritten)
   TESTENTRY (blx_imm_t2_negative_should_be_rewritten)
+  TESTENTRY (blx_imm_near_should_be_rewritten)
+  TESTENTRY (blx_imm_near_unaligned_should_be_rewritten)
+  TESTENTRY (blx_imm_should_be_rewritten_without_thumb2)
+  TESTENTRY (blx_imm_near_unaligned_should_be_rewritten_without_thumb2)
   TESTENTRY (cbz_should_be_rewritten)
   TESTENTRY (cbnz_should_be_rewritten)
   TESTENTRY (b_cond_should_be_rewritten)
+  TESTENTRY (b_cond_should_be_rewritten_without_thumb2)
   TESTENTRY (it_block_with_pc_relative_load_should_be_rewritten)
   TESTENTRY (it_block_with_addw_pc_should_be_rewritten)
   TESTENTRY (it_block_with_b_should_be_rewritten)
@@ -548,36 +561,18 @@ TESTCASE (bl_sequence_should_be_rewritten)
     GUINT16_TO_LE (0xf001), GUINT16_TO_LE (0xfbc9), /* bl 0x1543c */
     GUINT16_TO_LE (0xf7fb), GUINT16_TO_LE (0xeca0), /* blx 0xf5ec */
   };
-  const guint16 expected_output_instructions[16] = {
+  const guint16 expected_output[] = {
     GUINT16_TO_LE (0xb573),      /* push {r0, r1, r4, r5, r6, lr} */
-    GUINT16_TO_LE (0xb401),                  /* push {r0}         */
-    GUINT16_TO_LE (0x4804),                  /* ldr r0, [pc, #16] */
-    GUINT16_TO_LE (0x4686),                  /* mov lr, r0        */
-    GUINT16_TO_LE (0xbc01),                  /* pop {r0}          */
-    GUINT16_TO_LE (0x47f0),                  /* blx lr            */
-    GUINT16_TO_LE (0xb401),                  /* push {r0}         */
-    GUINT16_TO_LE (0x4803),                  /* ldr r0, [pc, #12] */
-    GUINT16_TO_LE (0x4686),                  /* mov lr, r0        */
-    GUINT16_TO_LE (0xbc01),                  /* pop {r0}          */
-    GUINT16_TO_LE (0x47f0),                  /* blx lr            */
-    GUINT16_TO_LE (0xbf00),                  /* <padding nop>     */
-    GUINT16_TO_LE (0xffff),                  /* <calculated PC1   */
-    GUINT16_TO_LE (0xffff),                  /*  goes here>       */
-    GUINT16_TO_LE (0xffff),                  /* <calculated PC2   */
-    GUINT16_TO_LE (0xffff),                  /*  goes here>       */
+    GUINT16_TO_LE (0xf615), GUINT16_TO_LE (0xfa1b), /* bl 0x1543c */
+    GUINT16_TO_LE (0xbf00),      /* nop                           */
+    GUINT16_TO_LE (0xf60f), GUINT16_TO_LE (0xeaf0), /* blx 0xf5ec */
   };
-  gchar expected_output[16 * sizeof (guint16)];
-
   const cs_insn * insn = NULL;
 
+  fixture->tw.cpu_features = GUM_CPU_THUMB2;
   fixture->tw.pc = 0x200000;
   SETUP_RELOCATOR_WITH (input);
   fixture->rl.input_pc = 0x13ca4;
-
-  memcpy (expected_output, expected_output_instructions,
-      sizeof (expected_output_instructions));
-  *((guint32 *) (expected_output + 24)) = 0x1543c | 1;
-  *((guint32 *) (expected_output + 28)) = 0xf5ec;
 
   g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
   g_assert_cmpint (insn->id, ==, ARM_INS_PUSH);
@@ -587,43 +582,48 @@ TESTCASE (bl_sequence_should_be_rewritten)
   g_assert_cmpint (insn->id, ==, ARM_INS_BLX);
   gum_thumb_relocator_write_all (&fixture->rl);
   gum_thumb_writer_flush (&fixture->tw);
-  check_output (input, sizeof (input), fixture->output,
-      (guint16 *) expected_output, sizeof (expected_output));
+  check_output (input, sizeof (input), fixture->output, expected_output,
+      sizeof (expected_output));
 }
 
 typedef struct _BranchScenario BranchScenario;
 
 struct _BranchScenario
 {
+  GumCpuFeatures cpu_features;
+  GumAddress input_pc;
+  GumAddress output_pc;
   guint instruction_id;
   guint16 input[2];
   gsize input_length;
   gsize instruction_length;
-  guint16 expected_output[8];
+  guint16 expected_output[12];
   gsize expected_output_length;
-  gsize pc_offset;
+  gssize pc_offset;
   gssize expected_pc_distance;
+  gssize lr_offset;
+  guint32 expected_lr;
 };
 
 static void branch_scenario_execute (BranchScenario * bs,
     TestThumbRelocatorFixture * fixture);
 
+#define FAR_INPUT_PC 0x10000000
+#define NEAR_INPUT_PC 0x600
+
 TESTCASE (b_imm_t2_positive_should_be_rewritten)
 {
   BranchScenario bs = {
+    GUM_CPU_THUMB2, FAR_INPUT_PC, 1024,
     ARM_INS_B,
-    { 0xe004 }, 1, 2,           /* b pc + 8         */
+    { 0xe004 }, 1, 2,           /* b pc + 8              */
     {
-      0xb401,                   /* push {r0}        */
-      0xb401,                   /* push {r0}        */
-      0x4801,                   /* ldr r0, [pc, #4] */
-      0x9001,                   /* str r0, [sp, #4] */
-      0xbd01,                   /* pop {r0, pc}     */
-      0xbf00,                   /* <padding nop>    */
-      0xffff,                   /* <calculated PC   */
-      0xffff                    /*  goes here>      */
-    }, 8,
-    6, 9
+      0xf8df, 0xf000,           /* ldr.w pc, [pc]        */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
+    }, 4,
+    2, 9,
+    -1, 0
   };
   branch_scenario_execute (&bs, fixture);
 }
@@ -631,19 +631,16 @@ TESTCASE (b_imm_t2_positive_should_be_rewritten)
 TESTCASE (b_imm_t2_negative_should_be_rewritten)
 {
   BranchScenario bs = {
+    GUM_CPU_THUMB2, FAR_INPUT_PC, 1024,
     ARM_INS_B,
-    { 0xe7fc }, 1, 2,           /* b pc - 8         */
+    { 0xe7fc }, 1, 2,           /* b pc - 8              */
     {
-      0xb401,                   /* push {r0}        */
-      0xb401,                   /* push {r0}        */
-      0x4801,                   /* ldr r0, [pc, #4] */
-      0x9001,                   /* str r0, [sp, #4] */
-      0xbd01,                   /* pop {r0, pc}     */
-      0xbf00,                   /* <padding nop>    */
-      0xffff,                   /* <calculated PC   */
-      0xffff                    /*  goes here>      */
-    }, 8,
-    6, -7
+      0xf8df, 0xf000,           /* ldr.w pc, [pc]        */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
+    }, 4,
+    2, -7,
+    -1, 0
   };
   branch_scenario_execute (&bs, fixture);
 }
@@ -651,19 +648,16 @@ TESTCASE (b_imm_t2_negative_should_be_rewritten)
 TESTCASE (b_imm_t4_positive_should_be_rewritten)
 {
   BranchScenario bs = {
+    GUM_CPU_THUMB2, FAR_INPUT_PC, 1024,
     ARM_INS_B,
-    { 0xf001, 0xb91a }, 2, 4,   /* b pc + 0x1234    */
+    { 0xf001, 0xb91a }, 2, 4,   /* b pc + 0x1234         */
     {
-      0xb401,                   /* push {r0}        */
-      0xb401,                   /* push {r0}        */
-      0x4801,                   /* ldr r0, [pc, #4] */
-      0x9001,                   /* str r0, [sp, #4] */
-      0xbd01,                   /* pop {r0, pc}     */
-      0xbf00,                   /* <padding nop>    */
-      0xffff,                   /* <calculated PC   */
-      0xffff                    /*  goes here>      */
-    }, 8,
-    6, 0x1235
+      0xf8df, 0xf000,           /* ldr.w pc, [pc]        */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
+    }, 4,
+    2, 0x1235,
+    -1, 0
   };
   branch_scenario_execute (&bs, fixture);
 }
@@ -671,19 +665,85 @@ TESTCASE (b_imm_t4_positive_should_be_rewritten)
 TESTCASE (b_imm_t4_negative_should_be_rewritten)
 {
   BranchScenario bs = {
+    GUM_CPU_THUMB2, FAR_INPUT_PC, 1024,
     ARM_INS_B,
-    { 0xf7fe, 0xbee6 }, 2, 4,   /* b pc - 0x1234    */
+    { 0xf7fe, 0xbee6 }, 2, 4,   /* b pc - 0x1234         */
     {
-      0xb401,                   /* push {r0}        */
-      0xb401,                   /* push {r0}        */
-      0x4801,                   /* ldr r0, [pc, #4] */
-      0x9001,                   /* str r0, [sp, #4] */
-      0xbd01,                   /* pop {r0, pc}     */
-      0xbf00,                   /* <padding nop>    */
-      0xffff,                   /* <calculated PC   */
-      0xffff                    /*  goes here>      */
-    }, 8,
-    6, -0x1233
+      0xf8df, 0xf000,           /* ldr.w pc, [pc]        */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
+    }, 4,
+    2, -0x1233,
+    -1, 0
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (b_imm_near_should_be_rewritten)
+{
+  BranchScenario bs = {
+    GUM_CPU_THUMB2, NEAR_INPUT_PC, 1024,
+    ARM_INS_B,
+    { 0xe004 }, 1, 2,           /* b pc + 8              */
+    {
+      0xf000, 0xb904,           /* b.w 0x60c             */
+    }, 2,
+    -1, 0,
+    -1, 0
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (b_imm_should_be_rewritten_without_thumb2)
+{
+  BranchScenario bs = {
+    0, FAR_INPUT_PC, 1024,
+    ARM_INS_B,
+    { 0xe004 }, 1, 2,           /* b pc + 8              */
+    {
+      0x4778,                   /* bx pc                 */
+      0x46c0,                   /* mov r8, r8            */
+      0xf004, 0xe51f,           /* ldr pc, [pc, #-4]     */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
+    }, 6,
+    4, 9,
+    -1, 0
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (b_imm_unaligned_should_be_rewritten_without_thumb2)
+{
+  BranchScenario bs = {
+    0, FAR_INPUT_PC, 1026,
+    ARM_INS_B,
+    { 0xe7fc }, 1, 2,           /* b pc - 8              */
+    {
+      0x46c0,                   /* mov r8, r8            */
+      0x4778,                   /* bx pc                 */
+      0x46c0,                   /* mov r8, r8            */
+      0xf004, 0xe51f,           /* ldr pc, [pc, #-4]     */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
+    }, 7,
+    5, -7,
+    -1, 0
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (b_imm_near_should_be_rewritten_without_thumb2)
+{
+  BranchScenario bs = {
+    0, NEAR_INPUT_PC, 1024,
+    ARM_INS_B,
+    { 0xe004 }, 1, 2,           /* b pc + 8              */
+    {
+      0xe104,                   /* b 0x60c               */
+    }, 1,
+    -1, 0,
+    -1, 0
   };
   branch_scenario_execute (&bs, fixture);
 }
@@ -691,19 +751,19 @@ TESTCASE (b_imm_t4_negative_should_be_rewritten)
 TESTCASE (bl_imm_t1_positive_should_be_rewritten)
 {
   BranchScenario bs = {
+    GUM_CPU_THUMB2, FAR_INPUT_PC, 1024,
     ARM_INS_BL,
-    { 0xf001, 0xf91a }, 2, 4,   /* bl pc + 0x1234   */
+    { 0xf001, 0xf91a }, 2, 4,   /* bl pc + 0x1234        */
     {
-      0xb401,                   /* push {r0}        */
-      0x4802,                   /* ldr r0, [pc, #8] */
-      0x4686,                   /* mov lr, r0       */
-      0xbc01,                   /* pop {r0}         */
-      0x47f0,                   /* blx lr           */
-      0xbf00,                   /* <padding nop>    */
-      0xffff,                   /* <calculated PC   */
-      0xffff                    /*  goes here>      */
+      0xf8df, 0xe004,           /* ldr.w lr, [pc, #4]    */
+      0xf8df, 0xf004,           /* ldr.w pc, [pc, #4]    */
+      0xffff,                   /* <return address       */
+      0xffff,                   /*  goes here>           */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
     }, 8,
-    6, 0x1235
+    6, 0x1235,
+    4, 1024 + 8 + 1
   };
   branch_scenario_execute (&bs, fixture);
 }
@@ -711,19 +771,94 @@ TESTCASE (bl_imm_t1_positive_should_be_rewritten)
 TESTCASE (bl_imm_t1_negative_should_be_rewritten)
 {
   BranchScenario bs = {
+    GUM_CPU_THUMB2, FAR_INPUT_PC, 1024,
     ARM_INS_BL,
-    { 0xf7fe, 0xfee6 }, 2, 4,   /* bl pc - 0x1234   */
+    { 0xf7fe, 0xfee6 }, 2, 4,   /* bl pc - 0x1234        */
     {
-      0xb401,                   /* push {r0}        */
-      0x4802,                   /* ldr r0, [pc, #8] */
-      0x4686,                   /* mov lr, r0       */
-      0xbc01,                   /* pop {r0}         */
-      0x47f0,                   /* blx lr           */
-      0xbf00,                   /* <padding nop>    */
-      0xffff,                   /* <calculated PC   */
-      0xffff                    /*  goes here>      */
+      0xf8df, 0xe004,           /* ldr.w lr, [pc, #4]    */
+      0xf8df, 0xf004,           /* ldr.w pc, [pc, #4]    */
+      0xffff,                   /* <return address       */
+      0xffff,                   /*  goes here>           */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
     }, 8,
-    6, -0x1233
+    6, -0x1233,
+    4, 1024 + 8 + 1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (bl_imm_near_should_be_rewritten)
+{
+  BranchScenario bs = {
+    GUM_CPU_THUMB2, NEAR_INPUT_PC, 1024,
+    ARM_INS_BL,
+    { 0xf001, 0xf91a }, 2, 4,   /* bl pc + 0x1234        */
+    {
+      0xf001, 0xfa1a,           /* bl 0x1838             */
+    }, 2,
+    -1, 0,
+    -1, 0
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (bl_imm_should_be_rewritten_without_thumb2)
+{
+  BranchScenario bs = {
+    0, FAR_INPUT_PC, 1024,
+    ARM_INS_BL,
+    { 0xf001, 0xf91a }, 2, 4,   /* bl pc + 0x1234        */
+    {
+      0x4778,                   /* bx pc                 */
+      0x46c0,                   /* mov r8, r8            */
+      0xe000, 0xe59f,           /* ldr lr, [pc]          */
+      0xf000, 0xe59f,           /* ldr pc, [pc]          */
+      0xffff,                   /* <return address       */
+      0xffff,                   /*  goes here>           */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
+    }, 10,
+    8, 0x1235,
+    6, 1024 + 20 + 1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (bl_imm_unaligned_should_be_rewritten_without_thumb2)
+{
+  BranchScenario bs = {
+    0, FAR_INPUT_PC, 1026,
+    ARM_INS_BL,
+    { 0xf7fe, 0xfee6 }, 2, 4,   /* bl pc - 0x1234        */
+    {
+      0x46c0,                   /* mov r8, r8            */
+      0x4778,                   /* bx pc                 */
+      0x46c0,                   /* mov r8, r8            */
+      0xe000, 0xe59f,           /* ldr lr, [pc]          */
+      0xf000, 0xe59f,           /* ldr pc, [pc]          */
+      0xffff,                   /* <return address       */
+      0xffff,                   /*  goes here>           */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
+    }, 11,
+    9, -0x1233,
+    7, 1028 + 20 + 1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (bl_imm_near_should_be_rewritten_without_thumb2)
+{
+  BranchScenario bs = {
+    0, NEAR_INPUT_PC, 1024,
+    ARM_INS_BL,
+    { 0xf001, 0xf91a }, 2, 4,   /* bl pc + 0x1234        */
+    {
+      0xf001, 0xfa1a,           /* bl 0x1838             */
+    }, 2,
+    -1, 0,
+    -1, 0
   };
   branch_scenario_execute (&bs, fixture);
 }
@@ -731,19 +866,19 @@ TESTCASE (bl_imm_t1_negative_should_be_rewritten)
 TESTCASE (blx_imm_t2_positive_should_be_rewritten)
 {
   BranchScenario bs = {
+    GUM_CPU_THUMB2, FAR_INPUT_PC, 1024,
     ARM_INS_BLX,
-    { 0xf001, 0xe91a }, 2, 4,   /* blx pc + 0x1234  */
+    { 0xf001, 0xe91a }, 2, 4,   /* blx pc + 0x1234       */
     {
-      0xb401,                   /* push {r0}        */
-      0x4802,                   /* ldr r0, [pc, #8] */
-      0x4686,                   /* mov lr, r0       */
-      0xbc01,                   /* pop {r0}         */
-      0x47f0,                   /* blx lr           */
-      0xbf00,                   /* <padding nop>    */
-      0xffff,                   /* <calculated PC   */
-      0xffff                    /*  goes here>      */
+      0xf8df, 0xe004,           /* ldr.w lr, [pc, #4]    */
+      0xf8df, 0xf004,           /* ldr.w pc, [pc, #4]    */
+      0xffff,                   /* <return address       */
+      0xffff,                   /*  goes here>           */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
     }, 8,
-    6, 0x1234
+    6, 0x1234,
+    4, 1024 + 8 + 1
   };
   branch_scenario_execute (&bs, fixture);
 }
@@ -751,19 +886,88 @@ TESTCASE (blx_imm_t2_positive_should_be_rewritten)
 TESTCASE (blx_imm_t2_negative_should_be_rewritten)
 {
   BranchScenario bs = {
+    GUM_CPU_THUMB2, FAR_INPUT_PC, 1024,
     ARM_INS_BLX,
-    { 0xf7fe, 0xeee6 }, 2, 4,   /* blx pc - 0x1234  */
+    { 0xf7fe, 0xeee6 }, 2, 4,   /* blx pc - 0x1234       */
     {
-      0xb401,                   /* push {r0}        */
-      0x4802,                   /* ldr r0, [pc, #8] */
-      0x4686,                   /* mov lr, r0       */
-      0xbc01,                   /* pop {r0}         */
-      0x47f0,                   /* blx lr           */
-      0xbf00,                   /* <padding nop>    */
-      0xffff,                   /* <calculated PC   */
-      0xffff                    /*  goes here>      */
+      0xf8df, 0xe004,           /* ldr.w lr, [pc, #4]    */
+      0xf8df, 0xf004,           /* ldr.w pc, [pc, #4]    */
+      0xffff,                   /* <return address       */
+      0xffff,                   /*  goes here>           */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
     }, 8,
-    6, -0x1234
+    6, -0x1234,
+    4, 1024 + 8 + 1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (blx_imm_near_should_be_rewritten)
+{
+  BranchScenario bs = {
+    GUM_CPU_THUMB2, NEAR_INPUT_PC, 1024,
+    ARM_INS_BLX,
+    { 0xf001, 0xe91a }, 2, 4,   /* blx pc + 0x1234       */
+    {
+      0xf001, 0xea1a,           /* blx 0x1838            */
+    }, 2,
+    -1, 0,
+    -1, 0
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (blx_imm_near_unaligned_should_be_rewritten)
+{
+  BranchScenario bs = {
+    GUM_CPU_THUMB2, NEAR_INPUT_PC, 1026,
+    ARM_INS_BLX,
+    { 0xf001, 0xe91a }, 2, 4,   /* blx pc + 0x1234       */
+    {
+      0xbf00,                   /* nop                   */
+      0xf001, 0xea18,           /* blx 0x1838            */
+    }, 3,
+    -1, 0,
+    -1, 0
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (blx_imm_should_be_rewritten_without_thumb2)
+{
+  BranchScenario bs = {
+    0, FAR_INPUT_PC, 1024,
+    ARM_INS_BLX,
+    { 0xf001, 0xe91a }, 2, 4,   /* blx pc + 0x1234       */
+    {
+      0x4778,                   /* bx pc                 */
+      0x46c0,                   /* mov r8, r8            */
+      0xe000, 0xe59f,           /* ldr lr, [pc]          */
+      0xf000, 0xe59f,           /* ldr pc, [pc]          */
+      0xffff,                   /* <return address       */
+      0xffff,                   /*  goes here>           */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
+    }, 10,
+    8, 0x1234,
+    6, 1024 + 20 + 1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (blx_imm_near_unaligned_should_be_rewritten_without_thumb2)
+{
+  BranchScenario bs = {
+    0, NEAR_INPUT_PC, 1026,
+    ARM_INS_BLX,
+    { 0xf001, 0xe91a }, 2, 4,   /* blx pc + 0x1234       */
+    {
+      0x46c0,                   /* mov r8, r8            */
+      0xf001, 0xea18,           /* blx 0x1838            */
+    }, 3,
+    -1, 0,
+    -1, 0
   };
   branch_scenario_execute (&bs, fixture);
 }
@@ -773,7 +977,6 @@ branch_scenario_execute (BranchScenario * bs,
                          TestThumbRelocatorFixture * fixture)
 {
   gsize i;
-  guint32 calculated_pc;
   const cs_insn * insn = NULL;
 
   for (i = 0; i != bs->input_length; i++)
@@ -781,11 +984,24 @@ branch_scenario_execute (BranchScenario * bs,
   for (i = 0; i != bs->expected_output_length; i++)
     bs->expected_output[i] = GUINT16_TO_LE (bs->expected_output[i]);
 
+  fixture->tw.cpu_features = bs->cpu_features;
+  fixture->tw.pc = bs->output_pc;
   SETUP_RELOCATOR_WITH (bs->input);
+  fixture->rl.input_pc = bs->input_pc;
 
-  calculated_pc = fixture->rl.input_pc + 4 + bs->expected_pc_distance;
-  memcpy (bs->expected_output + bs->pc_offset, &calculated_pc,
-      sizeof (calculated_pc));
+  if (bs->pc_offset != -1)
+  {
+    guint32 calculated_pc = bs->input_pc + 4 + bs->expected_pc_distance;
+
+    memcpy (bs->expected_output + bs->pc_offset, &calculated_pc,
+        sizeof (calculated_pc));
+  }
+
+  if (bs->lr_offset != -1)
+  {
+    memcpy (bs->expected_output + bs->lr_offset, &bs->expected_lr,
+        sizeof (bs->expected_lr));
+  }
 
   g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn),
       ==, bs->instruction_length);
@@ -805,28 +1021,27 @@ TESTCASE (cbz_should_be_rewritten)
   const guint16 expected_output_instructions[] = {
     GUINT16_TO_LE (0xb100),     /* cbz r0, #imm     */
     /* if_false: jump to next instruction           */
-    GUINT16_TO_LE (0xe004),     /* b pc + 8         */
+    GUINT16_TO_LE (0xe001),     /* b pc + 2         */
     /* if_true:                                     */
-    GUINT16_TO_LE (0xb401),     /* push {r0}        */
-    GUINT16_TO_LE (0xb401),     /* push {r0}        */
-    GUINT16_TO_LE (0x4801),     /* ldr r0, [pc, #4] */
-    GUINT16_TO_LE (0x9001),     /* str r0, [sp, #4] */
-    GUINT16_TO_LE (0xbd01),     /* pop {r0, pc}     */
+    GUINT16_TO_LE (0xf8df), GUINT16_TO_LE (0xf004), /* ldr.w pc, [pc, #4] */
     /* next instruction                             */
     GUINT16_TO_LE (0xbd01),     /* pop {r0, pc}     */
+    GUINT16_TO_LE (0xbf00),     /* <padding nop>    */
     GUINT16_TO_LE (0xffff),
     GUINT16_TO_LE (0xffff)
   };
   guint32 calculated_target;
-  gchar expected_output[10 * sizeof (guint16)];
+  gchar expected_output[8 * sizeof (guint16)];
   const cs_insn * insn = NULL;
 
+  fixture->tw.cpu_features = GUM_CPU_THUMB2;
   SETUP_RELOCATOR_WITH (input);
+  fixture->rl.input_pc = FAR_INPUT_PC;
 
   memcpy (expected_output, expected_output_instructions,
       sizeof (expected_output_instructions));
   calculated_target = (fixture->rl.input_pc + 4 + ((0xe8 >> 3) << 1)) | 1;
-  *((guint32 *) (expected_output + 16)) = calculated_target;
+  memcpy (expected_output + 12, &calculated_target, sizeof (calculated_target));
 
   g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
   g_assert_cmpint (insn->id, ==, ARM_INS_CBZ);
@@ -847,28 +1062,27 @@ TESTCASE (cbnz_should_be_rewritten)
   const guint16 expected_output_instructions[] = {
     GUINT16_TO_LE (0xb902),     /* cbnz r2, #imm      */
     /* if_false:                                      */
-    GUINT16_TO_LE (0xe004),     /* b next_instruction */
+    GUINT16_TO_LE (0xe001),     /* b next_instruction */
     /* if_true:                                       */
-    GUINT16_TO_LE (0xb401),     /* push {r0}          */
-    GUINT16_TO_LE (0xb401),     /* push {r0}          */
-    GUINT16_TO_LE (0x4801),     /* ldr r0, [pc, #4]   */
-    GUINT16_TO_LE (0x9001),     /* str r0, [sp, #4]   */
-    GUINT16_TO_LE (0xbd01),     /* pop {r0, pc}       */
+    GUINT16_TO_LE (0xf8df), GUINT16_TO_LE (0xf004), /* ldr.w pc, [pc, #4] */
     /* next_instruction:                              */
     GUINT16_TO_LE (0xbd01),     /* pop {r0, pc}       */
+    GUINT16_TO_LE (0xbf00),     /* <padding nop>      */
     GUINT16_TO_LE (0xffff),
     GUINT16_TO_LE (0xffff)
   };
   guint32 calculated_target;
-  gchar expected_output[10 * sizeof (guint16)];
+  gchar expected_output[8 * sizeof (guint16)];
   const cs_insn * insn = NULL;
 
+  fixture->tw.cpu_features = GUM_CPU_THUMB2;
   SETUP_RELOCATOR_WITH (input);
+  fixture->rl.input_pc = FAR_INPUT_PC;
 
   memcpy (expected_output, expected_output_instructions,
       sizeof (expected_output_instructions));
   calculated_target = (fixture->rl.input_pc + 4 + ((0x12 >> 3) << 1)) | 1;
-  *((guint32 *) (expected_output + 16)) = calculated_target;
+  memcpy (expected_output + 12, &calculated_target, sizeof (calculated_target));
 
   g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
   g_assert_cmpint (insn->id, ==, ARM_INS_CBNZ);
@@ -889,29 +1103,69 @@ TESTCASE (b_cond_should_be_rewritten)
   const guint16 expected_output_instructions[] = {
     GUINT16_TO_LE (0xd000),     /* beq #imm           */
     /* if_false:                                      */
-    GUINT16_TO_LE (0xe004),     /* b next_instruction */
+    GUINT16_TO_LE (0xe001),     /* b next_instruction */
     /* if_true:                                       */
-    GUINT16_TO_LE (0xb401),     /* push {r0}          */
-    GUINT16_TO_LE (0xb401),     /* push {r0}          */
-    GUINT16_TO_LE (0x4801),     /* ldr r0, [pc, #4]   */
-    GUINT16_TO_LE (0x9001),     /* str r0, [sp, #4]   */
-    GUINT16_TO_LE (0xbd01),     /* pop {r0, pc}       */
+    GUINT16_TO_LE (0xf8df), GUINT16_TO_LE (0xf004), /* ldr.w pc, [pc, #4] */
     /* next_instruction:                              */
     GUINT16_TO_LE (0xbd01),     /* pop {r0, pc}       */
+    GUINT16_TO_LE (0xbf00),     /* <padding nop>      */
     GUINT16_TO_LE (0xffff),
     GUINT16_TO_LE (0xffff)
   };
   guint32 calculated_target;
-  gchar expected_output[10 * sizeof (guint16)];
+  gchar expected_output[8 * sizeof (guint16)];
   const cs_insn * insn = NULL;
 
+  fixture->tw.cpu_features = GUM_CPU_THUMB2;
   SETUP_RELOCATOR_WITH (input);
+  fixture->rl.input_pc = FAR_INPUT_PC;
 
   memcpy (expected_output, expected_output_instructions,
       sizeof (expected_output_instructions));
   calculated_target = (fixture->rl.input_pc + 4 + (0x1b << 1)) | 1;
+  memcpy (expected_output + 12, &calculated_target, sizeof (calculated_target));
 
-  *((guint32 *) (expected_output + 16)) = calculated_target;
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
+  g_assert_cmpint (insn->id, ==, ARM_INS_B);
+  gum_thumb_relocator_read_one (&fixture->rl, &insn);
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  gum_thumb_writer_flush (&fixture->tw);
+  check_output (input, sizeof (input), fixture->output,
+      (guint16 *) expected_output, sizeof (expected_output));
+}
+
+TESTCASE (b_cond_should_be_rewritten_without_thumb2)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0xd01b),     /* beq #imm           */
+    GUINT16_TO_LE (0xbd01)      /* pop {r0, pc}       */
+  };
+  const guint16 expected_output_instructions[] = {
+    GUINT16_TO_LE (0xd000),     /* beq #imm           */
+    /* if_false:                                      */
+    GUINT16_TO_LE (0xe005),     /* b next_instruction */
+    /* if_true:                                       */
+    GUINT16_TO_LE (0x4778),     /* bx pc              */
+    GUINT16_TO_LE (0x46c0),     /* mov r8, r8         */
+    GUINT16_TO_LE (0xf004), GUINT16_TO_LE (0xe51f), /* ldr pc, [pc, #-4] */
+    GUINT16_TO_LE (0xffff),
+    GUINT16_TO_LE (0xffff),
+    /* next_instruction:                              */
+    GUINT16_TO_LE (0xbd01),     /* pop {r0, pc}       */
+  };
+  guint32 calculated_target;
+  gchar expected_output[9 * sizeof (guint16)];
+  const cs_insn * insn = NULL;
+
+  fixture->tw.cpu_features = 0;
+  SETUP_RELOCATOR_WITH (input);
+  fixture->rl.input_pc = FAR_INPUT_PC;
+
+  memcpy (expected_output, expected_output_instructions,
+      sizeof (expected_output_instructions));
+  calculated_target = (fixture->rl.input_pc + 4 + (0x1b << 1)) | 1;
+  memcpy (expected_output + 12, &calculated_target, sizeof (calculated_target));
 
   g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
   g_assert_cmpint (insn->id, ==, ARM_INS_B);
@@ -1024,14 +1278,10 @@ TESTCASE (it_block_with_b_should_be_rewritten)
     GUINT16_TO_LE (0xd002),                         /* beq if_true         */
     /* if_false:                                                           */
     GUINT16_TO_LE (0xf101), GUINT16_TO_LE (0x0701), /* add.w r7, r1, #1    */
-    GUINT16_TO_LE (0xe006),                         /* b next_instruction  */
+    GUINT16_TO_LE (0xe003),                         /* b next_instruction  */
     /* if_true:                                                            */
     GUINT16_TO_LE (0xf101), GUINT16_TO_LE (0x37ff), /* add.w r7, r1, #-1   */
-    GUINT16_TO_LE (0xb401),                         /* push {r0}           */
-    GUINT16_TO_LE (0x4800),                         /* ldr r0, [pc, #0]    */
-    GUINT16_TO_LE (0x4686),                         /* mov lr, r0          */
-    GUINT16_TO_LE (0xbc01),                         /* pop {r0}            */
-    GUINT16_TO_LE (0x47f0),                         /* blx lr              */
+    GUINT16_TO_LE (0xf000), GUINT16_TO_LE (0xe906), /* blx 0x620           */
     /* next_instruction:                                                   */
   };
   const cs_insn * insn;
