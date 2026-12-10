@@ -231,6 +231,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (shared_store_should_share_jump_targets)
     TESTENTRY (shared_store_should_share_call_targets)
     TESTENTRY (megamorphic_shared_site_should_stay_out_of_c_after_warm_up)
+    TESTENTRY (indirect_branches_should_preserve_overflow_flag)
   TESTGROUP_END ()
 
 #if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
@@ -8231,6 +8232,9 @@ return_ten_thousand (void)
 #define RECORDED_BACKPATCHES_CAPACITY (256 * 1024)
 #define MEGAMORPHIC_PHASE_COUNT 3
 #define MEGAMORPHIC_DEADLINE_SECONDS 30
+#define OVERFLOW_FLAG_TARGET_COUNT 8
+#define OVERFLOW_FLAG_ROUNDS 3
+#define OVERFLOW_FLAG (1 << 11)
 
 #define TEST_TYPE_SLOW_PATH_OBSERVER (test_slow_path_observer_get_type ())
 G_DECLARE_FINAL_TYPE (TestSlowPathObserver, test_slow_path_observer, TEST,
@@ -8250,6 +8254,7 @@ typedef struct _EdgeSiteCode EdgeSiteCode;
 typedef enum _EdgeSiteKind EdgeSiteKind;
 typedef struct _SwitchEdge SwitchEdge;
 typedef struct _MegamorphicThread MegamorphicThread;
+typedef struct _OverflowFlagCode OverflowFlagCode;
 
 struct _TestSlowPathObserver
 {
@@ -8343,6 +8348,15 @@ enum _EdgeSiteKind
   EDGE_SITE_RETURNS,
 };
 
+struct _OverflowFlagCode
+{
+  guint8 * code;
+  gsize size;
+  ReturnSiteFunc call;
+  ReturnSiteFunc jump;
+  ReturnSiteFunc ret;
+};
+
 struct _MegamorphicThread
 {
   GumStalker * stalker;
@@ -8379,6 +8393,12 @@ static void count_executions_of_target (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void count_target_execution (GumCpuContext * cpu_context,
     gpointer user_data);
+static void overflow_flag_code_init (OverflowFlagCode * self);
+static void overflow_flag_code_clear (OverflowFlagCode * self);
+static void put_dispatch_on_first_argument (GumX86Writer * cw,
+    gpointer * table);
+static void put_set_overflow_flag (GumX86Writer * cw);
+static void put_return_flags (GumX86Writer * cw);
 static void megamorphic_thread_start (MegamorphicThread * self,
     GumStalker * stalker, ReturnSiteFunc run);
 static gboolean megamorphic_thread_run_phase (MegamorphicThread * self,
@@ -8943,6 +8963,45 @@ TESTCASE (megamorphic_shared_site_should_stay_out_of_c_after_warm_up)
   indirect_site_code_clear (&code);
 }
 
+TESTCASE (indirect_branches_should_preserve_overflow_flag)
+{
+  OverflowFlagCode code;
+  guint round, i;
+  guint call_flags[OVERFLOW_FLAG_ROUNDS][OVERFLOW_FLAG_TARGET_COUNT];
+  guint jump_flags[OVERFLOW_FLAG_ROUNDS][OVERFLOW_FLAG_TARGET_COUNT];
+  guint ret_flags[OVERFLOW_FLAG_ROUNDS][OVERFLOW_FLAG_TARGET_COUNT];
+
+  overflow_flag_code_init (&code);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  for (round = 0; round != OVERFLOW_FLAG_ROUNDS; round++)
+  {
+    for (i = 0; i != OVERFLOW_FLAG_TARGET_COUNT; i++)
+    {
+      call_flags[round][i] = code.call (i);
+      jump_flags[round][i] = code.jump (i);
+      ret_flags[round][i] = code.ret (i);
+    }
+  }
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  for (round = 0; round != OVERFLOW_FLAG_ROUNDS; round++)
+  {
+    for (i = 0; i != OVERFLOW_FLAG_TARGET_COUNT; i++)
+    {
+      g_assert_cmphex (call_flags[round][i] & OVERFLOW_FLAG, ==,
+          OVERFLOW_FLAG);
+      g_assert_cmphex (jump_flags[round][i] & OVERFLOW_FLAG, ==,
+          OVERFLOW_FLAG);
+      g_assert_cmphex (ret_flags[round][i] & OVERFLOW_FLAG, ==,
+          OVERFLOW_FLAG);
+    }
+  }
+
+  overflow_flag_code_clear (&code);
+}
+
 STALKED_CODE static guint64
 count_slow_paths (ReturnSiteFunc func,
                   guint n,
@@ -9061,6 +9120,95 @@ count_target_execution (GumCpuContext * cpu_context,
   TargetExecutionCount * count = user_data;
 
   count->n++;
+}
+
+static void
+overflow_flag_code_init (OverflowFlagCode * self)
+{
+  gsize page_size;
+  gpointer * flag_targets, * ret_stubs;
+  GumX86Writer cw;
+  GumAddress ret_callee;
+  guint i;
+
+  page_size = gum_query_page_size ();
+  self->size = 2 * page_size;
+  self->code = gum_memory_allocate (NULL, self->size, page_size, GUM_PAGE_RW);
+  flag_targets = (gpointer *) self->code;
+  ret_stubs = flag_targets + OVERFLOW_FLAG_TARGET_COUNT;
+  gum_x86_writer_init (&cw, self->code + page_size);
+
+  ret_callee = cw.pc;
+  put_set_overflow_flag (&cw);
+  gum_x86_writer_put_ret (&cw);
+
+  for (i = 0; i != OVERFLOW_FLAG_TARGET_COUNT; i++)
+  {
+    flag_targets[i] = gum_x86_writer_cur (&cw);
+    put_return_flags (&cw);
+
+    ret_stubs[i] = gum_x86_writer_cur (&cw);
+    gum_x86_writer_put_call_address (&cw, ret_callee);
+    put_return_flags (&cw);
+  }
+
+  self->call = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc,
+      gum_x86_writer_cur (&cw));
+  put_dispatch_on_first_argument (&cw, flag_targets);
+  put_set_overflow_flag (&cw);
+  gum_x86_writer_put_call_reg (&cw, GUM_X86_XCX);
+  gum_x86_writer_put_ret (&cw);
+
+  self->jump = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc,
+      gum_x86_writer_cur (&cw));
+  put_dispatch_on_first_argument (&cw, flag_targets);
+  put_set_overflow_flag (&cw);
+  gum_x86_writer_put_jmp_reg (&cw, GUM_X86_XCX);
+
+  self->ret = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc,
+      gum_x86_writer_cur (&cw));
+  put_dispatch_on_first_argument (&cw, ret_stubs);
+  gum_x86_writer_put_jmp_reg (&cw, GUM_X86_XCX);
+
+  gum_x86_writer_flush (&cw);
+  g_assert_cmpuint (gum_x86_writer_offset (&cw), <=, page_size);
+  gum_memory_mark_code (self->code + page_size, page_size);
+  gum_x86_writer_clear (&cw);
+}
+
+static void
+overflow_flag_code_clear (OverflowFlagCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static void
+put_dispatch_on_first_argument (GumX86Writer * cw,
+                                gpointer * table)
+{
+  gum_x86_writer_put_push_reg (cw, GUM_X86_XBX);
+  put_load_first_argument_after_push (cw, GUM_X86_XDX);
+  gum_x86_writer_put_pop_reg (cw, GUM_X86_XBX);
+  gum_x86_writer_put_and_reg_u32 (cw, GUM_X86_EDX,
+      OVERFLOW_FLAG_TARGET_COUNT - 1);
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XCX, GUM_ADDRESS (table));
+  gum_x86_writer_put_mov_reg_base_index_scale_offset_ptr (cw, GUM_X86_XCX,
+      GUM_X86_XCX, GUM_X86_XDX, sizeof (gpointer), 0);
+}
+
+static void
+put_set_overflow_flag (GumX86Writer * cw)
+{
+  gum_x86_writer_put_mov_reg_u32 (cw, GUM_X86_EAX, G_MAXINT32);
+  gum_x86_writer_put_add_reg_imm (cw, GUM_X86_EAX, 1);
+}
+
+static void
+put_return_flags (GumX86Writer * cw)
+{
+  gum_x86_writer_put_pushfx (cw);
+  gum_x86_writer_put_pop_reg (cw, GUM_X86_XAX);
+  gum_x86_writer_put_ret (cw);
 }
 
 static void
