@@ -236,6 +236,7 @@ enum _GumCpuFeatures
   GUM_CPU_VFPD32          = 1 << 7,
   GUM_CPU_PTRAUTH         = 1 << 8,
   GUM_CPU_MTE             = 1 << 9,
+  GUM_CPU_THUMB2          = 1 << 10,
 };
 
 typedef enum {
