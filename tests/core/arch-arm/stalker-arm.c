@@ -109,6 +109,7 @@ TESTLIST_BEGIN (stalker)
 #endif
   TESTENTRY (thumb_excluded_bl_should_only_use_four_bytes_of_stack)
   TESTENTRY (thumb_unfollow_should_only_use_eight_bytes_of_stack)
+  TESTENTRY (thumb_invalidated_block_should_not_write_below_stack_pointer)
   TESTENTRY (arm_ldr_pc)
   TESTENTRY (arm_ldr_pc_pre_index_imm)
   TESTENTRY (arm_ldr_pc_post_index_imm)
@@ -7707,6 +7708,7 @@ sleeping_dummy (gpointer data)
 
 typedef struct _StackProbeUnfollow StackProbeUnfollow;
 typedef void (* StackProbeFunc) (gsize * slots);
+typedef void (* StackPageProbeFunc) (gpointer stack_top);
 
 typedef enum
 {
@@ -7733,6 +7735,13 @@ struct _StackProbeUnfollow
 
 static void run_stack_probe (StackProbeKind kind,
     TestArmStalkerFixture * fixture);
+static guint8 * stack_pages_new (void);
+static void stack_pages_assert_untouched (guint8 * pages);
+static void stack_pages_guard (guint8 * pages);
+static void stack_pages_free (guint8 * pages);
+static gpointer stack_pages_top (guint8 * pages);
+static void append_stack_page_thumb_halfword (GByteArray * code,
+    guint16 insn);
 static gboolean stack_probe_is_thumb (StackProbeKind kind);
 static GByteArray * build_stack_probe (StackProbeKind kind, guint * landmark);
 static GByteArray * build_thumb_stack_probe (StackProbeKind kind,
@@ -7797,6 +7806,111 @@ TESTCASE (thumb_excluded_bl_should_only_use_four_bytes_of_stack)
 TESTCASE (thumb_unfollow_should_only_use_eight_bytes_of_stack)
 {
   run_stack_probe (STACK_PROBE_THUMB_UNFOLLOW, fixture);
+}
+
+TESTCASE (thumb_invalidated_block_should_not_write_below_stack_pointer)
+{
+  const guint16 insns[] = {
+    0xb5b0,         /* push {r4, r5, r7, lr} */
+    0x466d,         /* mov r5, sp            */
+    0x4685,         /* mov sp, r0            */
+    0xf000, 0xf802, /* bl callee             */
+    0x46ad,         /* mov sp, r5            */
+    0xbdb0,         /* pop {r4, r5, r7, pc}  */
+    0x2001,         /* callee: movs r0, #1   */
+    0x4770,         /* bx lr                 */
+  };
+  GByteArray * code;
+  GumAddress address;
+  StackPageProbeFunc probe;
+  gconstpointer callee;
+  guint8 * pages;
+  guint i;
+
+  code = g_byte_array_new ();
+  for (i = 0; i != G_N_ELEMENTS (insns); i++)
+    append_stack_page_thumb_halfword (code, insns[i]);
+  address = test_arm_stalker_fixture_dup_code (fixture,
+      (const guint32 *) code->data, code->len);
+  g_byte_array_free (code, TRUE);
+  probe = GUM_POINTER_TO_FUNCPTR (StackPageProbeFunc, address + 1);
+  callee = GSIZE_TO_POINTER (address + 14 + 1);
+
+  pages = stack_pages_new ();
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  probe (stack_pages_top (pages));
+  gum_stalker_invalidate (fixture->stalker, callee);
+  probe (stack_pages_top (pages));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  stack_pages_assert_untouched (pages);
+  stack_pages_guard (pages);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  probe (stack_pages_top (pages));
+  gum_stalker_invalidate (fixture->stalker, callee);
+  probe (stack_pages_top (pages));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  stack_pages_free (pages);
+}
+
+static guint8 *
+stack_pages_new (void)
+{
+  gsize page_size, i;
+  guint8 * pages;
+  gsize * below;
+
+  page_size = gum_query_page_size ();
+  pages = gum_memory_allocate (NULL, 2 * page_size, page_size, GUM_PAGE_RW);
+
+  below = (gsize *) pages;
+  for (i = 0; i != page_size / sizeof (gsize); i++)
+    below[i] = STACK_CANARY;
+
+  return pages;
+}
+
+static void
+stack_pages_assert_untouched (guint8 * pages)
+{
+  gsize page_size, i;
+  const gsize * below;
+
+  page_size = gum_query_page_size ();
+
+  below = (const gsize *) pages;
+  for (i = 0; i != page_size / sizeof (gsize); i++)
+    g_assert_cmphex (below[i], ==, STACK_CANARY);
+}
+
+static void
+stack_pages_guard (guint8 * pages)
+{
+  gum_mprotect (pages, gum_query_page_size (), GUM_PAGE_READ);
+}
+
+static void
+stack_pages_free (guint8 * pages)
+{
+  gum_memory_free (pages, 2 * gum_query_page_size ());
+}
+
+static gpointer
+stack_pages_top (guint8 * pages)
+{
+  return pages + gum_query_page_size ();
+}
+
+static void
+append_stack_page_thumb_halfword (GByteArray * code,
+                                  guint16 insn)
+{
+  guint16 le = GUINT16_TO_LE (insn);
+
+  g_byte_array_append (code, (const guint8 *) &le, sizeof (le));
 }
 
 static void
