@@ -56,6 +56,10 @@ static void gum_thumb_writer_put_argument_list_setup_va (GumThumbWriter * self,
     guint n_args, va_list args);
 static void gum_thumb_writer_put_argument_list_teardown (GumThumbWriter * self,
     guint n_args);
+static void gum_thumb_writer_put_arm_veneer_entry (GumThumbWriter * self);
+static void gum_thumb_writer_put_arm_instruction (GumThumbWriter * self,
+    guint32 insn);
+static void gum_thumb_writer_put_word (GumThumbWriter * self, guint32 word);
 static void gum_thumb_writer_put_branch_imm (GumThumbWriter * self,
     GumAddress target, gboolean link, gboolean thumb);
 static gboolean gum_thumb_writer_put_push_or_pop_regs (GumThumbWriter * self,
@@ -124,6 +128,11 @@ gum_thumb_writer_init (GumThumbWriter * writer,
   writer->flush_on_destroy = TRUE;
 
   writer->target_os = gum_process_get_native_os ();
+#ifdef HAVE_ARM
+  writer->cpu_features = gum_query_cpu_features ();
+#else
+  writer->cpu_features = GUM_CPU_THUMB2;
+#endif
 
   writer->label_defs = NULL;
   writer->label_refs.data = NULL;
@@ -495,14 +504,97 @@ void
 gum_thumb_writer_put_branch_address (GumThumbWriter * self,
                                      GumAddress address)
 {
-  if (gum_thumb_writer_can_branch_directly_between (self, self->pc, address))
+  gint64 distance = (gint64) (address & ~((GumAddress) 1)) -
+      (gint64) (self->pc + 4);
+
+  if ((self->cpu_features & GUM_CPU_THUMB2) != 0)
   {
-    gum_thumb_writer_put_b_imm (self, address);
+    if (gum_thumb_writer_can_branch_directly_between (self, self->pc,
+        address))
+    {
+      gum_thumb_writer_put_b_imm (self, address);
+    }
+    else
+    {
+      gum_thumb_writer_put_ldr_reg_address (self, ARM_REG_PC, address | 1);
+    }
+  }
+  else if (GUM_IS_WITHIN_INT11_RANGE (distance / 2))
+  {
+    gum_thumb_writer_put_instruction (self,
+        0xe000 | ((distance / 2) & GUM_INT11_MASK));
   }
   else
   {
-    gum_thumb_writer_put_ldr_reg_address (self, ARM_REG_PC, address | 1);
+    gum_thumb_writer_put_arm_veneer_entry (self);
+    gum_thumb_writer_put_arm_instruction (self,
+        0xe51ff004); /* ldr pc, [pc, #-4] */
+    gum_thumb_writer_put_word (self, address | 1);
   }
+}
+
+void
+gum_thumb_writer_put_branch_link_address (GumThumbWriter * self,
+                                          GumAddress address)
+{
+  gboolean thumb_target = (address & 1) != 0;
+  gint64 distance = (gint64) (address & ~((GumAddress) 1)) -
+      (gint64) (self->pc + 4);
+  gboolean has_thumb2 = (self->cpu_features & GUM_CPU_THUMB2) != 0;
+
+  if (has_thumb2 ? GUM_IS_WITHIN_INT24_RANGE (distance)
+      : GUM_IS_WITHIN_INT21_RANGE (distance / 2))
+  {
+    if (thumb_target)
+    {
+      gum_thumb_writer_put_bl_imm (self, address);
+    }
+    else
+    {
+      if ((self->pc & 3) != 0)
+        gum_thumb_writer_put_nop (self);
+      gum_thumb_writer_put_blx_imm (self, address);
+    }
+  }
+  else if (has_thumb2)
+  {
+    gum_thumb_writer_put_ldr_reg_address (self, ARM_REG_LR, self->pc + 9);
+    gum_thumb_writer_put_ldr_reg_address (self, ARM_REG_PC, address);
+  }
+  else
+  {
+    gum_thumb_writer_put_arm_veneer_entry (self);
+    gum_thumb_writer_put_arm_instruction (self,
+        0xe59fe000); /* ldr lr, [pc] */
+    gum_thumb_writer_put_arm_instruction (self,
+        0xe59ff000); /* ldr pc, [pc] */
+    gum_thumb_writer_put_word (self, self->pc + 8 + 1);
+    gum_thumb_writer_put_word (self, address);
+  }
+}
+
+static void
+gum_thumb_writer_put_arm_veneer_entry (GumThumbWriter * self)
+{
+  if ((self->pc & 3) != 0)
+    gum_thumb_writer_put_nop (self);
+  gum_thumb_writer_put_instruction (self, 0x4778); /* bx pc */
+  gum_thumb_writer_put_nop (self);
+}
+
+static void
+gum_thumb_writer_put_arm_instruction (GumThumbWriter * self,
+                                      guint32 insn)
+{
+  gum_thumb_writer_put_instruction (self, insn & 0xffff);
+  gum_thumb_writer_put_instruction (self, insn >> 16);
+}
+
+static void
+gum_thumb_writer_put_word (GumThumbWriter * self,
+                           guint32 word)
+{
+  gum_thumb_writer_put_bytes (self, (const guint8 *) &word, sizeof (word));
 }
 
 gboolean
@@ -1624,7 +1716,10 @@ gum_thumb_writer_put_msr_reg_reg (GumThumbWriter * self,
 void
 gum_thumb_writer_put_nop (GumThumbWriter * self)
 {
-  gum_thumb_writer_put_instruction (self, 0xbf00);
+  if ((self->cpu_features & GUM_CPU_THUMB2) != 0)
+    gum_thumb_writer_put_instruction (self, 0xbf00);
+  else
+    gum_thumb_writer_put_instruction (self, 0x46c0);
 }
 
 void
