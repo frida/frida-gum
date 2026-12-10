@@ -110,6 +110,7 @@
 typedef struct _TestArmStalkerFixture TestArmStalkerFixture;
 typedef struct _UnfollowTransformContext UnfollowTransformContext;
 typedef struct _InvalidationTransformContext InvalidationTransformContext;
+typedef struct _CrossRangeContext CrossRangeContext;
 typedef struct _CalloutInvalidationContext CalloutInvalidationContext;
 typedef struct _BranchForcingContext BranchForcingContext;
 typedef struct _InvalidationTarget InvalidationTarget;
@@ -140,6 +141,13 @@ struct _InvalidationTransformContext
   GumStalker * stalker;
   gconstpointer target_function;
   guint n;
+};
+
+struct _CrossRangeContext
+{
+  InvalidationTransformContext invalidation;
+  GumAddress filler_start;
+  GumAddress filler_end;
 };
 
 struct _CalloutInvalidationContext

@@ -188,6 +188,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_invalidation_should_release_callouts_of_grown_block)
   TESTENTRY (arm_invalidation_should_apply_to_linked_block_repeatedly)
   TESTENTRY (thumb_invalidation_should_apply_to_linked_block_repeatedly)
+  TESTENTRY (arm_store_should_run_code_across_ranges)
+  TESTENTRY (thumb_store_should_run_code_across_ranges)
   TESTENTRY (arm_invalidation_should_leave_next_block_intact)
   TESTENTRY (thumb_invalidation_should_leave_next_block_intact)
   TESTENTRY (invalidation_should_leave_pending_return_intact)
@@ -450,6 +452,12 @@ static void test_invalidation_callout_release_with_target (GumAddress target,
 static void test_linked_block_invalidation (TestArmStalkerFixture * fixture,
     const guint32 * code, guint code_size, guint target_offset, cs_mode mode);
 static void add_n_increments_before_branch (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void test_code_across_ranges (TestArmStalkerFixture * fixture,
+    const guint32 * code, guint code_size, guint target_offset, cs_mode mode);
+static gint cross_range_call_stub (CrossRangeContext * ctx, guint index,
+    GumAddress thumb_bit, gint value);
+static void pad_filler_and_add_increments (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void put_n_callouts (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
@@ -5362,6 +5370,10 @@ put_n_callouts (GumStalkerIterator * iterator,
 }
 
 #define SUM_MAGIC_NUMBERS_COUNT 10
+#define CROSS_RANGE_FILLER_OFFSET 64
+#define CROSS_RANGE_FILLER_STUBS 256
+#define CROSS_RANGE_STUB_SIZE 8
+#define CROSS_RANGE_PADDING 512
 
 TESTCODE (arm_sum_magic_numbers,
   0x00, 0x00, 0xa0, 0xe3, /* mov r0, 0            */
@@ -5464,6 +5476,187 @@ add_n_increments_before_branch (GumStalkerIterator * iterator,
       guint increment_index;
 
       for (increment_index = 0; increment_index != ctx->n; increment_index++)
+      {
+        if (output->encoding == GUM_INSTRUCTION_SPECIAL)
+        {
+          gum_thumb_writer_put_add_reg_imm (output->writer.thumb, ARM_REG_R0,
+              1);
+        }
+        else
+        {
+          gum_arm_writer_put_add_reg_u16 (output->writer.arm, ARM_REG_R0, 1);
+        }
+      }
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+TESTCASE (arm_store_should_run_code_across_ranges)
+{
+  test_code_across_ranges (fixture, CODE_START (arm_sum_magic_numbers),
+      CODE_SIZE (arm_sum_magic_numbers), 24, CS_MODE_ARM);
+}
+
+TESTCASE (thumb_store_should_run_code_across_ranges)
+{
+  test_code_across_ranges (fixture, CODE_START (thumb_sum_magic_numbers),
+      CODE_SIZE (thumb_sum_magic_numbers), 14, CS_MODE_THUMB);
+}
+
+static void
+test_code_across_ranges (TestArmStalkerFixture * fixture,
+                         const guint32 * code,
+                         guint code_size,
+                         guint target_offset,
+                         cs_mode mode)
+{
+  GumStalker * stalker = fixture->stalker;
+  GumThreadId thread_id;
+  guint8 * tpl;
+  guint tpl_size, i, n_filled, ranges_before, ranges_after;
+  GumAddress base, thumb_bit;
+  gint (* sum_magic_numbers) (void);
+  CrossRangeContext ctx;
+  gint first, filler_sum, across, across_linked, early_stub, late_stub,
+      early_stub_after_invalidation;
+
+  tpl_size = CROSS_RANGE_FILLER_OFFSET +
+      (CROSS_RANGE_FILLER_STUBS * CROSS_RANGE_STUB_SIZE);
+  tpl = g_malloc0 (tpl_size);
+  memcpy (tpl, code, code_size);
+  for (i = 0; i != CROSS_RANGE_FILLER_STUBS; i++)
+  {
+    guint8 * stub = tpl + CROSS_RANGE_FILLER_OFFSET +
+        (i * CROSS_RANGE_STUB_SIZE);
+
+    if (mode == CS_MODE_THUMB)
+    {
+      const guint16 insns[] = {
+        GUINT16_TO_LE (0x3001), /* adds r0, 1 */
+        GUINT16_TO_LE (0x4770), /* bx lr      */
+      };
+      memcpy (stub, insns, sizeof (insns));
+    }
+    else
+    {
+      const guint32 insns[] = {
+        GUINT32_TO_LE (0xe2800001), /* add r0, r0, 1 */
+        GUINT32_TO_LE (0xe12fff1e), /* bx lr         */
+      };
+      memcpy (stub, insns, sizeof (insns));
+    }
+  }
+  base = test_arm_stalker_fixture_dup_code (fixture, (const guint32 *) tpl,
+      tpl_size);
+  g_free (tpl);
+
+  thumb_bit = (mode == CS_MODE_THUMB) ? 1 : 0;
+  sum_magic_numbers = GSIZE_TO_POINTER (base | thumb_bit);
+
+  ctx.invalidation.stalker = stalker;
+  ctx.invalidation.target_function =
+      GSIZE_TO_POINTER ((base + target_offset) | thumb_bit);
+  ctx.invalidation.n = 0;
+  ctx.filler_start = base + CROSS_RANGE_FILLER_OFFSET;
+  ctx.filler_end = base + tpl_size;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      pad_filler_and_add_increments, &ctx, NULL);
+  thread_id = gum_process_get_current_thread_id ();
+
+  gum_stalker_set_trust_threshold (stalker, 0);
+  gum_stalker_follow_me (stalker, fixture->transformer, NULL);
+
+  first = sum_magic_numbers ();
+  early_stub = cross_range_call_stub (&ctx, 0, thumb_bit, 0);
+  ranges_before = _gum_stalker_count_code_ranges (stalker, thread_id);
+
+  filler_sum = 0;
+  for (n_filled = 1;
+      n_filled != CROSS_RANGE_FILLER_STUBS - 1 &&
+      _gum_stalker_count_code_ranges (stalker, thread_id) == 1;
+      n_filled++)
+  {
+    filler_sum += cross_range_call_stub (&ctx, n_filled, thumb_bit, 0);
+  }
+  ranges_after = _gum_stalker_count_code_ranges (stalker, thread_id);
+  late_stub = cross_range_call_stub (&ctx, n_filled, thumb_bit, 0);
+
+  ctx.invalidation.n = 1;
+  gum_stalker_invalidate (stalker, ctx.invalidation.target_function);
+  across = sum_magic_numbers ();
+  across_linked = sum_magic_numbers ();
+
+  gum_stalker_invalidate (stalker, GSIZE_TO_POINTER (ctx.filler_start |
+      thumb_bit));
+  early_stub_after_invalidation =
+      cross_range_call_stub (&ctx, 0, thumb_bit, 0);
+
+  gum_stalker_unfollow_me (stalker);
+
+  g_assert_cmpint (first, ==, SUM_MAGIC_NUMBERS_COUNT * 42);
+  g_assert_cmpint (early_stub, ==, 1);
+  g_assert_cmpuint (ranges_before, ==, 1);
+  g_assert_cmpuint (ranges_after, ==, 2);
+  g_assert_cmpint (filler_sum, ==, n_filled - 1);
+  g_assert_cmpint (late_stub, ==, 1);
+  g_assert_cmpint (across, ==, SUM_MAGIC_NUMBERS_COUNT * (42 + 1));
+  g_assert_cmpint (across_linked, ==, SUM_MAGIC_NUMBERS_COUNT * (42 + 1));
+  g_assert_cmpint (early_stub_after_invalidation, ==, 1);
+}
+
+static gint
+cross_range_call_stub (CrossRangeContext * ctx,
+                       guint index,
+                       GumAddress thumb_bit,
+                       gint value)
+{
+  gint (* stub) (gint value) = GSIZE_TO_POINTER (
+      (ctx->filler_start + (index * CROSS_RANGE_STUB_SIZE)) | thumb_bit);
+
+  return stub (value);
+}
+
+static void
+pad_filler_and_add_increments (GumStalkerIterator * iterator,
+                               GumStalkerOutput * output,
+                               gpointer user_data)
+{
+  CrossRangeContext * ctx = user_data;
+  InvalidationTransformContext * inv = &ctx->invalidation;
+  guint i;
+  const cs_insn * insn;
+  gboolean in_target_function = FALSE;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0)
+    {
+      in_target_function =
+          insn->address == (GPOINTER_TO_SIZE (inv->target_function) & ~1);
+
+      if (insn->address >= ctx->filler_start &&
+          insn->address < ctx->filler_end)
+      {
+        guint padding;
+
+        for (padding = 0; padding != CROSS_RANGE_PADDING; padding++)
+        {
+          if (output->encoding == GUM_INSTRUCTION_SPECIAL)
+            gum_thumb_writer_put_nop (output->writer.thumb);
+          else
+            gum_arm_writer_put_nop (output->writer.arm);
+        }
+      }
+    }
+
+    if (insn->id == ARM_INS_B && in_target_function)
+    {
+      guint increment_index;
+
+      for (increment_index = 0; increment_index != inv->n; increment_index++)
       {
         if (output->encoding == GUM_INSTRUCTION_SPECIAL)
         {

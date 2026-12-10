@@ -335,6 +335,8 @@ if host_arch == 'arm'
     'backend-arm' / 'gumstalker-arm.c',
     'backend-arm' / 'gumstalker-arm-glue.S',
     'gumexecctxslot.c',
+    'gumcodestore.c',
+    'gumexecblock.c',
   ]
 endif
 
