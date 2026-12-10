@@ -213,6 +213,26 @@ TESTLIST_BEGIN (stalker)
 # endif
 #endif
 
+  TESTGROUP_BEGIN ("BranchTargets")
+    TESTENTRY (returns_to_many_call_sites_should_bypass_slow_path)
+    TESTENTRY (deep_recursion_should_return_correctly)
+    TESTENTRY (escape_from_nested_calls_should_leave_returns_intact)
+    TESTENTRY (prefetched_return_targets_should_bypass_slow_path)
+    TESTENTRY (invalidation_should_reach_block_at_return_target)
+    TESTENTRY (indirect_jumps_to_many_targets_should_bypass_slow_path)
+    TESTENTRY (indirect_calls_to_many_targets_should_bypass_slow_path)
+    TESTENTRY (excluded_call_target_should_stay_followed_for_jumps_and_returns)
+    TESTENTRY (prefetched_jump_targets_should_bypass_slow_path)
+    TESTENTRY (prefetched_call_targets_should_bypass_slow_path)
+    TESTENTRY (switch_callback_should_see_every_jump_edge)
+    TESTENTRY (switch_callback_should_see_every_call_edge)
+    TESTENTRY (switch_callback_should_see_every_return_edge)
+    TESTENTRY (shared_store_should_share_return_targets)
+    TESTENTRY (shared_store_should_share_jump_targets)
+    TESTENTRY (shared_store_should_share_call_targets)
+    TESTENTRY (megamorphic_shared_site_should_stay_out_of_c_after_warm_up)
+  TESTGROUP_END ()
+
 #if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
   TESTGROUP_BEGIN ("ExceptionHandling")
     TESTENTRY (no_exceptions)
@@ -8191,6 +8211,1455 @@ STALKED_CODE static gint
 return_ten_thousand (void)
 {
   return 10000;
+}
+
+#define RETURN_SITE_COUNT 16
+#define RETURN_SITE_ITERATIONS 100
+#define RETURN_SITE_ESCAPE_DEPTH 8
+#define RETURN_SITE_RECURSION_DEPTH 1000
+#define INDIRECT_SITE_TARGET_COUNT_LOG2 4
+#define INDIRECT_SITE_TARGET_COUNT (1 << INDIRECT_SITE_TARGET_COUNT_LOG2)
+#define INDIRECT_SITE_ITERATIONS 100
+#define INDIRECT_SITE_ROUND_SUM \
+    (INDIRECT_SITE_TARGET_COUNT * (INDIRECT_SITE_TARGET_COUNT + 1) / 2)
+#define INDIRECT_SITE_SETTLING_ROUNDS 3
+#define SHARED_TARGET_SITES_PER_KIND 2
+#define EDGE_SITE_COUNT 2
+#define EDGE_SITE_ITERATIONS 10
+#define EDGE_SITE_ALTERNATIVE_INCREMENT 100
+#define SWITCH_EDGES_CAPACITY 64
+#define RECORDED_BACKPATCHES_CAPACITY (256 * 1024)
+#define MEGAMORPHIC_PHASE_COUNT 3
+#define MEGAMORPHIC_DEADLINE_SECONDS 30
+
+#define TEST_TYPE_SLOW_PATH_OBSERVER (test_slow_path_observer_get_type ())
+G_DECLARE_FINAL_TYPE (TestSlowPathObserver, test_slow_path_observer, TEST,
+                      SLOW_PATH_OBSERVER, GObject)
+
+#define TEST_TYPE_SWITCHING_OBSERVER (test_switching_observer_get_type ())
+G_DECLARE_FINAL_TYPE (TestSwitchingObserver, test_switching_observer, TEST,
+                      SWITCHING_OBSERVER, GObject)
+
+typedef guint (* ReturnSiteFunc) (guint n);
+typedef struct _ReturnSiteCode ReturnSiteCode;
+typedef struct _IndirectSiteCode IndirectSiteCode;
+typedef enum _IndirectSiteKind IndirectSiteKind;
+typedef struct _SharedTargetCode SharedTargetCode;
+typedef struct _TargetExecutionCount TargetExecutionCount;
+typedef struct _EdgeSiteCode EdgeSiteCode;
+typedef enum _EdgeSiteKind EdgeSiteKind;
+typedef struct _SwitchEdge SwitchEdge;
+typedef struct _MegamorphicThread MegamorphicThread;
+
+struct _TestSlowPathObserver
+{
+  GObject parent;
+
+  guint64 n_call_regs;
+  guint64 n_rets;
+  guint64 n_jmp_regs;
+
+  guint8 * recorded_backpatches;
+  gsize recorded_size;
+};
+
+struct _SwitchEdge
+{
+  gconstpointer from_insn;
+  gconstpointer start_address;
+  guint n;
+};
+
+struct _TestSwitchingObserver
+{
+  GObject parent;
+
+  GumMemoryRange observed_range;
+  gconstpointer alternative;
+  gpointer alternative_code;
+  gconstpointer redirected_from_insn;
+  gconstpointer redirected_start_address;
+
+  SwitchEdge edges[SWITCH_EDGES_CAPACITY];
+  guint n_edges;
+};
+
+struct _ReturnSiteCode
+{
+  guint8 * code;
+  gsize size;
+  ReturnSiteFunc run;
+  ReturnSiteFunc run_after_escape;
+  ReturnSiteFunc recurse;
+  gconstpointer return_sites[RETURN_SITE_COUNT];
+};
+
+struct _IndirectSiteCode
+{
+  guint8 * code;
+  gsize size;
+  ReturnSiteFunc run;
+  ReturnSiteFunc activate;
+  gconstpointer site;
+  gconstpointer targets[INDIRECT_SITE_TARGET_COUNT];
+};
+
+enum _IndirectSiteKind
+{
+  INDIRECT_SITE_JUMPS,
+  INDIRECT_SITE_CALLS,
+};
+
+struct _SharedTargetCode
+{
+  guint8 * code;
+  gsize size;
+  ReturnSiteFunc run;
+  gconstpointer target;
+  GumMemoryRange target_range;
+};
+
+struct _TargetExecutionCount
+{
+  gconstpointer target;
+  guint n;
+};
+
+struct _EdgeSiteCode
+{
+  guint8 * code;
+  gsize size;
+  ReturnSiteFunc run;
+  gconstpointer target;
+  gconstpointer alternative;
+  gconstpointer edge_sources[EDGE_SITE_COUNT];
+  guint round_sum;
+};
+
+enum _EdgeSiteKind
+{
+  EDGE_SITE_JUMPS,
+  EDGE_SITE_CALLS,
+  EDGE_SITE_RETURNS,
+};
+
+struct _MegamorphicThread
+{
+  GumStalker * stalker;
+  ReturnSiteFunc run;
+
+  GThread * thread;
+  volatile GumThreadId thread_id;
+  volatile gint phases_waited;
+  volatile gint phases_started;
+  volatile gint phases_done;
+  guint results[MEGAMORPHIC_PHASE_COUNT];
+  guint entry_gate_visits[MEGAMORPHIC_PHASE_COUNT];
+};
+
+static void add_n_at_target_block (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void test_store_sharing_of_indirect_site (TestStalkerFixture * fixture,
+    IndirectSiteKind kind);
+static void test_prefetched_indirect_site (TestStalkerFixture * fixture,
+    IndirectSiteKind kind);
+static void test_switch_callback_edges (TestStalkerFixture * fixture,
+    EdgeSiteKind kind);
+static guint64 count_slow_paths (ReturnSiteFunc func, guint n,
+    const volatile guint64 * counter, guint * result);
+static guint64 count_slow_paths_in_round (ReturnSiteFunc func, guint n,
+    const volatile guint64 * counter, guint * result);
+static void count_slow_paths_per_round (ReturnSiteFunc func,
+    const volatile guint64 * counter, guint64 * n_slow_paths, guint * result);
+static void prefetch_recorded_backpatches (GumStalker * stalker,
+    const guint8 * backpatches, gsize size);
+static void assert_calls_from_site (GumMetalArray * events,
+    const IndirectSiteCode * code, guint n_each);
+static void count_executions_of_target (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void count_target_execution (GumCpuContext * cpu_context,
+    gpointer user_data);
+static void megamorphic_thread_start (MegamorphicThread * self,
+    GumStalker * stalker, ReturnSiteFunc run);
+static gboolean megamorphic_thread_run_phase (MegamorphicThread * self,
+    gint phase, GumStalker * locker);
+static void megamorphic_thread_finish (MegamorphicThread * self);
+static gpointer run_megamorphic_thread (gpointer data);
+static void run_megamorphic_phase (MegamorphicThread * self);
+static gint megamorphic_thread_await_start (MegamorphicThread * self);
+static void return_site_code_init (ReturnSiteCode * self);
+static void return_site_code_clear (ReturnSiteCode * self);
+static void indirect_site_code_init (IndirectSiteCode * self,
+    IndirectSiteKind kind);
+static void indirect_site_code_clear (IndirectSiteCode * self);
+static void put_load_indirect_site_target (GumX86Writer * cw,
+    gpointer * table);
+static void shared_target_code_init (SharedTargetCode * self);
+static void shared_target_code_clear (SharedTargetCode * self);
+static void edge_site_code_init (EdgeSiteCode * self, EdgeSiteKind kind);
+static void edge_site_code_clear (EdgeSiteCode * self);
+
+static void test_slow_path_observer_iface_init (gpointer g_iface,
+    gpointer iface_data);
+static void test_slow_path_observer_increment_call_reg (
+    GumStalkerObserver * observer);
+static void test_slow_path_observer_increment_ret (
+    GumStalkerObserver * observer);
+static void test_slow_path_observer_increment_jmp_reg (
+    GumStalkerObserver * observer);
+static void test_slow_path_observer_notify_backpatch (
+    GumStalkerObserver * observer, const GumBackpatch * backpatch, gsize size);
+
+static void test_switching_observer_iface_init (gpointer g_iface,
+    gpointer iface_data);
+static void test_switching_observer_switch_callback (
+    GumStalkerObserver * observer, gpointer from_address,
+    gpointer start_address, gpointer from_insn, gpointer * target);
+static SwitchEdge * test_switching_observer_obtain_edge (
+    TestSwitchingObserver * self, gconstpointer from_insn,
+    gconstpointer start_address);
+static guint test_switching_observer_count_switches (
+    TestSwitchingObserver * self, gconstpointer from_insn,
+    gconstpointer start_address);
+
+G_DEFINE_TYPE_EXTENDED (TestSlowPathObserver,
+                        test_slow_path_observer,
+                        G_TYPE_OBJECT,
+                        0,
+                        G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_OBSERVER,
+                            test_slow_path_observer_iface_init))
+
+G_DEFINE_TYPE_EXTENDED (TestSwitchingObserver,
+                        test_switching_observer,
+                        G_TYPE_OBJECT,
+                        0,
+                        G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_OBSERVER,
+                            test_switching_observer_iface_init))
+
+TESTCASE (returns_to_many_call_sites_should_bypass_slow_path)
+{
+  ReturnSiteCode code;
+  TestSlowPathObserver * observer;
+  guint result;
+  guint64 n_slow_returns;
+
+  return_site_code_init (&code);
+  observer = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
+  n_slow_returns = count_slow_paths (code.run, RETURN_SITE_ITERATIONS,
+      &observer->n_rets, &result);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (result, ==,
+      RETURN_SITE_ITERATIONS * RETURN_SITE_COUNT * 1001);
+  g_assert_cmpuint (n_slow_returns, ==, RETURN_SITE_COUNT);
+
+  g_object_unref (observer);
+  return_site_code_clear (&code);
+}
+
+TESTCASE (deep_recursion_should_return_correctly)
+{
+  ReturnSiteCode code;
+  guint first, second;
+
+  return_site_code_init (&code);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  first = code.recurse (RETURN_SITE_RECURSION_DEPTH);
+  second = code.recurse (RETURN_SITE_RECURSION_DEPTH);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (first, ==, RETURN_SITE_RECURSION_DEPTH);
+  g_assert_cmpuint (second, ==, RETURN_SITE_RECURSION_DEPTH);
+
+  return_site_code_clear (&code);
+}
+
+TESTCASE (escape_from_nested_calls_should_leave_returns_intact)
+{
+  ReturnSiteCode code;
+  TestSlowPathObserver * observer;
+  guint result;
+  guint64 n_slow_returns;
+
+  return_site_code_init (&code);
+  observer = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
+  n_slow_returns = count_slow_paths (code.run_after_escape,
+      RETURN_SITE_ITERATIONS, &observer->n_rets, &result);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (result, ==,
+      RETURN_SITE_ITERATIONS * RETURN_SITE_COUNT * 1001);
+  g_assert_cmpuint (n_slow_returns, ==, RETURN_SITE_COUNT);
+
+  g_object_unref (observer);
+  return_site_code_clear (&code);
+}
+
+TESTCASE (prefetched_return_targets_should_bypass_slow_path)
+{
+  ReturnSiteCode code;
+  TestSlowPathObserver * recorder, * observer;
+  guint result;
+  GumStalker * stalker;
+  guint64 n_slow_returns;
+
+  return_site_code_init (&code);
+  recorder = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+  recorder->recorded_backpatches = g_malloc (RECORDED_BACKPATCHES_CAPACITY);
+  observer = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (recorder));
+  count_slow_paths (code.run, RETURN_SITE_ITERATIONS, &recorder->n_rets,
+      &result);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  stalker = gum_stalker_new ();
+  gum_stalker_set_trust_threshold (stalker, 0);
+  gum_stalker_follow_me (stalker, NULL, NULL);
+  gum_stalker_deactivate (stalker);
+  prefetch_recorded_backpatches (stalker, recorder->recorded_backpatches,
+      recorder->recorded_size);
+  gum_stalker_set_observer (stalker, GUM_STALKER_OBSERVER (observer));
+  gum_stalker_activate (stalker, code.recurse);
+  code.recurse (0);
+  n_slow_returns = count_slow_paths (code.run, RETURN_SITE_ITERATIONS,
+      &observer->n_rets, &result);
+  gum_stalker_set_observer (stalker, NULL);
+  gum_stalker_unfollow_me (stalker);
+
+  g_assert_cmpuint (result, ==,
+      RETURN_SITE_ITERATIONS * RETURN_SITE_COUNT * 1001);
+  g_assert_cmpuint (n_slow_returns, ==, 0);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+  g_free (recorder->recorded_backpatches);
+  g_object_unref (observer);
+  g_object_unref (recorder);
+  return_site_code_clear (&code);
+}
+
+TESTCASE (invalidation_should_reach_block_at_return_target)
+{
+  ReturnSiteCode code;
+  TestSlowPathObserver * observer;
+  InvalidationTransformContext ctx;
+  guint per_round, result, round;
+  guint64 n_slow_returns;
+
+  return_site_code_init (&code);
+  observer = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+
+  ctx.stalker = fixture->stalker;
+  ctx.target_function = code.return_sites[RETURN_SITE_COUNT / 2];
+  ctx.n = 0;
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      add_n_at_target_block, &ctx, NULL);
+
+  per_round = RETURN_SITE_COUNT * 1001;
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
+
+  count_slow_paths (code.run, RETURN_SITE_ITERATIONS, &observer->n_rets,
+      &result);
+  g_assert_cmpuint (result, ==, RETURN_SITE_ITERATIONS * per_round);
+
+  for (round = 1; round != 5; round++)
+  {
+    ctx.n = round;
+    gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+    n_slow_returns = count_slow_paths (code.run, RETURN_SITE_ITERATIONS,
+        &observer->n_rets, &result);
+    g_assert_cmpuint (result, ==, RETURN_SITE_ITERATIONS * (per_round + round));
+    g_assert_cmpuint (n_slow_returns, ==, 0);
+  }
+
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_object_unref (observer);
+  return_site_code_clear (&code);
+}
+
+static void
+add_n_at_target_block (GumStalkerIterator * iterator,
+                       GumStalkerOutput * output,
+                       gpointer user_data)
+{
+  InvalidationTransformContext * ctx = user_data;
+  guint i;
+  const cs_insn * insn;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0 && insn->address == GUM_ADDRESS (ctx->target_function))
+      gum_x86_writer_put_add_reg_imm (output->writer.x86, GUM_X86_EAX, ctx->n);
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+TESTCASE (indirect_jumps_to_many_targets_should_bypass_slow_path)
+{
+  IndirectSiteCode code;
+  TestSlowPathObserver * observer;
+  guint64 n_slow_jumps[INDIRECT_SITE_SETTLING_ROUNDS];
+  guint result;
+
+  indirect_site_code_init (&code, INDIRECT_SITE_JUMPS);
+  observer = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
+  count_slow_paths_per_round (code.run, &observer->n_jmp_regs, n_slow_jumps,
+      &result);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (result, ==,
+      INDIRECT_SITE_ITERATIONS * INDIRECT_SITE_ROUND_SUM);
+  g_assert_cmpuint (n_slow_jumps[0], ==, INDIRECT_SITE_TARGET_COUNT);
+  g_assert_cmpuint (n_slow_jumps[INDIRECT_SITE_SETTLING_ROUNDS - 1], ==, 0);
+
+  g_object_unref (observer);
+  indirect_site_code_clear (&code);
+}
+
+TESTCASE (indirect_calls_to_many_targets_should_bypass_slow_path)
+{
+  IndirectSiteCode code;
+  TestSlowPathObserver * observer;
+  guint64 n_slow_calls[INDIRECT_SITE_SETTLING_ROUNDS];
+  guint result;
+
+  indirect_site_code_init (&code, INDIRECT_SITE_CALLS);
+  observer = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+
+  fixture->sink->mask = GUM_CALL;
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
+  count_slow_paths_per_round (code.run, &observer->n_call_regs, n_slow_calls,
+      &result);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (result, ==,
+      INDIRECT_SITE_ITERATIONS * INDIRECT_SITE_ROUND_SUM);
+  g_assert_cmpuint (n_slow_calls[0], ==, INDIRECT_SITE_TARGET_COUNT);
+  g_assert_cmpuint (n_slow_calls[INDIRECT_SITE_SETTLING_ROUNDS - 1], ==, 0);
+  assert_calls_from_site (fixture->sink->events, &code,
+      INDIRECT_SITE_SETTLING_ROUNDS * INDIRECT_SITE_ITERATIONS);
+
+  g_object_unref (observer);
+  indirect_site_code_clear (&code);
+}
+
+TESTCASE (excluded_call_target_should_stay_followed_for_jumps_and_returns)
+{
+  SharedTargetCode code;
+  TargetExecutionCount count;
+  guint result;
+
+  shared_target_code_init (&code);
+  count.target = code.target;
+  count.n = 0;
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      count_executions_of_target, &count, NULL);
+
+  gum_stalker_exclude (fixture->stalker, &code.target_range);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  result = code.run (INDIRECT_SITE_ITERATIONS);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (result, ==,
+      INDIRECT_SITE_ITERATIONS * 3 * SHARED_TARGET_SITES_PER_KIND);
+  g_assert_cmpuint (count.n, ==,
+      INDIRECT_SITE_ITERATIONS * 2 * SHARED_TARGET_SITES_PER_KIND);
+
+  shared_target_code_clear (&code);
+}
+
+TESTCASE (prefetched_jump_targets_should_bypass_slow_path)
+{
+  test_prefetched_indirect_site (fixture, INDIRECT_SITE_JUMPS);
+}
+
+TESTCASE (prefetched_call_targets_should_bypass_slow_path)
+{
+  test_prefetched_indirect_site (fixture, INDIRECT_SITE_CALLS);
+}
+
+static void
+test_prefetched_indirect_site (TestStalkerFixture * fixture,
+                               IndirectSiteKind kind)
+{
+  IndirectSiteCode code;
+  TestSlowPathObserver * recorder, * observer;
+  guint result;
+  GumStalker * stalker;
+  guint64 n_slow_paths;
+
+  indirect_site_code_init (&code, kind);
+  recorder = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+  recorder->recorded_backpatches = g_malloc (RECORDED_BACKPATCHES_CAPACITY);
+  observer = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (recorder));
+  result = code.run (INDIRECT_SITE_ITERATIONS);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  stalker = gum_stalker_new ();
+  gum_stalker_set_trust_threshold (stalker, 0);
+  gum_stalker_follow_me (stalker, NULL, NULL);
+  gum_stalker_deactivate (stalker);
+  prefetch_recorded_backpatches (stalker, recorder->recorded_backpatches,
+      recorder->recorded_size);
+  gum_stalker_set_observer (stalker, GUM_STALKER_OBSERVER (observer));
+  gum_stalker_activate (stalker, code.activate);
+  code.activate (0);
+  n_slow_paths = count_slow_paths (code.run, INDIRECT_SITE_ITERATIONS,
+      (kind == INDIRECT_SITE_JUMPS)
+          ? &observer->n_jmp_regs
+          : &observer->n_call_regs,
+      &result);
+  gum_stalker_set_observer (stalker, NULL);
+  gum_stalker_unfollow_me (stalker);
+
+  g_assert_cmpuint (result, ==,
+      INDIRECT_SITE_ITERATIONS * INDIRECT_SITE_ROUND_SUM);
+  g_assert_cmpuint (n_slow_paths, ==, 0);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+  g_free (recorder->recorded_backpatches);
+  g_object_unref (observer);
+  g_object_unref (recorder);
+  indirect_site_code_clear (&code);
+}
+
+TESTCASE (switch_callback_should_see_every_jump_edge)
+{
+  test_switch_callback_edges (fixture, EDGE_SITE_JUMPS);
+}
+
+TESTCASE (switch_callback_should_see_every_call_edge)
+{
+  test_switch_callback_edges (fixture, EDGE_SITE_CALLS);
+}
+
+TESTCASE (switch_callback_should_see_every_return_edge)
+{
+  test_switch_callback_edges (fixture, EDGE_SITE_RETURNS);
+}
+
+static void
+test_switch_callback_edges (TestStalkerFixture * fixture,
+                            EdgeSiteKind kind)
+{
+  EdgeSiteCode code;
+  TestSwitchingObserver * observer;
+  guint result, i;
+
+  edge_site_code_init (&code, kind);
+  observer = g_object_new (TEST_TYPE_SWITCHING_OBSERVER, NULL);
+  observer->observed_range.base_address = GUM_ADDRESS (code.code);
+  observer->observed_range.size = code.size;
+  observer->alternative = code.alternative;
+  observer->redirected_from_insn = code.edge_sources[EDGE_SITE_COUNT - 1];
+  observer->redirected_start_address = code.target;
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
+  result = code.run (EDGE_SITE_ITERATIONS);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (result, ==, EDGE_SITE_ALTERNATIVE_INCREMENT +
+      EDGE_SITE_ITERATIONS * code.round_sum);
+  for (i = 0; i != EDGE_SITE_COUNT; i++)
+  {
+    g_assert_cmpuint (test_switching_observer_count_switches (observer,
+        code.edge_sources[i], code.target), >, 0);
+  }
+
+  g_object_unref (observer);
+  edge_site_code_clear (&code);
+}
+
+TESTCASE (shared_store_should_share_return_targets)
+{
+  ReturnSiteCode code;
+  TestSlowPathObserver * observer;
+  SharingThread creator;
+  guint result;
+  guint64 n_slow_returns;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  return_site_code_init (&code);
+  observer = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  sharing_thread_start (&creator, fixture->stalker, NULL, GUM_NOTHING,
+      code.run, NULL);
+  sdc_await_run_confirmation (&creator.channel);
+
+  fixture->sink->mask = GUM_NOTHING;
+  gum_stalker_follow_me (fixture->stalker, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
+  n_slow_returns = count_slow_paths (code.run, RETURN_SITE_ITERATIONS,
+      &observer->n_rets, &result);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  sharing_thread_finish (&creator);
+
+  g_assert_cmpuint (creator.result, ==,
+      SHARING_WORKLOAD_ITERATIONS * RETURN_SITE_COUNT * 1001);
+  g_assert_cmpuint (result, ==,
+      RETURN_SITE_ITERATIONS * RETURN_SITE_COUNT * 1001);
+  g_assert_cmpuint (n_slow_returns, <, RETURN_SITE_COUNT);
+
+  g_object_unref (observer);
+  return_site_code_clear (&code);
+}
+
+TESTCASE (shared_store_should_share_jump_targets)
+{
+  test_store_sharing_of_indirect_site (fixture, INDIRECT_SITE_JUMPS);
+}
+
+TESTCASE (shared_store_should_share_call_targets)
+{
+  test_store_sharing_of_indirect_site (fixture, INDIRECT_SITE_CALLS);
+}
+
+static void
+test_store_sharing_of_indirect_site (TestStalkerFixture * fixture,
+                                     IndirectSiteKind kind)
+{
+  IndirectSiteCode code;
+  TestSlowPathObserver * observer;
+  SharingThread creator;
+  guint result;
+  guint64 n_slow_paths;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  indirect_site_code_init (&code, kind);
+  observer = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  sharing_thread_start (&creator, fixture->stalker, NULL, GUM_NOTHING,
+      code.run, NULL);
+  sdc_await_run_confirmation (&creator.channel);
+
+  fixture->sink->mask = GUM_NOTHING;
+  gum_stalker_follow_me (fixture->stalker, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
+  n_slow_paths = count_slow_paths (code.run, INDIRECT_SITE_ITERATIONS,
+      (kind == INDIRECT_SITE_JUMPS)
+          ? &observer->n_jmp_regs
+          : &observer->n_call_regs,
+      &result);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  sharing_thread_finish (&creator);
+
+  g_assert_cmpuint (creator.result, ==,
+      SHARING_WORKLOAD_ITERATIONS * INDIRECT_SITE_ROUND_SUM);
+  g_assert_cmpuint (result, ==,
+      INDIRECT_SITE_ITERATIONS * INDIRECT_SITE_ROUND_SUM);
+  g_assert_cmpuint (n_slow_paths, <, INDIRECT_SITE_TARGET_COUNT);
+
+  g_object_unref (observer);
+  indirect_site_code_clear (&code);
+}
+
+TESTCASE (megamorphic_shared_site_should_stay_out_of_c_after_warm_up)
+{
+  IndirectSiteCode code;
+  MegamorphicThread thread;
+  gint phase;
+  gboolean completed_while_locked;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  indirect_site_code_init (&code, INDIRECT_SITE_CALLS);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  megamorphic_thread_start (&thread, fixture->stalker, code.run);
+  for (phase = 0; phase != MEGAMORPHIC_PHASE_COUNT - 1; phase++)
+    g_assert_true (megamorphic_thread_run_phase (&thread, phase, NULL));
+  completed_while_locked = megamorphic_thread_run_phase (&thread, phase,
+      fixture->stalker);
+  megamorphic_thread_finish (&thread);
+
+  g_assert_true (completed_while_locked);
+  for (phase = 0; phase != MEGAMORPHIC_PHASE_COUNT; phase++)
+  {
+    g_assert_cmpuint (thread.results[phase], ==,
+        INDIRECT_SITE_ITERATIONS * INDIRECT_SITE_ROUND_SUM);
+  }
+  g_assert_cmpuint (thread.entry_gate_visits[0], >=,
+      INDIRECT_SITE_TARGET_COUNT);
+  g_assert_cmpuint (thread.entry_gate_visits[MEGAMORPHIC_PHASE_COUNT - 1], ==,
+      0);
+
+  indirect_site_code_clear (&code);
+}
+
+STALKED_CODE static guint64
+count_slow_paths (ReturnSiteFunc func,
+                  guint n,
+                  const volatile guint64 * counter,
+                  guint * result)
+{
+  count_slow_paths_in_round (func, 0, counter, result);
+
+  return count_slow_paths_in_round (func, n, counter, result);
+}
+
+STALKED_CODE static guint64
+count_slow_paths_in_round (ReturnSiteFunc func,
+                           guint n,
+                           const volatile guint64 * counter,
+                           guint * result)
+{
+  guint64 count_before;
+
+  count_before = *counter;
+  *result = func (n);
+
+  return *counter - count_before;
+}
+
+STALKED_CODE static void
+count_slow_paths_per_round (ReturnSiteFunc func,
+                            const volatile guint64 * counter,
+                            guint64 * n_slow_paths,
+                            guint * result)
+{
+  guint i;
+
+  for (i = 0; i != INDIRECT_SITE_SETTLING_ROUNDS; i++)
+  {
+    n_slow_paths[i] = count_slow_paths (func, INDIRECT_SITE_ITERATIONS,
+        counter, result);
+  }
+}
+
+static void
+prefetch_recorded_backpatches (GumStalker * stalker,
+                               const guint8 * backpatches,
+                               gsize size)
+{
+  gsize offset, backpatch_size;
+
+  for (offset = 0;
+      offset != size;
+      offset += GUM_ALIGN_SIZE (sizeof (gsize) + backpatch_size, 8))
+  {
+    memcpy (&backpatch_size, backpatches + offset, sizeof (gsize));
+    gum_stalker_prefetch_backpatch (stalker,
+        (const GumBackpatch *) (backpatches + offset + sizeof (gsize)));
+  }
+}
+
+static void
+assert_calls_from_site (GumMetalArray * events,
+                        const IndirectSiteCode * code,
+                        guint n_each)
+{
+  guint n_from_site = 0;
+  guint i, j;
+  gint depth = 0;
+  guint n_calls[INDIRECT_SITE_TARGET_COUNT] = { 0, };
+
+  for (i = 0; i != events->length; i++)
+  {
+    const GumEvent * ev = gum_metal_array_element_at (events, i);
+
+    if (ev->type != GUM_CALL || ev->call.location != code->site)
+      continue;
+
+    if (n_from_site == 0)
+      depth = ev->call.depth;
+    g_assert_cmpint (ev->call.depth, ==, depth);
+    n_from_site++;
+
+    for (j = 0; j != INDIRECT_SITE_TARGET_COUNT; j++)
+    {
+      if (ev->call.target == code->targets[j])
+        n_calls[j]++;
+    }
+  }
+
+  g_assert_cmpuint (n_from_site, ==, INDIRECT_SITE_TARGET_COUNT * n_each);
+  for (j = 0; j != INDIRECT_SITE_TARGET_COUNT; j++)
+    g_assert_cmpuint (n_calls[j], ==, n_each);
+}
+
+static void
+count_executions_of_target (GumStalkerIterator * iterator,
+                            GumStalkerOutput * output,
+                            gpointer user_data)
+{
+  TargetExecutionCount * count = user_data;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->address == GUM_ADDRESS (count->target))
+    {
+      gum_stalker_iterator_put_callout (iterator, count_target_execution,
+          count, NULL);
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+count_target_execution (GumCpuContext * cpu_context,
+                        gpointer user_data)
+{
+  TargetExecutionCount * count = user_data;
+
+  count->n++;
+}
+
+static void
+megamorphic_thread_start (MegamorphicThread * self,
+                          GumStalker * stalker,
+                          ReturnSiteFunc run)
+{
+  memset (self, 0, sizeof (MegamorphicThread));
+  self->stalker = stalker;
+  self->run = run;
+
+  self->thread = g_thread_new ("stalker-test-megamorphic",
+      run_megamorphic_thread, self);
+}
+
+static gboolean
+megamorphic_thread_run_phase (MegamorphicThread * self,
+                              gint phase,
+                              GumStalker * locker)
+{
+  gint64 deadline;
+  gboolean completed;
+
+  while (g_atomic_int_get (&self->phases_waited) <= phase)
+    g_thread_yield ();
+
+  if (locker != NULL)
+    _gum_stalker_acquire_code_lock (locker, self->thread_id);
+
+  g_atomic_int_set (&self->phases_started, phase + 1);
+
+  deadline = g_get_monotonic_time () +
+      (MEGAMORPHIC_DEADLINE_SECONDS * G_USEC_PER_SEC);
+  while (g_atomic_int_get (&self->phases_done) <= phase &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_thread_yield ();
+  }
+  completed = g_atomic_int_get (&self->phases_done) > phase;
+
+  if (locker != NULL)
+    _gum_stalker_release_code_lock (locker, self->thread_id);
+
+  return completed;
+}
+
+static void
+megamorphic_thread_finish (MegamorphicThread * self)
+{
+  g_thread_join (self->thread);
+}
+
+static gpointer
+run_megamorphic_thread (gpointer data)
+{
+  MegamorphicThread * self = data;
+  gint phase;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  gum_stalker_follow_me (self->stalker, NULL, NULL);
+
+  for (phase = 0; phase != MEGAMORPHIC_PHASE_COUNT; phase++)
+    run_megamorphic_phase (self);
+
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
+STALKED_CODE static void
+run_megamorphic_phase (MegamorphicThread * self)
+{
+  gint phase;
+  guint visits_before;
+
+  phase = megamorphic_thread_await_start (self);
+
+  visits_before = _gum_stalker_get_current_entry_gate_visits ();
+  self->results[phase] = self->run (INDIRECT_SITE_ITERATIONS);
+  self->entry_gate_visits[phase] =
+      _gum_stalker_get_current_entry_gate_visits () - visits_before;
+
+  g_atomic_int_set (&self->phases_done, phase + 1);
+}
+
+static GUM_NOINLINE gint
+megamorphic_thread_await_start (MegamorphicThread * self)
+{
+  gint phase;
+
+  phase = g_atomic_int_get (&self->phases_done);
+
+  while (g_atomic_int_get (&self->phases_started) <= phase)
+  {
+    g_atomic_int_set (&self->phases_waited, phase + 1);
+    g_thread_yield ();
+  }
+
+  return phase;
+}
+
+static void
+return_site_code_init (ReturnSiteCode * self)
+{
+  GumX86Writer cw;
+  GumAddress callee, nest, enter_nest, run, recurse_body;
+  gconstpointer escape = self + 1;
+  gconstpointer done = self + 2;
+  gconstpointer loop = self + 3;
+  gconstpointer base_case = self + 4;
+  guint i;
+
+  self->size = gum_query_page_size ();
+  self->code = gum_memory_allocate (NULL, self->size, self->size, GUM_PAGE_RW);
+  gum_x86_writer_init (&cw, self->code);
+
+  callee = cw.pc;
+  gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX, 1);
+  gum_x86_writer_put_ret (&cw);
+
+  nest = cw.pc;
+  gum_x86_writer_put_dec_reg (&cw, GUM_X86_EDX);
+  gum_x86_writer_put_jcc_short_label (&cw, X86_INS_JE, escape, GUM_NO_HINT);
+  gum_x86_writer_put_call_address (&cw, nest);
+  gum_x86_writer_put_ret (&cw);
+  gum_x86_writer_put_label (&cw, escape);
+  gum_x86_writer_put_mov_reg_reg (&cw, GUM_X86_XSP, GUM_X86_XSI);
+  gum_x86_writer_put_jmp_reg (&cw, GUM_X86_XAX);
+
+  enter_nest = cw.pc;
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XAX);
+  gum_x86_writer_put_jmp_address (&cw, nest);
+
+  run = cw.pc;
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  put_load_first_argument_after_push (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_xor_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
+  gum_x86_writer_put_test_reg_reg (&cw, GUM_X86_EBX, GUM_X86_EBX);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JE, done, GUM_NO_HINT);
+  gum_x86_writer_put_label (&cw, loop);
+  for (i = 0; i != RETURN_SITE_COUNT; i++)
+  {
+    gum_x86_writer_put_call_address (&cw, callee);
+    self->return_sites[i] = gum_x86_writer_cur (&cw);
+    gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX, 1000);
+  }
+  gum_x86_writer_put_dec_reg (&cw, GUM_X86_EBX);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JNE, loop, GUM_NO_HINT);
+  gum_x86_writer_put_label (&cw, done);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+
+  self->run_after_escape = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc,
+      gum_x86_writer_cur (&cw));
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XSI);
+  gum_x86_writer_put_mov_reg_reg (&cw, GUM_X86_XSI, GUM_X86_XSP);
+  gum_x86_writer_put_mov_reg_u32 (&cw, GUM_X86_EDX, RETURN_SITE_ESCAPE_DEPTH);
+  gum_x86_writer_put_call_address (&cw, enter_nest);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XSI);
+  gum_x86_writer_put_jmp_address (&cw, run);
+
+  recurse_body = cw.pc;
+  gum_x86_writer_put_test_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
+  gum_x86_writer_put_jcc_short_label (&cw, X86_INS_JE, base_case,
+      GUM_NO_HINT);
+  gum_x86_writer_put_dec_reg (&cw, GUM_X86_EAX);
+  gum_x86_writer_put_call_address (&cw, recurse_body);
+  gum_x86_writer_put_inc_reg (&cw, GUM_X86_EAX);
+  gum_x86_writer_put_label (&cw, base_case);
+  gum_x86_writer_put_ret (&cw);
+
+  self->recurse = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc,
+      gum_x86_writer_cur (&cw));
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  put_load_first_argument_after_push (&cw, GUM_X86_XAX);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_call_address (&cw, recurse_body);
+  gum_x86_writer_put_ret (&cw);
+
+  gum_x86_writer_flush (&cw);
+  g_assert_cmpuint (gum_x86_writer_offset (&cw), <=, self->size);
+  gum_memory_mark_code (self->code, gum_x86_writer_offset (&cw));
+  gum_x86_writer_clear (&cw);
+
+  self->run = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc, GSIZE_TO_POINTER (run));
+}
+
+static void
+return_site_code_clear (ReturnSiteCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static void
+indirect_site_code_init (IndirectSiteCode * self,
+                         IndirectSiteKind kind)
+{
+  gsize page_size;
+  gpointer * table;
+  GumX86Writer cw;
+  gconstpointer dispatch = self + 1;
+  gconstpointer loop = self + 2;
+  gconstpointer done = self + 3;
+  guint i;
+
+  page_size = gum_query_page_size ();
+  self->size = 2 * page_size;
+  self->code = gum_memory_allocate (NULL, self->size, page_size, GUM_PAGE_RW);
+  table = (gpointer *) self->code;
+  gum_x86_writer_init (&cw, self->code + page_size);
+
+  for (i = 0; i != INDIRECT_SITE_TARGET_COUNT; i++)
+  {
+    self->targets[i] = gum_x86_writer_cur (&cw);
+    table[i] = gum_x86_writer_cur (&cw);
+
+    gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX, i + 1);
+    if (kind == INDIRECT_SITE_JUMPS)
+      gum_x86_writer_put_jmp_near_label (&cw, dispatch);
+    else
+      gum_x86_writer_put_ret (&cw);
+  }
+  self->run = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc,
+      gum_x86_writer_cur (&cw));
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  put_load_first_argument_after_push (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_shl_reg_u8 (&cw, GUM_X86_EBX,
+      INDIRECT_SITE_TARGET_COUNT_LOG2);
+  gum_x86_writer_put_xor_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
+  if (kind == INDIRECT_SITE_JUMPS)
+  {
+    gum_x86_writer_put_label (&cw, dispatch);
+    gum_x86_writer_put_test_reg_reg (&cw, GUM_X86_EBX, GUM_X86_EBX);
+    gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JE, done, GUM_NO_HINT);
+    gum_x86_writer_put_dec_reg (&cw, GUM_X86_EBX);
+    put_load_indirect_site_target (&cw, table);
+    self->site = gum_x86_writer_cur (&cw);
+    gum_x86_writer_put_jmp_reg (&cw, GUM_X86_XDX);
+  }
+  else
+  {
+    gum_x86_writer_put_test_reg_reg (&cw, GUM_X86_EBX, GUM_X86_EBX);
+    gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JE, done, GUM_NO_HINT);
+    gum_x86_writer_put_label (&cw, loop);
+    put_load_indirect_site_target (&cw, table);
+    self->site = gum_x86_writer_cur (&cw);
+    gum_x86_writer_put_call_reg (&cw, GUM_X86_XDX);
+    gum_x86_writer_put_dec_reg (&cw, GUM_X86_EBX);
+    gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JNE, loop, GUM_NO_HINT);
+  }
+  gum_x86_writer_put_label (&cw, done);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+
+  self->activate = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc,
+      gum_x86_writer_cur (&cw));
+  gum_x86_writer_put_ret (&cw);
+
+  gum_x86_writer_flush (&cw);
+  g_assert_cmpuint (gum_x86_writer_offset (&cw), <=, page_size);
+  gum_memory_mark_code (self->code + page_size, page_size);
+  gum_x86_writer_clear (&cw);
+}
+
+static void
+indirect_site_code_clear (IndirectSiteCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static void
+put_load_indirect_site_target (GumX86Writer * cw,
+                               gpointer * table)
+{
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XCX, GUM_ADDRESS (table));
+  gum_x86_writer_put_mov_reg_reg (cw, GUM_X86_EDX, GUM_X86_EBX);
+  gum_x86_writer_put_and_reg_u32 (cw, GUM_X86_EDX,
+      INDIRECT_SITE_TARGET_COUNT - 1);
+  gum_x86_writer_put_mov_reg_base_index_scale_offset_ptr (cw, GUM_X86_XDX,
+      GUM_X86_XCX, GUM_X86_XDX, sizeof (gpointer), 0);
+}
+
+static void
+shared_target_code_init (SharedTargetCode * self)
+{
+  GumX86Writer cw;
+  GumAddress target, run;
+  GumAddress jump_stubs[SHARED_TARGET_SITES_PER_KIND];
+  GumAddress return_stubs[SHARED_TARGET_SITES_PER_KIND];
+  gconstpointer loop = self + 1;
+  gconstpointer done = self + 2;
+  guint i;
+
+  self->size = gum_query_page_size ();
+  self->code = gum_memory_allocate (NULL, self->size, self->size, GUM_PAGE_RW);
+  gum_x86_writer_init (&cw, self->code);
+
+  target = cw.pc;
+  gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX, 1);
+  gum_x86_writer_put_ret (&cw);
+  self->target = self->code;
+  self->target_range.base_address = target;
+  self->target_range.size = cw.pc - target;
+
+  for (i = 0; i != SHARED_TARGET_SITES_PER_KIND; i++)
+  {
+    jump_stubs[i] = cw.pc;
+    gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XCX, target);
+    gum_x86_writer_put_jmp_reg (&cw, GUM_X86_XCX);
+
+    return_stubs[i] = cw.pc;
+    gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XCX, target);
+    gum_x86_writer_put_push_reg (&cw, GUM_X86_XCX);
+    gum_x86_writer_put_ret (&cw);
+  }
+
+  run = cw.pc;
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  put_load_first_argument_after_push (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_xor_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
+  gum_x86_writer_put_test_reg_reg (&cw, GUM_X86_EBX, GUM_X86_EBX);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JE, done, GUM_NO_HINT);
+  gum_x86_writer_put_label (&cw, loop);
+  for (i = 0; i != SHARED_TARGET_SITES_PER_KIND; i++)
+  {
+    gboolean calls_first = (i % 2) != 0;
+
+    if (calls_first)
+      gum_x86_writer_put_call_address (&cw, target);
+    gum_x86_writer_put_call_address (&cw, jump_stubs[i]);
+    gum_x86_writer_put_call_address (&cw, return_stubs[i]);
+    if (!calls_first)
+      gum_x86_writer_put_call_address (&cw, target);
+  }
+  gum_x86_writer_put_dec_reg (&cw, GUM_X86_EBX);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JNE, loop, GUM_NO_HINT);
+  gum_x86_writer_put_label (&cw, done);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+
+  gum_x86_writer_flush (&cw);
+  g_assert_cmpuint (gum_x86_writer_offset (&cw), <=, self->size);
+  gum_memory_mark_code (self->code, gum_x86_writer_offset (&cw));
+  gum_x86_writer_clear (&cw);
+
+  self->run = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc, GSIZE_TO_POINTER (run));
+}
+
+static void
+shared_target_code_clear (SharedTargetCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static void
+edge_site_code_init (EdgeSiteCode * self,
+                     EdgeSiteKind kind)
+{
+  GumX86Writer cw;
+  GumAddress alternative, target, dispatch, run;
+  GumAddress callees[EDGE_SITE_COUNT];
+  GumAddress jump_stubs[EDGE_SITE_COUNT];
+  gconstpointer loop = self + 1;
+  gconstpointer done = self + 2;
+  guint i;
+
+  self->size = gum_query_page_size ();
+  self->code = gum_memory_allocate (NULL, self->size, self->size, GUM_PAGE_RW);
+  gum_x86_writer_init (&cw, self->code);
+
+  alternative = cw.pc;
+  gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX,
+      EDGE_SITE_ALTERNATIVE_INCREMENT);
+  gum_x86_writer_put_ret (&cw);
+  self->alternative = GSIZE_TO_POINTER (alternative);
+
+  target = cw.pc;
+  gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX, 1);
+  gum_x86_writer_put_ret (&cw);
+
+  for (i = 0; i != EDGE_SITE_COUNT; i++)
+  {
+    callees[i] = cw.pc;
+    gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX, i + 1);
+    if (kind == EDGE_SITE_RETURNS)
+      self->edge_sources[i] = GSIZE_TO_POINTER (cw.pc);
+    gum_x86_writer_put_ret (&cw);
+
+    jump_stubs[i] = cw.pc;
+    gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XCX, target);
+    if (kind == EDGE_SITE_JUMPS)
+      self->edge_sources[i] = GSIZE_TO_POINTER (cw.pc);
+    gum_x86_writer_put_jmp_reg (&cw, GUM_X86_XCX);
+  }
+
+  dispatch = cw.pc;
+  gum_x86_writer_put_call_reg (&cw, GUM_X86_XCX);
+  if (kind == EDGE_SITE_RETURNS)
+    self->target = GSIZE_TO_POINTER (cw.pc);
+  gum_x86_writer_put_ret (&cw);
+
+  run = cw.pc;
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  put_load_first_argument_after_push (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_xor_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
+  gum_x86_writer_put_call_address (&cw, alternative);
+  gum_x86_writer_put_test_reg_reg (&cw, GUM_X86_EBX, GUM_X86_EBX);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JE, done, GUM_NO_HINT);
+  gum_x86_writer_put_label (&cw, loop);
+  for (i = 0; i != EDGE_SITE_COUNT; i++)
+  {
+    switch (kind)
+    {
+      case EDGE_SITE_JUMPS:
+        gum_x86_writer_put_call_address (&cw, jump_stubs[i]);
+        break;
+      case EDGE_SITE_CALLS:
+        gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XCX, target);
+        self->edge_sources[i] = GSIZE_TO_POINTER (cw.pc);
+        gum_x86_writer_put_call_reg (&cw, GUM_X86_XCX);
+        break;
+      case EDGE_SITE_RETURNS:
+        gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XCX, callees[i]);
+        gum_x86_writer_put_call_address (&cw, dispatch);
+        break;
+      default:
+        g_assert_not_reached ();
+    }
+  }
+  gum_x86_writer_put_dec_reg (&cw, GUM_X86_EBX);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JNE, loop, GUM_NO_HINT);
+  gum_x86_writer_put_label (&cw, done);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+
+  gum_x86_writer_flush (&cw);
+  g_assert_cmpuint (gum_x86_writer_offset (&cw), <=, self->size);
+  gum_memory_mark_code (self->code, gum_x86_writer_offset (&cw));
+  gum_x86_writer_clear (&cw);
+
+  if (kind == EDGE_SITE_RETURNS)
+  {
+    self->round_sum = (EDGE_SITE_COUNT * (EDGE_SITE_COUNT + 1) / 2) +
+        EDGE_SITE_ALTERNATIVE_INCREMENT;
+  }
+  else
+  {
+    self->target = GSIZE_TO_POINTER (target);
+    self->round_sum = (EDGE_SITE_COUNT - 1) + EDGE_SITE_ALTERNATIVE_INCREMENT;
+  }
+
+  self->run = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc, GSIZE_TO_POINTER (run));
+}
+
+static void
+edge_site_code_clear (EdgeSiteCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static void
+test_slow_path_observer_class_init (TestSlowPathObserverClass * klass)
+{
+}
+
+static void
+test_slow_path_observer_iface_init (gpointer g_iface,
+                                    gpointer iface_data)
+{
+  GumStalkerObserverInterface * iface = g_iface;
+
+  iface->increment_call_reg = test_slow_path_observer_increment_call_reg;
+  iface->increment_call_mem = test_slow_path_observer_increment_call_reg;
+  iface->increment_ret_slow_path = test_slow_path_observer_increment_ret;
+  iface->increment_jmp_reg = test_slow_path_observer_increment_jmp_reg;
+  iface->increment_jmp_mem = test_slow_path_observer_increment_jmp_reg;
+  iface->notify_backpatch = test_slow_path_observer_notify_backpatch;
+}
+
+static void
+test_slow_path_observer_init (TestSlowPathObserver * self)
+{
+}
+
+static void
+test_slow_path_observer_increment_call_reg (GumStalkerObserver * observer)
+{
+  TEST_SLOW_PATH_OBSERVER (observer)->n_call_regs++;
+}
+
+static void
+test_slow_path_observer_increment_ret (GumStalkerObserver * observer)
+{
+  TEST_SLOW_PATH_OBSERVER (observer)->n_rets++;
+}
+
+static void
+test_slow_path_observer_increment_jmp_reg (GumStalkerObserver * observer)
+{
+  TEST_SLOW_PATH_OBSERVER (observer)->n_jmp_regs++;
+}
+
+static void
+test_slow_path_observer_notify_backpatch (GumStalkerObserver * observer,
+                                          const GumBackpatch * backpatch,
+                                          gsize size)
+{
+  TestSlowPathObserver * self = TEST_SLOW_PATH_OBSERVER (observer);
+  guint8 * record;
+
+  if (self->recorded_backpatches == NULL)
+    return;
+
+  g_assert_cmpuint (self->recorded_size + sizeof (gsize) + size, <=,
+      RECORDED_BACKPATCHES_CAPACITY);
+  record = self->recorded_backpatches + self->recorded_size;
+  memcpy (record, &size, sizeof (gsize));
+  memcpy (record + sizeof (gsize), backpatch, size);
+  self->recorded_size += GUM_ALIGN_SIZE (sizeof (gsize) + size, 8);
+}
+
+static void
+test_switching_observer_class_init (TestSwitchingObserverClass * klass)
+{
+}
+
+static void
+test_switching_observer_iface_init (gpointer g_iface,
+                                    gpointer iface_data)
+{
+  GumStalkerObserverInterface * iface = g_iface;
+
+  iface->switch_callback = test_switching_observer_switch_callback;
+}
+
+static void
+test_switching_observer_init (TestSwitchingObserver * self)
+{
+}
+
+static void
+test_switching_observer_switch_callback (GumStalkerObserver * observer,
+                                         gpointer from_address,
+                                         gpointer start_address,
+                                         gpointer from_insn,
+                                         gpointer * target)
+{
+  TestSwitchingObserver * self = TEST_SWITCHING_OBSERVER (observer);
+
+  if (!GUM_MEMORY_RANGE_INCLUDES (&self->observed_range,
+        GUM_ADDRESS (from_insn)))
+  {
+    return;
+  }
+
+  test_switching_observer_obtain_edge (self, from_insn, start_address)->n++;
+
+  if (start_address == self->alternative)
+    self->alternative_code = *target;
+
+  if (from_insn == self->redirected_from_insn &&
+      start_address == self->redirected_start_address)
+  {
+    g_assert_nonnull (self->alternative_code);
+    *target = self->alternative_code;
+  }
+}
+
+static SwitchEdge *
+test_switching_observer_obtain_edge (TestSwitchingObserver * self,
+                                     gconstpointer from_insn,
+                                     gconstpointer start_address)
+{
+  SwitchEdge * edge;
+  guint i;
+
+  for (i = 0; i != self->n_edges; i++)
+  {
+    edge = &self->edges[i];
+    if (edge->from_insn == from_insn && edge->start_address == start_address)
+      return edge;
+  }
+
+  g_assert_cmpuint (self->n_edges, <, SWITCH_EDGES_CAPACITY);
+  edge = &self->edges[self->n_edges++];
+  edge->from_insn = from_insn;
+  edge->start_address = start_address;
+
+  return edge;
+}
+
+static guint
+test_switching_observer_count_switches (TestSwitchingObserver * self,
+                                        gconstpointer from_insn,
+                                        gconstpointer start_address)
+{
+  return test_switching_observer_obtain_edge (self, from_insn,
+      start_address)->n;
 }
 
 #if GLIB_SIZEOF_VOID_P == 4

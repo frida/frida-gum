@@ -186,6 +186,8 @@ struct _GumExecCtx
 
   GumStalkerTransformer * transformer;
   GumCodeStore * store;
+  GumIcEntry ** jump_targets;
+  GumIcEntry ** call_targets;
 
   gpointer user_data;
   GumEventSink * sink;
@@ -194,6 +196,8 @@ struct _GumExecCtx
   void (* sink_process_impl) (GumEventSink * self, const GumEvent * event,
       GumCpuContext * cpu_context);
   GumStalkerObserver * observer;
+  gboolean branch_targets_pending;
+  guint entry_gate_visits;
 
   gboolean unfollow_called_while_still_following;
   GumExecBlock * current_block;

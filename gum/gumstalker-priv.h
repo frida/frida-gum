@@ -31,8 +31,12 @@
 #endif
 
 #ifdef HAVE_I386
-# define GUM_STALKER_PRIVATE_BRANCH_TARGET_INDEX_BITS 0
-# define GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS  0
+# if GLIB_SIZEOF_VOID_P == 8
+#  define GUM_STALKER_PRIVATE_BRANCH_TARGET_INDEX_BITS 14
+# else
+#  define GUM_STALKER_PRIVATE_BRANCH_TARGET_INDEX_BITS 12
+# endif
+# define GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS  20
 
 # if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_GLIBC)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
@@ -114,6 +118,11 @@ G_GNUC_INTERNAL void _gum_stalker_set_code_range_size (GumStalker * self,
 G_GNUC_INTERNAL void _gum_stalker_set_jump_reach (gsize reach);
 G_GNUC_INTERNAL void _gum_stalker_force_embedded_cells (GumStalker * self);
 G_GNUC_INTERNAL guint _gum_stalker_count_code_ranges (GumStalker * self,
+    GumThreadId thread_id);
+G_GNUC_INTERNAL guint _gum_stalker_get_current_entry_gate_visits (void);
+G_GNUC_INTERNAL void _gum_stalker_acquire_code_lock (GumStalker * self,
+    GumThreadId thread_id);
+G_GNUC_INTERNAL void _gum_stalker_release_code_lock (GumStalker * self,
     GumThreadId thread_id);
 G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
     void);
