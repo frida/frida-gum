@@ -402,9 +402,11 @@ G_GNUC_INTERNAL void _gum_code_store_request_summon (GumCodeStore * store);
 #ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL GumExecBlock * _gum_code_store_lookup_image_block (
     GumCodeStore * store, gconstpointer address);
-G_GNUC_INTERNAL GumStoreImage * _gum_code_store_find_image_block (
-    GumCodeStore * store, gconstpointer address, guint * index);
 #endif
+G_GNUC_INTERNAL GumExecBlock * _gum_code_store_lookup_block (
+    GumCodeStore * store, gconstpointer address);
+G_GNUC_INTERNAL gboolean _gum_code_store_is_replacing_block (
+    GumCodeStore * store, GumExecBlock * block, GumExecBlock * replaced);
 G_GNUC_INTERNAL gboolean _gum_code_store_contains (GumCodeStore * store,
     gconstpointer address);
 G_GNUC_INTERNAL gboolean _gum_code_store_is_excluding_call (
@@ -416,6 +418,12 @@ G_GNUC_INTERNAL void _gum_code_store_withhold_block (GumCodeStore * store,
     GumExecBlock * block);
 G_GNUC_INTERNAL void _gum_code_store_spread_exclusive_access (
     GumCodeStore * store, GumExecBlock * block);
+G_GNUC_INTERNAL gboolean _gum_code_store_reconsider_image_block (
+    GumCodeStore * store, GumExecBlock * block, GumExecCtx * ctx,
+    gboolean * compiled);
+G_GNUC_INTERNAL void _gum_code_store_enumerate_image_spans (
+    GumCodeStore * store, GumFoundStalkerCacheSpanFunc func,
+    gpointer user_data);
 #endif
 G_GNUC_INTERNAL gboolean _gum_code_store_can_enter_directly (
     GumCodeStore * store, gconstpointer field, gconstpointer target);
@@ -488,6 +496,8 @@ G_GNUC_INTERNAL void _gum_exec_block_restore_excluded_calls (
 G_GNUC_INTERNAL gboolean _gum_exec_block_find_code_part (GumExecBlock * block,
     GumAddress address, GumCodePart * part, gsize * offset);
 #endif
+G_GNUC_INTERNAL GumExecBlock * _gum_exec_block_build (GumExecCtx * ctx,
+    gpointer real_address);
 G_GNUC_INTERNAL GumExecBlock * _gum_exec_block_new (GumExecCtx * ctx);
 G_GNUC_INTERNAL gpointer _gum_exec_block_get_trampoline (GumExecBlock * block);
 G_GNUC_INTERNAL void _gum_exec_block_clear (GumExecBlock * block);
@@ -565,18 +575,15 @@ G_GNUC_INTERNAL void _gum_block_recorder_note_link (GumBlockRecorder * self,
     GumExecBlock * block, GumAddress field, gconstpointer target);
 G_GNUC_INTERNAL void _gum_block_recorder_note_ic_table (GumBlockRecorder * self,
     GumIcEntry ** table);
+G_GNUC_INTERNAL void _gum_block_recorder_set_cache_data (
+    GumBlockRecorder * self, gconstpointer data, gsize size);
+G_GNUC_INTERNAL void _gum_block_recorder_mark_uncacheable (
+    GumBlockRecorder * self);
 G_GNUC_INTERNAL void _gum_block_recorder_finish (GumBlockRecorder * self,
     GumExecBlock * block);
 G_GNUC_INTERNAL void _gum_block_recorder_maybe_store (GumBlockRecorder * self,
     GumExecBlock * block);
 #endif
-
-#ifdef GUM_HAVE_STALKER_CACHE
-G_GNUC_INTERNAL GumStoreImage * gum_code_store_obtain_image (
-    GumCodeStore * store, GumExecCtx * ctx, const GumStalkerCacheUnit * unit,
-    gconstpointer requested_address);
-#endif
-G_GNUC_INTERNAL gint gum_code_store_key_classify_trust (gint trust_threshold);
 
 G_END_DECLS
 
