@@ -5778,11 +5778,9 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
           (guint8 *) end_of_call - block->code_start, insn->end);
 #endif
 
-      gum_exec_block_open_prolog (block, GUM_PROLOG_MINIMAL, gc,
-          gc->code_writer);
+      gum_exec_block_open_prolog (block, GUM_PROLOG_IC, gc, gc->code_writer);
 
-      gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_MINIMAL, GUM_X86_XAX,
-          cw);
+      gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_IC, GUM_X86_XAX, cw);
       gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XAX, GUM_X86_XAX,
           G_STRUCT_OFFSET (GumExecCtx, pending_calls));
       gum_x86_writer_put_dec_reg_ptr (cw, GUM_X86_PTR_DWORD, GUM_X86_XAX);
@@ -5932,8 +5930,9 @@ gum_exec_block_write_departure_check (GumExecBlock * block,
 {
   GumX86Writer * cw = gc->code_writer;
   GumX86Writer * cws = gc->slow_writer;
+  const GumPrologType opened_prolog = gc->opened_prolog;
 
-  gum_exec_ctx_write_load_ctx_from_frame (gc->opened_prolog, GUM_X86_XAX, cw);
+  gum_exec_ctx_write_load_ctx_from_frame (opened_prolog, GUM_X86_XAX, cw);
   gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_EAX, GUM_X86_XAX,
       G_STRUCT_OFFSET (GumExecCtx, state));
   gum_x86_writer_put_cmp_reg_i32 (cw, GUM_X86_EAX,
@@ -5941,7 +5940,10 @@ gum_exec_block_write_departure_check (GumExecBlock * block,
   gum_x86_writer_put_jcc_near (cw, X86_INS_JE, GSIZE_TO_POINTER (cws->pc),
       GUM_NO_HINT);
 
+  gum_exec_block_close_prolog (block, gc, cws);
+  gum_exec_block_open_prolog (block, GUM_PROLOG_MINIMAL, gc, cws);
   gum_exec_block_write_departure (block, gate, gc);
+  gc->opened_prolog = opened_prolog;
 }
 
 static void

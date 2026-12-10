@@ -227,6 +227,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (recompiled_entry_should_not_write_below_stack_pointer)
   TESTENTRY (summoned_entry_should_not_write_below_stack_pointer)
   TESTENTRY (excluded_call_should_not_write_below_stack_pointer)
+  TESTENTRY (excluded_call_departure_should_not_write_below_stack_pointer)
   TESTENTRY (excluded_indirect_call_should_not_write_below_stack_pointer)
   TESTENTRY (
       excluded_indirect_call_departure_should_not_write_below_stack_pointer)
@@ -11663,6 +11664,7 @@ typedef enum
   STACK_PROBE_RECOMPILE,
   STACK_PROBE_SUMMONS,
   STACK_PROBE_EXCLUDED_CALL,
+  STACK_PROBE_EXCLUDED_DEPARTURE,
   STACK_PROBE_EXCLUDED_INDIRECT_CALL,
   STACK_PROBE_EXCLUDED_INDIRECT_DEPARTURE,
   STACK_PROBE_DEPARTURE,
@@ -11776,6 +11778,11 @@ TESTCASE (summoned_entry_should_not_write_below_stack_pointer)
 TESTCASE (excluded_call_should_not_write_below_stack_pointer)
 {
   run_guarded_stack_probe (STACK_PROBE_EXCLUDED_CALL);
+}
+
+TESTCASE (excluded_call_departure_should_not_write_below_stack_pointer)
+{
+  run_guarded_stack_probe (STACK_PROBE_EXCLUDED_DEPARTURE);
 }
 
 TESTCASE (excluded_indirect_call_should_not_write_below_stack_pointer)
@@ -11987,6 +11994,7 @@ static gboolean
 guarded_stack_probe_excludes_target (GuardedStackProbe * self)
 {
   return self->kind == STACK_PROBE_EXCLUDED_CALL ||
+      self->kind == STACK_PROBE_EXCLUDED_DEPARTURE ||
       self->kind == STACK_PROBE_EXCLUDED_INDIRECT_CALL ||
       self->kind == STACK_PROBE_EXCLUDED_INDIRECT_DEPARTURE;
 }
@@ -12002,6 +12010,7 @@ static gboolean
 guarded_stack_probe_modifies_thread (GuardedStackProbe * self)
 {
   return self->kind == STACK_PROBE_DEPARTURE ||
+      self->kind == STACK_PROBE_EXCLUDED_DEPARTURE ||
       self->kind == STACK_PROBE_EXCLUDED_INDIRECT_DEPARTURE ||
       self->kind == STACK_PROBE_EMBEDDED_DEPARTURE ||
       self->kind == STACK_PROBE_RUN_ON_THREAD;
@@ -12038,7 +12047,8 @@ guarded_stack_probe_run_on_thread (GuardedStackProbe * self)
   {
     guarded_stack_probe_summon (self);
   }
-  else if (self->kind == STACK_PROBE_EXCLUDED_INDIRECT_DEPARTURE)
+  else if (self->kind == STACK_PROBE_EXCLUDED_DEPARTURE ||
+      self->kind == STACK_PROBE_EXCLUDED_INDIRECT_DEPARTURE)
   {
     gum_stalker_unfollow (self->stalker, self->thread_id);
   }
@@ -12226,6 +12236,7 @@ put_guarded_stack_probe (GumX86Writer * cw,
       gum_x86_writer_put_label (cw, next);
       break;
     case STACK_PROBE_EXCLUDED_CALL:
+    case STACK_PROBE_EXCLUDED_DEPARTURE:
       gum_x86_writer_put_call_address (cw, target);
       break;
     case STACK_PROBE_EXCLUDED_INDIRECT_CALL:
@@ -12291,7 +12302,8 @@ put_guarded_stack_probe (GumX86Writer * cw,
     target_offset = gum_x86_writer_offset (cw);
     gum_x86_writer_put_ret (cw);
   }
-  else if (kind == STACK_PROBE_EXCLUDED_INDIRECT_DEPARTURE)
+  else if (kind == STACK_PROBE_EXCLUDED_DEPARTURE ||
+      kind == STACK_PROBE_EXCLUDED_INDIRECT_DEPARTURE)
   {
     target_offset = gum_x86_writer_offset (cw);
     gum_x86_writer_put_mov_reg_u32 (cw, GUM_X86_EAX, 1);
@@ -12315,6 +12327,7 @@ stack_probe_kind_get_stack_use (StackProbeKind kind)
   {
     case STACK_PROBE_CALL:
     case STACK_PROBE_EXCLUDED_CALL:
+    case STACK_PROBE_EXCLUDED_DEPARTURE:
     case STACK_PROBE_EXCLUDED_INDIRECT_CALL:
     case STACK_PROBE_EXCLUDED_INDIRECT_DEPARTURE:
       return sizeof (gpointer);
