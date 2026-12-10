@@ -1898,6 +1898,27 @@ gum_x86_writer_put_xor_reg_reg (GumX86Writer * self,
 }
 
 gboolean
+gum_x86_writer_put_bswap_reg (GumX86Writer * self,
+                              GumX86Reg reg)
+{
+  GumX86RegInfo ri;
+
+  gum_x86_writer_describe_cpu_reg (self, reg, &ri);
+
+  if (ri.width != 32 && ri.width != 64)
+    return FALSE;
+
+  if (!gum_x86_writer_put_prefix_for_registers (self, &ri, 32, &ri, NULL))
+    return FALSE;
+
+  self->code[0] = 0x0f;
+  self->code[1] = 0xc8 | ri.index;
+  gum_x86_writer_commit (self, 2);
+
+  return TRUE;
+}
+
+gboolean
 gum_x86_writer_put_mov_reg_reg (GumX86Writer * self,
                                 GumX86Reg dst_reg,
                                 GumX86Reg src_reg)
