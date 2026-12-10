@@ -117,6 +117,7 @@ gum_thumb_relocator_init (GumThumbRelocator * relocator,
   relocator->input_insns = g_new0 (cs_insn *, GUM_MAX_INPUT_INSN_COUNT);
 
   relocator->output = NULL;
+  relocator->n_scratch_regs = 0;
 
   gum_thumb_relocator_reset (relocator, input_code, output);
   relocator->it_branch_type = GUM_IT_BRANCH_SHORT;
@@ -163,6 +164,7 @@ gum_thumb_relocator_reset (GumThumbRelocator * relocator,
 
   relocator->eob = FALSE;
   relocator->eoi = FALSE;
+  relocator->clobbered_regs = 0;
 
   relocator->it_block.active = FALSE;
 }
@@ -172,6 +174,25 @@ gum_thumb_relocator_set_it_branch_type (GumThumbRelocator * self,
                                         GumITBranchType type)
 {
   self->it_branch_type = type;
+}
+
+void
+gum_thumb_relocator_set_scratch_regs (GumThumbRelocator * self,
+                                      const arm_reg * regs,
+                                      guint n_regs)
+{
+  guint i;
+
+  for (i = 0; i != n_regs; i++)
+    self->scratch_regs[i] = regs[i];
+  self->n_scratch_regs = n_regs;
+  self->clobbered_regs = 0;
+}
+
+guint16
+gum_thumb_relocator_get_clobbered_regs (GumThumbRelocator * self)
+{
+  return self->clobbered_regs;
 }
 
 static guint
