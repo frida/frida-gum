@@ -138,6 +138,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_transformer_should_be_able_to_replace_jumpout_with_callout)
   TESTENTRY (arm_many_callouts_should_not_overflow_literal_pool)
   TESTENTRY (thumb_many_callouts_should_not_overflow_literal_pool)
+  TESTENTRY (arm_backpatch_should_not_clobber_literals)
+  TESTENTRY (thumb_backpatch_should_not_clobber_literals)
   TESTENTRY (unfollow_should_be_allowed_before_first_transform)
   TESTENTRY (unfollow_should_be_allowed_mid_first_transform)
   TESTENTRY (unfollow_should_be_allowed_after_first_transform)
@@ -308,6 +310,10 @@ static void add_callout_for_every_instruction (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void bump_num_callouts (GumCpuContext * cpu_context,
     gpointer user_data);
+static void test_backpatch_with_padding (TestArmStalkerFixture * fixture,
+    const guint32 * code, guint code_size, gboolean thumb, guint max_nops);
+static void pad_conditional_branch (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static void unfollow_during_transform (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void test_invalidation_for_current_thread_with_target (GumAddress target,
@@ -3384,6 +3390,92 @@ bump_num_callouts (GumCpuContext * cpu_context,
   gint * num_callouts = user_data;
 
   (*num_callouts)++;
+}
+
+TESTCODE (arm_backpatched_loop,
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, 0        */
+  0x03, 0x10, 0xa0, 0xe3, /* mov r1, 3        */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, 1    */
+  0x01, 0x10, 0x51, 0xe2, /* subs r1, r1, 1   */
+  0xfc, 0xff, 0xff, 0x1a, /* bne -8           */
+  0x1e, 0xff, 0x2f, 0xe1  /* bx lr            */
+);
+
+TESTCODE (thumb_backpatched_loop,
+  0x00, 0x20,             /* movs r0, 0       */
+  0x03, 0x21,             /* movs r1, 3       */
+  0x01, 0x30,             /* adds r0, 1       */
+  0x01, 0x39,             /* subs r1, 1       */
+  0xfc, 0xd1,             /* bne -4           */
+  0x70, 0x47              /* bx lr            */
+);
+
+TESTCASE (arm_backpatch_should_not_clobber_literals)
+{
+  test_backpatch_with_padding (fixture, CODE_START (arm_backpatched_loop),
+      CODE_SIZE (arm_backpatched_loop), FALSE, 1100);
+}
+
+TESTCASE (thumb_backpatch_should_not_clobber_literals)
+{
+  test_backpatch_with_padding (fixture, CODE_START (thumb_backpatched_loop),
+      CODE_SIZE (thumb_backpatched_loop), TRUE, 400);
+}
+
+static void
+test_backpatch_with_padding (TestArmStalkerFixture * fixture,
+                             const guint32 * code,
+                             guint code_size,
+                             gboolean thumb,
+                             guint max_nops)
+{
+  const GumEventType masks[] = { GUM_NOTHING, GUM_EXEC };
+  guint i, num_nops;
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      pad_conditional_branch, &num_nops, NULL);
+
+  for (i = 0; i != G_N_ELEMENTS (masks); i++)
+  {
+    fixture->sink->mask = masks[i];
+
+    for (num_nops = 0; num_nops != max_nops; num_nops++)
+    {
+      GumAddress func;
+
+      func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
+
+      g_assert_cmpuint (FOLLOW_AND_INVOKE (thumb ? func + 1 : func), ==, 3);
+    }
+  }
+}
+
+static void
+pad_conditional_branch (GumStalkerIterator * iterator,
+                        GumStalkerOutput * output,
+                        gpointer user_data)
+{
+  const guint * num_nops = user_data;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->id == ARM_INS_B && insn->detail->arm.cc != ARM_CC_AL)
+    {
+      guint i;
+
+      for (i = 0; i != *num_nops; i++)
+      {
+        if (output->encoding == GUM_INSTRUCTION_SPECIAL)
+          gum_thumb_writer_put_nop (output->writer.thumb);
+        else
+          gum_arm_writer_put_nop (output->writer.arm);
+      }
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
 }
 
 TESTCASE (unfollow_should_be_allowed_before_first_transform)
