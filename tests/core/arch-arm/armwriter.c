@@ -21,6 +21,7 @@ TESTLIST_BEGIN (armwriter)
   TESTENTRY (ldmia_with_rn_in_reglist_wb)
   TESTENTRY (vpush_range)
   TESTENTRY (vpop_range)
+  TESTENTRY (vldr_reg_reg_offset)
   TESTENTRY (mrc)
   TESTENTRY (rev_reg_reg)
 TESTLIST_END ()
@@ -224,6 +225,25 @@ TESTCASE (vpush_range)
 
   gum_arm_writer_put_vpush_range (&fixture->aw, ARM_REG_S0, ARM_REG_S31);
   assert_output_n_equals (3, 0xed2d0a20);
+}
+
+TESTCASE (vldr_reg_reg_offset)
+{
+  gum_arm_writer_put_vldr_reg_reg_offset (&fixture->aw, ARM_REG_S1,
+      ARM_REG_R2, 4);
+  assert_output_n_equals (0, 0xedd20a01);
+
+  gum_arm_writer_put_vldr_reg_reg_offset (&fixture->aw, ARM_REG_D2,
+      ARM_REG_R3, 8);
+  assert_output_n_equals (1, 0xed932b02);
+
+  gum_arm_writer_put_vldr_reg_reg_offset (&fixture->aw, ARM_REG_D3,
+      ARM_REG_R4, -4);
+  assert_output_n_equals (2, 0xed143b01);
+
+  gum_arm_writer_put_vldr_reg_reg_offset (&fixture->aw, ARM_REG_D17,
+      ARM_REG_R5, -8);
+  assert_output_n_equals (3, 0xed551b02);
 }
 
 TESTCASE (vpop_range)
