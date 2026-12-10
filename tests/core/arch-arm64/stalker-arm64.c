@@ -269,6 +269,9 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (invalidation_should_reach_all_sharers)
   TESTENTRY (shared_store_should_be_freed_with_last_thread)
   TESTENTRY (sharing_should_survive_follow_and_invalidation_churn)
+  TESTENTRY (summons_should_unfollow_thread_spinning_in_linked_code)
+  TESTENTRY (garbage_collect_should_unfollow_thread_that_escaped_summons)
+  TESTENTRY (recompiled_block_should_stay_intact_for_thread_parked_in_it)
 #endif
   TESTENTRY (unfollow_should_handle_terminated_thread)
   TESTENTRY (unfollow_should_take_effect_in_chained_code)
@@ -527,6 +530,13 @@ typedef guint (* SharingWorkloadFunc) (guint n);
 typedef struct _SharingLoop SharingLoop;
 typedef struct _VersioningState VersioningState;
 typedef struct _VersionedCallout VersionedCallout;
+typedef void (* SummonSpinFunc) (gpointer spinner);
+typedef guint (* ParkedFunc) (gpointer parking);
+typedef struct _SummonCode SummonCode;
+typedef struct _SummonSpinner SummonSpinner;
+typedef struct _ParkedCode ParkedCode;
+typedef struct _ParkedRun ParkedRun;
+typedef struct _Parking Parking;
 #endif
 #ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _OwnUnitMatch OwnUnitMatch;
@@ -774,6 +784,61 @@ struct _VersioningState
   volatile guint n_target_transforms;
   volatile guint n_destroyed;
   VersionedCallout versions[4];
+};
+
+struct _SummonCode
+{
+  guint8 * code;
+  gsize size;
+  SummonSpinFunc spin;
+  gconstpointer leaf;
+};
+
+struct _SummonSpinner
+{
+  GumStalker * stalker;
+  GumStalkerTransformer * transformer;
+  SummonSpinFunc spin;
+  gboolean park_first;
+
+  GThread * thread;
+  volatile gint parked;
+  volatile gint released;
+  volatile gint stop;
+  volatile gint stopped;
+  volatile gint finished;
+  volatile guint iterations;
+  volatile guint stalked_iterations;
+  volatile gboolean followed_at_end;
+  GumThreadId thread_id;
+};
+
+struct _ParkedCode
+{
+  guint8 * code;
+  gsize size;
+  ParkedFunc func;
+  gconstpointer park_call;
+  gconstpointer after_park;
+};
+
+struct _ParkedRun
+{
+  GumStalker * stalker;
+  GumStalkerTransformer * transformer;
+  ParkedFunc func;
+  Parking * parking;
+};
+
+struct _Parking
+{
+  gboolean park;
+  volatile gint parked;
+  volatile gint released;
+  volatile guint n_parks;
+  volatile guint old_marks;
+  volatile guint new_marks;
+  volatile guint returns;
 };
 
 #endif
@@ -1373,6 +1438,34 @@ static GumStalkerTransformer * make_counting_transformer (
     guint * n_transforms, gboolean cacheable);
 static void count_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static void summon_code_init (SummonCode * self, GumStalker * stalker);
+static void summon_code_clear (SummonCode * self);
+static gpointer write_excluded_trampoline (gpointer page, gpointer target,
+    GumStalker * stalker);
+static void put_counter_increment (GumArm64Writer * cw, guint offset);
+static GumStalkerTransformer * make_stalked_counting_transformer (
+    SummonCode * code);
+static void count_stalked_iterations (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void summon_spinner_start (SummonSpinner * self, GumStalker * stalker,
+    GumStalkerTransformer * transformer, SummonCode * code,
+    gboolean park_first);
+static void summon_spinner_await_progress (SummonSpinner * self);
+static gboolean summon_spinner_is_stalked (SummonSpinner * self);
+static gboolean summon_spinner_await_departure (SummonSpinner * self,
+    GumStalker * collector);
+static void summon_spinner_stop (SummonSpinner * self);
+static void summon_spinner_finish (SummonSpinner * self);
+static gpointer run_summon_spinner (gpointer data);
+static void park_summon_spinner (SummonSpinner * self);
+static void parked_code_init (ParkedCode * self, GumStalker * stalker);
+static void parked_code_clear (ParkedCode * self);
+static GumStalkerTransformer * make_versioned_park_transformer (
+    ParkedCode * code, volatile guint * version);
+static void mark_park_call (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static gpointer run_parked_func (gpointer data);
+static void park_until_released (Parking * parking);
 #endif
 static gpointer run_stalked_into_termination (gpointer data);
 static void test_unfollow_of_looping_thread (TestArm64StalkerFixture * fixture,
@@ -5833,6 +5926,119 @@ TESTCASE (sharing_should_survive_follow_and_invalidation_churn)
     sharing_loop_stop (&loops[i]);
 }
 
+TESTCASE (summons_should_unfollow_thread_spinning_in_linked_code)
+{
+  SummonCode code;
+  GumStalkerTransformer * transformer;
+  SummonSpinner a, b;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  summon_code_init (&code, fixture->stalker);
+  transformer = make_stalked_counting_transformer (&code);
+
+  summon_spinner_start (&a, fixture->stalker, transformer, &code, FALSE);
+  summon_spinner_start (&b, fixture->stalker, transformer, &code, FALSE);
+  summon_spinner_await_progress (&a);
+  summon_spinner_await_progress (&b);
+
+  gum_stalker_unfollow (fixture->stalker, a.thread_id);
+  g_assert_true (summon_spinner_await_departure (&a, NULL));
+  g_assert_true (summon_spinner_is_stalked (&b));
+
+  summon_spinner_finish (&a);
+  summon_spinner_finish (&b);
+  g_assert_false (a.followed_at_end);
+  g_assert_true (b.followed_at_end);
+
+  g_object_unref (transformer);
+  summon_code_clear (&code);
+}
+
+TESTCASE (garbage_collect_should_unfollow_thread_that_escaped_summons)
+{
+  SummonCode code;
+  GumStalkerTransformer * transformer;
+  SummonSpinner relinker, escaper;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  summon_code_init (&code, fixture->stalker);
+  transformer = make_stalked_counting_transformer (&code);
+
+  summon_spinner_start (&relinker, fixture->stalker, transformer, &code,
+      FALSE);
+  summon_spinner_await_progress (&relinker);
+  summon_spinner_start (&escaper, fixture->stalker, transformer, &code, TRUE);
+
+  gum_stalker_unfollow (fixture->stalker, escaper.thread_id);
+  summon_spinner_await_progress (&relinker);
+
+  g_atomic_int_set (&escaper.released, TRUE);
+  summon_spinner_await_progress (&escaper);
+  g_assert_true (summon_spinner_is_stalked (&escaper));
+
+  summon_spinner_stop (&relinker);
+  g_assert_true (summon_spinner_is_stalked (&escaper));
+
+  g_assert_true (summon_spinner_await_departure (&escaper,
+      fixture->stalker));
+
+  summon_spinner_finish (&escaper);
+  summon_spinner_finish (&relinker);
+  g_assert_false (escaper.followed_at_end);
+
+  g_object_unref (transformer);
+  summon_code_clear (&code);
+}
+
+TESTCASE (recompiled_block_should_stay_intact_for_thread_parked_in_it)
+{
+  ParkedCode code;
+  volatile guint version = 1;
+  GumStalkerTransformer * transformer;
+  Parking parked = { TRUE, }, passing = { FALSE, };
+  ParkedRun run;
+  GThread * thread;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  parked_code_init (&code, fixture->stalker);
+  transformer = make_versioned_park_transformer (&code, &version);
+
+  run.stalker = fixture->stalker;
+  run.transformer = transformer;
+  run.func = code.func;
+  run.parking = &parked;
+  thread = g_thread_new ("stalker-test-parked", run_parked_func, &run);
+  while (!g_atomic_int_get (&parked.parked))
+    g_thread_yield ();
+
+  version = 2;
+  gum_stalker_follow_me (fixture->stalker, transformer, NULL);
+  gum_stalker_invalidate (fixture->stalker, code.func);
+  g_assert_cmpuint (code.func (&passing), ==, 1);
+  gum_stalker_unfollow_me (fixture->stalker);
+  g_assert_cmpuint (passing.old_marks, ==, 0);
+  g_assert_cmpuint (passing.new_marks, ==, 1);
+  g_assert_cmpuint (passing.returns, ==, 1);
+
+  g_atomic_int_set (&parked.released, TRUE);
+  g_assert_cmpuint (GPOINTER_TO_UINT (g_thread_join (thread)), ==, 1);
+  g_assert_cmpuint (parked.n_parks, ==, 1);
+  g_assert_cmpuint (parked.old_marks, ==, 1);
+  g_assert_cmpuint (parked.new_marks, ==, 0);
+  g_assert_cmpuint (parked.returns, ==, 1);
+
+  g_object_unref (transformer);
+  parked_code_clear (&code);
+}
+
 static void
 sharing_loop_start (SharingLoop * self,
                     GumStalker * stalker,
@@ -6054,6 +6260,363 @@ count_and_keep (GumStalkerIterator * iterator,
 
   while (gum_stalker_iterator_next (iterator, NULL))
     gum_stalker_iterator_keep (iterator);
+}
+
+static void
+summon_code_init (SummonCode * self,
+                  GumStalker * stalker)
+{
+  gpointer park;
+  GumArm64Writer cw;
+  gconstpointer loop = "loop";
+
+  self->size = 2 * gum_query_page_size ();
+  self->code = gum_memory_allocate (NULL, self->size, self->size,
+      GUM_PAGE_RW);
+
+  park = write_excluded_trampoline (self->code + (self->size / 2),
+      park_summon_spinner, stalker);
+
+  gum_arm64_writer_init (&cw, self->code);
+
+  self->leaf = gum_arm64_writer_cur (&cw);
+  gum_arm64_writer_put_push_reg_reg (&cw, ARM64_REG_FP, ARM64_REG_LR);
+  put_counter_increment (&cw, G_STRUCT_OFFSET (SummonSpinner, iterations));
+  gum_arm64_writer_put_call_address_with_arguments (&cw,
+      GUM_ADDRESS (park), 1,
+      GUM_ARG_REGISTER, ARM64_REG_X19);
+  gum_arm64_writer_put_pop_reg_reg (&cw, ARM64_REG_FP, ARM64_REG_LR);
+  gum_arm64_writer_put_ret (&cw);
+
+  self->spin = GUM_POINTER_TO_FUNCPTR (SummonSpinFunc,
+      gum_arm64_writer_cur (&cw));
+  gum_arm64_writer_put_push_reg_reg (&cw, ARM64_REG_X19, ARM64_REG_LR);
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_X19, ARM64_REG_X0);
+  gum_arm64_writer_put_label (&cw, loop);
+  gum_arm64_writer_put_bl_imm (&cw, GUM_ADDRESS (self->leaf));
+  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_W16, ARM64_REG_X19,
+      G_STRUCT_OFFSET (SummonSpinner, stopped));
+  gum_arm64_writer_put_cbz_reg_label (&cw, ARM64_REG_W16, loop);
+  gum_arm64_writer_put_pop_reg_reg (&cw, ARM64_REG_X19, ARM64_REG_LR);
+  gum_arm64_writer_put_ret (&cw);
+
+  gum_arm64_writer_flush (&cw);
+  gum_memory_mark_code (self->code, self->size);
+  gum_arm64_writer_clear (&cw);
+}
+
+static void
+summon_code_clear (SummonCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static gpointer
+write_excluded_trampoline (gpointer page,
+                           gpointer target,
+                           GumStalker * stalker)
+{
+  GumArm64Writer cw;
+  GumMemoryRange range;
+
+  gum_arm64_writer_init (&cw, page);
+  gum_arm64_writer_put_branch_address (&cw, GUM_ADDRESS (target));
+  gum_arm64_writer_flush (&cw);
+  gum_arm64_writer_clear (&cw);
+
+  range.base_address = GUM_ADDRESS (page);
+  range.size = gum_query_page_size ();
+  gum_stalker_exclude (stalker, &range);
+
+  return page;
+}
+
+static void
+put_counter_increment (GumArm64Writer * cw,
+                       guint offset)
+{
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_W17, ARM64_REG_X19,
+      offset);
+  gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_W17, ARM64_REG_W17, 1);
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_W17, ARM64_REG_X19,
+      offset);
+}
+
+static GumStalkerTransformer *
+make_stalked_counting_transformer (SummonCode * code)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  inner = gum_stalker_transformer_make_from_callback (count_stalked_iterations,
+      code, NULL);
+  transformer = gum_stalker_transformer_make_cacheable (inner, "summon", NULL,
+      0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL, NULL);
+  g_object_unref (inner);
+
+  return transformer;
+}
+
+static void
+count_stalked_iterations (GumStalkerIterator * iterator,
+                          GumStalkerOutput * output,
+                          gpointer user_data)
+{
+  SummonCode * code = user_data;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->address == GUM_ADDRESS (code->leaf))
+    {
+      put_counter_increment (output->writer.arm64,
+          G_STRUCT_OFFSET (SummonSpinner, stalked_iterations));
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+summon_spinner_start (SummonSpinner * self,
+                      GumStalker * stalker,
+                      GumStalkerTransformer * transformer,
+                      SummonCode * code,
+                      gboolean park_first)
+{
+  memset (self, 0, sizeof (SummonSpinner));
+  self->stalker = stalker;
+  self->transformer = transformer;
+  self->spin = code->spin;
+  self->park_first = park_first;
+
+  self->thread = g_thread_new ("stalker-test-summon", run_summon_spinner,
+      self);
+  while (!g_atomic_int_get (&self->parked))
+    g_thread_yield ();
+}
+
+static void
+summon_spinner_await_progress (SummonSpinner * self)
+{
+  guint target;
+  gint64 deadline;
+
+  target = self->stalked_iterations + 1000;
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (self->stalked_iterations < target &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (1000);
+  }
+  g_assert_cmpuint (self->stalked_iterations, >=, target);
+}
+
+static gboolean
+summon_spinner_is_stalked (SummonSpinner * self)
+{
+  guint stalked = self->stalked_iterations;
+
+  g_usleep (20000);
+
+  return self->stalked_iterations != stalked;
+}
+
+static gboolean
+summon_spinner_await_departure (SummonSpinner * self,
+                                GumStalker * collector)
+{
+  gint64 deadline;
+
+  deadline = g_get_monotonic_time () + (2 * G_USEC_PER_SEC);
+  while (g_get_monotonic_time () < deadline)
+  {
+    guint iterations, stalked;
+
+    if (collector != NULL)
+      gum_stalker_garbage_collect (collector);
+
+    iterations = self->iterations;
+    stalked = self->stalked_iterations;
+    g_usleep (10000);
+    if (self->iterations != iterations && self->stalked_iterations == stalked)
+      return TRUE;
+  }
+
+  return FALSE;
+}
+
+static void
+summon_spinner_stop (SummonSpinner * self)
+{
+  g_atomic_int_set (&self->stop, TRUE);
+  while (!g_atomic_int_get (&self->stopped))
+    g_thread_yield ();
+}
+
+static void
+summon_spinner_finish (SummonSpinner * self)
+{
+  summon_spinner_stop (self);
+  g_atomic_int_set (&self->finished, TRUE);
+  g_thread_join (self->thread);
+}
+
+static gpointer
+run_summon_spinner (gpointer data)
+{
+  SummonSpinner * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  gum_stalker_follow_me (self->stalker, self->transformer, NULL);
+  self->spin (self);
+  self->followed_at_end = gum_stalker_is_following_me (self->stalker);
+  if (self->followed_at_end)
+    gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
+static void
+park_summon_spinner (SummonSpinner * self)
+{
+  if (g_atomic_int_get (&self->stop))
+  {
+    g_atomic_int_set (&self->stopped, TRUE);
+    while (!g_atomic_int_get (&self->finished))
+      g_usleep (1000);
+    return;
+  }
+
+  g_atomic_int_set (&self->parked, TRUE);
+
+  if (!self->park_first)
+    return;
+
+  while (!g_atomic_int_get (&self->released))
+    g_usleep (1000);
+}
+
+static void
+parked_code_init (ParkedCode * self,
+                  GumStalker * stalker)
+{
+  gpointer park;
+  GumArm64Writer cw;
+
+  self->size = 2 * gum_query_page_size ();
+  self->code = gum_memory_allocate (NULL, self->size, self->size,
+      GUM_PAGE_RW);
+
+  park = write_excluded_trampoline (self->code + (self->size / 2),
+      park_until_released, stalker);
+
+  gum_arm64_writer_init (&cw, self->code);
+
+  self->func = GUM_POINTER_TO_FUNCPTR (ParkedFunc, gum_arm64_writer_cur (&cw));
+  gum_arm64_writer_put_push_reg_reg (&cw, ARM64_REG_X19, ARM64_REG_LR);
+  gum_arm64_writer_put_mov_reg_reg (&cw, ARM64_REG_X19, ARM64_REG_X0);
+  self->park_call = gum_arm64_writer_cur (&cw);
+  gum_arm64_writer_put_call_address_with_arguments (&cw,
+      GUM_ADDRESS (park), 1,
+      GUM_ARG_REGISTER, ARM64_REG_X19);
+  self->after_park = gum_arm64_writer_cur (&cw);
+  gum_arm64_writer_put_ldr_reg_u32 (&cw, ARM64_REG_W0, 1);
+  gum_arm64_writer_put_pop_reg_reg (&cw, ARM64_REG_X19, ARM64_REG_LR);
+  gum_arm64_writer_put_ret (&cw);
+
+  gum_arm64_writer_flush (&cw);
+  gum_memory_mark_code (self->code, self->size);
+  gum_arm64_writer_clear (&cw);
+}
+
+static void
+parked_code_clear (ParkedCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static GumStalkerTransformer *
+make_versioned_park_transformer (ParkedCode * code,
+                                 volatile guint * version)
+{
+  GumStalkerTransformer * inner, * transformer;
+  gpointer * data;
+
+  data = g_new (gpointer, 2);
+  data[0] = code;
+  data[1] = (gpointer) version;
+
+  inner = gum_stalker_transformer_make_from_callback (mark_park_call, data,
+      g_free);
+  transformer = gum_stalker_transformer_make_cacheable (inner, "parking",
+      NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL, NULL);
+  g_object_unref (inner);
+
+  return transformer;
+}
+
+static void
+mark_park_call (GumStalkerIterator * iterator,
+                GumStalkerOutput * output,
+                gpointer user_data)
+{
+  gpointer * data = user_data;
+  ParkedCode * code = data[0];
+  volatile guint * version = data[1];
+  GumArm64Writer * cw = output->writer.arm64;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->address == GUM_ADDRESS (code->park_call))
+    {
+      if (*version == 1)
+      {
+        guint i;
+
+        put_counter_increment (cw, G_STRUCT_OFFSET (Parking, old_marks));
+        for (i = 0; i != 4; i++)
+          gum_arm64_writer_put_nop (cw);
+      }
+      else
+      {
+        put_counter_increment (cw, G_STRUCT_OFFSET (Parking, new_marks));
+      }
+    }
+    else if (insn->address == GUM_ADDRESS (code->after_park))
+    {
+      put_counter_increment (cw, G_STRUCT_OFFSET (Parking, returns));
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static gpointer
+run_parked_func (gpointer data)
+{
+  ParkedRun * run = data;
+  guint result;
+
+  gum_stalker_follow_me (run->stalker, run->transformer, NULL);
+  result = run->func (run->parking);
+  gum_stalker_unfollow_me (run->stalker);
+
+  return GUINT_TO_POINTER (result);
+}
+
+static void
+park_until_released (Parking * parking)
+{
+  parking->n_parks++;
+
+  if (!parking->park)
+    return;
+
+  g_atomic_int_set (&parking->parked, TRUE);
+  while (!g_atomic_int_get (&parking->released))
+    g_usleep (1000);
 }
 
 #endif
