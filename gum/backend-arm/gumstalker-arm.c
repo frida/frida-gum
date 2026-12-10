@@ -494,6 +494,8 @@ static void gum_exec_ctx_arm_load_real_register_into (GumExecCtx * ctx,
 static void gum_exec_ctx_thumb_load_real_register_into (GumExecCtx * ctx,
     arm_reg target_register, arm_reg source_register, GumGeneratorContext * gc);
 
+static void gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
+    GumThumbWriter * cw);
 static void gum_exec_block_write_arm_invalidate_stub (GumExecBlock * block,
     GumArmWriter * cw);
 static gpointer gum_exec_block_encode_instruction_pointer (
@@ -4948,17 +4950,11 @@ gum_exec_ctx_write_thumb_invalidator (GumExecCtx * ctx,
       GUM_ARG_REGISTER, ARM_REG_R0,
       GUM_ARG_REGISTER, ARM_REG_LR);
 
-  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R10,
-      G_STRUCT_OFFSET (GumCpuContext, sp));
-  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R1, 0);
-  gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R10,
-      G_STRUCT_OFFSET (GumCpuContext, r));
-  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R1, 4);
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R10,
+      GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
+      G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
   gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R10,
       G_STRUCT_OFFSET (GumCpuContext, lr));
-  gum_thumb_writer_put_add_reg_imm (cw, ARM_REG_R1, 8);
-  gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R10,
-      G_STRUCT_OFFSET (GumCpuContext, sp));
 
   gum_exec_ctx_write_thumb_epilog_and_resume (ctx, cw);
 }
@@ -5310,13 +5306,7 @@ _gum_exec_block_write_trampoline (GumExecBlock * block)
 
     gum_thumb_writer_reset (cw, trampoline);
 
-    gum_thumb_writer_put_nop (cw);
-    gum_thumb_writer_put_push_regs (cw, 2, ARM_REG_R0, ARM_REG_LR);
-    gum_thumb_writer_put_bl_imm (cw, GUM_ADDRESS (
-        block->code_slab->invalidators[GUM_HELPER_THUMB_INVALIDATOR]));
-    gum_thumb_writer_put_bytes (cw, (guint8 *) &block, sizeof (GumExecBlock *));
-    while (gum_thumb_writer_offset (cw) != GUM_INVALIDATE_STUB_SIZE)
-      gum_thumb_writer_put_nop (cw);
+    gum_exec_block_write_thumb_invalidate_stub (block, cw);
 
     gum_thumb_writer_put_instruction_wide (cw, 0xf8df, 0xf000);
     gum_thumb_writer_put_bytes (cw, (guint8 *) &stub, sizeof (stub));
@@ -5338,6 +5328,41 @@ _gum_exec_block_write_trampoline (GumExecBlock * block)
     gum_arm_writer_flush (cw);
     g_assert (gum_arm_writer_offset (cw) == GUM_STALKER_TRAMPOLINE_SIZE);
   }
+}
+
+static void
+gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
+                                            GumThumbWriter * cw)
+{
+  GumExecCtxFrame * frame = block->store->owner->frame;
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+  const GumExecCtxSlot * slot = &_gum_stalker_exec_ctx_slot;
+
+  if (slot->has_layout)
+  {
+    gum_exec_ctx_write_thumb_load_frame_from_cell (
+        &slot->cells[GUM_EXEC_CTX_CELL].layout, cw, ARM_REG_R3);
+    gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_R3,
+        G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
+    while (gum_thumb_writer_offset (cw) != GUM_INVALIDATE_STUB_SIZE - 8)
+      gum_thumb_writer_put_nop (cw);
+    gum_thumb_writer_put_bl_imm (cw, GUM_ADDRESS (
+        block->code_slab->invalidators[GUM_HELPER_THUMB_INVALIDATOR]));
+    gum_thumb_writer_put_bytes (cw, (guint8 *) &block, sizeof (GumExecBlock *));
+    return;
+  }
+#endif
+
+  gum_thumb_writer_put_nop (cw);
+  gum_thumb_writer_put_instruction (cw, 0x4b03); /* ldr r3, [pc, #12] */
+  gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_R3,
+      G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
+  gum_thumb_writer_put_bl_imm (cw, GUM_ADDRESS (
+      block->code_slab->invalidators[GUM_HELPER_THUMB_INVALIDATOR]));
+  gum_thumb_writer_put_bytes (cw, (guint8 *) &block, sizeof (GumExecBlock *));
+  gum_thumb_writer_put_bytes (cw, (guint8 *) &frame, sizeof (gpointer));
+  while (gum_thumb_writer_offset (cw) != GUM_INVALIDATE_STUB_SIZE)
+    gum_thumb_writer_put_nop (cw);
 }
 
 static void
