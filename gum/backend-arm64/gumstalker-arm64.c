@@ -2726,20 +2726,36 @@ gum_exec_ctx_recompile_block (GumExecCtx * ctx,
   guint8 * scratch_base = ctx->scratch_slab->slab.data;
   guint input_size, output_size, slow_size;
   gsize new_block_size, new_snapshot_size;
+  gboolean fits_in_place;
 
   gum_spinlock_acquire (&ctx->code_lock);
 
-  gum_exec_ctx_write_scratch_slab (ctx, block, &input_size, &output_size,
-      &slow_size);
+  gum_exec_block_maybe_create_new_code_slabs (ctx);
 
-  new_snapshot_size =
-      gum_stalker_snapshot_space_needed_for (stalker, input_size);
+  if (block->code_slab == ctx->code_slab)
+  {
+    gum_exec_ctx_write_scratch_slab (ctx, block, &input_size, &output_size,
+        &slow_size);
 
-  new_block_size = output_size + new_snapshot_size;
+    new_snapshot_size =
+        gum_stalker_snapshot_space_needed_for (stalker, input_size);
+
+    new_block_size = output_size + new_snapshot_size;
+
+    fits_in_place = new_block_size <= block->capacity;
+  }
+  else
+  {
+    if (block->storage_block != NULL)
+      gum_exec_block_clear (block->storage_block);
+    gum_exec_block_clear (block);
+
+    fits_in_place = FALSE;
+  }
 
   gum_stalker_thaw (stalker, internal_code, block->capacity);
 
-  if (new_block_size <= block->capacity)
+  if (fits_in_place)
   {
     block->real_size = input_size;
     block->code_size = output_size;
