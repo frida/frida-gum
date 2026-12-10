@@ -579,6 +579,33 @@ G_GNUC_INTERNAL void _gum_block_recorder_note_ic_table (GumBlockRecorder * self,
     GumIcEntry ** table);
 #endif
 
+G_GNUC_INTERNAL gpointer gum_code_store_take_code (GumCodeStore * store,
+    gsize size);
+G_GNUC_INTERNAL gpointer gum_code_store_take_data (GumCodeStore * store,
+    gsize size);
+G_GNUC_INTERNAL void gum_code_store_write_code (GumSlab * slab,
+    gconstpointer location, guint32 value);
+#ifdef GUM_HAVE_STALKER_CACHE
+G_GNUC_INTERNAL void gum_code_write_batch_queue (GumCodeWriteBatch * self,
+    gconstpointer location, guint32 value);
+#endif
+G_GNUC_INTERNAL GumCodeSlab * gum_code_slab_new (GumCodeStore * store);
+G_GNUC_INTERNAL void gum_code_slab_init (GumCodeSlab * code_slab,
+    gsize slab_size, gssize writable_delta, GumDataSlab * pool,
+    GumStalker * stalker);
+G_GNUC_INTERNAL void gum_slow_slab_init (GumSlowSlab * slow_slab,
+    gsize slab_size, gssize writable_delta, GumDataSlab * pool,
+    GumStalker * stalker);
+G_GNUC_INTERNAL GumDataSlab * gum_data_slab_new (GumCodeStore * store,
+    gsize slab_size);
+G_GNUC_INTERNAL void gum_data_slab_init (GumDataSlab * data_slab,
+    gsize slab_size);
+G_GNUC_INTERNAL gpointer gum_slab_start (GumSlab * self);
+G_GNUC_INTERNAL gpointer gum_slab_try_reserve (GumSlab * self, gsize size);
+G_GNUC_INTERNAL void gum_address_map_init (GumAddressMap * self,
+    GumCodeStore * store);
+G_GNUC_INTERNAL void gum_store_range_free (GumStoreRange * self);
+
 G_END_DECLS
 
 #endif
