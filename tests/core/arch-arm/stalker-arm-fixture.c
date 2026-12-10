@@ -64,6 +64,9 @@
 #define GUM_EVENT_TYPE_ret GumRetEvent
 #define GUM_EVENT_TYPE_NAME_ret GUM_RET
 
+#define GUM_EVENT_TYPE_compile GumCompileEvent
+#define GUM_EVENT_TYPE_NAME_compile GUM_COMPILE
+
 #define GUM_ASSERT_EVENT_ADDR(TYPE, INDEX, FIELD, VALUE)                  \
     {                                                                     \
       GUM_EVENT_TYPE_ ## TYPE * ev;                                       \
