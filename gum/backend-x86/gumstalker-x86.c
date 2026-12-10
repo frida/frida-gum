@@ -3011,7 +3011,7 @@ gum_exec_ctx_build_block (GumExecCtx * ctx,
   GumCodeStore * store = ctx->store;
   GumExecBlock * block;
 
-  block = _gum_exec_block_build (ctx, real_address);
+  block = _gum_exec_block_build (ctx, real_address, 0);
 
   if (_gum_code_store_is_shareable (store) &&
       (block->flags & GUM_EXEC_BLOCK_FOLLOWS_EXCLUDED_CALL) != 0)
