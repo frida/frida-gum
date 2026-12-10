@@ -3535,6 +3535,7 @@ summon_code_init (SummonCode * self,
       G_STRUCT_OFFSET (SummonSpinner, stop));
   gum_x86_writer_put_mov_reg_offset_ptr_reg (&cw, GUM_X86_XBX,
       G_STRUCT_OFFSET (SummonSpinner, stopped), GUM_X86_EAX);
+  gum_x86_writer_put_sub_reg_imm (&cw, GUM_X86_XSP, sizeof (gpointer));
   gum_x86_writer_put_mov_reg_reg_offset_ptr (&cw, GUM_X86_EAX, GUM_X86_XBX,
       G_STRUCT_OFFSET (SummonSpinner, read_source));
   gum_x86_writer_put_call_address_with_aligned_arguments (&cw, GUM_CALL_CAPI,
@@ -3542,6 +3543,7 @@ summon_code_init (SummonCode * self,
       GUM_ARG_REGISTER, GUM_X86_XAX,
       GUM_ARG_ADDRESS, GUM_ADDRESS (&summon_read_buffer),
       GUM_ARG_ADDRESS, GUM_ADDRESS (1));
+  gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_XSP, sizeof (gpointer));
   gum_x86_writer_put_ret (&cw);
 
   self->read_spin = GUM_POINTER_TO_FUNCPTR (SummonSpinFunc,
