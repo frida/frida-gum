@@ -1287,12 +1287,13 @@ gum_stalker_unfollow (GumStalker * self,
           GUM_MODIFY_THREAD_FLAGS_NONE);
 
       if (dc.success)
+      {
         gum_stalker_destroy_exec_ctx (self, ctx);
+        return;
+      }
     }
-    else
-    {
-      _gum_code_store_request_summon (ctx->store);
-    }
+
+    _gum_code_store_request_summon (ctx->store);
   }
 }
 
