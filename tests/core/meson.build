@@ -34,6 +34,10 @@ core_sources = [
 core_c_args = []
 core_objc_args = []
 
+if cc.get_argument_syntax() == 'msvc'
+  core_c_args += '/Gy-'
+endif
+
 if cc.has_argument('-mno-outline')
   core_c_args += '-mno-outline'
   core_objc_args += '-mno-outline'

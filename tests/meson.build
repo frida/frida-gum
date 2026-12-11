@@ -73,7 +73,7 @@ if host_os_family == 'windows'
 endif
 
 if cc.get_argument_syntax() == 'msvc'
-  extra_link_args += ['/INCREMENTAL:NO', '/OPT:NOICF']
+  extra_link_args += ['/INCREMENTAL:NO']
 endif
 
 if host_os_family == 'darwin'
