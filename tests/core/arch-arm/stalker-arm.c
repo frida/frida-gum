@@ -14,7 +14,6 @@
 # include <unistd.h>
 #endif
 #ifdef HAVE_LINUX
-# include <elf.h>
 # include <errno.h>
 # include <fcntl.h>
 # include <sched.h>
@@ -24,7 +23,6 @@
 # ifndef __NR_clone3
 #  define __NR_clone3 435
 # endif
-# define ARM_HWCAP_TLS (1 << 15)
 #endif
 
 #if defined (HAVE_WINDOWS)
@@ -7065,7 +7063,7 @@ TESTCASE (thumb_it_block_child_should_see_flags_set_by_sibling)
   g_assert_cmpint (followed, ==, 7);
 }
 
-static gboolean cpu_has_v6k_extensions (void);
+static gboolean check_arm_exclusives_support (void);
 
 TESTCODE (arm_ldrex_strex,
   0x44, 0x00, 0x9f, 0xe5, /* ldr r0, [pointer_to_value] */
@@ -7098,11 +7096,8 @@ TESTCASE (arm_exclusive_load_store_should_not_be_disturbed)
   guint32 code[CODE_SIZE (arm_ldrex_strex) / sizeof (guint32)], val;
   gint num_cmp_callouts;
 
-  if (!cpu_has_v6k_extensions ())
-  {
-    g_test_skip ("CPU lacks the ARMv6K extensions (CLREX)");
+  if (!check_arm_exclusives_support ())
     return;
-  }
 
   memcpy (code, arm_ldrex_strex, CODE_SIZE (arm_ldrex_strex));
   code[G_N_ELEMENTS (code) - 1] = GPOINTER_TO_SIZE (&val);
@@ -7120,27 +7115,44 @@ TESTCASE (arm_exclusive_load_store_should_not_be_disturbed)
 }
 
 static gboolean
-cpu_has_v6k_extensions (void)
+check_arm_exclusives_support (void)
 {
-#ifdef HAVE_LINUX
-  gboolean kernel_exposes_tls_register = FALSE;
-  gchar * auxv;
-  const guint32 * entry;
+  static const guint32 probe_code[] = {
+    0xe1901f9f, /* ldrex r1, [r0]     */
+    0xe1802f91, /* strex r2, r1, [r0] */
+    0xf57ff01f, /* clrex              */
+    0xe12fff1e, /* bx lr              */
+  };
+  gsize page_size;
+  gpointer code;
+  void (* probe) (guint32 * val);
+  guint32 val;
+  GumExceptor * exceptor;
+  GumExceptorScope scope;
+  gboolean supported;
 
-  g_assert_true (g_file_get_contents ("/proc/self/auxv", &auxv, NULL, NULL));
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  memcpy (code, probe_code, sizeof (probe_code));
+  gum_memory_mark_code (code, sizeof (probe_code));
+  probe = GUM_POINTER_TO_FUNCPTR (void (*) (guint32 *), code);
 
-  for (entry = (const guint32 *) auxv; entry[0] != AT_NULL; entry += 2)
+  exceptor = gum_exceptor_obtain ();
+
+  if (gum_exceptor_try (exceptor, &scope))
   {
-    if (entry[0] == AT_HWCAP)
-      kernel_exposes_tls_register = (entry[1] & ARM_HWCAP_TLS) != 0;
+    probe (&val);
   }
 
-  g_free (auxv);
+  supported = !gum_exceptor_catch (exceptor, &scope);
 
-  return kernel_exposes_tls_register;
-#else
-  return TRUE;
-#endif
+  g_object_unref (exceptor);
+  gum_memory_free (code, page_size);
+
+  if (!supported)
+    g_test_skip ("CPU lacks LDREX, STREX or CLREX");
+
+  return supported;
 }
 
 TESTCODE (thumb_ldrex_strex,
