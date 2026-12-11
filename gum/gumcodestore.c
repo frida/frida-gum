@@ -170,16 +170,23 @@ gum_code_store_new (GumStalker * stalker,
                     GumExecCtx * owner)
 {
   GumCodeStore * store;
+  GumPoolGeometry pool_geometry;
+  goffset slow_slab_offset, scratch_slab_offset;
   GumStoreRange * range;
   guint8 * base;
   GumDataSlab * pool_slab;
   GumCodeSlab * code_slab;
   GumSlowSlab * slow_slab;
 
+  _gum_stalker_compute_pool_geometry (stalker, key, &pool_geometry);
+  slow_slab_offset = stalker->pool_slab_offset + pool_geometry.initial_size;
+  scratch_slab_offset = slow_slab_offset + stalker->slow_slab_size_initial;
+
   range = _gum_store_range_new (stalker, (owner == NULL)
       ? stalker->shared_code_range_size
       : stalker->private_code_range_size);
-  base = _gum_store_range_take_code (range, stalker->store_size);
+  base = _gum_store_range_take_code (range,
+      scratch_slab_offset + stalker->scratch_slab_size);
 
   store = (GumCodeStore *) base;
 
@@ -197,6 +204,10 @@ gum_code_store_new (GumStalker * stalker,
       ? GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS
       : GUM_STALKER_PRIVATE_BRANCH_TARGET_INDEX_BITS;
   store->range = range;
+  store->unit_size = stalker->code_slab_size_dynamic +
+      pool_geometry.dynamic_size + stalker->slow_slab_size_dynamic;
+  store->pool_slab_size_dynamic = pool_geometry.dynamic_size;
+  store->block_pool_reserve = pool_geometry.block_reserve;
 #ifdef GUM_HAVE_STALKER_CACHE
   gum_code_store_setup_cache (store);
 #endif
@@ -204,14 +215,14 @@ gum_code_store_new (GumStalker * stalker,
   gum_spinlock_init (&store->code_lock);
 
   pool_slab = (GumDataSlab *) (base + stalker->pool_slab_offset);
-  gum_data_slab_init (pool_slab, stalker->pool_slab_size_initial);
+  gum_data_slab_init (pool_slab, pool_geometry.initial_size);
 
   code_slab = (GumCodeSlab *) (base + stalker->code_slab_offset);
   gum_code_slab_init (code_slab, stalker->code_slab_size_initial,
       range->writable_delta, pool_slab, stalker);
   gum_code_store_add_code_slab (store, code_slab);
 
-  slow_slab = (GumSlowSlab *) (base + stalker->slow_slab_offset);
+  slow_slab = (GumSlowSlab *) (base + slow_slab_offset);
   gum_slow_slab_init (slow_slab, stalker->slow_slab_size_initial,
       range->writable_delta, pool_slab, stalker);
   gum_code_store_add_slow_slab (store, slow_slab);
@@ -219,7 +230,7 @@ gum_code_store_new (GumStalker * stalker,
   gum_code_store_add_data_slab (store,
       gum_data_slab_new (store, stalker->data_slab_size_initial));
 
-  store->scratch_slab = (GumCodeSlab *) (base + stalker->scratch_slab_offset);
+  store->scratch_slab = (GumCodeSlab *) (base + scratch_slab_offset);
   _gum_code_slab_init_scratch (store->scratch_slab, stalker->scratch_slab_size);
 
   gum_address_map_init (&store->mappings, store);
@@ -697,7 +708,7 @@ _gum_code_store_maybe_create_new_code_slabs (GumCodeStore * store,
       GUM_STALKER_TRAMPOLINE_SIZE +
       GUM_STALKER_BLOCK_WORST_CASE_CAPACITY +
       _gum_stalker_get_ic_entry_size (store->stalker);
-  enough_pool = pool_available >= GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY;
+  enough_pool = pool_available >= store->block_pool_reserve;
   enough_slow = slow_available >= GUM_STALKER_BLOCK_WORST_CASE_CAPACITY;
   if (enough_code && enough_pool && enough_slow)
     return;
@@ -1897,11 +1908,11 @@ gum_code_slab_new (GumCodeStore * store)
   GumCodeSlab * code_slab;
   GumSlowSlab * slow_slab;
 
-  base = gum_code_store_take_code (store, stalker->unit_size);
+  base = gum_code_store_take_code (store, store->unit_size);
   writable_delta = store->range->writable_delta;
 
   pool_slab = (GumDataSlab *) (base + stalker->code_slab_size_dynamic);
-  gum_data_slab_init (pool_slab, stalker->pool_slab_size_dynamic);
+  gum_data_slab_init (pool_slab, store->pool_slab_size_dynamic);
 
   code_slab = (GumCodeSlab *) base;
   gum_code_slab_init (code_slab, stalker->code_slab_size_dynamic,

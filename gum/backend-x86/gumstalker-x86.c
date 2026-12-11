@@ -43,11 +43,8 @@
 
 #define GUM_CODE_SLAB_SIZE_INITIAL  (128 * 1024)
 #define GUM_STALKER_STACK_SIZE      (256 * 1024)
-#if GLIB_SIZEOF_VOID_P == 8
-# define GUM_POOL_SLAB_SIZE_INITIAL (64 * 1024)
-#else
-# define GUM_POOL_SLAB_SIZE_INITIAL 4096
-#endif
+#define GUM_POOL_SLAB_SIZE          4096
+#define GUM_SLOTTED_POOL_SLAB_SIZE_INITIAL (64 * 1024)
 #define GUM_SLOW_SLAB_SIZE_INITIAL  (128 * 1024)
 #define GUM_DATA_SLAB_SIZE_INITIAL  (GUM_CODE_SLAB_SIZE_INITIAL / 5)
 #define GUM_DATA_SLAB_SIZE_DYNAMIC  (GUM_STALKER_CODE_SLAB_SIZE_DYNAMIC / 5)
@@ -429,6 +426,8 @@ static gboolean gum_stalker_install_unwind_resume_context (
     GumUnwindPcTranslator * translator, gpointer unwind_context,
     GumAddress real_resume_ip);
 
+static gboolean gum_stalker_should_slot_code (GumStalker * self,
+    const GumCodeStoreKey * key);
 static gpointer gum_stalker_obtain_departure_gate (GumStalker * self);
 static gpointer gum_stalker_create_departure_gate (GumStalker * self);
 static void gum_stalker_deinit_departure_gate (void);
@@ -843,25 +842,17 @@ gum_stalker_init (GumStalker * self)
   self->thunks_size = page_size;
   self->code_slab_size_initial =
       GUM_ALIGN_SIZE (GUM_CODE_SLAB_SIZE_INITIAL, page_size);
-  self->pool_slab_size_initial =
-      GUM_ALIGN_SIZE (GUM_POOL_SLAB_SIZE_INITIAL, page_size);
   self->slow_slab_size_initial =
       GUM_ALIGN_SIZE (GUM_SLOW_SLAB_SIZE_INITIAL, page_size);
   self->data_slab_size_initial =
       GUM_ALIGN_SIZE (GUM_DATA_SLAB_SIZE_INITIAL, page_size);
   self->code_slab_size_dynamic =
       GUM_ALIGN_SIZE (GUM_STALKER_CODE_SLAB_SIZE_DYNAMIC, page_size);
-  self->pool_slab_size_dynamic =
-      GUM_ALIGN_SIZE (GUM_STALKER_POOL_SLAB_SIZE_DYNAMIC, page_size);
   self->slow_slab_size_dynamic =
       GUM_ALIGN_SIZE (GUM_STALKER_SLOW_SLAB_SIZE_DYNAMIC, page_size);
   self->data_slab_size_dynamic =
       GUM_ALIGN_SIZE (GUM_DATA_SLAB_SIZE_DYNAMIC, page_size);
   self->scratch_slab_size = GUM_ALIGN_SIZE (GUM_SCRATCH_SLAB_SIZE, page_size);
-  self->unit_size =
-      self->code_slab_size_dynamic +
-      self->pool_slab_size_dynamic +
-      self->slow_slab_size_dynamic;
   self->ctx_header_size = GUM_ALIGN_SIZE (sizeof (GumExecCtx), page_size);
   self->ctx_size =
       self->ctx_header_size +
@@ -874,22 +865,11 @@ gum_stalker_init (GumStalker * self)
       GUM_EMBEDDED_CELLS_OFFSET + sizeof (GumEmbeddedCells),
       page_size);
   self->store_header_size = GUM_ALIGN_SIZE (sizeof (GumCodeStore), page_size);
-  self->store_size =
-      self->store_header_size +
-      self->code_slab_size_initial +
-      self->pool_slab_size_initial +
-      self->slow_slab_size_initial +
-      self->scratch_slab_size +
-      0;
 
   self->thunks_offset = self->ctx_header_size;
   self->code_slab_offset = self->store_header_size;
   self->pool_slab_offset =
       self->code_slab_offset + self->code_slab_size_initial;
-  self->slow_slab_offset =
-      self->pool_slab_offset + self->pool_slab_size_initial;
-  self->scratch_slab_offset =
-      self->slow_slab_offset + self->slow_slab_size_initial;
 
   self->page_size = page_size;
   self->cpu_features = gum_query_cpu_features ();
@@ -2669,6 +2649,49 @@ _gum_stalker_get_ic_entry_size (GumStalker * self)
   return self->ic_entries * sizeof (GumIcEntry *);
 }
 
+void
+_gum_stalker_compute_pool_geometry (GumStalker * self,
+                                    const GumCodeStoreKey * key,
+                                    GumPoolGeometry * geometry)
+{
+  if (gum_stalker_should_slot_code (self, key))
+  {
+    geometry->initial_size =
+        GUM_ALIGN_SIZE (GUM_SLOTTED_POOL_SLAB_SIZE_INITIAL, self->page_size);
+    geometry->dynamic_size =
+        GUM_ALIGN_SIZE (GUM_STALKER_POOL_SLAB_SIZE_DYNAMIC, self->page_size);
+    geometry->block_reserve = GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY;
+  }
+  else
+  {
+    geometry->initial_size =
+        GUM_ALIGN_SIZE (GUM_POOL_SLAB_SIZE, self->page_size);
+    geometry->dynamic_size = geometry->initial_size;
+    geometry->block_reserve = 0;
+  }
+}
+
+static gboolean
+gum_stalker_should_slot_code (GumStalker * self,
+                              const GumCodeStoreKey * key)
+{
+#if GLIB_SIZEOF_VOID_P == 8
+  if (self->code_write_mode == GUM_CODE_WRITE_WHILE_THAWED)
+    return FALSE;
+
+  if (self->forces_slotted_code)
+    return TRUE;
+
+# ifdef GUM_HAVE_STALKER_CACHE
+  return key->cache != NULL && key->cache_key != NULL;
+# else
+  return FALSE;
+# endif
+#else
+  return FALSE;
+#endif
+}
+
 static gpointer
 gum_stalker_obtain_departure_gate (GumStalker * self)
 {
@@ -2842,16 +2865,7 @@ gum_reset_store_writer (GumX86Writer * cw,
 static gboolean
 gum_code_store_uses_slots (GumCodeStore * store)
 {
-#if GLIB_SIZEOF_VOID_P == 8
-  GumStalker * stalker = store->stalker;
-
-  if (stalker->code_write_mode == GUM_CODE_WRITE_WHILE_THAWED)
-    return FALSE;
-
-  return store->key.cache_key != NULL || stalker->forces_slotted_code;
-#else
-  return FALSE;
-#endif
+  return store->block_pool_reserve != 0;
 }
 
 static GumAddress
@@ -3651,7 +3665,7 @@ gum_exec_ctx_rewrite_block (GumExecCtx * ctx,
 
   if (!_gum_store_range_contains_code (store->range, internal_code) ||
       _gum_slab_available (&block->code_slab->pool->slab) <
-        GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY)
+        store->block_pool_reserve)
   {
     _gum_exec_block_replace (block, ctx);
     return;
@@ -3959,7 +3973,7 @@ gum_stalker_iterator_is_out_of_space (GumStalkerIterator * self)
   return capacity < GUM_STALKER_BLOCK_WORST_CASE_CAPACITY + snapshot_size +
       _gum_stalker_get_ic_entry_size (self->exec_context->stalker) ||
       _gum_slab_available (&block->code_slab->pool->slab) <
-        GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY;
+        block->store->block_pool_reserve;
 }
 
 void

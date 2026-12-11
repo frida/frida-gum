@@ -22,6 +22,7 @@ G_BEGIN_DECLS
 typedef struct _GumBlockRecorder GumBlockRecorder;
 #endif
 typedef struct _GumCodeStoreKey GumCodeStoreKey;
+typedef struct _GumPoolGeometry GumPoolGeometry;
 typedef struct _GumAddressMap GumAddressMap;
 typedef struct _GumAddressMapEntry GumAddressMapEntry;
 typedef struct _GumPendingActivation GumPendingActivation;
@@ -92,6 +93,13 @@ struct _GumCodeStoreKey
 #endif
 };
 
+struct _GumPoolGeometry
+{
+  gsize initial_size;
+  gsize dynamic_size;
+  gsize block_reserve;
+};
+
 struct _GumAddressMap
 {
   GumCodeStore * store;
@@ -127,6 +135,9 @@ struct _GumCodeStore
   volatile gint held_departures;
   volatile gint departure_hold_expiry;
   GumStoreRange * range;
+  gsize unit_size;
+  gsize pool_slab_size_dynamic;
+  gsize block_pool_reserve;
   GumCodeSlab * code_slab;
   GumSlowSlab * slow_slab;
   GumDataSlab * data_slab;
@@ -376,6 +387,9 @@ struct _GumCodeWriteBatch
 };
 
 #endif
+
+G_GNUC_INTERNAL void _gum_stalker_compute_pool_geometry (GumStalker * self,
+    const GumCodeStoreKey * key, GumPoolGeometry * geometry);
 
 G_GNUC_INTERNAL void _gum_code_store_join (GumStalker * stalker,
     GumExecCtx * ctx, GumCodeStoreKey * key);

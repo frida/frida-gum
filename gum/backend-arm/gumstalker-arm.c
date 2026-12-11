@@ -1381,25 +1381,17 @@ gum_stalker_init (GumStalker * self)
   self->thunks_size = page_size;
   self->code_slab_size_initial =
       GUM_ALIGN_SIZE (GUM_CODE_SLAB_SIZE_INITIAL, page_size);
-  self->pool_slab_size_initial =
-      GUM_ALIGN_SIZE (GUM_POOL_SLAB_SIZE_INITIAL, page_size);
   self->slow_slab_size_initial =
       GUM_ALIGN_SIZE (GUM_SLOW_SLAB_SIZE_INITIAL, page_size);
   self->data_slab_size_initial =
       GUM_ALIGN_SIZE (GUM_DATA_SLAB_SIZE_INITIAL, page_size);
   self->code_slab_size_dynamic =
       GUM_ALIGN_SIZE (GUM_STALKER_CODE_SLAB_SIZE_DYNAMIC, page_size);
-  self->pool_slab_size_dynamic =
-      GUM_ALIGN_SIZE (GUM_STALKER_POOL_SLAB_SIZE_DYNAMIC, page_size);
   self->slow_slab_size_dynamic =
       GUM_ALIGN_SIZE (GUM_STALKER_SLOW_SLAB_SIZE_DYNAMIC, page_size);
   self->data_slab_size_dynamic =
       GUM_ALIGN_SIZE (GUM_DATA_SLAB_SIZE_DYNAMIC, page_size);
   self->scratch_slab_size = GUM_ALIGN_SIZE (GUM_SCRATCH_SLAB_SIZE, page_size);
-  self->unit_size =
-      self->code_slab_size_dynamic +
-      self->pool_slab_size_dynamic +
-      self->slow_slab_size_dynamic;
   self->ctx_header_size = GUM_ALIGN_SIZE (sizeof (GumExecCtx), page_size);
   self->ctx_size =
       self->ctx_header_size +
@@ -1410,23 +1402,12 @@ gum_stalker_init (GumStalker * self)
   self->entry_reach = G_MAXSIZE;
   self->range_header_size = GUM_ALIGN_SIZE (sizeof (GumStoreRange), page_size);
   self->store_header_size = GUM_ALIGN_SIZE (sizeof (GumCodeStore), page_size);
-  self->store_size =
-      self->store_header_size +
-      self->code_slab_size_initial +
-      self->pool_slab_size_initial +
-      self->slow_slab_size_initial +
-      self->scratch_slab_size +
-      0;
 
   self->frames_offset = self->ctx_header_size;
   self->thunks_offset = self->frames_offset + self->frames_size;
   self->code_slab_offset = self->store_header_size;
   self->pool_slab_offset =
       self->code_slab_offset + self->code_slab_size_initial;
-  self->slow_slab_offset =
-      self->pool_slab_offset + self->pool_slab_size_initial;
-  self->scratch_slab_offset =
-      self->slow_slab_offset + self->slow_slab_size_initial;
 
   self->page_size = page_size;
   self->cpu_features = gum_query_cpu_features ();
@@ -2618,6 +2599,18 @@ gsize
 _gum_stalker_get_ic_entry_size (GumStalker * self)
 {
   return 0;
+}
+
+void
+_gum_stalker_compute_pool_geometry (GumStalker * self,
+                                    const GumCodeStoreKey * key,
+                                    GumPoolGeometry * geometry)
+{
+  geometry->initial_size =
+      GUM_ALIGN_SIZE (GUM_POOL_SLAB_SIZE_INITIAL, self->page_size);
+  geometry->dynamic_size =
+      GUM_ALIGN_SIZE (GUM_STALKER_POOL_SLAB_SIZE_DYNAMIC, self->page_size);
+  geometry->block_reserve = GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY;
 }
 
 void

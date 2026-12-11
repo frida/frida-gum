@@ -105,7 +105,6 @@ struct _GumStalker
   gsize entry_reach;
   gsize range_header_size;
 
-  gsize store_size;
   gsize store_header_size;
 
   goffset code_slab_offset;
@@ -113,8 +112,6 @@ struct _GumStalker
   gsize code_slab_size_dynamic;
 
   goffset pool_slab_offset;
-  gsize pool_slab_size_initial;
-  gsize pool_slab_size_dynamic;
 
   /*
    * The instrumented code which Stalker generates is split into two parts.
@@ -130,17 +127,13 @@ struct _GumStalker
    *
    * The slow path makes use of its own slab and its own code writer.
    */
-  goffset slow_slab_offset;
   gsize slow_slab_size_initial;
   gsize slow_slab_size_dynamic;
 
   gsize data_slab_size_initial;
   gsize data_slab_size_dynamic;
 
-  goffset scratch_slab_offset;
   gsize scratch_slab_size;
-
-  gsize unit_size;
 
   gsize page_size;
   GumCpuFeatures cpu_features;
