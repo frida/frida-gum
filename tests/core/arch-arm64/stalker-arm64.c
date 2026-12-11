@@ -53,6 +53,7 @@
 #define USER_DATA_WORKLOAD_ITERATIONS 1000
 #define USER_DATA_PROBE_FRAME_SIZE (128 + 16)
 #define SHARING_WORKLOAD_ITERATIONS 1000
+#define ACTIVATION_WINDOW_COUNT 10000
 #define SHARING_CHURN_THREAD_COUNT 6
 #define SHARING_CHURN_ROUNDS 120
 #define SUMMON_DEADLINE_SECONDS 30
@@ -293,6 +294,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (sharing_should_survive_follow_and_invalidation_churn)
   TESTENTRY (excluded_indirect_call_should_stay_excluded_after_activation)
   TESTENTRY (activation_window_should_link_its_own_blocks)
+  TESTENTRY (activation_windows_should_compile_detached_blocks_once)
   TESTENTRY (summons_should_unfollow_thread_spinning_in_linked_code)
   TESTENTRY (unfollow_should_summon_thread_that_only_ran_linked_code)
   TESTENTRY (summons_should_unfollow_thread_spinning_among_sharers)
@@ -1525,11 +1527,17 @@ static GumStalkerTransformer * make_counting_transformer (
 static void count_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static guint count_execs_at (GumFakeEventSink * sink, gconstpointer location);
+static gsize measure_current_code_size (void);
+static gboolean add_range_size (const GumRangeDetails * details,
+    gpointer user_data);
 static guint64 run_activation_window (GumStalker * stalker,
     ActivationLoopFunc loop, guint n, const volatile guint64 * slow_paths);
+static gsize run_detaching_activation_windows (GumStalker * stalker, guint n);
+static void run_detaching_activation_window (GumStalker * stalker);
 static guint activation_caller (guint x);
 static guint activation_indirect_caller (guint x);
 static guint activation_target (guint x);
+static guint activation_epilogue (guint x);
 static guint activation_excluded (guint x);
 static void summon_code_init (SummonCode * self, GumStalker * stalker);
 static void summon_code_clear (SummonCode * self);
@@ -6347,6 +6355,30 @@ TESTCASE (activation_window_should_link_its_own_blocks)
   gum_memory_free (code, page_size);
 }
 
+TESTCASE (activation_windows_should_compile_detached_blocks_once)
+{
+  const guint window_counts[] = { 2, 2, ACTIVATION_WINDOW_COUNT };
+  gsize code_sizes[G_N_ELEMENTS (window_counts)];
+  GumMemoryRange excluded;
+  guint i;
+
+  excluded.base_address =
+      GUM_ADDRESS (GUM_FUNCPTR_TO_POINTER (activation_excluded));
+  excluded.size = 1;
+  gum_stalker_exclude (fixture->stalker, &excluded);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  for (i = 0; i != G_N_ELEMENTS (window_counts); i++)
+  {
+    code_sizes[i] = run_detaching_activation_windows (fixture->stalker,
+        window_counts[i]);
+  }
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (code_sizes[2], ==, code_sizes[1]);
+}
+
 TESTCASE (summons_should_unfollow_thread_spinning_in_linked_code)
 {
   SummonCode code;
@@ -7001,6 +7033,27 @@ count_execs_at (GumFakeEventSink * sink,
   return n;
 }
 
+static gsize
+measure_current_code_size (void)
+{
+  gsize size = 0;
+
+  _gum_stalker_enumerate_current_code (add_range_size, &size);
+
+  return size;
+}
+
+static gboolean
+add_range_size (const GumRangeDetails * details,
+                gpointer user_data)
+{
+  gsize * size = user_data;
+
+  *size += details->range->size;
+
+  return TRUE;
+}
+
 STALKED_CODE static guint64
 run_activation_window (GumStalker * stalker,
                        ActivationLoopFunc loop,
@@ -7017,6 +7070,31 @@ run_activation_window (GumStalker * stalker,
   activation_caller (1);
 
   return *slow_paths - slow_paths_before;
+}
+
+STALKED_CODE static gsize
+run_detaching_activation_windows (GumStalker * stalker,
+                                  guint n)
+{
+  guint i;
+
+  for (i = 0; i != n; i++)
+    run_detaching_activation_window (stalker);
+
+  return measure_current_code_size ();
+}
+
+STALKED_CODE static void
+run_detaching_activation_window (GumStalker * stalker)
+{
+  volatile guint acc = 0;
+  guint i;
+
+  gum_stalker_deactivate (stalker);
+  gum_stalker_activate (stalker, GUM_FUNCPTR_TO_POINTER (activation_target));
+  for (i = 0; i != 3; i++)
+    acc = activation_epilogue (acc);
+  activation_caller (1);
 }
 
 STALKED_CODE static guint
@@ -7050,6 +7128,12 @@ STALKED_CODE static guint
 activation_target (guint x)
 {
   return (x * 7) + 1;
+}
+
+STALKED_CODE static guint
+activation_epilogue (guint x)
+{
+  return activation_excluded (x) + 2;
 }
 
 STALKED_CODE static guint
