@@ -162,6 +162,9 @@ TESTLIST_BEGIN (stalker)
       excluded_indirect_call_should_stay_excluded_after_private_activation)
   TESTENTRY (excluded_direct_call_should_stay_excluded_after_private_activation)
   TESTENTRY (activation_target_should_run_with_exclusions)
+  TESTENTRY (excluded_calls_should_resume_at_own_sites_after_activation)
+  TESTENTRY (excluded_calls_should_resume_at_own_sites_when_recursing)
+  TESTENTRY (excluded_call_should_resume_at_own_site_after_longjmp)
   TESTENTRY (summons_should_unfollow_thread_spinning_in_linked_code)
   TESTENTRY (unfollow_should_summon_thread_that_only_ran_linked_code)
   TESTENTRY (summons_should_unfollow_thread_spinning_among_sharers)
@@ -267,6 +270,8 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (indirect_calls_to_excluded_targets_should_bypass_slow_path)
     TESTENTRY (
         indirect_calls_to_more_excluded_targets_than_slots_should_settle)
+    TESTENTRY (
+        excluded_calls_from_more_return_addresses_than_slots_should_settle)
     TESTENTRY (excluded_indirect_calls_should_survive_call_site_invalidation)
     TESTENTRY (exclusion_added_later_should_reach_new_indirect_call_targets)
     TESTENTRY (excluded_call_target_should_stay_followed_for_jumps_and_returns)
@@ -292,6 +297,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (try_and_dont_catch)
     TESTENTRY (try_and_dont_catch_excluded)
     TESTENTRY (try_and_catch_excluded_through_pointer)
+    TESTENTRY (try_and_catch_through_nested_excluded_calls)
   TESTGROUP_END ()
 #endif
 
@@ -1705,6 +1711,9 @@ typedef struct _SummonSpinner SummonSpinner;
 typedef struct _ParkedCode ParkedCode;
 typedef struct _ParkedRun ParkedRun;
 typedef struct _Parking Parking;
+typedef struct _ResumeCode ResumeCode;
+typedef struct _ResumeRun ResumeRun;
+typedef void (* ResumeFunc) (void);
 
 struct _UserDataSession
 {
@@ -1861,6 +1870,27 @@ struct _Parking
   volatile guint returns;
 };
 
+struct _ResumeCode
+{
+  gpointer code;
+  gsize size;
+  GumMemoryRange excluded;
+  GumMemoryRange deactivate;
+  ResumeFunc call_twice;
+  ResumeFunc recurse;
+  ResumeFunc jump_back;
+
+  volatile gint depth;
+  volatile gint completed;
+  gpointer jump_buffer[2];
+};
+
+struct _ResumeRun
+{
+  GumStalker * stalker;
+  ResumeFunc func;
+};
+
 static gboolean skip_if_stores_are_private (void);
 static void test_store_sharing (TestStalkerFixture * fixture,
     GumStalkerTransformer * transformer_a, GumEventType mask_a,
@@ -1987,6 +2017,15 @@ static guint activation_indirect_caller (guint x);
 static guint activation_target (guint x);
 static guint activation_epilogue (guint x);
 static guint activation_excluded (guint x);
+static void resume_code_init (ResumeCode * self, GumStalker * stalker);
+static void resume_code_free (ResumeCode * self);
+static void put_excluded_activation_prologue (GumX86Writer * cw,
+    GumStalker * stalker, GumAddress target);
+static void put_counter_increment_at (GumX86Writer * cw,
+    volatile gint * counter);
+static void run_followed_without_unfollow (GumStalker * stalker,
+    ResumeFunc func);
+static gpointer run_followed_resume_func (gpointer data);
 
 static GPrivate sharing_loop_key;
 static guint (* volatile activation_indirect_callee) (guint x) =
@@ -2639,6 +2678,54 @@ TESTCASE (activation_target_should_run_with_exclusions)
 
   g_assert_cmpuint (result, ==, activation_excluded (1) + 2);
   g_assert_cmpuint (count_execs_at (fixture->sink, excluded_start), ==, 0);
+}
+
+TESTCASE (excluded_calls_should_resume_at_own_sites_after_activation)
+{
+  ResumeCode code;
+
+  resume_code_init (&code, fixture->stalker);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  code.call_twice ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (code.completed, ==, 2);
+
+  resume_code_free (&code);
+}
+
+TESTCASE (excluded_calls_should_resume_at_own_sites_when_recursing)
+{
+  ResumeCode code;
+
+  resume_code_init (&code, fixture->stalker);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  code.depth = 4;
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  code.recurse ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (code.completed, ==, 4);
+  g_assert_cmpint (code.depth, ==, 0);
+
+  resume_code_free (&code);
+}
+
+TESTCASE (excluded_call_should_resume_at_own_site_after_longjmp)
+{
+  ResumeCode code;
+
+  resume_code_init (&code, fixture->stalker);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  run_followed_without_unfollow (fixture->stalker, code.jump_back);
+
+  g_assert_cmpint (code.completed, ==, 1);
+
+  resume_code_free (&code);
 }
 
 TESTCASE (summons_should_unfollow_thread_spinning_in_linked_code)
@@ -4476,6 +4563,182 @@ STALKED_CODE static guint
 activation_excluded (guint x)
 {
   return x ^ 0x1234;
+}
+
+static void
+resume_code_init (ResumeCode * self,
+                  GumStalker * stalker)
+{
+  const gsize page_size = gum_query_page_size ();
+  const gpointer * jump_buffer = self->jump_buffer;
+  GumX86Writer cw;
+  gconstpointer recurse = "recurse";
+  gconstpointer deactivate = "deactivate";
+  gconstpointer again = "again";
+  gconstpointer landed = "landed";
+  GumAddress target, set_jump, long_jump, excluded_call, jumping_call;
+  gpointer excluded_start, followed_start;
+
+  self->size = page_size;
+  self->code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  self->depth = 0;
+  self->completed = 0;
+
+  gum_x86_writer_init (&cw, self->code);
+
+  target = cw.pc;
+  gum_x86_writer_put_mov_reg_u32 (&cw, GUM_X86_EAX, 7);
+  gum_x86_writer_put_ret (&cw);
+
+  excluded_start = gum_x86_writer_cur (&cw);
+
+  set_jump = cw.pc;
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX,
+      GUM_ADDRESS (jump_buffer));
+  gum_x86_writer_put_mov_reg_ptr_reg (&cw, GUM_X86_XAX, GUM_X86_XSP);
+  gum_x86_writer_put_mov_reg_reg_ptr (&cw, GUM_X86_XCX, GUM_X86_XSP);
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (&cw, GUM_X86_XAX,
+      sizeof (gpointer), GUM_X86_XCX);
+  gum_x86_writer_put_xor_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
+  gum_x86_writer_put_ret (&cw);
+
+  long_jump = cw.pc;
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX,
+      GUM_ADDRESS (jump_buffer));
+  gum_x86_writer_put_mov_reg_reg_ptr (&cw, GUM_X86_XSP, GUM_X86_XAX);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (&cw, GUM_X86_XCX, GUM_X86_XAX,
+      sizeof (gpointer));
+  gum_x86_writer_put_mov_reg_ptr_reg (&cw, GUM_X86_XSP, GUM_X86_XCX);
+  gum_x86_writer_put_mov_reg_u32 (&cw, GUM_X86_EAX, 1);
+  gum_x86_writer_put_ret (&cw);
+
+  excluded_call = cw.pc;
+  put_excluded_activation_prologue (&cw, stalker, target);
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX,
+      GUM_ADDRESS (&self->depth));
+  gum_x86_writer_put_dec_reg_ptr (&cw, GUM_X86_PTR_DWORD, GUM_X86_XAX);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JLE, deactivate,
+      GUM_NO_HINT);
+  gum_x86_writer_put_call_near_label (&cw, recurse);
+  gum_x86_writer_put_label (&cw, deactivate);
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX,
+      GUM_ADDRESS (GUM_FUNCPTR_TO_POINTER (gum_stalker_deactivate)));
+  gum_x86_writer_put_call_reg_with_aligned_arguments (&cw, GUM_CALL_CAPI,
+      GUM_X86_XAX, 1,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (stalker));
+  put_counter_increment_at (&cw, &self->completed);
+  gum_x86_writer_put_mov_reg_reg (&cw, GUM_X86_XSP, GUM_X86_XBX);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+
+  jumping_call = cw.pc;
+  put_excluded_activation_prologue (&cw, stalker, target);
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX, long_jump);
+  gum_x86_writer_put_call_reg (&cw, GUM_X86_XAX);
+  gum_x86_writer_put_breakpoint (&cw);
+
+  followed_start = gum_x86_writer_cur (&cw);
+
+  self->recurse = GUM_POINTER_TO_FUNCPTR (ResumeFunc, gum_x86_writer_cur (&cw));
+  gum_x86_writer_put_label (&cw, recurse);
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX, excluded_call);
+  gum_x86_writer_put_call_reg (&cw, GUM_X86_XAX);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+
+  self->call_twice =
+      GUM_POINTER_TO_FUNCPTR (ResumeFunc, gum_x86_writer_cur (&cw));
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_mov_reg_u32 (&cw, GUM_X86_EBX, 2);
+  gum_x86_writer_put_label (&cw, again);
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX, excluded_call);
+  gum_x86_writer_put_call_reg (&cw, GUM_X86_XAX);
+  gum_x86_writer_put_dec_reg (&cw, GUM_X86_EBX);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JNE, again, GUM_NO_HINT);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+
+  self->jump_back =
+      GUM_POINTER_TO_FUNCPTR (ResumeFunc, gum_x86_writer_cur (&cw));
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX, set_jump);
+  gum_x86_writer_put_call_reg (&cw, GUM_X86_XAX);
+  gum_x86_writer_put_test_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
+  gum_x86_writer_put_jcc_near_label (&cw, X86_INS_JNE, landed, GUM_NO_HINT);
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX, jumping_call);
+  gum_x86_writer_put_call_reg (&cw, GUM_X86_XAX);
+  gum_x86_writer_put_breakpoint (&cw);
+  gum_x86_writer_put_label (&cw, landed);
+  put_counter_increment_at (&cw, &self->completed);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (&cw);
+
+  gum_x86_writer_flush (&cw);
+  gum_x86_writer_clear (&cw);
+  gum_memory_mark_code (self->code, page_size);
+
+  self->excluded.base_address = GUM_ADDRESS (excluded_start);
+  self->excluded.size = (guint8 *) followed_start - (guint8 *) excluded_start;
+  gum_stalker_exclude (stalker, &self->excluded);
+
+  self->deactivate.base_address =
+      GUM_ADDRESS (GUM_FUNCPTR_TO_POINTER (gum_stalker_deactivate));
+  self->deactivate.size = 1;
+  gum_stalker_exclude (stalker, &self->deactivate);
+}
+
+static void
+resume_code_free (ResumeCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static void
+put_excluded_activation_prologue (GumX86Writer * cw,
+                                  GumStalker * stalker,
+                                  GumAddress target)
+{
+  gum_x86_writer_put_push_reg (cw, GUM_X86_XBX);
+  gum_x86_writer_put_mov_reg_reg (cw, GUM_X86_XBX, GUM_X86_XSP);
+  gum_x86_writer_put_and_reg_u32 (cw, GUM_X86_XSP, ~((guint32) 15));
+  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
+      GUM_ADDRESS (GUM_FUNCPTR_TO_POINTER (gum_stalker_activate)), 2,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (stalker),
+      GUM_ARG_ADDRESS, target);
+  gum_x86_writer_put_call_address (cw, target);
+}
+
+static void
+put_counter_increment_at (GumX86Writer * cw,
+                          volatile gint * counter)
+{
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX, GUM_ADDRESS (counter));
+  gum_x86_writer_put_inc_reg_ptr (cw, GUM_X86_PTR_DWORD, GUM_X86_XAX);
+}
+
+static void
+run_followed_without_unfollow (GumStalker * stalker,
+                               ResumeFunc func)
+{
+  ResumeRun run = { stalker, func };
+
+  g_thread_join (g_thread_new ("stalker-test-abandoner",
+      run_followed_resume_func, &run));
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_thread_yield ();
+}
+
+static gpointer
+run_followed_resume_func (gpointer data)
+{
+  ResumeRun * run = data;
+
+  gum_stalker_follow_me (run->stalker, NULL, NULL);
+  run->func ();
+
+  return NULL;
 }
 
 TESTCASE (unfollow_should_handle_terminated_thread)
@@ -9559,6 +9822,7 @@ return_ten_thousand (void)
 #define INDIRECT_SITE_SETTLING_ROUNDS 3
 #define INDIRECT_SITE_EXCLUDED_COUNT 2
 #define INDIRECT_SITE_THRASHING_EXCLUDED_COUNT 8
+#define RETURN_ADDRESS_SITE_COUNT 2048
 #define SHARED_TARGET_SITES_PER_KIND 2
 #define EDGE_SITE_COUNT 2
 #define EDGE_SITE_ITERATIONS 10
@@ -9584,6 +9848,7 @@ typedef struct _SlowPathMeasurement SlowPathMeasurement;
 typedef guint (* SlowPathMeterFunc) (SlowPathMeasurement * measurement);
 typedef struct _ReturnSiteCode ReturnSiteCode;
 typedef struct _IndirectSiteCode IndirectSiteCode;
+typedef struct _ReturnAddressSiteCode ReturnAddressSiteCode;
 typedef enum _IndirectSiteKind IndirectSiteKind;
 typedef struct _SharedTargetCode SharedTargetCode;
 typedef struct _TargetExecutionCount TargetExecutionCount;
@@ -9657,6 +9922,14 @@ struct _IndirectSiteCode
   gconstpointer site;
   gconstpointer spare_target;
   gconstpointer targets[INDIRECT_SITE_TARGET_COUNT];
+};
+
+struct _ReturnAddressSiteCode
+{
+  guint8 * code;
+  gsize size;
+  GumMemoryRange excluded;
+  ReturnSiteFunc run;
 };
 
 enum _IndirectSiteKind
@@ -9737,6 +10010,8 @@ static guint64 count_slow_paths_in_round (SlowPathMeterFunc meter, guint n,
     const volatile guint64 * counter, guint * result);
 static void count_slow_paths_per_round (SlowPathMeterFunc meter,
     const volatile guint64 * counter, guint64 * n_slow_paths, guint * result);
+static void count_entry_gate_visits_per_round (ReturnSiteFunc run,
+    guint * n_visits, guint * result);
 static void prefetch_recorded_backpatches (GumStalker * stalker,
     const guint8 * backpatches, gsize size);
 static guint count_compiles_within (GumFakeEventSink * sink,
@@ -9775,6 +10050,8 @@ static void return_site_code_clear (ReturnSiteCode * self);
 static void indirect_site_code_init (IndirectSiteCode * self,
     IndirectSiteKind kind);
 static void indirect_site_code_clear (IndirectSiteCode * self);
+static void return_address_site_code_init (ReturnAddressSiteCode * self);
+static void return_address_site_code_clear (ReturnAddressSiteCode * self);
 static void put_load_indirect_site_target (GumX86Writer * cw,
     gpointer * table);
 static void shared_target_code_init (SharedTargetCode * self);
@@ -10073,6 +10350,27 @@ TESTCASE (indirect_calls_to_more_excluded_targets_than_slots_should_settle)
 
   test_excluded_indirect_site_targets (fixture,
       INDIRECT_SITE_THRASHING_EXCLUDED_COUNT);
+}
+
+TESTCASE (excluded_calls_from_more_return_addresses_than_slots_should_settle)
+{
+  ReturnAddressSiteCode code;
+  guint n_visits[INDIRECT_SITE_SETTLING_ROUNDS];
+  guint result;
+
+  return_address_site_code_init (&code);
+  gum_stalker_exclude (fixture->stalker, &code.excluded);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  count_entry_gate_visits_per_round (code.run, n_visits, &result);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (result, ==, RETURN_ADDRESS_SITE_COUNT);
+  g_assert_cmpuint (n_visits[0], >=, RETURN_ADDRESS_SITE_COUNT);
+  g_assert_cmpuint (n_visits[INDIRECT_SITE_SETTLING_ROUNDS - 1], ==, 0);
+
+  return_address_site_code_clear (&code);
 }
 
 static void
@@ -10596,6 +10894,22 @@ count_slow_paths_in_round (SlowPathMeterFunc meter,
   *result = meter (&measurement);
 
   return measurement.n_slow_paths;
+}
+
+STALKED_CODE static void
+count_entry_gate_visits_per_round (ReturnSiteFunc run,
+                                   guint * n_visits,
+                                   guint * result)
+{
+  guint i, visits_before;
+
+  for (i = 0; i != INDIRECT_SITE_SETTLING_ROUNDS; i++)
+  {
+    visits_before = _gum_stalker_get_current_entry_gate_visits ();
+    *result = run (0);
+    n_visits[i] = _gum_stalker_get_current_entry_gate_visits () -
+        visits_before;
+  }
 }
 
 STALKED_CODE static void
@@ -11159,6 +11473,52 @@ indirect_site_code_init (IndirectSiteCode * self,
 
 static void
 indirect_site_code_clear (IndirectSiteCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static void
+return_address_site_code_init (ReturnAddressSiteCode * self)
+{
+  gsize page_size;
+  GumX86Writer cw;
+  gpointer target;
+  guint i;
+
+  page_size = gum_query_page_size ();
+  self->size = page_size +
+      GUM_ALIGN_SIZE (RETURN_ADDRESS_SITE_COUNT * 16, page_size);
+  self->code = gum_memory_allocate (NULL, self->size, page_size, GUM_PAGE_RW);
+
+  self->excluded.base_address = GUM_ADDRESS (self->code);
+  self->excluded.size = page_size;
+
+  target = self->code;
+  gum_x86_writer_init (&cw, target);
+  gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_EAX, 1);
+  gum_x86_writer_put_ret (&cw);
+  gum_x86_writer_flush (&cw);
+
+  self->run = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc,
+      self->code + page_size);
+  gum_x86_writer_reset (&cw, self->code + page_size);
+  gum_x86_writer_put_xor_reg_reg (&cw, GUM_X86_EAX, GUM_X86_EAX);
+  for (i = 0; i != RETURN_ADDRESS_SITE_COUNT; i++)
+  {
+    gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XDX,
+        GUM_ADDRESS (target));
+    gum_x86_writer_put_call_reg (&cw, GUM_X86_XDX);
+  }
+  gum_x86_writer_put_ret (&cw);
+  gum_x86_writer_flush (&cw);
+  g_assert_cmpuint (gum_x86_writer_offset (&cw), <=, self->size - page_size);
+  gum_x86_writer_clear (&cw);
+
+  gum_memory_mark_code (self->code, self->size);
+}
+
+static void
+return_address_site_code_clear (ReturnAddressSiteCode * self)
 {
   gum_memory_free (self->code, self->size);
 }
@@ -13210,6 +13570,14 @@ stack_probe_run_on_thread_func (const GumCpuContext * cpu_context,
 
 void test_try_and_catch_through_pointer (guint32 * val);
 void test_throw_test_exception (guint32 * val);
+void test_try_and_catch_through_nested_excluded (guint32 * val);
+void test_call_thrower_in_activation (guint32 * val);
+void test_reach_activation_target (guint32 * val);
+void test_activate_for_nested_throw (void);
+
+static gpointer run_try_and_catch_through_nested_excluded (gpointer data);
+
+static GumStalker * nested_throw_stalker;
 
 TESTCASE (try_and_catch_excluded_through_pointer)
 {
@@ -13235,6 +13603,50 @@ TESTCASE (try_and_catch_excluded_through_pointer)
   test_check_bit (&val, 3);
   test_check_bit (&val, 31);
   g_assert_cmpuint (val, ==, 0);
+}
+
+TESTCASE (try_and_catch_through_nested_excluded_calls)
+{
+  guint32 val = 0;
+  GumMemoryRange range;
+
+  range.base_address = GUM_ADDRESS (test_throw_test_exception);
+  range.size = 1;
+  gum_stalker_exclude (fixture->stalker, &range);
+
+  range.base_address = GUM_ADDRESS (test_call_thrower_in_activation);
+  gum_stalker_exclude (fixture->stalker, &range);
+
+  nested_throw_stalker = fixture->stalker;
+  g_thread_join (g_thread_new ("stalker-test-thrower",
+      run_try_and_catch_through_nested_excluded, &val));
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_thread_yield ();
+
+  test_check_bit (&val, 0);
+  test_check_bit (&val, 1);
+  test_check_bit (&val, 2);
+  test_check_bit (&val, 3);
+  test_check_bit (&val, 6);
+  test_check_bit (&val, 7);
+  test_check_bit (&val, 8);
+  g_assert_cmpuint (val, ==, 0);
+}
+
+static gpointer
+run_try_and_catch_through_nested_excluded (gpointer data)
+{
+  gum_stalker_follow_me (nested_throw_stalker, NULL, NULL);
+  test_try_and_catch_through_nested_excluded (data);
+
+  return NULL;
+}
+
+void
+test_activate_for_nested_throw (void)
+{
+  gum_stalker_activate (nested_throw_stalker,
+      GUM_FUNCPTR_TO_POINTER (test_reach_activation_target));
 }
 
 #endif

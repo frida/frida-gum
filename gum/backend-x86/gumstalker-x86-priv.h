@@ -20,9 +20,7 @@
 # include <windows.h>
 #endif
 
-#ifdef HAVE_LINUX
-# define GUM_HAVE_UNWIND_PC_TRANSLATION 1
-#endif
+#define GUM_HAVE_UNWIND_PC_TRANSLATION 1
 
 #define GUM_STALKER_CODE_SLAB_SIZE_DYNAMIC         (4 * 1024 * 1024)
 #if GLIB_SIZEOF_VOID_P == 8
@@ -42,6 +40,7 @@
 # define GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY 0
 #endif
 #define GUM_STALKER_BRANCH_TARGET_SHIFT            0
+#define GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS 10
 #define GUM_STALKER_TAG_EXCLUDED_CALL(t)           ((guint8 *) (t) + 1)
 #if GLIB_SIZEOF_VOID_P == 8
 # define GUM_STALKER_CPU_TYPE                      GUM_CPU_AMD64
@@ -205,11 +204,7 @@ struct _GumExecCtx
 
   gboolean unfollow_called_while_still_following;
   GumExecBlock * current_block;
-  gpointer pending_return_location;
   guint pending_calls;
-#ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
-  gpointer pending_continuation;
-#endif
 
   gpointer resume_at;
   gpointer departure_target;
