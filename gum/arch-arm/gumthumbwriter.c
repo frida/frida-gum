@@ -1744,6 +1744,14 @@ gum_thumb_writer_put_or_reg_reg_imm (GumThumbWriter * self,
     return FALSE;
 
   imm8 = right_value & 0xff;
+
+  if ((self->cpu_features & GUM_CPU_THUMB2) == 0)
+  {
+    gum_thumb_writer_put_arm_excursion (self, 0xe3800000 |
+        (left.index << 16) | (dst.index << 12) | imm8);
+    return TRUE;
+  }
+
   insn_high = 0xf040 | left.index;
   insn_low = (dst.index << 8) | imm8;
 

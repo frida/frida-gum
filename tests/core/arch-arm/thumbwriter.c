@@ -82,6 +82,8 @@ TESTLIST_BEGIN (thumbwriter)
   TESTENTRY (sub_reg_reg_imm)
   TESTENTRY (subw_reg_reg_imm)
   TESTENTRY (and_reg_reg_imm)
+  TESTENTRY (or_reg_reg_imm)
+  TESTENTRY (or_reg_reg_imm_without_thumb2)
   TESTENTRY (lsls_reg_reg_imm)
   TESTENTRY (lsrs_reg_reg_imm)
 
@@ -1444,6 +1446,31 @@ TESTCASE (and_reg_reg_imm)
       53);
   assert_output_n_equals (8, 0xf003);
   assert_output_n_equals (9, 0x0535);
+}
+
+TESTCASE (or_reg_reg_imm)
+{
+  gum_thumb_writer_put_or_reg_reg_imm (&fixture->tw, ARM_REG_R0, ARM_REG_R1,
+      1);
+  assert_output_n_equals (0, 0xf041); /* orr r0, r1, #1 */
+  assert_output_n_equals (1, 0x0001);
+}
+
+TESTCASE (or_reg_reg_imm_without_thumb2)
+{
+  GumAddress start = fixture->tw.pc;
+
+  fixture->tw.cpu_features = 0;
+
+  gum_thumb_writer_put_or_reg_reg_imm (&fixture->tw, ARM_REG_R0, ARM_REG_R1,
+      1);
+  gum_thumb_writer_flush (&fixture->tw);
+
+  assert_output_n_equals (0, 0x4778); /* bx pc */
+  assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
+  assert_output_word_n_equals (2, 0xe3810001); /* orr r0, r1, #1 */
+  assert_output_word_n_equals (4, 0xe51ff004); /* ldr pc, [pc, #-4] */
+  assert_output_word_n_equals (6, (start + 16) | 1);
 }
 
 TESTCASE (lsls_reg_reg_imm)
