@@ -28,6 +28,9 @@
 # include <unistd.h>
 # include <sys/mman.h>
 #endif
+#if defined (HAVE_DARWIN) && defined (HAVE_I386)
+# include <sys/sysctl.h>
+#endif
 #ifdef HAVE_LINUX
 # include <errno.h>
 # include <sys/prctl.h>
@@ -903,6 +906,7 @@ static void compare_cache_span_with_file (
 static guint count_private_pages (gconstpointer start, gsize size);
 static gboolean cache_spans_should_map (const gchar * cache_dir);
 static gboolean probe_private_executable_mapping (const gchar * cache_dir);
+static gboolean swapped_code_pages_are_seen (void);
 static gpointer run_peer_late_link_workload (gpointer data);
 static gpointer run_peer_map_helper (gpointer data);
 static gpointer replace_cache_generation (gpointer data);
@@ -7424,7 +7428,8 @@ cache_spans_should_map (const gchar * cache_dir)
 {
   return cache_load_mode == GUM_STALKER_CACHE_LOAD_AUTOMATIC &&
       16384 % gum_query_page_size () == 0 &&
-      probe_private_executable_mapping (cache_dir);
+      probe_private_executable_mapping (cache_dir) &&
+      swapped_code_pages_are_seen ();
 }
 
 #if defined (HAVE_WINDOWS)
@@ -7528,6 +7533,22 @@ probe_private_executable_mapping (const gchar * cache_dir)
 }
 
 #endif
+
+static gboolean
+swapped_code_pages_are_seen (void)
+{
+#if defined (HAVE_DARWIN) && defined (HAVE_I386)
+  int translated = 0;
+  size_t size = sizeof (translated);
+
+  if (sysctlbyname ("sysctl.proc_translated", &translated, &size, NULL, 0) != 0)
+    return TRUE;
+
+  return translated == 0;
+#else
+  return TRUE;
+#endif
+}
 
 static gpointer
 run_peer_late_link_workload (gpointer data)

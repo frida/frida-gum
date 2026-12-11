@@ -225,3 +225,15 @@ _gum_stalker_cache_query_target (GumStalkerCacheTarget * target)
   target->os = gum_process_get_native_os ();
   target->os_version = (major << 16) | ((minor & 0xff) << 8) | (patch & 0xff);
 }
+
+gboolean
+_gum_stalker_cache_runs_translated (void)
+{
+  int translated = 0;
+  size_t size = sizeof (translated);
+
+  if (sysctlbyname ("sysctl.proc_translated", &translated, &size, NULL, 0) != 0)
+    return FALSE;
+
+  return translated != 0;
+}
