@@ -19,6 +19,8 @@ G_BEGIN_DECLS
 
 typedef struct _GumX86Writer GumX86Writer;
 typedef guint GumX86Addressing;
+typedef GumAddress (* GumX86SlotFunc) (GumX86Writer * writer,
+    GumAddress value, gpointer user_data);
 typedef struct _GumX86Reference GumX86Reference;
 typedef guint GumX86ReferenceKind;
 typedef guint GumX86PtrTarget;
@@ -41,12 +43,15 @@ struct _GumX86Writer
 
   GumMetalArray * reference_log;
   GumX86Addressing addressing;
+  GumX86SlotFunc slot_func;
+  gpointer slot_data;
 };
 
 enum _GumX86Addressing
 {
   GUM_X86_ADDRESSING_RELATIVE,
   GUM_X86_ADDRESSING_ABSOLUTE,
+  GUM_X86_ADDRESSING_SLOTTED,
 };
 
 struct _GumX86Reference

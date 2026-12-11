@@ -84,9 +84,25 @@ test_code_writer_fixture_assert_output_equals (TestCodeWriterFixture * fixture,
   g_assert_true (same_content);
 }
 
+typedef struct _TestSlotPool TestSlotPool;
+
+struct _TestSlotPool
+{
+  GumAddress base;
+  GumAddress local_start;
+  GumAddress local_end;
+  GumAddress values[4];
+  guint n_values;
+};
+
+static void test_slot_pool_init (TestSlotPool * pool,
+    TestCodeWriterFixture * fixture);
+static GumAddress test_slot_pool_take (GumX86Writer * writer,
+    GumAddress value, gpointer user_data);
 static void assert_reference_equals (GumMetalArray * log, guint index,
     GumX86ReferenceKind kind, guint size, GumAddress field, GumAddress pc,
     GumAddress target);
+static void put_s32 (guint8 * code, gint64 value);
 
 #ifdef HAVE_I386
 static void gum_test_native_function (const gchar * arg1, const gchar * arg2,

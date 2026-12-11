@@ -125,6 +125,10 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (reference_log_should_leave_out_labels)
   TESTENTRY (absolute_addressing_for_amd64)
   TESTENTRY (absolute_addressing_for_ia32)
+  TESTENTRY (slotted_addressing_for_amd64)
+  TESTENTRY (slotted_addressing_should_keep_local_targets_relative)
+  TESTENTRY (slotted_addressing_for_ia32)
+  TESTENTRY (reset_should_restore_relative_addressing)
 TESTLIST_END ()
 
 TESTCASE (jump_label)
@@ -1425,6 +1429,166 @@ TESTCASE (absolute_addressing_for_ia32)
   assert_output_equals (expected_code);
 }
 
+TESTCASE (slotted_addressing_for_amd64)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress base = GUM_ADDRESS (fixture->output);
+  const GumAddress function = G_GUINT64_CONSTANT (0x7f0011223344);
+  const GumAddress variable = G_GUINT64_CONSTANT (0x7f0055667788);
+  TestSlotPool pool;
+  guint8 expected_code[] = {
+    0xff, 0x15, 0x00, 0x00, 0x00, 0x00, /* call qword [rip + <slot 0>] */
+    0xff, 0x25, 0x00, 0x00, 0x00, 0x00, /* jmp qword [rip + <slot 1>]  */
+    0x0f, 0x0b,                         /* ud2                         */
+    0x48, 0x8b, 0x0d, 0x00, 0x00, 0x00, /* mov rcx, [rip + <slot 2>]   */
+    0x00,
+    0x48, 0x8b, 0x15, 0x00, 0x00, 0x00, /* mov rdx, [rip + <slot 3>]   */
+    0x00,
+  };
+  GumMetalArray log;
+
+  test_slot_pool_init (&pool, fixture);
+  put_s32 (expected_code + 2, pool.base - (base + 6));
+  put_s32 (expected_code + 8, pool.base + 8 - (base + 12));
+  put_s32 (expected_code + 17, pool.base + 16 - (base + 21));
+  put_s32 (expected_code + 24, pool.base + 24 - (base + 28));
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  cw->reference_log = &log;
+  cw->addressing = GUM_X86_ADDRESSING_SLOTTED;
+  cw->slot_func = test_slot_pool_take;
+  cw->slot_data = &pool;
+
+  g_assert_true (gum_x86_writer_put_call_address (cw, function));
+  g_assert_true (gum_x86_writer_put_jmp_address (cw, function));
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RCX, variable);
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RDX, variable + 8);
+  assert_output_equals (expected_code);
+
+  g_assert_cmpuint (pool.n_values, ==, 4);
+  g_assert_cmphex (pool.values[0], ==, function);
+  g_assert_cmphex (pool.values[1], ==, function);
+  g_assert_cmphex (pool.values[2], ==, variable);
+  g_assert_cmphex (pool.values[3], ==, variable + 8);
+
+  g_assert_cmpuint (log.length, ==, 4);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 2, base + 6, pool.base);
+  assert_reference_equals (&log, 1, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 8, base + 12, pool.base + 8);
+  assert_reference_equals (&log, 2, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 17, base + 21, pool.base + 16);
+  assert_reference_equals (&log, 3, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 24, base + 28, pool.base + 24);
+
+  cw->reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (slotted_addressing_should_keep_local_targets_relative)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress base = GUM_ADDRESS (fixture->output);
+  const GumAddress local = base + 0x800;
+  const GumAddress function = G_GUINT64_CONSTANT (0x7f0011223344);
+  TestSlotPool pool;
+  guint8 expected_code[] = {
+    0x48, 0x8d, 0x3d, 0x00, 0x00, 0x00, /* lea rdi, [rip + <local>]    */
+    0x00,
+    0xff, 0x15, 0x00, 0x00, 0x00, 0x00, /* call qword [rip + <slot 0>] */
+    0xe8, 0x00, 0x00, 0x00, 0x00,       /* call <local>                */
+    0xe9, 0x00, 0x00, 0x00, 0x00,       /* jmp <local>                 */
+  };
+
+  test_slot_pool_init (&pool, fixture);
+  put_s32 (expected_code + 3, local - (base + 7));
+  put_s32 (expected_code + 9, pool.base - (base + 13));
+  put_s32 (expected_code + 14, local - (base + 18));
+  put_s32 (expected_code + 19, local - (base + 23));
+
+  gum_x86_writer_set_target_abi (cw, GUM_ABI_UNIX);
+  cw->addressing = GUM_X86_ADDRESSING_SLOTTED;
+  cw->slot_func = test_slot_pool_take;
+  cw->slot_data = &pool;
+
+  g_assert_true (gum_x86_writer_put_call_address_with_arguments (cw,
+      GUM_CALL_CAPI, function, 1,
+      GUM_ARG_ADDRESS, local));
+  g_assert_true (gum_x86_writer_put_call_address (cw, local));
+  g_assert_true (gum_x86_writer_put_jmp_address (cw, local));
+  assert_output_equals (expected_code);
+
+  g_assert_cmpuint (pool.n_values, ==, 1);
+  g_assert_cmphex (pool.values[0], ==, function);
+}
+
+TESTCASE (reset_should_restore_relative_addressing)
+{
+  TestSlotPool pool;
+
+  test_slot_pool_init (&pool, fixture);
+  fixture->cw.addressing = GUM_X86_ADDRESSING_SLOTTED;
+  fixture->cw.slot_func = test_slot_pool_take;
+  fixture->cw.slot_data = &pool;
+
+  gum_x86_writer_reset (&fixture->cw, fixture->output);
+
+  g_assert_cmpuint (fixture->cw.addressing, ==, GUM_X86_ADDRESSING_RELATIVE);
+  g_assert_null (fixture->cw.slot_func);
+  g_assert_null (fixture->cw.slot_data);
+}
+
+TESTCASE (slotted_addressing_for_ia32)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress target = GUM_ADDRESS (fixture->output) + 0x10;
+  const guint8 expected_code[] = {
+    0xb9, 0x44, 0x33, 0x22, 0x11, /* mov ecx, 0x11223344 */
+    0xe8, 0x06, 0x00, 0x00, 0x00, /* call <target>       */
+  };
+  TestSlotPool pool;
+
+  test_slot_pool_init (&pool, fixture);
+
+  gum_x86_writer_set_target_cpu (cw, GUM_CPU_IA32);
+  cw->addressing = GUM_X86_ADDRESSING_SLOTTED;
+  cw->slot_func = test_slot_pool_take;
+  cw->slot_data = &pool;
+
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_ECX, 0x11223344);
+  g_assert_true (gum_x86_writer_put_call_address (cw, target));
+  assert_output_equals (expected_code);
+
+  g_assert_cmpuint (pool.n_values, ==, 0);
+}
+
+static void
+test_slot_pool_init (TestSlotPool * pool,
+                     TestCodeWriterFixture * fixture)
+{
+  pool->base = GUM_ADDRESS (fixture->output) + 0x1000;
+  pool->local_start = GUM_ADDRESS (fixture->output);
+  pool->local_end = pool->local_start + 0x1000;
+  pool->n_values = 0;
+}
+
+static GumAddress
+test_slot_pool_take (GumX86Writer * writer,
+                     GumAddress value,
+                     gpointer user_data)
+{
+  TestSlotPool * pool = user_data;
+  guint index;
+
+  if (value >= pool->local_start && value < pool->local_end)
+    return 0;
+
+  index = pool->n_values++;
+  pool->values[index] = value;
+
+  return pool->base + (index * sizeof (GumAddress));
+}
+
 static void
 assert_reference_equals (GumMetalArray * log,
                          guint index,
@@ -1441,6 +1605,15 @@ assert_reference_equals (GumMetalArray * log,
   g_assert_cmphex (reference->field, ==, field);
   g_assert_cmphex (reference->pc, ==, pc);
   g_assert_cmphex (reference->target, ==, target);
+}
+
+static void
+put_s32 (guint8 * code,
+         gint64 value)
+{
+  gint32 raw = GINT32_TO_LE ((gint32) value);
+
+  memcpy (code, &raw, sizeof (raw));
 }
 
 #ifdef HAVE_I386
