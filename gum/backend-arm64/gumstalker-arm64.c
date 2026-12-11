@@ -529,7 +529,7 @@ static void gum_exec_ctx_write_restore_scratch_reg (GumExecCtx * ctx,
     GumArm64Writer * cw, arm64_reg reg);
 static void gum_exec_ctx_write_load_current_ctx (GumExecCtx * ctx,
     GumArm64Writer * cw, arm64_reg reg);
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) || defined (GUM_HAVE_STALKER_CACHE)
 static void gum_write_load_ctx_from_slot (const GumThreadCellLayout * layout,
     GumArm64Writer * cw, arm64_reg reg);
 static arm64_reg gum_write_load_thread_cells_base (
@@ -4151,7 +4151,7 @@ gum_exec_ctx_write_load_current_ctx (GumExecCtx * ctx,
   gum_arm64_writer_put_ldr_reg_address (cw, reg, GUM_ADDRESS (ctx));
 }
 
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) || defined (GUM_HAVE_STALKER_CACHE)
 static void
 gum_write_load_ctx_from_slot (const GumThreadCellLayout * layout,
                               GumArm64Writer * cw,
@@ -4176,14 +4176,14 @@ gum_write_load_thread_cells_base (const GumThreadCellLayout * layout,
 # if defined (HAVE_DARWIN)
   gum_arm64_writer_put_mrs (cw, reg, GUM_ARM64_SYSREG_TPIDRRO_EL0);
   gum_arm64_writer_put_and_reg_reg_imm (cw, reg, reg, (guint64) -8);
-# elif defined (HAVE_GLIBC)
-  gum_arm64_writer_put_mrs (cw, reg, GUM_ARM64_SYSREG_TPIDR_EL0);
-  gum_arm64_writer_put_sub_reg_reg_imm (cw, reg, reg,
-      -layout->thread_pointer_bias);
 # elif defined (HAVE_ANDROID)
   gum_arm64_writer_put_mrs (cw, reg, GUM_ARM64_SYSREG_TPIDR_EL0);
   gum_arm64_writer_put_ldur_reg_reg_offset (cw, reg, reg,
       GUM_STALKER_BIONIC_TLS_SLOT_OFFSET);
+# else
+  gum_arm64_writer_put_mrs (cw, reg, GUM_ARM64_SYSREG_TPIDR_EL0);
+  gum_arm64_writer_put_sub_reg_reg_imm (cw, reg, reg,
+      -layout->thread_pointer_bias);
 # endif
   return reg;
 #endif
