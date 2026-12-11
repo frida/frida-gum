@@ -1122,6 +1122,8 @@ static gboolean find_build_id_section (const GumSectionDetails * details,
     gpointer user_data);
 static gboolean mapping_has_file_identity (GumAddress address);
 # endif
+static gboolean skip_if_cache_is_unsupported (void);
+static void assert_cache_refusal_is_explained (const GError * error);
 # if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
 static void test_cache_of_module_copy (ModuleChangeFunc change);
 static gchar * copy_module_without_build_id (const gchar * directory);
@@ -3761,6 +3763,9 @@ TESTCASE (cache_should_ignore_torn_journal_tail)
 
 TESTCASE (cache_should_rebuild_when_head_image_is_unusable)
 {
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   test_unusable_head_image (remove_current_cache_image);
   test_unusable_head_image (mismatch_current_cache_image_id);
 }
@@ -10098,6 +10103,9 @@ assert_cache_dir_refused (GumStalkerCacheObstacle obstacle,
   GumStalker * stalker;
   GError * error = NULL;
 
+  if (skip_if_cache_is_unsupported ())
+    return;
+
   cache_dir = make_cache_dir ();
 
   stalker = gum_stalker_new ();
@@ -10292,7 +10300,7 @@ skip_if_cache_is_unavailable (void)
   }
 #endif
 
-  return FALSE;
+  return skip_if_cache_is_unsupported ();
 }
 
 #ifdef HAVE_LINUX
@@ -10372,6 +10380,41 @@ mapping_has_file_identity (GumAddress address)
 }
 
 #endif
+
+static gboolean
+skip_if_cache_is_unsupported (void)
+{
+  GumStalker * stalker;
+  gboolean supported;
+  GError * error = NULL;
+
+  stalker = gum_stalker_new ();
+  supported = gum_stalker_check_cache_support (stalker, &error);
+  g_object_unref (stalker);
+
+  if (supported)
+    return FALSE;
+
+  assert_cache_refusal_is_explained (error);
+  g_print ("<skipping, %s> ", error->message);
+  g_error_free (error);
+
+  return TRUE;
+}
+
+static void
+assert_cache_refusal_is_explained (const GError * error)
+{
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+  g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
+#elif defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
+    defined (HAVE_GLIBC) || (defined (HAVE_ANDROID) && defined (HAVE_ARM64))
+  g_assert_no_error (error);
+#else
+  g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
+  g_assert_false (_gum_stalker_generated_code_is_thread_agnostic ());
+#endif
+}
 
 #if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
 
