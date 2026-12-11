@@ -3459,8 +3459,7 @@ gum_exec_ctx_build_block (GumExecCtx * ctx,
 
   block = _gum_exec_block_build (ctx, real_address, 0);
 
-  if (_gum_code_store_is_shareable (store) &&
-      (block->flags & GUM_EXEC_BLOCK_FOLLOWS_EXCLUDED_CALL) != 0)
+  if ((block->flags & GUM_EXEC_BLOCK_FOLLOWS_EXCLUDED_CALL) != 0)
   {
     _gum_exec_block_add_flags (block, GUM_EXEC_BLOCK_DETACHED);
     _gum_code_store_add_detached_block (store, block);
@@ -3725,7 +3724,7 @@ gum_exec_ctx_query_activation_target (GumExecCtx * ctx,
 
   compiling_replacement =
       _gum_code_store_is_replacing_block (store, block, NULL);
-  if (compiling_replacement && _gum_code_store_is_shareable (store))
+  if (compiling_replacement)
     return NULL;
 
   return ctx->activation_target;
