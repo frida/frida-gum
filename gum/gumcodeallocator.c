@@ -790,14 +790,18 @@ gum_write_thunk (gpointer thunk,
     aw.cpu_features = gum_query_cpu_features ();
     aw.pc = GUM_ADDRESS (dispatcher->thunk);
 
-    gum_arm_writer_put_push_regs (&aw, 2, ARM_REG_R9, ARM_REG_R12);
+    gum_arm_writer_put_push_regs (&aw, 4, ARM_REG_R4, ARM_REG_R5,
+        ARM_REG_R9, ARM_REG_R12);
+    gum_arm_writer_put_mov_reg_cpsr (&aw, ARM_REG_R4);
 
     gum_arm_writer_put_call_address_with_arguments (&aw,
         GUM_ADDRESS (gum_code_deflector_dispatcher_lookup), 2,
         GUM_ARG_ADDRESS, GUM_ADDRESS (dispatcher),
         GUM_ARG_REGISTER, ARM_REG_LR);
 
-    gum_arm_writer_put_pop_regs (&aw, 2, ARM_REG_R9, ARM_REG_R12);
+    gum_arm_writer_put_mov_cpsr_reg (&aw, ARM_REG_R4);
+    gum_arm_writer_put_pop_regs (&aw, 4, ARM_REG_R4, ARM_REG_R5,
+        ARM_REG_R9, ARM_REG_R12);
 
     gum_arm_writer_put_bx_reg (&aw, ARM_REG_R0);
     gum_arm_writer_clear (&aw);
@@ -808,14 +812,18 @@ gum_write_thunk (gpointer thunk,
   gum_thumb_writer_init (&tw, thunk);
   tw.pc = GUM_ADDRESS (dispatcher->thunk);
 
-  gum_thumb_writer_put_push_regs (&tw, 2, ARM_REG_R9, ARM_REG_R12);
+  gum_thumb_writer_put_push_regs (&tw, 4, ARM_REG_R4, ARM_REG_R5,
+      ARM_REG_R9, ARM_REG_R12);
+  gum_thumb_writer_put_mov_reg_cpsr (&tw, ARM_REG_R4);
 
   gum_thumb_writer_put_call_address_with_arguments (&tw,
       GUM_ADDRESS (gum_code_deflector_dispatcher_lookup), 2,
       GUM_ARG_ADDRESS, GUM_ADDRESS (dispatcher),
       GUM_ARG_REGISTER, ARM_REG_LR);
 
-  gum_thumb_writer_put_pop_regs (&tw, 2, ARM_REG_R9, ARM_REG_R12);
+  gum_thumb_writer_put_mov_cpsr_reg (&tw, ARM_REG_R4);
+  gum_thumb_writer_put_pop_regs (&tw, 4, ARM_REG_R4, ARM_REG_R5,
+      ARM_REG_R9, ARM_REG_R12);
 
   gum_thumb_writer_put_bx_reg (&tw, ARM_REG_R0);
   gum_thumb_writer_clear (&tw);
