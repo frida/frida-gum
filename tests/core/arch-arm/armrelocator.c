@@ -16,6 +16,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (pc_relative_ldr_reg_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_reg_shift_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_reg_rrx_should_be_rewritten)
+  TESTENTRY (pc_relative_ldr_reg_negative_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_into_pc_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_into_pc_with_shift_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_into_pc_with_sp_index_should_see_original_sp)
@@ -28,6 +29,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (pc_relative_ldrh_positive_should_be_rewritten)
   TESTENTRY (pc_relative_ldrh_negative_should_be_rewritten)
   TESTENTRY (pc_relative_ldrh_reg_should_be_rewritten)
+  TESTENTRY (pc_relative_ldrh_reg_negative_should_be_rewritten)
   TESTENTRY (pc_relative_ldrh_cond_should_be_rewritten)
   TESTENTRY (pc_relative_str_reg_should_be_rewritten)
   TESTENTRY (pc_relative_str_reg_shift_should_be_rewritten)
@@ -98,6 +100,8 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (relocated_ldr_with_rrx_index_should_match_native)
   TESTENTRY (relocated_add_with_rrx_should_match_native)
   TESTENTRY (relocated_sub_with_rrx_should_match_native)
+  TESTENTRY (relocated_ldr_with_negative_index_should_match_native)
+  TESTENTRY (relocated_ldrh_with_negative_index_should_match_native)
 #endif
 TESTLIST_END ()
 
@@ -265,6 +269,7 @@ static void arm_proof_land_at (ArmProof * proof, guint32 address);
 static void arm_proof_store_at (ArmProof * proof, guint32 address,
     guint32 value);
 static gpointer arm_proof_allocate_at (ArmProof * proof, guint32 address);
+static guint32 arm_proof_store (ArmProof * proof, guint32 value);
 static guint32 arm_proof_run (ArmProof * proof, guint32 r1);
 static void arm_proof_finalize (ArmProof * proof);
 #endif
@@ -347,6 +352,24 @@ TESTCASE (pc_relative_ldr_reg_rrx_should_be_rewritten)
       0xe2800008,               /* add r0, r0, #8        */
       0xe5900000                /* ldr r0, [r0]          */
     }, 4,
+    -1, -1,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_ldr_reg_negative_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_LDR,
+    { 0xe71f0101 }, 1,          /* ldr r0, [pc, -r1, lsl #2] */
+    {
+      0xe1a00101,               /* lsl r0, r1, #2            */
+      0xe2600000,               /* rsb r0, r0, #0            */
+      0xe2800c08,               /* add r0, r0, #8, #24       */
+      0xe2800008,               /* add r0, r0, #8            */
+      0xe5900000                /* ldr r0, [r0]              */
+    }, 5,
     -1, -1,
     -1, -1
   };
@@ -581,6 +604,24 @@ TESTCASE (pc_relative_ldrh_reg_should_be_rewritten)
       0xe1d330b0,               /* ldrh r3, [r3]                */
     }, 3,
     -1, 0,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_ldrh_reg_negative_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_LDRH,
+    { 0xe11f00b1 }, 1,          /* ldrh r0, [pc, -r1]  */
+    {
+      0xe1a00001,               /* mov r0, r1          */
+      0xe2600000,               /* rsb r0, r0, #0      */
+      0xe2800c08,               /* add r0, r0, #8, #24 */
+      0xe2800008,               /* add r0, r0, #8      */
+      0xe1d000b0                /* ldrh r0, [r0]       */
+    }, 5,
+    -1, -1,
     -1, -1
   };
   branch_scenario_execute (&bs, fixture);
@@ -1682,6 +1723,29 @@ TESTCASE (relocated_sub_with_rrx_should_match_native)
   arm_proof_finalize (&proof);
 }
 
+TESTCASE (relocated_ldr_with_negative_index_should_match_native)
+{
+  ArmProof proof;
+  guint32 slot;
+
+  arm_proof_init (&proof, fixture, 0xe71f3101, PROOF_RESULT_R3, 0);
+  slot = arm_proof_store (&proof, 0x13371337);
+  g_assert_cmphex (arm_proof_run (&proof, (proof.pc - slot) >> 2), ==,
+      0x13371337);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_ldrh_with_negative_index_should_match_native)
+{
+  ArmProof proof;
+  guint32 slot;
+
+  arm_proof_init (&proof, fixture, 0xe11f30b1, PROOF_RESULT_R3, 0);
+  slot = arm_proof_store (&proof, 0x13371337);
+  g_assert_cmphex (arm_proof_run (&proof, proof.pc - slot), ==, 0x1337);
+  arm_proof_finalize (&proof);
+}
+
 #endif
 
 static void
@@ -1974,6 +2038,22 @@ arm_proof_allocate_at (ArmProof * proof,
   g_assert_nonnull (proof->extra_page);
 
   return proof->extra_page;
+}
+
+static guint32
+arm_proof_store (ArmProof * proof,
+                 guint32 value)
+{
+  guint32 * slot;
+
+  proof->extra_page = gum_memory_allocate (NULL, proof->page_size,
+      proof->page_size, GUM_PAGE_RW);
+
+  slot = (guint32 *) ((guint8 *) proof->extra_page +
+      (proof->pc & (proof->page_size - 1)));
+  *slot = value;
+
+  return GPOINTER_TO_SIZE (slot);
 }
 
 static guint32
