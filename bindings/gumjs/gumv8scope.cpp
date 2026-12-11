@@ -19,6 +19,7 @@ using namespace v8;
 
 static gsize gum_v8_query_thread_stack_limit (void);
 
+static GPrivate gum_v8_primed_isolate;
 static GPrivate gum_v8_stalker_stack_scopes;
 static GPrivate gum_v8_thread_stack_limit;
 
@@ -28,7 +29,7 @@ ScriptScope::ScriptScope (GumV8Script * parent)
     interceptor_scope (parent),
     locker (parent->isolate),
     isolate_scope (parent->isolate),
-    stalker_stack_scope (parent->isolate),
+    stack_limit_scope (parent),
     handle_scope (parent->isolate),
     context (Local<Context>::New (parent->isolate, *parent->context)),
     context_scope (context),
@@ -172,7 +173,7 @@ ScriptScope::PerformPendingIO ()
 void
 ScriptScope::UseStalkerStack (GumStalker * stalker)
 {
-  stalker_stack_scope.Enter (stalker);
+  stack_limit_scope.EnterStalkerStack (stalker);
 }
 
 void
@@ -222,14 +223,29 @@ ScriptStalkerScope::~ScriptStalkerScope ()
   _gum_v8_stalker_process_pending (&parent->stalker, this);
 }
 
-GumV8StalkerStackScope::GumV8StalkerStackScope (Isolate * isolate)
-  : isolate (isolate),
+GumV8StackLimitScope::GumV8StackLimitScope (GumV8Script * script)
+  : isolate (script->isolate),
     active (FALSE),
     outer (NULL)
 {
+  gsize thread_limit;
+
+  if (GPOINTER_TO_SIZE (g_private_get (&gum_v8_primed_isolate)) ==
+      script->isolate_serial)
+    return;
+
+  g_private_set (&gum_v8_primed_isolate,
+      GSIZE_TO_POINTER (script->isolate_serial));
+
+  if (IsolateIsOnStalkerStack ())
+    return;
+
+  thread_limit = gum_v8_query_thread_stack_limit ();
+  if (thread_limit != 0)
+    isolate->SetStackLimit (thread_limit);
 }
 
-GumV8StalkerStackScope::~GumV8StalkerStackScope ()
+GumV8StackLimitScope::~GumV8StackLimitScope ()
 {
   if (!active)
     return;
@@ -240,18 +256,12 @@ GumV8StalkerStackScope::~GumV8StalkerStackScope ()
 }
 
 void
-GumV8StalkerStackScope::Enter (GumStalker * stalker)
+GumV8StackLimitScope::EnterStalkerStack (GumStalker * stalker)
 {
-  GumV8StalkerStackScope * innermost, * scope;
   gpointer base, top;
 
-  innermost = (GumV8StalkerStackScope *)
-      g_private_get (&gum_v8_stalker_stack_scopes);
-  for (scope = innermost; scope != NULL; scope = scope->outer)
-  {
-    if (scope->isolate == isolate)
-      return;
-  }
+  if (IsolateIsOnStalkerStack ())
+    return;
 
   if (!gum_stalker_get_current_stack_range (stalker, &base, &top))
     return;
@@ -260,9 +270,26 @@ GumV8StalkerStackScope::Enter (GumStalker * stalker)
     return;
 
   isolate->SetStackLimit (GPOINTER_TO_SIZE (base) + GUM_V8_STACK_MARGIN);
-  outer = innermost;
+  outer = (GumV8StackLimitScope *) g_private_get (&gum_v8_stalker_stack_scopes);
   g_private_set (&gum_v8_stalker_stack_scopes, this);
   active = TRUE;
+}
+
+gboolean
+GumV8StackLimitScope::IsolateIsOnStalkerStack () const
+{
+  GumV8StackLimitScope * scope;
+
+  for (scope = (GumV8StackLimitScope *)
+          g_private_get (&gum_v8_stalker_stack_scopes);
+      scope != NULL;
+      scope = scope->outer)
+  {
+    if (scope->isolate == isolate)
+      return TRUE;
+  }
+
+  return FALSE;
 }
 
 static gsize

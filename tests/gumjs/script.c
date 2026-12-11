@@ -54,6 +54,7 @@ TESTLIST_BEGIN (script)
   TESTENTRY (script_interrupt_is_idempotent)
   TESTENTRY (script_can_be_terminated)
   TESTENTRY (script_interrupt_while_idle_is_ignored)
+  TESTENTRY (stack_overflow_can_be_caught_on_js_thread)
 
   TESTGROUP_BEGIN ("Thread")
     TESTENTRY (thread_can_be_forced_to_sleep)
@@ -14830,6 +14831,26 @@ TESTCASE (script_interrupt_while_idle_is_ignored)
 
   POST_MESSAGE ("{\"type\":\"poke\"}");
   EXPECT_SEND_MESSAGE_WITH ("\"pokeBack\"");
+  EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (stack_overflow_can_be_caught_on_js_thread)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      "function recurse() {"
+      "  return recurse() + 1;"
+      "}"
+
+      "try {"
+      "  recurse();"
+      "} catch (e) {"
+      "  send(e.name);"
+      "}"
+      "send(1 + 1);");
+  EXPECT_SEND_MESSAGE_WITH (GUM_QUICK_IS_SCRIPT_BACKEND (fixture->backend)
+      ? "\"InternalError\""
+      : "\"RangeError\"");
+  EXPECT_SEND_MESSAGE_WITH ("2");
   EXPECT_NO_MESSAGES ();
 }
 

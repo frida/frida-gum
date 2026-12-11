@@ -92,6 +92,7 @@ struct _GumV8Script
   gboolean executing;
   GSList * on_unload;
   v8::Isolate * isolate;
+  gsize isolate_serial;
   GumV8Core core;
   GumV8Kernel kernel;
   GumV8Memory memory;
