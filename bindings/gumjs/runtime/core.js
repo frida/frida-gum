@@ -448,15 +448,14 @@ if ('Stalker' in globalThis) {
         let cacheRegions = [];
         let cacheUserDataUse = stalkerUserDataUse.embedded;
         let cacheRestore = NULL;
+        let cacheCallouts = [];
         if (cache !== null) {
-          if (typeof transform === 'function')
-            throw new Error('cache requires a native transform');
-
           const {
             key,
             regions = [],
             userData = 'embedded',
             restore = NULL,
+            callouts = {},
           } = cache;
 
           if (typeof key !== 'string')
@@ -466,7 +465,26 @@ if ('Stalker' in globalThis) {
           if (cacheUserDataUse === undefined)
             throw new Error(`unknown user data use: ${userData}`);
 
-          cacheKey = key;
+          if (callouts === null || typeof callouts !== 'object')
+            throw new Error('cache callouts must be an object');
+          const calloutNames = Object.keys(callouts).sort();
+
+          if (typeof transform === 'function') {
+            cacheKey = JSON.stringify(
+                ['js', Script.runtime, key, calloutNames]);
+            cacheCallouts = calloutNames.map(name => {
+              const callout = callouts[name];
+              if (typeof callout !== 'function')
+                throw new Error(`cache callout ${name} must be a function`);
+              return callout;
+            });
+          } else {
+            if (calloutNames.length !== 0)
+              throw new Error('cache callouts require a JavaScript transform');
+
+            cacheKey = key;
+          }
+
           cacheRegions = regions;
           cacheRestore = restore;
         }
@@ -487,7 +505,7 @@ if ('Stalker' in globalThis) {
         }, 0);
 
         Stalker._follow(threadId, transform, eventMask, onReceive, onCallSummary, onEvent, data, exclude, cacheKey,
-            cacheRegions, cacheUserDataUse, cacheRestore);
+            cacheRegions, cacheUserDataUse, cacheRestore, cacheCallouts);
       }
     },
     parse: {

@@ -17,6 +17,7 @@
 #include "script-fixture.c"
 
 #include "gumstalker-priv.h"
+#include "stalkerdummychannel.h"
 
 TESTLIST_BEGIN (script)
   TESTENTRY (invalid_script_should_return_null)
@@ -534,7 +535,17 @@ TESTLIST_BEGIN (script)
     TESTENTRY (follow_with_default_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
-    TESTENTRY (follow_with_js_transform_is_not_cached)
+    TESTENTRY (follow_with_js_transform_without_cache_is_not_cached)
+    TESTENTRY (follow_with_js_transform_can_be_cached)
+    TESTENTRY (follow_with_js_transform_can_mark_blocks_uncacheable)
+    TESTENTRY (follow_with_js_transform_can_call_declared_callout_when_cached)
+    TESTENTRY (follow_with_js_transform_rejects_undeclared_callout)
+    TESTENTRY (follow_with_js_transform_accepts_undeclared_callout_if_marked)
+    TESTENTRY (follow_with_js_transform_can_embed_declared_region)
+    TESTENTRY (follow_with_js_transform_rejects_undeclared_region)
+    TESTENTRY (follow_with_js_transform_accepts_undeclared_region_if_marked)
+    TESTENTRY (follow_with_js_transform_cache_depends_on_key_and_callouts)
+    TESTENTRY (follow_with_cache_callouts_is_validated)
     TESTENTRY (cache_dir_should_be_refused_without_exec_ctx_slot_layout)
     TESTENTRY (cache_dir_should_be_refused_without_own_unit)
 #endif
@@ -616,6 +627,8 @@ typedef struct _GumHotNamedSleeperContext GumHotNamedSleeperContext;
 typedef struct _TestModuleObserverRace TestModuleObserverRace;
 typedef struct _TestModuleLoadRace TestModuleLoadRace;
 typedef struct _TestCacheWorkload TestCacheWorkload;
+typedef struct _TestJsCacheRun TestJsCacheRun;
+typedef struct _TestCacheWorker TestCacheWorker;
 typedef gint (* TestCacheWorkloadFunc) (const guint8 * input, gsize size,
     guint32 preset, guint32 * checksum);
 
@@ -732,6 +745,23 @@ struct _TestCacheWorkload
   guint32 expected_checksum;
 };
 
+struct _TestJsCacheRun
+{
+  guint loads;
+  guint32 transforms;
+  guint32 callouts;
+  guint32 mismatches;
+  guint32 marked_blocks;
+  guint64 counter;
+};
+
+struct _TestCacheWorker
+{
+  StalkerDummyChannel channel;
+  const TestCacheWorkload * workload;
+  guint32 checksum;
+};
+
 static size_t gum_get_size_max (void);
 static gboolean gum_test_size_max (size_t sz);
 static size_t gum_add_size (size_t sz);
@@ -775,6 +805,10 @@ static gpointer run_stalked_through_nested_functions (gpointer data);
 #if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
 static void cache_workload_init (TestCacheWorkload * self);
 static void cache_workload_finalize (TestCacheWorkload * self);
+static void run_js_cache_workload (TestScriptFixture * fixture,
+    const TestCacheWorkload * workload, const gchar * follow_options,
+    const gchar * expected_error, TestJsCacheRun * run);
+static gpointer run_cache_workload_in_worker (gpointer data);
 static guint run_cache_workload (TestScriptFixture * fixture,
     const TestCacheWorkload * workload, const gchar * setup_code,
     const gchar * follow_options);
@@ -5419,8 +5453,6 @@ on_read_ready (GObject * source_object,
 
 #if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
 
-#include "stalkerdummychannel.h"
-
 TESTCASE (execution_can_be_traced)
 {
   GumThreadId test_thread_id;
@@ -6686,40 +6718,372 @@ TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
   cache_workload_finalize (&workload);
 }
 
-TESTCASE (follow_with_js_transform_is_not_cached)
+#define CACHE_JS_KEEPING_FOLLOW_OPTIONS_TEMPLATE \
+    "transform(iterator) {" \
+    "  let insn = iterator.next();" \
+    "  countTransform(insn);" \
+    "  %s" \
+    "  do {" \
+    "    iterator.keep();" \
+    "  } while ((insn = iterator.next()) !== null);" \
+    "}," \
+    "%s"
+#define CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE \
+    "transform(iterator) {" \
+    "  let insn = iterator.next();" \
+    "  countTransform(insn);" \
+    "  if (insn.address.equals(entry)) {" \
+    "    markedBlocks.add(insn.address.toString());" \
+    "    %s" \
+    "  }" \
+    "  do {" \
+    "    iterator.keep();" \
+    "  } while ((insn = iterator.next()) !== null);" \
+    "}," \
+    "cache: { %s }"
+#define CACHE_JS_COUNTER_FOLLOW_OPTIONS_TEMPLATE \
+    "transform(iterator) {" \
+    "  let insn = iterator.next();" \
+    "  countTransform(insn);" \
+    "  if (isWorkload(insn.address) && iterator.memoryAccess === 'open') {" \
+    "    markedBlocks.add(insn.address.toString());" \
+    "    %s" \
+    "    iterator.putStpRegRegRegOffset('x16', 'x17', 'sp', -144," \
+    "        'pre-adjust');" \
+    "    iterator.putLdrRegAddress('x16', counter);" \
+    "    iterator.putLdrRegRegOffset('x17', 'x16', 0);" \
+    "    iterator.putAddRegRegImm('x17', 'x17', 1);" \
+    "    iterator.putStrRegRegOffset('x17', 'x16', 0);" \
+    "    iterator.putLdpRegRegRegOffset('x16', 'x17', 'sp', 144," \
+    "        'post-adjust');" \
+    "  }" \
+    "  do {" \
+    "    iterator.keep();" \
+    "  } while ((insn = iterator.next()) !== null);" \
+    "}," \
+    "cache: { key: 'counter'%s }"
+#define CACHE_JS_UNDECLARED_CALLOUT_ERROR \
+    "Error: undeclared callout would make this block uncacheable: declare " \
+    "it in cache.callouts, or call iterator.markUncacheable() first"
+
+TESTCASE (follow_with_js_transform_without_cache_is_not_cached)
 {
   TestCacheWorkload workload;
-  guint loads_first, loads_second;
-  const gchar * follow_options =
-      "transform(iterator) {"
-      "  while (iterator.next() !== null)"
-      "    iterator.keep();"
-      "}";
+  gchar * follow_options;
+  TestJsCacheRun runs[2];
+  guint i;
 
   if (skip_if_cache_is_unavailable ())
     return;
 
   cache_workload_init (&workload);
 
-  loads_first = run_cache_workload (fixture, &workload, "", follow_options);
-  loads_second = run_cache_workload (fixture, &workload, "", follow_options);
+  follow_options = g_strdup_printf (CACHE_JS_KEEPING_FOLLOW_OPTIONS_TEMPLATE,
+      "", "");
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+  g_free (follow_options);
 
-  g_assert_cmpuint (loads_first, ==, 0);
-  g_assert_cmpuint (loads_second, ==, 0);
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].transforms, >, 0);
 
-  COMPILE_AND_LOAD_SCRIPT (
-      "try {"
-      "  Stalker.follow({"
-      "    transform(iterator) {},"
-      "    cache: { key: 'js' }"
-      "  });"
-      "} catch (e) {"
-      "  send(e.message);"
-      "}");
-  EXPECT_SEND_MESSAGE_WITH ("\"cache requires a native transform\"");
-  EXPECT_NO_MESSAGES ();
+  g_assert_cmpuint (runs[1].loads, ==, 0);
+  g_assert_cmpuint (runs[1].transforms, ==, runs[0].transforms);
 
   cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_can_be_cached)
+{
+  TestCacheWorkload workload;
+  gchar * follow_options;
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  follow_options = g_strdup_printf (CACHE_JS_KEEPING_FOLLOW_OPTIONS_TEMPLATE,
+      "", "cache: { key: 'keep' }");
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+  g_free (follow_options);
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].transforms, >, 0);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].transforms, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_can_mark_blocks_uncacheable)
+{
+  TestCacheWorkload workload;
+  gchar * follow_options;
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  follow_options = g_strdup_printf (CACHE_JS_KEEPING_FOLLOW_OPTIONS_TEMPLATE,
+      "iterator.markUncacheable();", "cache: { key: 'keep' }");
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+  g_free (follow_options);
+
+  g_assert_cmpuint (runs[0].transforms, >, 0);
+
+  g_assert_cmpuint (runs[1].loads, ==, 0);
+  g_assert_cmpuint (runs[1].transforms, ==, runs[0].transforms);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_can_call_declared_callout_when_cached)
+{
+  TestCacheWorkload workload;
+  gchar * follow_options;
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  follow_options = g_strdup_printf (CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE,
+      "iterator.putCallout(onEntry);", "key: 'entry', callouts: { onEntry }");
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+  g_free (follow_options);
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].marked_blocks, >, 0);
+  g_assert_cmpuint (runs[0].callouts, >, 0);
+  g_assert_cmpuint (runs[0].mismatches, ==, 0);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].transforms, ==, 0);
+  g_assert_cmpuint (runs[1].marked_blocks, ==, 0);
+  g_assert_cmpuint (runs[1].callouts, ==, runs[0].callouts);
+  g_assert_cmpuint (runs[1].mismatches, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_rejects_undeclared_callout)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.follow(%" G_GSIZE_FORMAT ", {"
+      "  transform(iterator) {"
+      "    iterator.next();"
+      "    iterator.putCallout(context => {});"
+      "  },"
+      "  cache: { key: 'rejecting' }"
+      "});",
+      gum_process_get_current_thread_id ());
+  g_usleep (1);
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER,
+      CACHE_JS_UNDECLARED_CALLOUT_ERROR);
+  EXPECT_NO_MESSAGES ();
+
+  g_assert_false (
+      gum_stalker_is_following_me (gum_script_get_stalker (fixture->script)));
+}
+
+TESTCASE (follow_with_js_transform_accepts_undeclared_callout_if_marked)
+{
+  TestCacheWorkload workload;
+  gchar * follow_options;
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  follow_options = g_strdup_printf (CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE,
+      "iterator.markUncacheable();"
+      "iterator.putCallout(context => onEntry(context));",
+      "key: 'entry'");
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+  g_free (follow_options);
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].marked_blocks, >, 0);
+  g_assert_cmpuint (runs[0].callouts, >, 0);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].transforms, <, runs[0].transforms);
+  g_assert_cmpuint (runs[1].marked_blocks, ==, runs[0].marked_blocks);
+  g_assert_cmpuint (runs[1].callouts, ==, runs[0].callouts);
+  g_assert_cmpuint (runs[1].mismatches, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_can_embed_declared_region)
+{
+  TestCacheWorkload workload;
+  gchar * follow_options;
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  follow_options = g_strdup_printf (CACHE_JS_COUNTER_FOLLOW_OPTIONS_TEMPLATE,
+      "", ", regions: [{ name: 'counter', base: counter, size: 8 }]");
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+  g_free (follow_options);
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].marked_blocks, >, 0);
+  g_assert_cmpuint (runs[0].counter, >, 0);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].transforms, ==, 0);
+  g_assert_cmpuint (runs[1].marked_blocks, ==, 0);
+  g_assert_cmpuint (runs[1].counter, ==, runs[0].counter);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_rejects_undeclared_region)
+{
+  TestCacheWorkload workload;
+  gchar * follow_options, * expected_error;
+  TestJsCacheRun run;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  follow_options = g_strdup_printf (CACHE_JS_COUNTER_FOLLOW_OPTIONS_TEMPLATE,
+      "", "");
+  expected_error = g_strdup_printf ("Error: reference to 0x%"
+      G_GINT64_MODIFIER "x would make this block uncacheable: declare a "
+      "region covering it in cache.regions, or call "
+      "iterator.markUncacheable() first", GUM_ADDRESS (&run.counter));
+  run_js_cache_workload (fixture, &workload, follow_options, expected_error,
+      &run);
+  g_free (expected_error);
+  g_free (follow_options);
+
+  g_assert_cmpuint (run.marked_blocks, ==, 1);
+  g_assert_cmpuint (run.counter, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_accepts_undeclared_region_if_marked)
+{
+  TestCacheWorkload workload;
+  gchar * follow_options;
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  follow_options = g_strdup_printf (CACHE_JS_COUNTER_FOLLOW_OPTIONS_TEMPLATE,
+      "iterator.markUncacheable();", "");
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+  g_free (follow_options);
+
+  g_assert_cmpuint (runs[0].marked_blocks, >, 0);
+  g_assert_cmpuint (runs[0].counter, >, 0);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].marked_blocks, ==, runs[0].marked_blocks);
+  g_assert_cmpuint (runs[1].counter, ==, runs[0].counter);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_cache_depends_on_key_and_callouts)
+{
+  TestCacheWorkload workload;
+  const gchar * cache_options[] = {
+    "key: 'entry', callouts: { onEntry }",
+    "key: 'entry', callouts: { onEntry, onOther: onEntry }",
+    "key: 'other', callouts: { onEntry }",
+    "key: 'entry', callouts: { onEntry }",
+  };
+  TestJsCacheRun runs[G_N_ELEMENTS (cache_options)];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+  {
+    gchar * follow_options;
+
+    follow_options = g_strdup_printf (CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE,
+        "iterator.putCallout(onEntry);", cache_options[i]);
+    run_js_cache_workload (fixture, &workload, follow_options, NULL,
+        &runs[i]);
+    g_free (follow_options);
+  }
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[1].loads, ==, 0);
+  g_assert_cmpuint (runs[2].loads, ==, 0);
+  g_assert_cmpuint (runs[3].loads, >, 0);
+  g_assert_cmpuint (runs[3].transforms, ==, 0);
+  g_assert_cmpuint (runs[3].callouts, ==, runs[0].callouts);
+  g_assert_cmpuint (runs[3].mismatches, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_cache_callouts_is_validated)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      "function tryFollow(options) {"
+      "  try {"
+      "    Stalker.follow(Process.getCurrentThreadId(), options);"
+      "  } catch (e) {"
+      "    send(e.message);"
+      "  }"
+      "}"
+      "tryFollow({"
+      "  transform: ptr(1),"
+      "  cache: { key: 'native', callouts: { f() {} } }"
+      "});"
+      "tryFollow({"
+      "  transform(iterator) {},"
+      "  cache: { key: 'js', callouts: null }"
+      "});"
+      "tryFollow({"
+      "  transform(iterator) {},"
+      "  cache: { key: 'js', callouts: { f: ptr(1) } }"
+      "});");
+  EXPECT_SEND_MESSAGE_WITH (
+      "\"cache callouts require a JavaScript transform\"");
+  EXPECT_SEND_MESSAGE_WITH ("\"cache callouts must be an object\"");
+  EXPECT_SEND_MESSAGE_WITH ("\"cache callout f must be a function\"");
+  EXPECT_NO_MESSAGES ();
 }
 
 static void
@@ -6778,6 +7142,123 @@ cache_workload_finalize (TestCacheWorkload * self)
   g_free (self->input);
   g_free (self->escaped_cache_dir);
   g_free (self->cache_dir);
+}
+
+static void
+run_js_cache_workload (TestScriptFixture * fixture,
+                       const TestCacheWorkload * workload,
+                       const gchar * follow_options,
+                       const gchar * expected_error,
+                       TestJsCacheRun * run)
+{
+  TestCacheWorker worker;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  memset (run, 0, sizeof (TestJsCacheRun));
+
+  sdc_init (&worker.channel);
+  worker.workload = workload;
+  worker.checksum = 0;
+
+  thread = g_thread_new ("cache-workload", run_cache_workload_in_worker,
+      &worker);
+  thread_id = sdc_await_thread_id (&worker.channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "Stalker.cacheDir = '%s';"
+      "let numTransforms = 0;"
+      "let numCallouts = 0;"
+      "let numMismatches = 0;"
+      "const markedBlocks = new Set();"
+      "const counter = " GUM_PTR_CONST ";"
+      "const entry = " GUM_PTR_CONST ".strip();"
+      "const workloadModule = Process.getModuleByAddress(entry);"
+      "const workloadEnd = workloadModule.base.add(workloadModule.size);"
+      "Process.enumerateModules()"
+      "    .filter(m => !m.base.equals(workloadModule.base))"
+      "    .forEach(m => Stalker.exclude(m));"
+      "function isWorkload(address) {"
+      "  return address.compare(workloadModule.base) >= 0 &&"
+      "      address.compare(workloadEnd) < 0;"
+      "}"
+      "function countTransform(insn) {"
+      "  if (isWorkload(insn.address))"
+      "    numTransforms++;"
+      "}"
+      "function onEntry(context) {"
+      "  numCallouts++;"
+      "  if (!context.pc.equals(entry))"
+      "    numMismatches++;"
+      "}"
+      "gc();"
+      "Stalker.follow(%" G_GSIZE_FORMAT ", { %s });"
+      "recv('stop', () => {"
+      "  Stalker.unfollow(%" G_GSIZE_FORMAT ");"
+      "  Stalker.flush();"
+      "  " GUM_PTR_CONST ".writeU32(numTransforms);"
+      "  " GUM_PTR_CONST ".writeU32(numCallouts);"
+      "  " GUM_PTR_CONST ".writeU32(numMismatches);"
+      "  " GUM_PTR_CONST ".writeU32(markedBlocks.size);"
+      "  send('stopped');"
+      "});",
+      workload->escaped_cache_dir,
+      &run->counter,
+      workload->compress,
+      thread_id,
+      follow_options,
+      thread_id,
+      &run->transforms,
+      &run->callouts,
+      &run->mismatches,
+      &run->marked_blocks);
+
+  sdc_put_follow_confirmation (&worker.channel);
+  sdc_await_run_confirmation (&worker.channel);
+
+  if (expected_error != NULL)
+    EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, expected_error);
+
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"stopped\"");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_put_unfollow_confirmation (&worker.channel);
+  g_thread_join (thread);
+
+  g_assert_cmpuint (worker.checksum, ==, workload->expected_checksum);
+
+  run->loads = _gum_stalker_get_cached_block_loads (
+      gum_script_get_stalker (fixture->script));
+
+  UNLOAD_SCRIPT ();
+
+  sdc_finalize (&worker.channel);
+}
+
+static gpointer
+run_cache_workload_in_worker (gpointer data)
+{
+  TestCacheWorker * worker = data;
+  const TestCacheWorkload * workload = worker->workload;
+  TestCacheWorkloadFunc compress;
+  gint ret;
+
+  sdc_put_thread_id (&worker->channel, gum_process_get_current_thread_id ());
+
+  sdc_await_follow_confirmation (&worker->channel);
+
+  compress = GUM_POINTER_TO_FUNCPTR (TestCacheWorkloadFunc,
+      gum_sign_code_pointer (workload->compress));
+  ret = compress (workload->input, workload->input_size, 1,
+      &worker->checksum);
+  g_assert_cmpint (ret, ==, CACHE_WORKLOAD_STREAM_END);
+
+  sdc_put_run_confirmation (&worker->channel);
+
+  sdc_await_unfollow_confirmation (&worker->channel);
+
+  return NULL;
 }
 
 static guint
