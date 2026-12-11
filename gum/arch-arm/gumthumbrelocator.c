@@ -47,6 +47,8 @@ static gboolean gum_thumb_relocator_rewrite_vldr (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_adr (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
+static gboolean gum_thumb_relocator_rewrite_mov (GumThumbRelocator * self,
+    GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_add (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_sub (GumThumbRelocator * self,
@@ -455,6 +457,9 @@ gum_thumb_relocator_write_instruction (GumThumbRelocator * self,
       break;
     case ARM_INS_ADR:
       rewritten = gum_thumb_relocator_rewrite_adr (self, &ctx);
+      break;
+    case ARM_INS_MOV:
+      rewritten = gum_thumb_relocator_rewrite_mov (self, &ctx);
       break;
     case ARM_INS_ADD:
       rewritten = gum_thumb_relocator_rewrite_add (self, &ctx);
@@ -969,6 +974,27 @@ gum_thumb_relocator_rewrite_adr (GumThumbRelocator * self,
 
   gum_thumb_writer_put_ldr_reg_address (ctx->output, dst->reg,
       absolute_pc + offset->imm);
+
+  return TRUE;
+}
+
+static gboolean
+gum_thumb_relocator_rewrite_mov (GumThumbRelocator * self,
+                                 GumCodeGenCtx * ctx)
+{
+  const cs_arm_op * dst = &ctx->detail->operands[0];
+  const cs_arm_op * src = &ctx->detail->operands[1];
+
+  if (ctx->detail->op_count != 2 || src->type != ARM_OP_REG ||
+      src->reg != ARM_REG_PC)
+  {
+    return FALSE;
+  }
+
+  if (dst->reg == ARM_REG_PC)
+    gum_thumb_writer_put_branch_address (ctx->output, ctx->pc | 1);
+  else
+    gum_thumb_writer_put_ldr_reg_address (ctx->output, dst->reg, ctx->pc);
 
   return TRUE;
 }
