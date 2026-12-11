@@ -461,6 +461,16 @@ static GumIcEntry * gum_exec_ctx_obtain_excluded_call_entry (GumExecCtx * ctx,
     gpointer target);
 static gpointer gum_exec_ctx_write_excluded_call_stub (GumExecCtx * ctx,
     gpointer target);
+static void gum_exec_ctx_prepare_excluded_call_return (GumExecCtx * ctx,
+    gconstpointer from_insn);
+static void gum_exec_ctx_continue_excluded_call (GumExecCtx * ctx,
+    gpointer * return_slot);
+static gpointer gum_exec_ctx_obtain_excluded_call_return (GumExecCtx * ctx,
+    gpointer real_address);
+static gpointer gum_exec_ctx_write_excluded_call_return_stub (GumExecCtx * ctx,
+    gpointer real_address);
+static gpointer gum_exec_ctx_resolve_excluded_call_return (GumExecCtx * ctx,
+    gconstpointer continuation);
 static void gum_exec_ctx_return_from_excluded_call (GumExecCtx * ctx);
 static gpointer gum_exec_ctx_switch_block (GumExecCtx * ctx,
     GumExecBlock * block, gpointer start_address, gpointer from_insn);
@@ -1632,7 +1642,8 @@ _gum_stalker_do_deactivate (GumStalker * self,
   {
     ctx->pending_calls--;
 
-    *ret_addr_ptr = ctx->pending_return_location;
+    *ret_addr_ptr = gum_exec_ctx_resolve_excluded_call_return (ctx,
+        *ret_addr_ptr);
   }
 }
 
@@ -1726,6 +1737,7 @@ gum_stalker_prefetch_backpatch (GumStalker * self,
     block_from->recycle_count = self->trust_threshold;
     _gum_code_store_unlock (ctx->store);
 
+    gum_exec_ctx_prepare_excluded_call_return (ctx, from_insn);
     gum_exec_block_backpatch_excluded_call (block_from, ctx,
         gum_exec_ctx_obtain_excluded_call_entry (ctx, backpatch->to),
         from_insn);
@@ -2592,21 +2604,13 @@ gum_stalker_translate_unwind_pc (GumUnwindPcTranslator * translator,
 {
 #ifdef HAVE_LINUX
   GumExecCtx * ctx;
-  gpointer real_address;
 
   ctx = gum_stalker_get_exec_ctx ();
   if (ctx == NULL)
     return 0;
 
-  if (GSIZE_TO_POINTER (code_address) == ctx->pending_continuation)
-    return GUM_ADDRESS (ctx->pending_return_location);
-
-  real_address = _gum_address_map_lookup (&ctx->store->excluded_calls,
-      GSIZE_TO_POINTER (code_address));
-  if (real_address == NULL)
-    return 0;
-
-  return GUM_ADDRESS (real_address);
+  return GUM_ADDRESS (gum_exec_ctx_resolve_excluded_call_return (ctx,
+      GSIZE_TO_POINTER (code_address)));
 #else
   return 0;
 #endif
@@ -3261,6 +3265,7 @@ gum_exec_ctx_enter_excluded_call (GumExecCtx * ctx,
   ctx->entry_gate_visits++;
 
   entry = gum_exec_ctx_obtain_excluded_call_entry (ctx, target);
+  gum_exec_ctx_prepare_excluded_call_return (ctx, from_insn);
 
   gum_exec_block_backpatch_excluded_call (block, ctx, entry, from_insn);
 
@@ -3325,10 +3330,111 @@ gum_exec_ctx_write_excluded_call_stub (GumExecCtx * ctx,
 }
 
 static void
+gum_exec_ctx_prepare_excluded_call_return (GumExecCtx * ctx,
+                                           gconstpointer from_insn)
+{
+  gum_exec_ctx_obtain_excluded_call_return (ctx,
+      (guint8 *) from_insn + gum_x86_reader_insn_length ((guint8 *) from_insn));
+}
+
+static void
+gum_exec_ctx_continue_excluded_call (GumExecCtx * ctx,
+                                     gpointer * return_slot)
+{
+  ctx->entry_gate_visits++;
+
+  *return_slot = gum_exec_ctx_obtain_excluded_call_return (ctx, *return_slot);
+}
+
+static gpointer
+gum_exec_ctx_obtain_excluded_call_return (GumExecCtx * ctx,
+                                          gpointer real_address)
+{
+  GumCodeStore * store = ctx->store;
+  GumExcludedCallReturn ** bucket;
+  GumExcludedCallReturn * entry;
+
+  bucket = &store->excluded_call_returns[GPOINTER_TO_SIZE (real_address) &
+      (((gsize) 1 << GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS) - 1)];
+
+  gum_spinlock_acquire (&store->code_lock);
+
+  for (entry = *bucket;
+      entry != NULL && entry->real_address != real_address;
+      entry = entry->next)
+  {
+  }
+
+  if (entry == NULL)
+  {
+    _gum_code_store_maybe_create_new_code_slabs (store, ctx);
+    _gum_code_store_maybe_create_new_data_slab (store);
+
+    entry = _gum_slab_reserve (&store->data_slab->slab,
+        sizeof (GumExcludedCallReturn));
+    entry->real_address = real_address;
+    entry->continuation =
+        gum_exec_ctx_write_excluded_call_return_stub (ctx, real_address);
+    entry->next = *bucket;
+
+    _gum_address_map_insert (&store->excluded_calls, entry->continuation,
+        real_address);
+
+    g_atomic_pointer_set (bucket, entry);
+  }
+
+  _gum_code_store_unlock (store);
+
+  return entry->continuation;
+}
+
+static gpointer
+gum_exec_ctx_write_excluded_call_return_stub (GumExecCtx * ctx,
+                                              gpointer real_address)
+{
+  GumCodeStore * store = ctx->store;
+  GumSlab * slab = &store->code_slab->slab;
+  GumX86Writer * cw = &store->writers.code_writer;
+  gpointer stub;
+  gsize size;
+
+  stub = _gum_slab_cursor (slab);
+  _gum_stalker_thaw (ctx->stalker, stub, _gum_slab_available (slab));
+
+  gum_reset_store_writer (cw, store, store->code_slab->pool, stub);
+  gum_exec_ctx_write_prolog (ctx, GUM_PROLOG_IC, GUM_STACK_SWITCH, cw);
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX,
+      GUM_ADDRESS (real_address));
+  gum_x86_writer_put_jmp_address (cw,
+      GUM_ADDRESS (store->helpers[GUM_HELPER_EXCLUDED_CALL_CONTINUATION]));
+  gum_x86_writer_flush (cw);
+  size = gum_x86_writer_offset (cw);
+
+  _gum_stalker_freeze (ctx->stalker, stub, size);
+  _gum_slab_reserve (slab, size);
+
+  return stub;
+}
+
+static gpointer
+gum_exec_ctx_resolve_excluded_call_return (GumExecCtx * ctx,
+                                           gconstpointer continuation)
+{
+  GumCodeStore * store = ctx->store;
+  gpointer real_address;
+
+  gum_spinlock_acquire (&store->code_lock);
+  real_address = _gum_address_map_lookup (&store->excluded_calls,
+      continuation);
+  _gum_code_store_unlock (store);
+
+  return real_address;
+}
+
+static void
 gum_exec_ctx_return_from_excluded_call (GumExecCtx * ctx)
 {
-  GUM_ENTRYGATE (excluded_call_reg) (ctx, NULL, ctx->pending_return_location,
-      NULL);
+  GUM_ENTRYGATE (excluded_call_reg) (ctx, NULL, ctx->resume_at, NULL);
 
   gum_exec_block_backpatch_jump_target (ctx->current_block, ctx, NULL, NULL);
 }
@@ -5120,8 +5226,10 @@ gum_exec_ctx_write_excluded_call_continuation (GumExecCtx * ctx,
 {
   gconstpointer hit = cw->code + 1;
   gconstpointer slow = cw->code + 2;
+  const gssize frame_offset = GUM_IC_PROLOG_APP_STACK_OFFSET;
 
-  gum_exec_ctx_write_prolog (ctx, GUM_PROLOG_IC, GUM_STACK_SWITCH, cw);
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XBX,
+      frame_offset + GUM_FRAME_SCRATCH_OFFSET, GUM_X86_XAX);
 
   gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_IC, GUM_X86_XAX, cw);
   gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XAX, GUM_X86_XAX,
@@ -5133,23 +5241,18 @@ gum_exec_ctx_write_excluded_call_continuation (GumExecCtx * ctx,
       G_STRUCT_OFFSET (GumExecCtx, state));
   gum_x86_writer_put_cmp_reg_i32 (cw, GUM_X86_EAX,
       GUM_EXEC_CTX_UNFOLLOW_PENDING);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XAX, GUM_X86_XBX,
+      frame_offset + GUM_FRAME_SCRATCH_OFFSET);
   gum_x86_writer_put_jcc_near_label (cw, X86_INS_JE, slow, GUM_NO_HINT);
 
-  gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_IC, GUM_X86_XAX, cw);
-  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XAX, GUM_X86_XAX,
-      G_STRUCT_OFFSET (GumExecCtx, pending_return_location));
   gum_write_branch_target_lookup (ctx->store->branch_target_index_bits,
       GUM_INLINE_CACHE_FALLBACK_JUMP_TARGETS, hit, cw);
-  gum_x86_writer_put_jmp_near_label (cw, slow);
-
-  gum_x86_writer_put_label (cw, hit);
-  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XAX, GUM_X86_XBX,
-      G_STRUCT_OFFSET (GumIcEntry, code_start));
-  gum_exec_ctx_write_spill (ctx, GUM_X86_XAX, cw);
-  gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_IC, GUM_STACK_SWITCH, cw);
-  gum_exec_ctx_write_jmp_spilled (ctx, cw);
 
   gum_x86_writer_put_label (cw, slow);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XBX, GUM_X86_XSP,
+      frame_offset + sizeof (gpointer));
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XBX,
+      G_STRUCT_OFFSET (GumExecCtx, resume_at), GUM_X86_XAX);
   gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_IC, GUM_STACK_SWITCH, cw);
   gum_exec_ctx_write_prolog (ctx, GUM_PROLOG_MINIMAL, GUM_STACK_SWITCH, cw);
   gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_MINIMAL,
@@ -5159,6 +5262,13 @@ gum_exec_ctx_write_excluded_call_continuation (GumExecCtx * ctx,
       GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG);
   gum_exec_ctx_write_resume (ctx, GUM_PROLOG_MINIMAL, GUM_STACK_SWITCH, cw);
   gum_exec_ctx_write_jmp_spilled (ctx, cw);
+
+  gum_x86_writer_put_label (cw, hit);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XAX, GUM_X86_XBX,
+      G_STRUCT_OFFSET (GumIcEntry, code_start));
+  gum_exec_ctx_write_spill (ctx, GUM_X86_XAX, cw);
+  gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_IC, GUM_STACK_SWITCH, cw);
+  gum_exec_ctx_write_jmp_spilled (ctx, cw);
 }
 
 static void
@@ -5166,29 +5276,18 @@ gum_exec_ctx_write_excluded_call_helper (GumExecCtx * ctx,
                                          GumX86Writer * cw)
 {
   GumCodeStore * store = ctx->store;
+  gconstpointer probe = cw->code + 1;
+  gconstpointer hit = cw->code + 2;
+  gconstpointer miss = cw->code + 3;
 
   gum_exec_ctx_write_spill (ctx, GUM_X86_XAX, cw);
   gum_x86_writer_put_push_reg (cw, GUM_X86_XCX);
+  gum_x86_writer_put_push_reg (cw, GUM_X86_XDX);
 
   gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_IC, GUM_X86_XAX, cw);
-  gum_exec_ctx_write_load_app_stack_from_frame (GUM_PROLOG_IC, GUM_X86_XCX,
-      cw);
-  gum_x86_writer_put_mov_reg_reg_ptr (cw, GUM_X86_XCX, GUM_X86_XCX);
-  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XAX,
-      G_STRUCT_OFFSET (GumExecCtx, pending_return_location), GUM_X86_XCX);
-  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XCX,
-      GUM_ADDRESS (store->helpers[GUM_HELPER_EXCLUDED_CALL_CONTINUATION]));
-#ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
-  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XAX,
-      G_STRUCT_OFFSET (GumExecCtx, pending_continuation), GUM_X86_XCX);
-#endif
   gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XAX, GUM_X86_XAX,
       G_STRUCT_OFFSET (GumExecCtx, pending_calls));
   gum_x86_writer_put_inc_reg_ptr (cw, GUM_X86_PTR_DWORD, GUM_X86_XAX);
-
-  gum_exec_ctx_write_load_app_stack_from_frame (GUM_PROLOG_IC, GUM_X86_XAX,
-      cw);
-  gum_x86_writer_put_mov_reg_ptr_reg (cw, GUM_X86_XAX, GUM_X86_XCX);
 
   if ((store->key.sink_mask & (GUM_CALL | GUM_RET)) != 0)
   {
@@ -5197,8 +5296,56 @@ gum_exec_ctx_write_excluded_call_helper (GumExecCtx * ctx,
     gum_x86_writer_put_dec_reg_ptr (cw, GUM_X86_PTR_DWORD, GUM_X86_XAX);
   }
 
+  gum_exec_ctx_write_load_app_stack_from_frame (GUM_PROLOG_IC, GUM_X86_XCX,
+      cw);
+  gum_x86_writer_put_mov_reg_reg_ptr (cw, GUM_X86_XCX, GUM_X86_XCX);
+  gum_x86_writer_put_mov_reg_reg (cw, GUM_X86_EDX, GUM_X86_ECX);
+  gum_x86_writer_put_and_reg_u32 (cw, GUM_X86_EDX,
+      ((guint32) 1 << GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS) - 1);
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX,
+      GUM_ADDRESS (store->excluded_call_returns));
+  gum_x86_writer_put_mov_reg_base_index_scale_offset_ptr (cw, GUM_X86_XAX,
+      GUM_X86_XAX, GUM_X86_XDX, sizeof (gpointer), 0);
+
+  gum_x86_writer_put_label (cw, probe);
+  gum_x86_writer_put_test_reg_reg (cw, GUM_X86_XAX, GUM_X86_XAX);
+  gum_x86_writer_put_jcc_short_label (cw, X86_INS_JE, miss, GUM_NO_HINT);
+  gum_x86_writer_put_cmp_reg_offset_ptr_reg (cw, GUM_X86_XAX,
+      G_STRUCT_OFFSET (GumExcludedCallReturn, real_address), GUM_X86_XCX);
+  gum_x86_writer_put_jcc_short_label (cw, X86_INS_JE, hit, GUM_NO_HINT);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XAX, GUM_X86_XAX,
+      G_STRUCT_OFFSET (GumExcludedCallReturn, next));
+  gum_x86_writer_put_jmp_short_label (cw, probe);
+
+  gum_x86_writer_put_label (cw, hit);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XCX, GUM_X86_XAX,
+      G_STRUCT_OFFSET (GumExcludedCallReturn, continuation));
+  gum_exec_ctx_write_load_app_stack_from_frame (GUM_PROLOG_IC, GUM_X86_XAX,
+      cw);
+  gum_x86_writer_put_mov_reg_ptr_reg (cw, GUM_X86_XAX, GUM_X86_XCX);
+  gum_x86_writer_put_pop_reg (cw, GUM_X86_XDX);
   gum_x86_writer_put_pop_reg (cw, GUM_X86_XCX);
   gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_IC, GUM_STACK_SWITCH, cw);
+  gum_exec_ctx_write_jmp_spilled (ctx, cw);
+
+  gum_x86_writer_put_label (cw, miss);
+  gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_IC, GUM_X86_XCX, cw);
+  gum_exec_ctx_write_unspill (ctx, GUM_X86_XAX, cw);
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XCX,
+      G_STRUCT_OFFSET (GumExecCtx, resume_at), GUM_X86_XAX);
+  gum_x86_writer_put_pop_reg (cw, GUM_X86_XDX);
+  gum_x86_writer_put_pop_reg (cw, GUM_X86_XCX);
+  gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_IC, GUM_STACK_SWITCH, cw);
+  gum_exec_ctx_write_prolog (ctx, GUM_PROLOG_MINIMAL, GUM_STACK_SWITCH, cw);
+  gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_MINIMAL,
+      GUM_X86_CTX_ARG_REG, cw);
+  gum_exec_ctx_write_load_app_stack_from_frame (GUM_PROLOG_MINIMAL,
+      GUM_X86_XAX, cw);
+  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
+      GUM_ADDRESS (gum_exec_ctx_continue_excluded_call), 2,
+      GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG,
+      GUM_ARG_REGISTER, GUM_X86_XAX);
+  gum_exec_ctx_write_resume (ctx, GUM_PROLOG_MINIMAL, GUM_STACK_SWITCH, cw);
   gum_exec_ctx_write_jmp_spilled (ctx, cw);
 }
 
@@ -5903,33 +6050,23 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
     if (target_is_excluded)
     {
       GumBranchTarget next_instruction = { 0, };
-#ifdef HAVE_LINUX
       gpointer start_of_call;
       gconstpointer call_insn;
       guint call_length;
       gpointer end_of_call;
-#endif
 
       gum_exec_block_open_prolog (block, GUM_PROLOG_IC, gc, gc->code_writer);
       gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_IC, GUM_X86_XAX, cw);
-      gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XBX,
-          GUM_ADDRESS (insn->end));
-      gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XAX,
-          G_STRUCT_OFFSET (GumExecCtx, pending_return_location),
-          GUM_X86_XBX);
       gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XAX, GUM_X86_XAX,
           G_STRUCT_OFFSET (GumExecCtx, pending_calls));
       gum_x86_writer_put_inc_reg_ptr (cw, GUM_X86_PTR_DWORD, GUM_X86_XAX);
       gum_exec_block_close_prolog (block, gc, gc->code_writer);
 
-#ifdef HAVE_LINUX
       start_of_call = GSIZE_TO_POINTER (cw->pc);
       call_insn = cw->code;
-#endif
 
       gum_write_relocated_insn (ctx, gc->relocator);
 
-#ifdef HAVE_LINUX
       call_length = gum_x86_reader_insn_length ((guint8 *) call_insn);
 
       /*
@@ -5947,7 +6084,6 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
        */
       _gum_exec_block_add_excluded_call (block, GUM_ADDRESS (end_of_call),
           (guint8 *) end_of_call - block->code_start, insn->end);
-#endif
 
       gum_exec_block_open_prolog (block, GUM_PROLOG_IC, gc, gc->code_writer);
 

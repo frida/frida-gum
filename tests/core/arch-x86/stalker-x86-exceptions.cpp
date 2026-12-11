@@ -14,11 +14,16 @@ extern "C"
   void test_try_and_dont_catch (guint32 * val);
   void test_try_and_catch_through_pointer (guint32 * val);
   void test_throw_test_exception (guint32 * val);
+  void test_try_and_catch_through_nested_excluded (guint32 * val);
+  void test_call_thrower_in_activation (guint32 * val);
+  G_GNUC_NO_INLINE void test_reach_activation_target (guint32 * val);
+  void test_activate_for_nested_throw (void);
 }
 
 class TestException;
 class FakeException;
 class TestResource;
+class NestedResource;
 
 static void test_try_and_catch_pp (guint32 * val);
 static void test_try_and_dont_catch_pp (guint32 * val);
@@ -27,6 +32,8 @@ static void test_try_and_dont_catch_pp_3 (guint32 * val);
 
 static void (* volatile test_thrower) (guint32 * val) =
     test_throw_test_exception;
+static void (* volatile test_activating_thrower) (guint32 * val) =
+    test_call_thrower_in_activation;
 
 extern "C"
 {
@@ -82,6 +89,24 @@ public:
   ~TestResource ()
   {
     test_set_bit ("TestResource", val, 1);
+  }
+
+private:
+  guint32 * val;
+};
+
+class NestedResource
+{
+public:
+  NestedResource (guint32 * val)
+    : val (val)
+  {
+    test_set_bit ("NestedResource", val, 7);
+  }
+
+  ~NestedResource ()
+  {
+    test_set_bit ("NestedResource", val, 8);
   }
 
 private:
@@ -186,4 +211,42 @@ test_throw_test_exception (guint32 * val)
   test_set_bit ("test_throw_test_exception", val, 1);
 
   throw TestException ();
+}
+
+__attribute__ ((section (".stalked"))) void
+test_try_and_catch_through_nested_excluded (guint32 * val)
+{
+  try
+  {
+    test_set_bit ("test_try_and_catch_through_nested_excluded", val, 0);
+
+    test_activating_thrower (val);
+
+    test_set_bit ("test_try_and_catch_through_nested_excluded", val, 4);
+  }
+  catch (TestException &)
+  {
+    test_set_bit ("test_try_and_catch_through_nested_excluded", val, 2);
+  }
+
+  test_set_bit ("test_try_and_catch_through_nested_excluded", val, 3);
+}
+
+void
+test_call_thrower_in_activation (guint32 * val)
+{
+  NestedResource resource (val);
+
+  test_activate_for_nested_throw ();
+  test_reach_activation_target (val);
+
+  test_thrower (val);
+
+  test_set_bit ("test_call_thrower_in_activation", val, 5);
+}
+
+void
+test_reach_activation_target (guint32 * val)
+{
+  test_set_bit ("test_reach_activation_target", val, 6);
 }
