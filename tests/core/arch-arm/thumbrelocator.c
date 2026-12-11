@@ -1533,7 +1533,6 @@ assert_it_children_rewritten (TestThumbRelocatorFixture * fixture,
   {
     if (i != 0)
     {
-      gum_thumb_relocator_clear (&fixture->rl);
       gum_thumb_writer_reset (&fixture->tw, fixture->output);
       fixture->tw.pc = 1024;
     }
@@ -1592,7 +1591,6 @@ TESTCASE (it_block_compare_child_should_be_kept)
   {
     if (i != 0)
     {
-      gum_thumb_relocator_clear (&fixture->rl);
       gum_thumb_writer_reset (&fixture->tw, fixture->output);
       fixture->tw.pc = 1024;
     }
@@ -1681,24 +1679,43 @@ enum _ThumbProofResult
   THUMB_PROOF_RESULT_LANDING,
 };
 
+static gboolean check_thumb2_support (void);
 static guint32 run_relocated_and_native (TestThumbRelocatorFixture * fixture,
     guint32 insn, ThumbProofResult result);
 
 TESTCASE (relocated_ldr_into_pc_should_match_native)
 {
+  if (!check_thumb2_support ())
+    return;
+
   g_assert_cmpuint (run_relocated_and_native (fixture, 0xf8dff008,
       THUMB_PROOF_RESULT_LANDING), ==, 1);
 }
 
 TESTCASE (relocated_ldr_into_sp_should_match_native)
 {
+  if (!check_thumb2_support ())
+    return;
+
   g_assert_cmphex (run_relocated_and_native (fixture, 0xf8dfd008,
       THUMB_PROOF_RESULT_SP), ==, 0x13371337);
 }
 
 TESTCASE (relocated_add_pc_into_sp_should_match_native)
 {
-  run_relocated_and_native (fixture, 0x44fdbf00, THUMB_PROOF_RESULT_SP);
+  run_relocated_and_native (fixture, 0x44fd46c0, THUMB_PROOF_RESULT_SP);
+}
+
+static gboolean
+check_thumb2_support (void)
+{
+  if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
+  {
+    g_test_skip ("CPU does not support Thumb-2");
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
 static guint32
@@ -1744,7 +1761,8 @@ run_relocated_and_native (TestThumbRelocatorFixture * fixture,
 
   relocated = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
   gum_thumb_writer_reset (&fixture->tw, relocated);
-  gum_thumb_relocator_init (&fixture->rl, native, &fixture->tw);
+  fixture->tw.cpu_features = gum_query_cpu_features ();
+  gum_thumb_relocator_reset (&fixture->rl, native, &fixture->tw);
   while (!gum_thumb_relocator_eob (&fixture->rl))
     g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, NULL), !=, 0);
   gum_thumb_relocator_write_all (&fixture->rl);

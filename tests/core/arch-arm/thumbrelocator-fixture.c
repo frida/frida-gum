@@ -44,6 +44,8 @@ test_thumb_relocator_fixture_setup (TestThumbRelocatorFixture * fixture,
   gum_thumb_writer_init (&fixture->tw, fixture->output);
   fixture->tw.pc = 1024;
   fixture->tw.cpu_features = GUM_CPU_THUMB2;
+
+  gum_thumb_relocator_init (&fixture->rl, fixture->output, &fixture->tw);
 }
 
 static void
@@ -122,7 +124,7 @@ show_disassembly (const guint16 * input,
 static const guint8 cleared_outbuf[TEST_OUTBUF_SIZE] = { 0, };
 
 #define SETUP_RELOCATOR_WITH(CODE) \
-    gum_thumb_relocator_init (&fixture->rl, CODE, &fixture->tw); \
+    gum_thumb_relocator_reset (&fixture->rl, CODE, &fixture->tw); \
     fixture->rl.input_pc = 2048
 
 #define assert_outbuf_still_zeroed_from_offset(OFF) \
