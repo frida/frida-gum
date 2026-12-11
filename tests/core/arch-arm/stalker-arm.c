@@ -108,6 +108,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_sub_sp_pc_should_not_write_below_stack_pointer)
   TESTENTRY (arm_vldr_literal_should_not_write_below_stack_pointer)
   TESTENTRY (arm_str_pc_relative_should_not_write_below_stack_pointer)
+  TESTENTRY (arm_stm_of_every_reg_should_not_write_below_stack_pointer)
   TESTENTRY (thumb_adr_should_not_write_below_stack_pointer)
   TESTENTRY (thumb_addw_pc_should_not_write_below_stack_pointer)
   TESTENTRY (thumb_add_reg_pc_should_not_write_below_stack_pointer)
@@ -136,6 +137,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_sub_pc_reg)
   TESTENTRY (arm_ldr_pc_index)
   TESTENTRY (arm_ldr_pc_subtracted_index)
+  TESTENTRY (arm_stm_of_every_reg)
   TESTENTRY (arm_add_pc)
   TESTENTRY (arm_ldmia_pc)
 
@@ -3364,6 +3366,21 @@ TESTCODE (arm_ldr_pc_subtracted_index,
 TESTCASE (arm_ldr_pc_subtracted_index)
 {
   INVOKE_ARM_EXPECTING (GUM_NOTHING, arm_ldr_pc_subtracted_index, 1);
+}
+
+TESTCODE (arm_stm_of_every_reg,
+  0xf0, 0x4f, 0x2d, 0xe9, /* push {r4-r11, lr}        */
+  0x40, 0xd0, 0x4d, 0xe2, /* sub sp, sp, 64           */
+  0xff, 0xdf, 0x8d, 0xe8, /* stm sp, {r0-r12, lr, pc} */
+  0x38, 0x00, 0x9d, 0xe5, /* ldr r0, [sp, #56]        */
+  0x0f, 0x00, 0x40, 0xe0, /* sub r0, r0, pc           */
+  0x40, 0xd0, 0x8d, 0xe2, /* add sp, sp, 64           */
+  0xf0, 0x8f, 0xbd, 0xe8  /* pop {r4-r11, pc}         */
+);
+
+TESTCASE (arm_stm_of_every_reg)
+{
+  INVOKE_ARM_EXPECTING (GUM_NOTHING, arm_stm_of_every_reg, 0xfffffff8);
 }
 
 TESTCODE (arm_add_pc,
@@ -9823,6 +9840,15 @@ TESTCASE (arm_str_pc_relative_should_not_write_below_stack_pointer)
     0xe044200f, /* sub r2, r4, pc    */
     0xe2822088, /* add r2, r2, #136  */
     0xe78f1002, /* str r1, [pc, r2]  */
+  };
+
+  run_arm_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
+}
+
+TESTCASE (arm_stm_of_every_reg_should_not_write_below_stack_pointer)
+{
+  const guint32 insns[] = {
+    0xe88ddfff, /* stm sp, {r0-r12, lr, pc} */
   };
 
   run_arm_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));

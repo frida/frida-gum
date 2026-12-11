@@ -7236,7 +7236,7 @@ gum_exec_block_dont_virtualize_arm_insn (GumExecBlock * block,
   pre_written = gum_instruction_pre_write_through (block, gc);
 
   gum_generator_context_lend_scratch_regs (gc,
-      gum_instruction_touched_scratch_mask (gc));
+      gum_instruction_written_scratch_mask (gc));
   gum_arm_relocator_write_all (gc->arm_relocator);
   gum_generator_context_collect_clobbered_regs (gc);
 
