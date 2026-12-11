@@ -380,9 +380,9 @@ gum_code_store_write_helpers (GumCodeStore * store,
     gsize size;
 
     _gum_stalker_thaw (store->stalker, start, _gum_slab_available (slab));
-    store->helpers[i] = start;
 
     size = _gum_exec_ctx_put_helper (ctx, i, code_slab, start);
+    store->helpers[i] = (size != 0) ? start : NULL;
 
     _gum_stalker_freeze (store->stalker, start, size);
     _gum_slab_reserve (slab, size);

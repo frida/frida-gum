@@ -42,7 +42,7 @@
 #define GUM_STALKER_TAG_EXCLUDED_CALL(t)           ((guint8 *) (t) + 1)
 #define GUM_STALKER_CPU_TYPE                       GUM_CPU_ARM
 #define GUM_STALKER_CODE_VERSION                   1
-#define GUM_STALKER_N_HELPERS                      2
+#define GUM_STALKER_N_HELPERS                      5
 #define GUM_STALKER_N_INVALIDATORS                 2
 #define GUM_STALKER_FIRST_INVALIDATOR              GUM_HELPER_ARM_INVALIDATOR
 #define GUM_STALKER_TRAMPOLINE_SIZE \
@@ -163,8 +163,17 @@ struct _GumCodeStoreWriters
 
 enum
 {
+  GUM_HELPER_THUMB_PROLOG,
+  GUM_HELPER_THUMB_EPILOG,
+  GUM_HELPER_THUMB_EPILOG_AND_RESUME,
   GUM_HELPER_ARM_INVALIDATOR,
   GUM_HELPER_THUMB_INVALIDATOR,
+};
+
+enum
+{
+  GUM_INVALIDATOR_ARM,
+  GUM_INVALIDATOR_THUMB,
 };
 
 G_END_DECLS
