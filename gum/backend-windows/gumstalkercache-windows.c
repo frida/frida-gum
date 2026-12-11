@@ -238,10 +238,15 @@ _gum_stalker_cache_module_tracker_enumerate_modules (
   {
     guint8 id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
     GumStalkerCacheModule module;
+    GumStalkerCacheSegment whole;
 
     module.id = gum_identify_image (entry.dll_base, id) ? id : NULL;
     module.base = GUM_ADDRESS (entry.dll_base);
     module.size = entry.size_of_image;
+    whole.offset = 0;
+    whole.size = module.size;
+    module.segments = &whole;
+    module.n_segments = 1;
 
     func (&module, user_data);
 
@@ -460,18 +465,34 @@ gum_identify_mapped_module (GumAddress base,
 }
 
 gboolean
-_gum_stalker_cache_identify_own_unit (GumStalkerCacheUnit * unit)
+_gum_stalker_cache_describe_own_module (GumFoundStalkerCacheModuleFunc func,
+                                        gpointer user_data)
 {
   const IMAGE_NT_HEADERS * nt;
+  guint8 id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
+  GumStalkerCacheModule module;
+  GumStalkerCacheSegment whole;
 
   nt = (const IMAGE_NT_HEADERS *)
       ((const guint8 *) &__ImageBase + __ImageBase.e_lfanew);
 
-  unit->base = GUM_ADDRESS (&__ImageBase);
-  unit->size = nt->OptionalHeader.SizeOfImage;
+  module.id = id;
+  module.base = GUM_ADDRESS (&__ImageBase);
+  module.size = nt->OptionalHeader.SizeOfImage;
+  whole.offset = 0;
+  whole.size = module.size;
+  module.segments = &whole;
+  module.n_segments = 1;
 
-  return gum_identify_image (&__ImageBase, unit->id) ||
-      gum_identify_mapped_module (unit->base, unit->id);
+  if (!gum_identify_image (&__ImageBase, id) &&
+      !gum_identify_mapped_module (module.base, id))
+  {
+    return FALSE;
+  }
+
+  func (&module, user_data);
+
+  return TRUE;
 }
 
 void

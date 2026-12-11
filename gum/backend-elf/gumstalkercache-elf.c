@@ -22,7 +22,6 @@
 #include <sys/sysmacros.h>
 #include <sys/utsname.h>
 
-#define GUM_ELF_MAX_PHDRS 32
 #define GUM_ELF_MAX_NOTES_SIZE 1024
 #define GUM_ELF_HEADER_SCAN_LIMIT (64 * 1024 * 1024)
 #define GUM_MODULE_DIGEST_INITIAL G_GUINT64_CONSTANT (0xcbf29ce484222325)
@@ -35,7 +34,7 @@ typedef struct _GumFileIdentity GumFileIdentity;
 
 struct _GumElfProgramHeaders
 {
-  ElfW(Phdr) items[GUM_ELF_MAX_PHDRS];
+  const ElfW(Phdr) * items;
   guint count;
 };
 
@@ -68,6 +67,9 @@ struct _GumStalkerCacheModuleTracker
   GumAddress program_dynamic;
   GumElfProgramHeaders program_phdrs;
 
+  GumMetalArray phdrs;
+  GumMetalArray segments;
+
   guint module_count;
   guint64 module_digest;
 };
@@ -86,16 +88,16 @@ static gboolean gum_stalker_cache_module_tracker_describe (
     GumStalkerCacheModuleTracker * self, const struct link_map * lm,
     guint8 * id, GumStalkerCacheModule * module);
 static void gum_describe_module (GumAddress bias,
-    const GumElfProgramHeaders * phdrs, guint8 * id,
-    GumStalkerCacheModule * module);
+    const GumElfProgramHeaders * phdrs, gsize page_size, guint8 * id,
+    GumMetalArray * segments, GumStalkerCacheModule * module);
 static gboolean gum_stalker_cache_module_tracker_read_phdrs (
     GumStalkerCacheModuleTracker * self, const struct link_map * lm,
     GumElfProgramHeaders * phdrs);
 static gboolean gum_read_phdrs_below (const struct link_map * lm,
-    GumAddress start, GumAddress end, gsize page_size,
+    GumAddress start, GumAddress end, gsize page_size, GumMetalArray * buffer,
     GumElfProgramHeaders * phdrs);
 static gboolean gum_read_phdrs_at (const struct link_map * lm,
-    GumAddress header, GumElfProgramHeaders * phdrs);
+    GumAddress header, GumMetalArray * buffer, GumElfProgramHeaders * phdrs);
 static gboolean gum_phdrs_describe_dynamic_of (
     const GumElfProgramHeaders * phdrs, const struct link_map * lm);
 static gboolean gum_read_build_id (GumAddress bias,
@@ -118,6 +120,8 @@ _gum_stalker_cache_module_tracker_new (void)
   self = g_new0 (GumStalkerCacheModuleTracker, 1);
   self->debug = _gum_module_registry_find_r_debug ();
   self->page_size = gum_query_page_size ();
+  gum_metal_array_init (&self->phdrs, sizeof (ElfW(Phdr)));
+  gum_metal_array_init (&self->segments, sizeof (GumStalkerCacheSegment));
 
   gum_stalker_cache_module_tracker_init_program (self);
 
@@ -127,6 +131,9 @@ _gum_stalker_cache_module_tracker_new (void)
 void
 _gum_stalker_cache_module_tracker_free (GumStalkerCacheModuleTracker * self)
 {
+  gum_metal_array_free (&self->segments);
+  gum_metal_array_free (&self->phdrs);
+
   g_free (self);
 }
 
@@ -150,7 +157,7 @@ gum_stalker_cache_module_tracker_init_program (
   phdrs = GSIZE_TO_POINTER (getauxval (AT_PHDR));
   count = getauxval (AT_PHNUM);
 #endif
-  if (phdrs == NULL || count > GUM_ELF_MAX_PHDRS)
+  if (phdrs == NULL)
     return;
 
   for (i = 0; i != count; i++)
@@ -167,7 +174,7 @@ gum_stalker_cache_module_tracker_init_program (
 
   self->program_dynamic = GUM_ADDRESS (phdrs) - self_phdr->p_vaddr +
       dynamic_phdr->p_vaddr;
-  memcpy (self->program_phdrs.items, phdrs, count * sizeof (ElfW(Phdr)));
+  self->program_phdrs.items = phdrs;
   self->program_phdrs.count = count;
 }
 
@@ -283,7 +290,8 @@ gum_stalker_cache_module_tracker_describe (GumStalkerCacheModuleTracker * self,
   if (!gum_stalker_cache_module_tracker_read_phdrs (self, lm, &phdrs))
     return FALSE;
 
-  gum_describe_module (lm->l_addr, &phdrs, id, module);
+  gum_describe_module (lm->l_addr, &phdrs, self->page_size, id,
+      &self->segments, module);
 
   return module->size != 0;
 }
@@ -291,11 +299,14 @@ gum_stalker_cache_module_tracker_describe (GumStalkerCacheModuleTracker * self,
 static void
 gum_describe_module (GumAddress bias,
                      const GumElfProgramHeaders * phdrs,
+                     gsize page_size,
                      guint8 * id,
+                     GumMetalArray * segments,
                      GumStalkerCacheModule * module)
 {
-  GumAddress lowest, highest;
+  GumAddress lowest, highest, page_mask;
   guint i;
+  GumStalkerCacheSegment * last;
 
   lowest = G_MAXUINT64;
   highest = 0;
@@ -313,6 +324,37 @@ gum_describe_module (GumAddress bias,
   module->id = gum_read_build_id (bias, phdrs, id) ? id : NULL;
   module->base = bias + lowest;
   module->size = (highest != 0) ? highest - lowest : 0;
+
+  page_mask = ~GUM_ADDRESS (page_size - 1);
+
+  gum_metal_array_remove_all (segments);
+  last = NULL;
+  for (i = 0; i != phdrs->count; i++)
+  {
+    const ElfW(Phdr) * phdr = &phdrs->items[i];
+    GumAddress start, end;
+
+    if (phdr->p_type != PT_LOAD)
+      continue;
+
+    start = MAX ((bias + phdr->p_vaddr) & page_mask, module->base) -
+        module->base;
+    end = ((bias + phdr->p_vaddr + phdr->p_memsz + page_size - 1) & page_mask) -
+        module->base;
+
+    if (last != NULL && start <= last->offset + last->size)
+    {
+      last->size = MAX (last->size, end - last->offset);
+      continue;
+    }
+
+    last = gum_metal_array_append (segments);
+    last->offset = start;
+    last->size = end - start;
+  }
+
+  module->segments = segments->data;
+  module->n_segments = segments->length;
 }
 
 static gboolean
@@ -332,14 +374,14 @@ gum_stalker_cache_module_tracker_read_phdrs (
     return TRUE;
   }
 
-  if (gum_read_phdrs_at (lm, lm->l_addr, phdrs))
+  if (gum_read_phdrs_at (lm, lm->l_addr, &self->phdrs, phdrs))
     return TRUE;
 
   return gum_read_phdrs_below (lm, dynamic & ~GUM_ADDRESS (self->page_size - 1),
       MAX (lm->l_addr, (dynamic > GUM_ELF_HEADER_SCAN_LIMIT)
           ? dynamic - GUM_ELF_HEADER_SCAN_LIMIT
           : 0),
-      self->page_size, phdrs);
+      self->page_size, &self->phdrs, phdrs);
 }
 
 static gboolean
@@ -347,13 +389,14 @@ gum_read_phdrs_below (const struct link_map * lm,
                       GumAddress start,
                       GumAddress end,
                       gsize page_size,
+                      GumMetalArray * buffer,
                       GumElfProgramHeaders * phdrs)
 {
   GumAddress header;
 
   for (header = start; header > end; header -= page_size)
   {
-    if (gum_read_phdrs_at (lm, header, phdrs))
+    if (gum_read_phdrs_at (lm, header, buffer, phdrs))
       return TRUE;
   }
 
@@ -363,6 +406,7 @@ gum_read_phdrs_below (const struct link_map * lm,
 static gboolean
 gum_read_phdrs_at (const struct link_map * lm,
                    GumAddress header,
+                   GumMetalArray * buffer,
                    GumElfProgramHeaders * phdrs)
 {
   ElfW(Ehdr) ehdr;
@@ -373,19 +417,25 @@ gum_read_phdrs_at (const struct link_map * lm,
     return FALSE;
   }
 
-  if (memcmp (ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+  if (memcmp (ehdr.e_ident, __ehdr_start.e_ident, EI_OSABI) != 0 ||
+      (ehdr.e_type != ET_EXEC && ehdr.e_type != ET_DYN) ||
+      ehdr.e_machine != __ehdr_start.e_machine ||
+      ehdr.e_version != EV_CURRENT ||
+      ehdr.e_ehsize != sizeof (ElfW(Ehdr)) ||
       ehdr.e_phentsize != sizeof (ElfW(Phdr)) ||
       ehdr.e_phnum == 0 ||
-      ehdr.e_phnum > GUM_ELF_MAX_PHDRS)
+      ehdr.e_phnum == PN_XNUM)
   {
     return FALSE;
   }
 
+  gum_metal_array_ensure_capacity (buffer, ehdr.e_phnum);
   if (!_gum_memory_read_page_into (GSIZE_TO_POINTER (header + ehdr.e_phoff),
-      ehdr.e_phnum * sizeof (ElfW(Phdr)), (guint8 *) phdrs->items))
+      ehdr.e_phnum * sizeof (ElfW(Phdr)), buffer->data))
   {
     return FALSE;
   }
+  phdrs->items = buffer->data;
   phdrs->count = ehdr.e_phnum;
 
   return gum_phdrs_describe_dynamic_of (phdrs, lm);
@@ -575,18 +625,19 @@ gum_identify_mapped_file (const GumMappedFile * file,
 }
 
 gboolean
-_gum_stalker_cache_identify_own_unit (GumStalkerCacheUnit * unit)
+_gum_stalker_cache_describe_own_module (GumFoundStalkerCacheModuleFunc func,
+                                        gpointer user_data)
 {
   const ElfW(Ehdr) * ehdr = &__ehdr_start;
   GumElfProgramHeaders phdrs;
   GumAddress bias;
   guint i;
+  guint8 id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
+  GumMetalArray segments;
   GumStalkerCacheModule module;
+  gboolean identified;
 
-  if (ehdr->e_phnum > GUM_ELF_MAX_PHDRS)
-    return FALSE;
-  memcpy (phdrs.items, (const guint8 *) ehdr + ehdr->e_phoff,
-      ehdr->e_phnum * sizeof (ElfW(Phdr)));
+  phdrs.items = (const ElfW(Phdr) *) ((const guint8 *) ehdr + ehdr->e_phoff);
   phdrs.count = ehdr->e_phnum;
 
   bias = 0;
@@ -601,12 +652,21 @@ _gum_stalker_cache_identify_own_unit (GumStalkerCacheUnit * unit)
     }
   }
 
-  gum_describe_module (bias, &phdrs, unit->id, &module);
-  unit->base = module.base;
-  unit->size = module.size;
+  gum_metal_array_init (&segments, sizeof (GumStalkerCacheSegment));
+  gum_describe_module (bias, &phdrs, gum_query_page_size (), id, &segments,
+      &module);
 
-  return module.id != NULL ||
-      gum_identify_mapped_module (module.base, unit->id);
+  identified = module.id != NULL ||
+      gum_identify_mapped_module (module.base, id);
+  if (identified)
+  {
+    module.id = id;
+    func (&module, user_data);
+  }
+
+  gum_metal_array_free (&segments);
+
+  return identified;
 }
 
 void

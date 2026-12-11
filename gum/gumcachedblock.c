@@ -291,7 +291,7 @@ gum_cache_load_init (GumCacheLoad * self,
 
   real_offset = GUM_ADDRESS (block->real_start) - unit->base;
   if (!_gum_cached_block_is_well_formed (cached) ||
-      header->real_size > unit->size - real_offset)
+      !_gum_stalker_cache_unit_covers (unit, real_offset, header->real_size))
   {
     return FALSE;
   }
@@ -333,7 +333,8 @@ gum_cache_load_init (GumCacheLoad * self,
     const GumStalkerCacheUnit * target_unit;
 
     target_unit = self->units[header->call_target_unit];
-    if (header->call_target_offset >= target_unit->size ||
+    if (!_gum_stalker_cache_unit_covers (target_unit,
+          header->call_target_offset, 1) ||
         !_gum_store_image_call_verdict_holds (store, header->flags,
           target_unit->base + header->call_target_offset))
     {
@@ -501,7 +502,7 @@ gum_cache_load_resolve (GumCacheLoad * self,
       if (fixup->arg >= header->n_units)
         return FALSE;
       unit = self->units[fixup->arg];
-      if (fixup->value >= unit->size)
+      if (!_gum_stalker_cache_unit_covers (unit, fixup->value, 1))
         return FALSE;
       *value = unit->base + fixup->value;
       return TRUE;

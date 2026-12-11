@@ -17,6 +17,7 @@ G_BEGIN_DECLS
 typedef struct _GumStalkerCache GumStalkerCache;
 typedef struct _GumStalkerCacheRecipe GumStalkerCacheRecipe;
 typedef struct _GumStalkerCacheUnit GumStalkerCacheUnit;
+typedef struct _GumStalkerCacheSegment GumStalkerCacheSegment;
 typedef struct _GumStalkerCacheRecord GumStalkerCacheRecord;
 typedef struct _GumStalkerCacheBlob GumStalkerCacheBlob;
 typedef struct _GumStalkerCacheView GumStalkerCacheView;
@@ -37,10 +38,18 @@ struct _GumStalkerCacheUnit
   guint8 id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
   GumAddress base;
   gsize size;
+  GumStalkerCacheSegment * segments;
+  guint n_segments;
   gboolean duplicated;
 
   GumStalkerCacheUnit * next_copy;
   guint claim;
+};
+
+struct _GumStalkerCacheSegment
+{
+  gsize offset;
+  gsize size;
 };
 
 struct _GumStalkerCacheRecord
@@ -125,12 +134,10 @@ G_GNUC_INTERNAL void _gum_stalker_cache_image_add_manifest_entry (
     GumStalkerCacheImage * self, guint64 key, guint64 checksum,
     gboolean dead);
 
-G_GNUC_INTERNAL gboolean _gum_stalker_cache_identify_own_unit (
-    GumStalkerCacheUnit * unit);
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_can_identify_own_unit (void);
 
 G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_new (
-    const gchar * directory, const GumStalkerCacheUnit * own_unit,
-    GError ** error);
+    const gchar * directory, GError ** error);
 G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_ref (
     GumStalkerCache * self);
 G_GNUC_INTERNAL void _gum_stalker_cache_unref (GumStalkerCache * self);
@@ -141,6 +148,8 @@ G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_get_own_unit (
     GumStalkerCache * self);
 G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_find_unit (
     GumStalkerCache * self, GumAddress address);
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_unit_covers (
+    const GumStalkerCacheUnit * unit, guint64 offset, guint64 size);
 G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_resolve_unit (
     GumStalkerCache * self, const GumStalkerCacheUnit * home,
     const guint8 * id);

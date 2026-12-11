@@ -326,7 +326,10 @@ typedef gint (* DataModuleFunc) (void);
 
 struct _OwnUnitMatch
 {
-  GumStalkerCacheUnit own_unit;
+  guint8 id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
+  GumAddress base;
+  gsize size;
+  GArray * segments;
   GumStalkerCacheModuleTracker * tracker;
   guint n_matches;
 };
@@ -894,6 +897,8 @@ static gboolean collect_mapped_range (const GumRangeDetails * details,
 static void count_leaf_call (GumInvocationContext * ic, gpointer user_data);
 static void assert_cache_growth (goffset size_before, goffset size_after,
     guint n_transforms);
+static void capture_own_module (const GumStalkerCacheModule * module,
+    gpointer user_data);
 static void check_own_unit_match (const GumStalkerCacheModule * module,
     gpointer user_data);
 static void assert_cache_dir_refused (GumStalkerCacheObstacle obstacle,
@@ -1174,10 +1179,13 @@ TESTCASE (cache_own_unit_should_match_module_tracker)
   OwnUnitMatch match;
   GumModule * module;
 
-  g_assert_true (_gum_stalker_cache_identify_own_unit (&match.own_unit));
+  match.segments = g_array_new (FALSE, FALSE, sizeof (GumStalkerCacheSegment));
+  g_assert_true (_gum_stalker_cache_describe_own_module (capture_own_module,
+      &match));
+  g_assert_cmpuint (match.segments->len, !=, 0);
 
   module = gum_process_find_module_by_address (GUM_ADDRESS (gum_stalker_new));
-  g_assert_cmphex (match.own_unit.base, ==,
+  g_assert_cmphex (match.base, ==,
       gum_module_get_range (module)->base_address);
   g_object_unref (module);
 
@@ -1188,6 +1196,8 @@ TESTCASE (cache_own_unit_should_match_module_tracker)
   _gum_stalker_cache_module_tracker_free (match.tracker);
 
   g_assert_cmpuint (match.n_matches, ==, 1);
+
+  g_array_unref (match.segments);
 }
 
 TESTCASE (cache_support_should_be_reported)
@@ -9908,17 +9918,32 @@ block_starts_contain (GArray * starts,
 }
 
 static void
+capture_own_module (const GumStalkerCacheModule * module,
+                    gpointer user_data)
+{
+  OwnUnitMatch * match = user_data;
+
+  memcpy (match->id, module->id, sizeof (match->id));
+  match->base = module->base;
+  match->size = module->size;
+  g_array_append_vals (match->segments, module->segments, module->n_segments);
+}
+
+static void
 check_own_unit_match (const GumStalkerCacheModule * module,
                       gpointer user_data)
 {
   OwnUnitMatch * match = user_data;
-  const GumStalkerCacheUnit * own_unit = &match->own_unit;
   guint8 id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
 
-  if (module->base != own_unit->base)
+  if (module->base != match->base)
     return;
 
-  g_assert_cmpuint (module->size, ==, own_unit->size);
+  g_assert_cmpuint (module->size, ==, match->size);
+  g_assert_cmpmem (module->segments,
+      module->n_segments * sizeof (GumStalkerCacheSegment),
+      match->segments->data,
+      match->segments->len * sizeof (GumStalkerCacheSegment));
 
   if (module->id != NULL)
   {
@@ -9929,7 +9954,7 @@ check_own_unit_match (const GumStalkerCacheModule * module,
     g_assert_true (_gum_stalker_cache_module_tracker_identify_module (
         match->tracker, module->base, id));
   }
-  g_assert_cmpmem (id, sizeof (id), own_unit->id, sizeof (own_unit->id));
+  g_assert_cmpmem (id, sizeof (id), match->id, sizeof (match->id));
 
   match->n_matches++;
 }

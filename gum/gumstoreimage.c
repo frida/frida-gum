@@ -799,8 +799,8 @@ gum_store_image_block_is_valid (GumStoreImage * self,
   GumStalker * stalker = store->stalker;
   const GumStalkerCacheUnit * unit = self->unit;
 
-  if (entry->real_offset >= unit->size ||
-      entry->real_size > unit->size - entry->real_offset ||
+  if (!_gum_stalker_cache_unit_covers (unit, entry->real_offset,
+        entry->real_size) ||
       (entry->unit_mask & self->unresolved_units) != 0 ||
       (entry->region_mask & self->unresolved_regions) != 0)
   {
