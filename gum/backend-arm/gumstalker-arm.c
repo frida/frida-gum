@@ -4196,6 +4196,11 @@ gum_stalker_iterator_handle_thumb_branch_insn (GumStalkerIterator * self,
       gum_exec_block_virtualize_thumb_ret_insn (block, &target, FALSE, 0, gc);
       gum_thumb_relocator_skip_one (gc->thumb_relocator);
       break;
+    case ARM_INS_ADD:
+      gum_stalker_get_target_address (insn, TRUE, &target, &mask);
+      gum_exec_block_virtualize_thumb_branch_insn (block, &target, arm->cc,
+          ARM_REG_INVALID, &writeback, gc);
+      break;
     case ARM_INS_POP:
     case ARM_INS_LDM:
       gum_stalker_get_target_address (insn, TRUE, &target, &mask);
@@ -4554,8 +4559,8 @@ gum_stalker_get_target_address (const cs_insn * insn,
     case ARM_INS_ADD:
     case ARM_INS_SUB:
     {
-      cs_arm_op * base = &arm->operands[1];
-      cs_arm_op * index = &arm->operands[2];
+      cs_arm_op * base = &arm->operands[(arm->op_count == 2) ? 0 : 1];
+      cs_arm_op * index = &arm->operands[(arm->op_count == 2) ? 1 : 2];
 
       g_assert (base->type == ARM_OP_REG);
 
@@ -5927,13 +5932,37 @@ gum_exec_ctx_write_thumb_mov_branch_target (GumExecCtx * ctx,
     }
     case GUM_TARGET_DIRECT_REG_SHIFT:
     {
-      g_assert_not_reached ();
+      const GumBranchDirectRegShift * value = &target->value.direct_reg_shift;
+      arm_reg index_reg;
+
+      g_assert (value->shifter == ARM_SFT_INVALID);
+
+      gum_exec_ctx_thumb_load_real_register_into (ctx, reg, value->base, gc);
+
+      index_reg = (reg != ARM_REG_R0) ? ARM_REG_R0 : ARM_REG_R1;
+      gum_thumb_writer_put_push_regs (cw, 1, index_reg);
+      gum_exec_ctx_thumb_load_real_register_into (ctx, index_reg, value->index,
+          gc);
+      gum_thumb_writer_put_add_reg_reg (cw, reg, index_reg);
+      gum_thumb_writer_put_pop_regs (cw, 1, index_reg);
+
+      gum_thumb_writer_put_or_reg_reg_imm (cw, reg, reg, 0x1);
+
       break;
     }
     case GUM_TARGET_INDIRECT_REG_OFFSET:
     {
       const GumBranchIndirectRegOffset * value =
           &target->value.indirect_reg_offset;
+
+      if (value->reg == ARM_REG_PC)
+      {
+        gum_thumb_writer_put_ldr_reg_address (cw, reg,
+            ((GUM_ADDRESS (gc->instruction->start) + 4) &
+            ~((GumAddress) (4 - 1))) + value->offset);
+        gum_thumb_writer_put_ldr_reg_reg (cw, reg, reg);
+        break;
+      }
 
       g_assert (value->offset >= 0);
 
@@ -5980,7 +6009,8 @@ gum_exec_ctx_write_thumb_mov_branch_target (GumExecCtx * ctx,
       /* Add Thumb bit. */
       gum_thumb_writer_put_add_reg_imm (cw, offset_reg, 1);
 
-      /* Now we have an offset we can add to the base. */
+      /* Now we have an offset we can add to the PC. */
+      gum_exec_ctx_thumb_load_real_register_into (ctx, reg, ARM_REG_PC, gc);
       gum_thumb_writer_put_add_reg_reg_reg (cw, reg, reg, offset_reg);
 
       gum_thumb_writer_put_pop_regs (cw, 1, offset_reg);

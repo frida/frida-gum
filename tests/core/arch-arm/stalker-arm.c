@@ -150,6 +150,11 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_it_scratch_regs)
   TESTENTRY (thumb_tbb)
   TESTENTRY (thumb_tbh)
+  TESTENTRY (thumb_tbb_with_base_register)
+  TESTENTRY (thumb_add_pc_reg)
+  TESTENTRY (thumb_mov_pc_pc)
+  TESTENTRY (thumb_ldr_pc_literal_at_unaligned_pc)
+  TESTENTRY (thumb_ldr_pc_negative_literal)
 
   TESTENTRY (arm_call_probe)
   TESTENTRY (thumb_call_probe)
@@ -3787,6 +3792,100 @@ TESTCASE (thumb_tbh)
   g_assert_cmpuint (fixture->sink->events->length, ==, 1);
 
   GUM_ASSERT_EVENT_ADDR (ret, 0, location, func + 24 + 1);
+}
+
+TESTCODE (thumb_tbb_with_base_register,
+  0x00, 0xb5,             /* push {lr}            */
+  0x00, 0x20,             /* movs r0, 0           */
+  0x01, 0x22,             /* movs r2, 1           */
+  0x03, 0xa1,             /* adr r1, table        */
+  0xd1, 0xe8, 0x02, 0xf0, /* tbb [r1, r2]         */
+  0x40, 0x1c,             /* adds r0, r0, 1       */
+  0x80, 0x1c,             /* adds r0, r0, 2       */
+  0x00, 0xbd,             /* pop {pc}             */
+  0x00, 0xbf,             /* nop                  */
+  /* table:                                       */
+  0x00, 0x01, 0x00, 0x00,
+);
+
+TESTCASE (thumb_tbb_with_base_register)
+{
+  INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_tbb_with_base_register, 2);
+}
+
+TESTCODE (thumb_add_pc_reg,
+  0x00, 0xb5,             /* push {lr}            */
+  0x00, 0x20,             /* movs r0, 0           */
+  0x04, 0x21,             /* movs r1, 4           */
+  0x8f, 0x44,             /* add pc, r1           */
+  0x01, 0x30,             /* adds r0, 1           */
+  0x02, 0x30,             /* adds r0, 2           */
+  0x04, 0x30,             /* adds r0, 4           */
+  0x08, 0x30,             /* adds r0, 8           */
+  0x00, 0xbd,             /* pop {pc}             */
+);
+
+TESTCASE (thumb_add_pc_reg)
+{
+  INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_add_pc_reg, 8);
+}
+
+TESTCODE (thumb_mov_pc_pc,
+  0x00, 0xb5,             /* push {lr}            */
+  0x00, 0x20,             /* movs r0, 0           */
+  0xff, 0x46,             /* mov pc, pc           */
+  0x01, 0x30,             /* adds r0, 1           */
+  0x02, 0x30,             /* adds r0, 2           */
+  0x00, 0xbd,             /* pop {pc}             */
+);
+
+TESTCASE (thumb_mov_pc_pc)
+{
+  INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_mov_pc_pc, 2);
+}
+
+TESTCODE (thumb_ldr_pc_literal_at_unaligned_pc,
+  0x00, 0xb5,             /* push {lr}            */
+  0x05, 0x20,             /* movs r0, 5           */
+  0x00, 0xbf,             /* nop                  */
+  0xdf, 0xf8, 0x04, 0xf0, /* ldr.w pc, [pc, #4]   */
+  0x0a, 0xde,             /* udf 0x10             */
+  /* target_addr:                                 */
+  0xaa, 0xbb, 0xcc, 0xdd,
+  /* target:                                      */
+  0x01, 0x30,             /* adds r0, 1           */
+  0x00, 0xbd,             /* pop {pc}             */
+);
+
+TESTCASE (thumb_ldr_pc_literal_at_unaligned_pc)
+{
+  GumAddress func;
+
+  func = DUP_TESTCODE (thumb_ldr_pc_literal_at_unaligned_pc);
+  patch_code_pointer (func, 12, func + 16 + 1);
+
+  g_assert_cmpuint (FOLLOW_AND_INVOKE (func + 1), ==, 6);
+}
+
+TESTCODE (thumb_ldr_pc_negative_literal,
+  /* target_addr:                                 */
+  0xaa, 0xbb, 0xcc, 0xdd,
+  /* entry:                                       */
+  0x00, 0xb5,             /* push {lr}            */
+  0x5f, 0xf8, 0x08, 0xf0, /* ldr.w pc, [pc, #-8]  */
+  /* target:                                      */
+  0x07, 0x20,             /* movs r0, 7           */
+  0x00, 0xbd,             /* pop {pc}             */
+);
+
+TESTCASE (thumb_ldr_pc_negative_literal)
+{
+  GumAddress func;
+
+  func = DUP_TESTCODE (thumb_ldr_pc_negative_literal);
+  patch_code_pointer (func, 0, func + 10 + 1);
+
+  g_assert_cmpuint (FOLLOW_AND_INVOKE (func + 4 + 1), ==, 7);
 }
 
 TESTCODE (self_modifying_code_should_be_detected,
