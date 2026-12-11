@@ -78,6 +78,7 @@ typedef struct _GumBranchTarget GumBranchTarget;
 typedef struct _GumBranchDirectAddress GumBranchDirectAddress;
 typedef struct _GumBranchDirectRegOffset GumBranchDirectRegOffset;
 typedef struct _GumBranchDirectRegShift GumBranchDirectRegShift;
+typedef struct _GumBranchDirectAlu GumBranchDirectAlu;
 typedef struct _GumBranchIndirectRegOffset GumBranchIndirectRegOffset;
 typedef struct _GumBranchIndirectRegShift GumBranchIndirectRegShift;
 typedef struct _GumBranchIndirectPcrelTable GumBranchIndirectPcrelTable;
@@ -182,8 +183,10 @@ static void gum_generator_context_put_load_real_register (
 static void gum_generator_context_put_store_real_register (
     GumGeneratorContext * gc, arm_reg target_register, arm_reg value_reg);
 static void gum_generator_context_put_pop_into_cpu_context (
-    GumGeneratorContext * gc, arm_reg base_reg, guint16 mask,
-    gboolean write_back);
+    GumGeneratorContext * gc, const GumBranchIndirectRegOffset * value,
+    guint16 mask);
+static void gum_generator_context_put_adjust_reg (GumGeneratorContext * gc,
+    arm_reg reg, gssize delta);
 static gint gum_scratch_shadow_offset (arm_reg reg);
 static gboolean gum_is_scratch_reg (arm_reg reg);
 static gint gum_cpu_context_offset_of (arm_reg reg);
@@ -289,6 +292,7 @@ enum _GumBranchTargetType
   GUM_TARGET_DIRECT_ADDRESS,
   GUM_TARGET_DIRECT_REG_OFFSET,
   GUM_TARGET_DIRECT_REG_SHIFT,
+  GUM_TARGET_DIRECT_ALU,
   GUM_TARGET_INDIRECT_REG_OFFSET,
   GUM_TARGET_INDIRECT_REG_SHIFT,
   GUM_TARGET_INDIRECT_PCREL_TABLE
@@ -321,11 +325,16 @@ struct _GumBranchDirectRegShift
   guint32 shift_value;
 };
 
+struct _GumBranchDirectAlu
+{
+  guint32 instruction;
+};
+
 struct _GumBranchIndirectRegOffset
 {
   arm_reg reg;
   gssize offset;
-  gboolean write_back;
+  gssize write_back_offset;
 };
 
 struct _GumBranchIndirectRegShift
@@ -353,6 +362,7 @@ struct _GumBranchTarget
     GumBranchDirectAddress direct_address;
     GumBranchDirectRegOffset direct_reg_offset;
     GumBranchDirectRegShift direct_reg_shift;
+    GumBranchDirectAlu direct_alu;
     GumBranchIndirectRegOffset indirect_reg_offset;
     GumBranchIndirectRegShift indirect_reg_shift;
     GumBranchIndirectPcrelTable indirect_pcrel_table;
@@ -501,6 +511,8 @@ static guint16 gum_it_block_touched_scratch_mask (GumGeneratorContext * gc,
 
 static void gum_stalker_get_target_address (const cs_insn * insn,
     gboolean thumb, GumBranchTarget * target, guint16 * mask);
+static void gum_stalker_get_alu_target_address (const cs_insn * insn,
+    GumBranchTarget * target);
 static void gum_stalker_get_writeback (const cs_insn * insn,
     GumWriteback * writeback);
 
@@ -744,6 +756,17 @@ gboolean
 gum_stalker_is_supported (void)
 {
   return TRUE;
+}
+
+static void
+gum_generator_context_put_adjust_reg (GumGeneratorContext * gc,
+                                      arm_reg reg,
+                                      gssize delta)
+{
+  if (delta > 0)
+    gum_generator_context_put_add_reg_reg_imm (gc, reg, reg, delta);
+  else if (delta < 0)
+    gum_generator_context_put_sub_reg_reg_imm (gc, reg, reg, -delta);
 }
 
 static void
@@ -1337,15 +1360,19 @@ gum_generator_context_put_store_real_register (GumGeneratorContext * gc,
 }
 
 static void
-gum_generator_context_put_pop_into_cpu_context (GumGeneratorContext * gc,
-                                                arm_reg base_reg,
-                                                guint16 mask,
-                                                gboolean write_back)
+gum_generator_context_put_pop_into_cpu_context (
+    GumGeneratorContext * gc,
+    const GumBranchIndirectRegOffset * value,
+    guint16 mask)
 {
+  gssize first_offset, write_back_delta;
   guint offset = 0;
   guint i;
 
-  gum_generator_context_put_load_real_register (gc, ARM_REG_R1, base_reg);
+  gum_generator_context_put_load_real_register (gc, ARM_REG_R1, value->reg);
+
+  first_offset = value->offset - (4 * (gssize) gum_count_bits_set (mask));
+  gum_generator_context_put_adjust_reg (gc, ARM_REG_R1, first_offset);
 
   for (i = 0; i != 16; i++)
   {
@@ -1358,11 +1385,12 @@ gum_generator_context_put_pop_into_cpu_context (GumGeneratorContext * gc,
     offset += 4;
   }
 
-  if (write_back)
+  if (value->write_back_offset != 0)
   {
-    gum_generator_context_put_add_reg_reg_imm (gc, ARM_REG_R1, ARM_REG_R1,
-        offset + 4);
-    gum_generator_context_put_store_real_register (gc, base_reg, ARM_REG_R1);
+    write_back_delta = value->write_back_offset - first_offset;
+    gum_generator_context_put_adjust_reg (gc, ARM_REG_R1, write_back_delta);
+    gum_generator_context_put_store_real_register (gc, value->reg,
+        ARM_REG_R1);
   }
 }
 
@@ -4112,8 +4140,28 @@ gum_stalker_iterator_arm_keep (GumStalkerIterator * self)
         break;
       case ARM_INS_POP:
       case ARM_INS_LDM:
+      case ARM_INS_LDMIB:
+      case ARM_INS_LDMDA:
+      case ARM_INS_LDMDB:
         gum_exec_block_virtualize_arm_ret_insn (block, &target, arm->cc, TRUE,
             mask, gc);
+        break;
+      case ARM_INS_AND:
+      case ARM_INS_EOR:
+      case ARM_INS_RSB:
+      case ARM_INS_ADC:
+      case ARM_INS_SBC:
+      case ARM_INS_RSC:
+      case ARM_INS_ORR:
+      case ARM_INS_BIC:
+      case ARM_INS_MVN:
+      case ARM_INS_LSL:
+      case ARM_INS_LSR:
+      case ARM_INS_ASR:
+      case ARM_INS_ROR:
+      case ARM_INS_RRX:
+        gum_exec_block_virtualize_arm_branch_insn (block, &target, arm->cc,
+            &writeback, gc);
         break;
       case ARM_INS_SMC:
       case ARM_INS_HVC:
@@ -4205,6 +4253,7 @@ gum_stalker_iterator_handle_thumb_branch_insn (GumStalkerIterator * self,
       break;
     case ARM_INS_POP:
     case ARM_INS_LDM:
+    case ARM_INS_LDMDB:
       gum_stalker_get_target_address (insn, TRUE, &target, &mask);
       gum_exec_block_virtualize_thumb_ret_insn (block, &target, TRUE, mask, gc);
       gum_thumb_relocator_skip_one (gc->thumb_relocator);
@@ -4465,7 +4514,7 @@ gum_stalker_get_target_address (const cs_insn * insn,
 
       value->reg = ARM_REG_SP;
       value->offset = 0;
-      value->write_back = TRUE;
+      value->write_back_offset = 4 * insn->detail->arm.op_count;
 
       for (i = 0; i != insn->detail->arm.op_count; i++)
       {
@@ -4486,31 +4535,52 @@ gum_stalker_get_target_address (const cs_insn * insn,
       break;
     }
     case ARM_INS_LDM:
+    case ARM_INS_LDMIB:
+    case ARM_INS_LDMDA:
+    case ARM_INS_LDMDB:
     {
       GumBranchIndirectRegOffset * value = &target->value.indirect_reg_offset;
+      gssize size, write_back_offset;
       guint8 i;
 
       target->type = GUM_TARGET_INDIRECT_REG_OFFSET;
 
       value->reg = op1->reg;
-      value->offset = 0;
-      value->write_back = insn->detail->arm.writeback;
 
       for (i = 1; i != insn->detail->arm.op_count; i++)
       {
         cs_arm_op * op = &arm->operands[i];
 
-        if (op->reg == ARM_REG_PC)
-        {
-          value->offset = (i - 1) * 4;
-        }
-        else
+        if (op->reg != ARM_REG_PC)
         {
           GumArmRegInfo ri;
           gum_arm_reg_describe (op->reg, &ri);
           *mask |= 1 << ri.index;
         }
       }
+
+      size = 4 * (insn->detail->arm.op_count - 1);
+      switch (insn->id)
+      {
+        case ARM_INS_LDM:
+          value->offset = size - 4;
+          write_back_offset = size;
+          break;
+        case ARM_INS_LDMIB:
+          value->offset = size;
+          write_back_offset = size;
+          break;
+        case ARM_INS_LDMDA:
+          value->offset = 0;
+          write_back_offset = -size;
+          break;
+        default:
+          value->offset = -4;
+          write_back_offset = -size;
+          break;
+      }
+      value->write_back_offset =
+          insn->detail->arm.writeback ? write_back_offset : 0;
 
       break;
     }
@@ -4527,7 +4597,7 @@ gum_stalker_get_target_address (const cs_insn * insn,
 
         value->reg = op2->mem.base;
         value->offset = op2->mem.disp;
-        value->write_back = FALSE;
+        value->write_back_offset = 0;
       }
       else
       {
@@ -4550,6 +4620,12 @@ gum_stalker_get_target_address (const cs_insn * insn,
 
       cs_arm_op * op2 = &arm->operands[1];
 
+      if (op2->type != ARM_OP_REG)
+      {
+        gum_stalker_get_alu_target_address (insn, target);
+        break;
+      }
+
       target->type = GUM_TARGET_DIRECT_REG_OFFSET;
 
       value->reg = op2->reg;
@@ -4566,7 +4642,11 @@ gum_stalker_get_target_address (const cs_insn * insn,
 
       g_assert (base->type == ARM_OP_REG);
 
-      if (index->type == ARM_OP_REG)
+      if (arm->op_count > 3 || index->shift.type >= ARM_SFT_RRX)
+      {
+        gum_stalker_get_alu_target_address (insn, target);
+      }
+      else if (index->type == ARM_OP_REG)
       {
         GumBranchDirectRegShift * value = &target->value.direct_reg_shift;
 
@@ -4609,8 +4689,23 @@ gum_stalker_get_target_address (const cs_insn * insn,
       break;
     }
     default:
-      g_assert_not_reached ();
+      gum_stalker_get_alu_target_address (insn, target);
+      break;
   }
+}
+
+static void
+gum_stalker_get_alu_target_address (const cs_insn * insn,
+                                    GumBranchTarget * target)
+{
+  GumBranchDirectAlu * value = &target->value.direct_alu;
+  guint32 word;
+
+  memcpy (&word, insn->bytes, sizeof (word));
+
+  target->type = GUM_TARGET_DIRECT_ALU;
+
+  value->instruction = GUINT32_FROM_LE (word);
 }
 
 static void
@@ -5848,6 +5943,68 @@ gum_exec_ctx_write_arm_mov_branch_target (GumExecCtx * ctx,
 
       break;
     }
+    case GUM_TARGET_DIRECT_ALU: /* E.g. 'EOR pc, r1, r2' */
+    {
+      const GumBranchDirectAlu * value = &target->value.direct_alu;
+      const guint field_shifts[] = { 16, 0, 8 };
+      const arm_reg candidates[] = {
+        ARM_REG_R0, ARM_REG_R1, ARM_REG_R2, ARM_REG_R3, ARM_REG_R12
+      };
+      arm_reg temps[G_N_ELEMENTS (field_shifts)];
+      guint32 insn, opcode;
+      GumArmRegInfo ri;
+      guint n_temps, i, source;
+
+      n_temps = 0;
+      for (i = 0; n_temps != G_N_ELEMENTS (temps); i++)
+      {
+        if (candidates[i] != reg)
+          temps[n_temps++] = candidates[i];
+      }
+
+      gum_arm_writer_put_push_regs (cw, 3, temps[0], temps[1], temps[2]);
+
+      gum_arm_writer_put_ldr_reg_reg_offset (cw, temps[0], ARM_REG_R10,
+          G_STRUCT_OFFSET (GumCpuContext, cpsr));
+      gum_arm_writer_put_mov_cpsr_reg (cw, temps[0]);
+
+      gum_arm_reg_describe (reg, &ri);
+      insn = (value->instruction & 0x0fef0fff) | 0xe0000000 | (ri.index << 12);
+      opcode = (insn >> 21) & 0xf;
+
+      for (i = 0; i != G_N_ELEMENTS (field_shifts); i++)
+      {
+        guint shift = field_shifts[i];
+        gboolean is_register_field;
+
+        switch (shift)
+        {
+          case 16:
+            is_register_field = opcode != 0xd && opcode != 0xf;
+            break;
+          case 0:
+            is_register_field = (insn & (1 << 25)) == 0;
+            break;
+          default:
+            is_register_field = (insn & ((1 << 25) | (1 << 4))) == (1 << 4);
+            break;
+        }
+        if (!is_register_field)
+          continue;
+
+        source = (insn >> shift) & 0xf;
+        gum_exec_ctx_arm_load_real_register_into (ctx, temps[i],
+            (source == 15) ? ARM_REG_PC : gum_arm_reg_from_index (source), gc);
+        gum_arm_reg_describe (temps[i], &ri);
+        insn = (insn & ~(0xfU << shift)) | (ri.index << shift);
+      }
+
+      gum_arm_writer_put_instruction (cw, insn);
+
+      gum_arm_writer_put_pop_regs (cw, 3, temps[0], temps[1], temps[2]);
+
+      break;
+    }
     case GUM_TARGET_INDIRECT_REG_OFFSET: /* E.g. 'LDR pc, [r3, #4]' */
     {
       const GumBranchIndirectRegOffset * value =
@@ -6669,8 +6826,7 @@ gum_exec_block_virtualize_arm_ret_insn (GumExecBlock * block,
 
     g_assert (target->type == GUM_TARGET_INDIRECT_REG_OFFSET);
 
-    gum_generator_context_put_pop_into_cpu_context (gc, tv->reg, mask,
-        tv->write_back);
+    gum_generator_context_put_pop_into_cpu_context (gc, tv, mask);
   }
 
   gum_exec_block_arm_close_prolog_and_resume (block, gc);
@@ -6705,7 +6861,7 @@ gum_exec_block_virtualize_thumb_ret_insn (GumExecBlock * block,
 
     g_assert (target->type == GUM_TARGET_INDIRECT_REG_OFFSET);
 
-    gum_generator_context_put_pop_into_cpu_context (gc, tv->reg, mask, TRUE);
+    gum_generator_context_put_pop_into_cpu_context (gc, tv, mask);
   }
 
   gum_exec_block_thumb_close_prolog_and_resume (block, gc);

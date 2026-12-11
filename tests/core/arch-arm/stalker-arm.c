@@ -138,6 +138,15 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_ldr_pc_index)
   TESTENTRY (arm_ldr_pc_subtracted_index)
   TESTENTRY (arm_stm_of_every_reg)
+  TESTENTRY (arm_eor_pc)
+  TESTENTRY (arm_lsl_pc)
+  TESTENTRY (arm_adc_pc)
+  TESTENTRY (arm_add_pc_rrx)
+  TESTENTRY (arm_add_pc_rotated_imm)
+  TESTENTRY (arm_sub_pc_register_shifted_register)
+  TESTENTRY (arm_ldmdb_pc)
+  TESTENTRY (arm_ldmib_pc)
+  TESTENTRY (arm_ldmda_pc)
   TESTENTRY (arm_add_pc)
   TESTENTRY (arm_ldmia_pc)
 
@@ -162,6 +171,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_ldr_pc_negative_literal)
   TESTENTRY (thumb2_ldr_pc_shifted_index)
   TESTENTRY (thumb2_ldr_pc_negative_offset)
+  TESTENTRY (thumb2_ldmdb_pc)
 
   TESTENTRY (arm_call_probe)
   TESTENTRY (thumb_call_probe)
@@ -3383,6 +3393,190 @@ TESTCASE (arm_stm_of_every_reg)
   INVOKE_ARM_EXPECTING (GUM_NOTHING, arm_stm_of_every_reg, 0xfffffff8);
 }
 
+TESTCODE (arm_eor_pc,
+  0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0 */
+  0x00, 0x20, 0xa0, 0xe3, /* mov r2, 0      */
+  0x08, 0x10, 0x8f, 0xe2, /* add r1, pc, 8  */
+  0x02, 0xf0, 0x21, 0xe0, /* eor pc, r1, r2 */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10       */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10       */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, 1  */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr     */
+);
+
+TESTCASE (arm_eor_pc)
+{
+  GumAddress func;
+
+  func = INVOKE_ARM_EXPECTING (GUM_BLOCK, arm_eor_pc, 1);
+
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT + 1);
+
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 0, start, func);
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 0, end, func + 16);
+
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 1, start, func + 24);
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 1, end, func + 32);
+}
+
+TESTCODE (arm_lsl_pc,
+  0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0 */
+  0x10, 0x10, 0x8f, 0xe2, /* add r1, pc, 16 */
+  0xa1, 0x10, 0xa0, 0xe1, /* lsr r1, r1, 1  */
+  0x81, 0xf0, 0xa0, 0xe1, /* lsl pc, r1, 1  */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10       */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10       */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10       */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, 1  */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr     */
+);
+
+TESTCASE (arm_lsl_pc)
+{
+  GumAddress func;
+
+  func = INVOKE_ARM_EXPECTING (GUM_BLOCK, arm_lsl_pc, 1);
+
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT + 1);
+
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 0, start, func);
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 0, end, func + 16);
+
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 1, start, func + 28);
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 1, end, func + 36);
+}
+
+TESTCODE (arm_adc_pc,
+  0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0   */
+  0x00, 0x20, 0xe0, 0xe3, /* mvn r2, 0        */
+  0x02, 0x20, 0x92, 0xe0, /* adds r2, r2, r2  */
+  0x07, 0x10, 0x8f, 0xe2, /* add r1, pc, 7    */
+  0x00, 0xf0, 0xa1, 0xe2, /* adc pc, r1, 0    */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10         */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10         */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, 1    */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr       */
+);
+
+TESTCASE (arm_adc_pc)
+{
+  GumAddress func;
+
+  func = INVOKE_ARM_EXPECTING (GUM_BLOCK, arm_adc_pc, 1);
+
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT + 1);
+
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 0, end, func + 20);
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 1, start, func + 28);
+}
+
+TESTCODE (arm_add_pc_rrx,
+  0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0             */
+  0x14, 0x10, 0x8f, 0xe2, /* add r1, pc, 20             */
+  0x02, 0x11, 0x41, 0xe2, /* sub r1, r1, 0x80000000     */
+  0x00, 0x20, 0xa0, 0xe3, /* mov r2, 0                  */
+  0x00, 0x00, 0x52, 0xe3, /* cmp r2, 0                  */
+  0x62, 0xf0, 0x81, 0xe0, /* add pc, r1, r2, rrx        */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10                   */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10                   */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, 1              */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr                 */
+);
+
+TESTCASE (arm_add_pc_rrx)
+{
+  INVOKE_ARM_EXPECTING (GUM_BLOCK, arm_add_pc_rrx, 1);
+
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT + 1);
+}
+
+TESTCODE (arm_add_pc_rotated_imm,
+  0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0             */
+  0x04, 0x10, 0x8f, 0xe2, /* add r1, pc, 4              */
+  0x01, 0xff, 0x81, 0xe2, /* add pc, r1, 1, 30          */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10                   */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10                   */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, 1              */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr                 */
+);
+
+TESTCASE (arm_add_pc_rotated_imm)
+{
+  INVOKE_ARM_EXPECTING (GUM_BLOCK, arm_add_pc_rotated_imm, 1);
+
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT + 1);
+}
+
+TESTCODE (arm_sub_pc_register_shifted_register,
+  0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0             */
+  0x10, 0x10, 0x8f, 0xe2, /* add r1, pc, 16             */
+  0x01, 0x30, 0xa0, 0xe3, /* mov r3, 1                  */
+  0x01, 0x20, 0xe0, 0xe3, /* mvn r2, 1                  */
+  0x12, 0xf3, 0x41, 0xe0, /* sub pc, r1, r2, lsl r3     */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10                   */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10                   */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10                   */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, 1              */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr                 */
+);
+
+TESTCASE (arm_sub_pc_register_shifted_register)
+{
+  INVOKE_ARM_EXPECTING (GUM_BLOCK, arm_sub_pc_register_shifted_register, 1);
+
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT + 1);
+}
+
+TESTCODE (arm_ldmdb_pc,
+  0x0d, 0xc0, 0xa0, 0xe1, /* mov r12, sp                       */
+  0x10, 0xd8, 0x2d, 0xe9, /* push {r4, r11, r12, lr, pc}       */
+  0x04, 0xb0, 0x4c, 0xe2, /* sub r11, r12, 4                   */
+  0x07, 0x00, 0xa0, 0xe3, /* mov r0, 7                         */
+  0x10, 0xa8, 0x1b, 0xe9  /* ldmdb r11, {r4, r11, sp, pc}      */
+);
+
+TESTCASE (arm_ldmdb_pc)
+{
+  GumAddress func;
+
+  func = INVOKE_ARM_EXPECTING (GUM_BLOCK, arm_ldmdb_pc, 7);
+
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT);
+
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX, start, func);
+  GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX, end, func + 20);
+}
+
+TESTCODE (arm_ldmib_pc,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}       */
+  0x09, 0x00, 0xa0, 0xe3, /* mov r0, 9           */
+  0x04, 0x10, 0x4d, 0xe2, /* sub r1, sp, 4       */
+  0x08, 0xd0, 0x8d, 0xe2, /* add sp, sp, 8       */
+  0x10, 0x80, 0x91, 0xe9  /* ldmib r1, {r4, pc}  */
+);
+
+TESTCASE (arm_ldmib_pc)
+{
+  INVOKE_ARM_EXPECTING (GUM_BLOCK, arm_ldmib_pc, 9);
+
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT);
+}
+
+TESTCODE (arm_ldmda_pc,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}       */
+  0x0b, 0x00, 0xa0, 0xe3, /* mov r0, 11          */
+  0x04, 0x10, 0x8d, 0xe2, /* add r1, sp, 4       */
+  0x08, 0xd0, 0x8d, 0xe2, /* add sp, sp, 8       */
+  0x10, 0x80, 0x11, 0xe8  /* ldmda r1, {r4, pc}  */
+);
+
+TESTCASE (arm_ldmda_pc)
+{
+  INVOKE_ARM_EXPECTING (GUM_BLOCK, arm_ldmda_pc, 11);
+
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT);
+}
+
 TESTCODE (arm_add_pc,
   0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0 */
   0x04, 0xf0, 0x8f, 0xe2, /* add pc, pc, 4  */
@@ -3986,6 +4180,24 @@ TESTCASE (thumb2_ldr_pc_negative_offset)
     return;
 
   INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb2_ldr_pc_negative_offset, 1);
+}
+
+TESTCODE (thumb2_ldmdb_pc,
+  0x10, 0xb5,             /* push {r4, lr}            */
+  0x0d, 0x20,             /* movs r0, 13              */
+  0x02, 0xa9,             /* add r1, sp, 8            */
+  0x02, 0xb0,             /* add sp, 8                */
+  0x11, 0xe9, 0x10, 0x80, /* ldmdb r1, {r4, pc}       */
+);
+
+TESTCASE (thumb2_ldmdb_pc)
+{
+  if (!check_thumb2_support ())
+    return;
+
+  INVOKE_THUMB_EXPECTING (GUM_BLOCK, thumb2_ldmdb_pc, 13);
+
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT);
 }
 
 TESTCODE (thumb_ldr_pc_literal_at_unaligned_pc,

@@ -298,6 +298,7 @@ gum_thumb_relocator_read_one (GumThumbRelocator * self,
         self->eob = self->eoi = gum_reg_list_contains_pc (insn, 0);
         break;
       case ARM_INS_LDM:
+      case ARM_INS_LDMDB:
         self->eob = self->eoi = gum_reg_list_contains_pc (insn, 1);
         break;
       case ARM_INS_IT:
@@ -359,6 +360,7 @@ gum_thumb_relocator_is_eob_instruction (const cs_insn * instruction)
     case ARM_INS_POP:
       return gum_reg_list_contains_pc (instruction, 0);
     case ARM_INS_LDM:
+    case ARM_INS_LDMDB:
       return gum_reg_list_contains_pc (instruction, 1);
     default:
       return FALSE;

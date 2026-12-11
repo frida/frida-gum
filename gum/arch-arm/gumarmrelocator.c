@@ -262,15 +262,32 @@ gum_arm_relocator_read_one (GumArmRelocator * self,
       self->eoi = FALSE;
       break;
     case ARM_INS_LDR:
-    case ARM_INS_MOV:
-    case ARM_INS_ADD:
+    case ARM_INS_AND:
+    case ARM_INS_EOR:
     case ARM_INS_SUB:
+    case ARM_INS_RSB:
+    case ARM_INS_ADD:
+    case ARM_INS_ADC:
+    case ARM_INS_SBC:
+    case ARM_INS_RSC:
+    case ARM_INS_ORR:
+    case ARM_INS_MOV:
+    case ARM_INS_BIC:
+    case ARM_INS_MVN:
+    case ARM_INS_LSL:
+    case ARM_INS_LSR:
+    case ARM_INS_ASR:
+    case ARM_INS_ROR:
+    case ARM_INS_RRX:
       self->eob = self->eoi = gum_reg_dest_is_pc (insn);
       break;
     case ARM_INS_POP:
       self->eob = self->eoi = gum_reg_list_contains_pc (insn, 0);
       break;
     case ARM_INS_LDM:
+    case ARM_INS_LDMIB:
+    case ARM_INS_LDMDA:
+    case ARM_INS_LDMDB:
       self->eob = self->eoi = gum_reg_list_contains_pc (insn, 1);
       break;
     default:
