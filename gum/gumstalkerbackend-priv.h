@@ -24,6 +24,7 @@ typedef guint GumCodeWriteMode;
 #ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _GumCodeReference GumCodeReference;
 typedef guint GumCodeReferenceKind;
+typedef struct _GumCodeReferenceMark GumCodeReferenceMark;
 #endif
 typedef struct _GumExecCtx GumExecCtx;
 typedef struct _GumThreadCellLayout GumThreadCellLayout;
@@ -51,6 +52,14 @@ struct _GumCodeReference
   GumCachedFixupForm form;
   GumAddress field;
   GumAddress target;
+};
+
+struct _GumCodeReferenceMark
+{
+  guint code_references;
+  guint slow_references;
+  guint code_literals;
+  guint slow_literals;
 };
 
 enum _GumCodeReferenceKind
@@ -177,6 +186,11 @@ G_GNUC_INTERNAL void _gum_code_store_start_logging_references (
 G_GNUC_INTERNAL void _gum_code_store_stop_logging_references (
     GumCodeStore * self, GumMetalArray * references);
 G_GNUC_INTERNAL void _gum_code_store_peek_references (GumCodeStore * self,
+    GumMetalArray * references);
+G_GNUC_INTERNAL void _gum_code_store_mark_references (GumCodeStore * self,
+    GumCodeReferenceMark * mark);
+G_GNUC_INTERNAL void _gum_code_store_collect_references_since (
+    GumCodeStore * self, const GumCodeReferenceMark * mark,
     GumMetalArray * references);
 G_GNUC_INTERNAL void _gum_code_store_log_address (GumCodeStore * self,
     GumAddress field, GumAddress target);

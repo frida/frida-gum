@@ -150,6 +150,7 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_leave_out_blocks_referencing_heap)
     TESTENTRY (cache_should_leave_out_blocks_embedding_indirect_user_data)
     TESTENTRY (cache_should_find_address_keeping_block_out)
+    TESTENTRY (cache_should_leave_out_blocks_branching_outside_units)
     TESTENTRY (cache_should_serve_other_processes)
     TESTENTRY (cache_should_not_duplicate_blocks_committed_by_other_process)
     TESTENTRY (cache_should_serve_blocks_from_image)
@@ -287,6 +288,7 @@ typedef struct _CacheHelperResult CacheHelperResult;
 typedef struct _CacheHelperRun CacheHelperRun;
 typedef struct _HeapReferenceState HeapReferenceState;
 typedef struct _UncacheableAddressState UncacheableAddressState;
+typedef struct _OutsideBranchState OutsideBranchState;
 typedef struct _CacheHeadSlot CacheHeadSlot;
 typedef struct _CacheRecordsHeader CacheRecordsHeader;
 typedef struct _CacheRecordHeader CacheRecordHeader;
@@ -425,6 +427,14 @@ struct _UncacheableAddressState
   guint * heap_counter;
   guint n_transforms;
   guint n_mismatches;
+};
+
+struct _OutsideBranchState
+{
+  gconstpointer entry;
+  guint n_transforms;
+  guint n_entry_transforms;
+  guint n_found;
 };
 
 struct _CacheHeadSlot
@@ -742,6 +752,10 @@ static void embed_user_data_and_keep (GumStalkerIterator * iterator,
 static void put_address_reference (GumStalkerOutput * output,
     gconstpointer address);
 static void reference_heap_and_find_it (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void run_outside_branch_workload (const gchar * cache_dir,
+    OutsideBranchState * state);
+static void keep_and_find_outside_branch (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void run_cache_helper (const gchar * cache_dir,
     const gchar * lzma_cache_dir, gboolean warm, CacheHelperResult * result);
@@ -1669,6 +1683,34 @@ TESTCASE (cache_should_find_address_keeping_block_out)
 
   g_object_unref (transformer);
   g_free (state.heap_counter);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_leave_out_blocks_branching_outside_units)
+{
+  gchar * cache_dir;
+  TestOutsideDetour detour;
+  OutsideBranchState first, second;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  test_util_add_outside_detour (&detour, GUM_FUNCPTR_TO_POINTER (
+      cache_workload));
+
+  run_outside_branch_workload (cache_dir, &first);
+  run_outside_branch_workload (cache_dir, &second);
+
+  test_util_remove_outside_detour (&detour);
+
+  g_assert_cmpuint (first.n_entry_transforms, ==, 1);
+  g_assert_cmpuint (first.n_found, ==, 0);
+
+  g_assert_cmpuint (second.n_entry_transforms, ==, 1);
+  g_assert_cmpuint (second.n_transforms, <, first.n_transforms);
+  g_assert_cmpuint (second.n_found, ==, 0);
+
   remove_cache_dir (cache_dir);
 }
 
@@ -5461,6 +5503,54 @@ reference_heap_and_find_it (GumStalkerIterator * iterator,
   {
     state->n_mismatches++;
   }
+}
+
+static void
+run_outside_branch_workload (const gchar * cache_dir,
+                             OutsideBranchState * state)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  state->entry = gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (
+      cache_workload));
+  state->n_transforms = 0;
+  state->n_entry_transforms = 0;
+  state->n_found = 0;
+
+  inner = gum_stalker_transformer_make_from_callback (
+      keep_and_find_outside_branch, state, NULL);
+  transformer = gum_stalker_transformer_make_cacheable (inner,
+      "outside-branch", NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL,
+      NULL);
+  g_object_unref (inner);
+
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
+      ==, cache_workload (CACHE_WORKLOAD_ITERATIONS));
+
+  g_object_unref (transformer);
+}
+
+static void
+keep_and_find_outside_branch (GumStalkerIterator * iterator,
+                              GumStalkerOutput * output,
+                              gpointer user_data)
+{
+  OutsideBranchState * state = user_data;
+  const cs_insn * insn;
+  GumAddress address;
+
+  state->n_transforms++;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (GUM_ADDRESS (state->entry) == insn->address)
+      state->n_entry_transforms++;
+
+    gum_stalker_iterator_keep (iterator);
+  }
+
+  if (_gum_stalker_iterator_find_uncacheable_address (iterator, &address))
+    state->n_found++;
 }
 
 static void

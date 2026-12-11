@@ -118,6 +118,17 @@
 G_BEGIN_DECLS
 
 typedef struct _TestUtilWorkloadArena TestUtilWorkloadArena;
+#if defined (HAVE_I386) || defined (HAVE_ARM64)
+typedef struct _TestOutsideDetour TestOutsideDetour;
+
+struct _TestOutsideDetour
+{
+  gpointer function;
+  guint8 original[16];
+  guint size;
+  gpointer code;
+};
+#endif
 
 G_GNUC_INTERNAL void _test_util_init (void);
 G_GNUC_INTERNAL void _test_util_deinit (void);
@@ -151,6 +162,11 @@ gconstpointer test_util_workload_arena_get_allocator (
     TestUtilWorkloadArena * self);
 void test_util_workload_arena_reset (TestUtilWorkloadArena * self);
 void test_util_await_thread_parked (GumThreadId thread_id);
+#if defined (HAVE_I386) || defined (HAVE_ARM64)
+void test_util_add_outside_detour (TestOutsideDetour * detour,
+    gpointer function);
+void test_util_remove_outside_detour (TestOutsideDetour * detour);
+#endif
 
 gboolean gum_is_debugger_present (void);
 guint8 gum_try_read_and_write_at (guint8 * a, guint i,

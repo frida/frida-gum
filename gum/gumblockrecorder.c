@@ -12,6 +12,8 @@
 
 #define GUM_CACHE_CONSTANT_LIMIT (1024 * 1024)
 
+static guint gum_count_matching_references (GumMetalArray * references,
+    const GumCodeReference * reference);
 static gboolean gum_block_recorder_can_resolve_reference (
     GumBlockRecorder * self, const GumCodeReference * reference);
 static gboolean gum_block_recorder_owns_address (GumBlockRecorder * self,
@@ -51,6 +53,7 @@ _gum_block_recorder_start (GumBlockRecorder * self,
   self->flags = 0;
   self->call_target = NULL;
 
+  gum_metal_array_remove_all (&self->kept_references);
   gum_metal_array_remove_all (&self->ic_tables);
   gum_metal_array_remove_all (&self->excluded_calls);
   gum_metal_array_remove_all (&self->links);
@@ -185,6 +188,25 @@ _gum_block_recorder_mark_uncacheable (GumBlockRecorder * self)
   self->cacheable = FALSE;
 }
 
+void
+_gum_block_recorder_begin_kept_instruction (GumBlockRecorder * self)
+{
+  if (!self->active)
+    return;
+
+  _gum_code_store_mark_references (self->store, &self->kept_mark);
+}
+
+void
+_gum_block_recorder_end_kept_instruction (GumBlockRecorder * self)
+{
+  if (!self->active)
+    return;
+
+  _gum_code_store_collect_references_since (self->store, &self->kept_mark,
+      &self->kept_references);
+}
+
 gboolean
 _gum_block_recorder_find_uncacheable_address (GumBlockRecorder * self,
                                               GumAddress * address)
@@ -202,7 +224,9 @@ _gum_block_recorder_find_uncacheable_address (GumBlockRecorder * self,
     const GumCodeReference * reference =
         gum_metal_array_element_at (references, i);
 
-    if (!gum_block_recorder_can_resolve_reference (self, reference))
+    if (!gum_block_recorder_can_resolve_reference (self, reference) &&
+        gum_count_matching_references (references, reference) >
+        gum_count_matching_references (&self->kept_references, reference))
     {
       *address = reference->target;
       return TRUE;
@@ -210,6 +234,29 @@ _gum_block_recorder_find_uncacheable_address (GumBlockRecorder * self,
   }
 
   return FALSE;
+}
+
+static guint
+gum_count_matching_references (GumMetalArray * references,
+                               const GumCodeReference * reference)
+{
+  guint count, i;
+
+  count = 0;
+
+  for (i = 0; i != references->length; i++)
+  {
+    const GumCodeReference * candidate =
+        gum_metal_array_element_at (references, i);
+
+    if (candidate->kind == reference->kind &&
+        candidate->target == reference->target)
+    {
+      count++;
+    }
+  }
+
+  return count;
 }
 
 static gboolean

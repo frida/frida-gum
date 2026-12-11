@@ -203,6 +203,7 @@ struct _GumCodeStoreWriters
 #ifdef GUM_HAVE_STALKER_CACHE
   GumMetalArray code_references;
   GumMetalArray slow_references;
+  GumMetalArray pending_references;
 #endif
 };
 

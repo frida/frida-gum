@@ -637,7 +637,7 @@ static void gum_exec_ctx_load_real_register_from_ic_frame_into (
 
 #ifdef GUM_HAVE_STALKER_CACHE
 static void gum_append_code_references (GumMetalArray * references,
-    GumMetalArray * log);
+    GumMetalArray * log, guint start);
 static void gum_cache_image_write_helpers (const GumCacheRecipe * recipe,
     GumCacheImageTemplates * templates);
 static GumAddress gum_take_helper_literal (GumX86Writer * cw, GumAddress value,
@@ -4507,6 +4507,10 @@ gum_stalker_iterator_keep (GumStalkerIterator * self)
   const cs_insn * insn = gc->instruction->ci;
   GumVirtualizationRequirements requirements;
 
+#ifdef GUM_HAVE_STALKER_CACHE
+  _gum_block_recorder_begin_kept_instruction (&block->store->recorder);
+#endif
+
   if ((block->store->key.sink_mask & GUM_EXEC) != 0)
   {
     gum_generator_context_release_user_data_reg (block, gc, gc->code_writer);
@@ -4585,6 +4589,10 @@ gum_stalker_iterator_keep (GumStalkerIterator * self)
   }
 
   self->requirements = requirements;
+
+#ifdef GUM_HAVE_STALKER_CACHE
+  _gum_block_recorder_end_kept_instruction (&block->store->recorder);
+#endif
 }
 
 GumMemoryAccess
@@ -6231,31 +6239,56 @@ _gum_code_store_stop_logging_references (GumCodeStore * self,
   writers->slow_writer.reference_log = NULL;
 
   gum_metal_array_remove_all (references);
-  gum_append_code_references (references, &writers->code_references);
-  gum_append_code_references (references, &writers->slow_references);
+  gum_append_code_references (references, &writers->code_references, 0);
+  gum_append_code_references (references, &writers->slow_references, 0);
 }
 
 void
 _gum_code_store_peek_references (GumCodeStore * self,
                                  GumMetalArray * references)
 {
-  GumCodeStoreWriters * writers = &self->writers;
+  GumCodeReferenceMark start = { 0, };
 
   gum_metal_array_remove_all (references);
-  gum_append_code_references (references, &writers->code_references);
-  gum_append_code_references (references, &writers->slow_references);
+  _gum_code_store_collect_references_since (self, &start, references);
+}
+
+void
+_gum_code_store_mark_references (GumCodeStore * self,
+                                 GumCodeReferenceMark * mark)
+{
+  GumCodeStoreWriters * writers = &self->writers;
+
+  mark->code_references = writers->code_references.length;
+  mark->slow_references = writers->slow_references.length;
+  mark->code_literals = 0;
+  mark->slow_literals = 0;
+}
+
+void
+_gum_code_store_collect_references_since (GumCodeStore * self,
+                                          const GumCodeReferenceMark * mark,
+                                          GumMetalArray * references)
+{
+  GumCodeStoreWriters * writers = &self->writers;
+
+  gum_append_code_references (references, &writers->code_references,
+      mark->code_references);
+  gum_append_code_references (references, &writers->slow_references,
+      mark->slow_references);
 }
 
 static void
 gum_append_code_references (GumMetalArray * references,
-                            GumMetalArray * log)
+                            GumMetalArray * log,
+                            guint start)
 {
   guint i;
 
   gum_metal_array_ensure_capacity (references,
-      references->length + log->length);
+      references->length + log->length - start);
 
-  for (i = 0; i != log->length; i++)
+  for (i = start; i != log->length; i++)
   {
     const GumX86Reference * entry = gum_metal_array_element_at (log, i);
     GumCodeReference * reference = gum_metal_array_append (references);
@@ -6454,7 +6487,7 @@ gum_cache_image_write_helpers (const GumCacheRecipe * recipe,
   templates->helpers_literals = GUM_CACHE_IMAGE_PAGE_SIZE;
   code->length = GUM_CACHE_IMAGE_PAGE_SIZE + literals.size;
 
-  gum_append_code_references (&templates->helper_references, &references);
+  gum_append_code_references (&templates->helper_references, &references, 0);
 
   cw.reference_log = NULL;
   gum_x86_writer_clear (&cw);
