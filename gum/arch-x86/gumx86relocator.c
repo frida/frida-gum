@@ -41,8 +41,9 @@ static gboolean gum_x86_relocator_rewrite_if_rip_relative (
     GumX86Relocator * self, GumCodeGenCtx * ctx);
 static gboolean gum_x86_relocator_rewrite_with_destination_as_base (
     GumCodeGenCtx * ctx, GumAddress address);
-static void gum_x86_clear_rex_b (const cs_insn * insn, guint8 * code);
+static void gum_x86_clear_base_extension (const cs_insn * insn, guint8 * code);
 static gint gum_x86_find_rex_offset (const cs_insn * insn);
+static guint gum_x86_skip_legacy_prefixes (const cs_insn * insn);
 static void gum_x86_relocator_log_reference (GumX86Writer * cw,
     GumX86ReferenceKind kind, GumAddress field, GumAddress pc,
     GumAddress target);
@@ -843,7 +844,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
       const gint32 raw_disp = GINT32_TO_LE (rip_reg_disp);
 
       gum_memcpy (code, insn->bytes, insn->size);
-      gum_x86_clear_rex_b (insn, code);
+      gum_x86_clear_base_extension (insn, code);
       code[x86->encoding.modrm_offset] = (mod << 6) | (reg << 3) | rm;
       gum_memcpy (code + x86->encoding.disp_offset, &raw_disp,
           sizeof (raw_disp));
@@ -879,7 +880,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   else
   {
     gum_memcpy (code, insn->bytes, insn->size);
-    gum_x86_clear_rex_b (insn, code);
+    gum_x86_clear_base_extension (insn, code);
     code[x86->encoding.modrm_offset] = (mod << 6) | (reg << 3) | rm;
     gum_x86_writer_put_bytes (cw, code, insn->size);
   }
@@ -986,18 +987,46 @@ gum_x86_relocator_rewrite_with_destination_as_base (GumCodeGenCtx * ctx,
 }
 
 static void
-gum_x86_clear_rex_b (const cs_insn * insn,
-                     guint8 * code)
+gum_x86_clear_base_extension (const cs_insn * insn,
+                              guint8 * code)
 {
-  gint rex_offset;
+  guint i;
 
-  rex_offset = gum_x86_find_rex_offset (insn);
-  if (rex_offset != -1)
-    code[rex_offset] &= ~0x01;
+  i = gum_x86_skip_legacy_prefixes (insn);
+  if (i == insn->detail->x86.encoding.modrm_offset)
+    return;
+
+  switch (insn->bytes[i])
+  {
+    case 0x62:
+    case 0xc4:
+      code[i + 1] |= 0x20;
+      break;
+    case 0x8f:
+      if (i + 1 != insn->detail->x86.encoding.modrm_offset)
+        code[i + 1] |= 0x20;
+      break;
+    default:
+      if ((insn->bytes[i] & 0xf0) == 0x40)
+        code[i] &= ~0x01;
+      break;
+  }
 }
 
 static gint
 gum_x86_find_rex_offset (const cs_insn * insn)
+{
+  guint i;
+
+  i = gum_x86_skip_legacy_prefixes (insn);
+  if (i == insn->detail->x86.encoding.modrm_offset)
+    return -1;
+
+  return ((insn->bytes[i] & 0xf0) == 0x40) ? (gint) i : -1;
+}
+
+static guint
+gum_x86_skip_legacy_prefixes (const cs_insn * insn)
 {
   guint i;
 
@@ -1018,11 +1047,11 @@ gum_x86_find_rex_offset (const cs_insn * insn)
       case 0x67:
         break;
       default:
-        return ((insn->bytes[i] & 0xf0) == 0x40) ? (gint) i : -1;
+        return i;
     }
   }
 
-  return -1;
+  return i;
 }
 
 static void
