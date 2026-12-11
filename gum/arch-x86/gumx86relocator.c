@@ -39,6 +39,8 @@ static gboolean gum_x86_relocator_rewrite_conditional_branch (
     GumX86Relocator * self, GumCodeGenCtx * ctx);
 static gboolean gum_x86_relocator_rewrite_if_rip_relative (
     GumX86Relocator * self, GumCodeGenCtx * ctx);
+static void gum_x86_clear_rex_b (const cs_insn * insn, guint8 * code);
+static gint gum_x86_find_rex_offset (const cs_insn * insn);
 static void gum_x86_relocator_log_reference (GumX86Writer * cw,
     GumX86ReferenceKind kind, GumAddress field, GumAddress pc,
     GumAddress target);
@@ -796,6 +798,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
     else
     {
       gum_memcpy (code, insn->bytes, insn->size);
+      gum_x86_clear_rex_b (insn, code);
       code[x86->encoding.modrm_offset] = (mod << 6) | (reg << 3) | rm;
       gum_x86_writer_put_bytes (cw, code, insn->size);
     }
@@ -829,6 +832,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   else
   {
     gum_memcpy (code, insn->bytes, insn->size);
+    gum_x86_clear_rex_b (insn, code);
     code[x86->encoding.modrm_offset] = (mod << 6) | (reg << 3) | rm;
     gum_x86_writer_put_bytes (cw, code, insn->size);
   }
@@ -841,6 +845,46 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   }
 
   return TRUE;
+}
+
+static void
+gum_x86_clear_rex_b (const cs_insn * insn,
+                     guint8 * code)
+{
+  gint rex_offset;
+
+  rex_offset = gum_x86_find_rex_offset (insn);
+  if (rex_offset != -1)
+    code[rex_offset] &= ~0x01;
+}
+
+static gint
+gum_x86_find_rex_offset (const cs_insn * insn)
+{
+  guint i;
+
+  for (i = 0; i != insn->detail->x86.encoding.modrm_offset; i++)
+  {
+    switch (insn->bytes[i])
+    {
+      case 0xf0:
+      case 0xf2:
+      case 0xf3:
+      case 0x26:
+      case 0x2e:
+      case 0x36:
+      case 0x3e:
+      case 0x64:
+      case 0x65:
+      case 0x66:
+      case 0x67:
+        break;
+      default:
+        return ((insn->bytes[i] & 0xf0) == 0x40) ? (gint) i : -1;
+    }
+  }
+
+  return -1;
 }
 
 static void
