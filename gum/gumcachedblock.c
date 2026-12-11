@@ -125,14 +125,14 @@ _gum_cached_block_measure (const GumCachedBlockHeader * header)
 {
   return sizeof (GumCachedBlockHeader) +
       ((guint64) header->n_units * GUM_STALKER_CACHE_UNIT_ID_SIZE) +
-      GUM_ALIGN_SIZE ((guint64) header->region_names_size, 8) +
+      GUM_ALIGN_UINT64 (header->region_names_size, 8) +
       ((guint64) header->n_fixups * sizeof (GumCachedFixup)) +
       ((guint64) header->n_excluded_calls * sizeof (GumCachedExcludedCall)) +
       ((guint64) header->n_links * sizeof (GumCachedLink)) +
-      GUM_ALIGN_SIZE ((guint64) header->cache_data_size, 8) +
-      GUM_ALIGN_SIZE ((guint64) header->real_size, 8) +
-      GUM_ALIGN_SIZE ((guint64) header->code_size, 8) +
-      GUM_ALIGN_SIZE ((guint64) header->slow_size, 8) +
+      GUM_ALIGN_UINT64 (header->cache_data_size, 8) +
+      GUM_ALIGN_UINT64 (header->real_size, 8) +
+      GUM_ALIGN_UINT64 (header->code_size, 8) +
+      GUM_ALIGN_UINT64 (header->slow_size, 8) +
       header->pool_size;
 }
 

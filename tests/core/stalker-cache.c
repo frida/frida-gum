@@ -201,6 +201,7 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_overwrite_orphaned_generation)
     TESTENTRY (cache_should_fall_back_to_older_head_slot)
     TESTENTRY (cache_should_ignore_torn_journal_tail)
+    TESTENTRY (cache_should_ignore_index_with_oversized_count)
     TESTENTRY (cache_should_rebuild_when_head_image_is_unusable)
 #ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
     TESTENTRY (cache_should_keep_residue_across_builds)
@@ -1054,8 +1055,9 @@ static const CacheManifestEntry * cache_image_view_find_manifest_entry (
 static gboolean cache_image_view_blocks_are_sorted (
     const CacheImageView * self);
 static void mark_cache_image_block_dead (const gchar * path, guint index);
-static void append_empty_cache_index (const gchar * cache_dir);
-static void pad_cache_journal (const gchar * path, gsize gap);
+static void append_cache_index (const gchar * cache_dir, guint32 n_entries);
+static void pad_cache_journal (const gchar * path, gsize gap,
+    guint32 n_entries);
 static GHashTable * snapshot_cache_image_generations (
     const gchar * cache_dir);
 static GHashTable * snapshot_cache_images (const gchar * cache_dir);
@@ -2359,7 +2361,7 @@ TESTCASE (cache_should_derive_image_id_from_blocks)
   cache_image_view_close (&view);
   g_free (path);
 
-  append_empty_cache_index (cache_dir);
+  append_cache_index (cache_dir, 0);
   g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
       NULL), ==, expected_result);
   regrown = snapshot_cache_images (cache_dir);
@@ -3134,7 +3136,7 @@ TESTCASE (cache_should_replace_changed_image_blocks)
   journal_path = make_cache_file_path (prefix, published.generation,
       CACHE_RECORDS_SUFFIX);
   g_assert_cmpint (g_stat (path, &st), ==, 0);
-  pad_cache_journal (journal_path, st.st_size);
+  pad_cache_journal (journal_path, st.st_size, 0);
   g_free (journal_path);
 
   state.mark_leaf = TRUE;
@@ -3765,6 +3767,36 @@ TESTCASE (cache_should_ignore_torn_journal_tail)
 
   g_free (journal_path);
   g_free (prefix);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_ignore_index_with_oversized_count)
+{
+  gchar * cache_dir;
+  guint expected_result;
+  GumStalkerTransformer * transformer;
+  guint n_transforms;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+
+  n_transforms = 0;
+  transformer = make_counting_transformer (&n_transforms, TRUE);
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+
+  append_cache_index (cache_dir,
+      (G_MAXUINT32 / sizeof (CacheIndexEntry)) + 1);
+
+  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
+      NULL), ==, expected_result);
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (n_transforms, >, 0);
+
   remove_cache_dir (cache_dir);
 }
 
@@ -7631,7 +7663,7 @@ pad_current_cache_journal (const gchar * prefix)
       CACHE_RECORDS_SUFFIX);
 
   g_assert_cmpint (g_stat (image_path, &st), ==, 0);
-  pad_cache_journal (journal_path, st.st_size);
+  pad_cache_journal (journal_path, st.st_size, 0);
 
   g_free (journal_path);
   g_free (image_path);
@@ -8658,7 +8690,7 @@ build_image_with_diverted_leaf (const gchar * cache_dir,
   journal_path = make_cache_file_path (prefix, published.generation,
       CACHE_RECORDS_SUFFIX);
   g_assert_cmpint (g_stat (path, &st), ==, 0);
-  pad_cache_journal (journal_path, st.st_size);
+  pad_cache_journal (journal_path, st.st_size, 0);
   g_free (journal_path);
   g_free (path);
 
@@ -8967,7 +8999,8 @@ mark_cache_image_block_dead (const gchar * path,
 }
 
 static void
-append_empty_cache_index (const gchar * cache_dir)
+append_cache_index (const gchar * cache_dir,
+                    guint32 n_entries)
 {
   guint n_appended = 0;
   GDir * dir;
@@ -8982,7 +9015,7 @@ append_empty_cache_index (const gchar * cache_dir)
       continue;
 
     path = g_build_filename (cache_dir, name, NULL);
-    pad_cache_journal (path, 0);
+    pad_cache_journal (path, 0, n_entries);
     g_free (path);
 
     n_appended++;
@@ -8994,7 +9027,8 @@ append_empty_cache_index (const gchar * cache_dir)
 
 static void
 pad_cache_journal (const gchar * path,
-                   gsize gap)
+                   gsize gap,
+                   guint32 n_entries)
 {
   gchar * contents;
   CacheRecordsHeader header;
@@ -9005,6 +9039,7 @@ pad_cache_journal (const gchar * path,
 
   memset (&index, 0, sizeof (index));
   index.magic = CACHE_INDEX_MAGIC;
+  index.n_entries = n_entries;
   index.previous = header.last_index;
   if (header.last_index != 0)
   {

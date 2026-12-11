@@ -550,6 +550,8 @@ typedef enum {
         ~((gsize) (b - 1)))))
 #define GUM_ALIGN_SIZE(s, b) \
     ((((gsize) s) + ((gsize) (b - 1))) & ~((gsize) (b - 1)))
+#define GUM_ALIGN_UINT64(s, b) \
+    ((((guint64) s) + ((guint64) (b - 1))) & ~((guint64) (b - 1)))
 
 #define GUM_FUNCPTR_TO_POINTER(f) (GSIZE_TO_POINTER (f))
 #define GUM_POINTER_TO_FUNCPTR(t, p) ((t) GPOINTER_TO_SIZE (p))
