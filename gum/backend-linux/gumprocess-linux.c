@@ -784,7 +784,7 @@ gum_linux_modify_thread (GumThreadId thread_id,
       NULL,
       desc,
       NULL);
-  if (child == -1)
+  if (child < 0)
     goto clone_failed;
 
   _gum_acquire_dumpability ();
