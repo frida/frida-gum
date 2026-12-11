@@ -72,6 +72,8 @@ static void gum_x86_writer_put_aligned_argument_list_teardown (
     GumX86Writer * self, GumCallingConvention conv, guint n_args);
 static guint gum_x86_writer_get_needed_alignment_correction (
     GumX86Writer * self, guint n_args);
+static GumAddress gum_x86_writer_take_slot (GumX86Writer * self,
+    GumAddress value);
 static gboolean gum_x86_writer_can_use_relative_form (GumX86Writer * self);
 static gboolean gum_x86_writer_put_near_call (GumX86Writer * self,
     GumAddress target);
@@ -86,6 +88,8 @@ static gboolean gum_x86_writer_put_short_jcc (GumX86Writer * self,
     x86_insn instruction_id, gconstpointer target, GumBranchHint hint);
 static gboolean gum_x86_writer_put_near_jcc (GumX86Writer * self,
     x86_insn instruction_id, gconstpointer target, GumBranchHint hint);
+static gboolean gum_x86_writer_put_lea_reg_near_address (GumX86Writer * self,
+    const GumX86RegInfo * dst, GumAddress address);
 static gboolean gum_x86_writer_put_fx_save_or_restore_reg_ptr (
     GumX86Writer * self, guint8 operation, GumX86Reg reg);
 static gboolean gum_x86_writer_put_vector_base_offset (GumX86Writer * self,
@@ -162,7 +166,6 @@ gum_x86_writer_init (GumX86Writer * writer,
   writer->label_refs.data = NULL;
 
   writer->reference_log = NULL;
-  writer->addressing = GUM_X86_ADDRESSING_RELATIVE;
 
   gum_x86_writer_reset (writer, code_address);
 }
@@ -203,6 +206,9 @@ gum_x86_writer_reset (GumX86Writer * writer,
 #endif
   writer->target_abi = GUM_NATIVE_ABI;
   writer->cpu_features = gum_query_cpu_features ();
+  writer->addressing = GUM_X86_ADDRESSING_RELATIVE;
+  writer->slot_func = NULL;
+  writer->slot_data = NULL;
 
   writer->base = (guint8 *) code_address;
   writer->code = (guint8 *) code_address;
@@ -916,7 +922,16 @@ gboolean
 gum_x86_writer_put_call_address (GumX86Writer * self,
                                  GumAddress address)
 {
-  if (gum_x86_writer_can_use_relative_form (self) &&
+  GumAddress slot;
+
+  slot = gum_x86_writer_take_slot (self, address);
+  if (slot != 0)
+  {
+    if (!gum_x86_writer_put_indirect_call (self, slot))
+      return FALSE;
+    gum_x86_writer_log_near_ptr_here (self, slot);
+  }
+  else if (gum_x86_writer_can_use_relative_form (self) &&
       gum_x86_writer_put_near_call (self, address))
   {
     gum_x86_writer_log_reference_here (self, GUM_X86_REFERENCE_PC_RELATIVE, 4,
@@ -945,10 +960,23 @@ gum_x86_writer_put_call_address (GumX86Writer * self,
   return TRUE;
 }
 
+static GumAddress
+gum_x86_writer_take_slot (GumX86Writer * self,
+                          GumAddress value)
+{
+  if (self->addressing != GUM_X86_ADDRESSING_SLOTTED ||
+      self->target_cpu != GUM_CPU_AMD64)
+  {
+    return 0;
+  }
+
+  return self->slot_func (self, value, self->slot_data);
+}
+
 static gboolean
 gum_x86_writer_can_use_relative_form (GumX86Writer * self)
 {
-  return self->addressing == GUM_X86_ADDRESSING_RELATIVE ||
+  return self->addressing != GUM_X86_ADDRESSING_ABSOLUTE ||
       self->target_cpu != GUM_CPU_AMD64;
 }
 
@@ -1129,10 +1157,15 @@ gboolean
 gum_x86_writer_put_jmp_address (GumX86Writer * self,
                                 GumAddress address)
 {
+  GumAddress slot;
   gint64 distance;
 
+  slot = gum_x86_writer_take_slot (self, address);
+  if (slot != 0)
+    return gum_x86_writer_put_jmp_near_ptr (self, slot);
+
   distance = (gssize) address - (gssize) (self->pc + 2);
-  if (self->addressing == GUM_X86_ADDRESSING_RELATIVE &&
+  if (self->addressing != GUM_X86_ADDRESSING_ABSOLUTE &&
       GUM_IS_WITHIN_INT8_RANGE (distance))
   {
     self->code[0] = 0xeb;
@@ -2085,6 +2118,7 @@ gum_x86_writer_put_mov_reg_address (GumX86Writer * self,
                                     GumAddress address)
 {
   GumX86RegInfo dst;
+  GumAddress slot;
 
   gum_x86_writer_describe_cpu_reg (self, dst_reg, &dst);
 
@@ -2093,13 +2127,47 @@ gum_x86_writer_put_mov_reg_address (GumX86Writer * self,
     gum_x86_writer_put_mov_reg_u32 (self, dst_reg, (guint32) address);
     gum_x86_writer_log_reference_here (self, GUM_X86_REFERENCE_ADDRESS, 4,
         address);
+    return;
   }
-  else
+
+  if (self->addressing == GUM_X86_ADDRESSING_SLOTTED)
   {
-    gum_x86_writer_put_mov_reg_u64 (self, dst_reg, (guint64) address);
-    gum_x86_writer_log_reference_here (self, GUM_X86_REFERENCE_ADDRESS, 8,
-        address);
+    slot = gum_x86_writer_take_slot (self, address);
+    if (slot != 0)
+    {
+      gum_x86_writer_put_mov_reg_near_ptr (self, dst_reg, slot);
+      return;
+    }
+
+    if (gum_x86_writer_put_lea_reg_near_address (self, &dst, address))
+      return;
   }
+
+  gum_x86_writer_put_mov_reg_u64 (self, dst_reg, (guint64) address);
+  gum_x86_writer_log_reference_here (self, GUM_X86_REFERENCE_ADDRESS, 8,
+      address);
+}
+
+static gboolean
+gum_x86_writer_put_lea_reg_near_address (GumX86Writer * self,
+                                         const GumX86RegInfo * dst,
+                                         GumAddress address)
+{
+  gint64 distance;
+
+  distance = (gint64) address - (gint64) (self->pc + 7);
+  if (!GUM_IS_WITHIN_INT32_RANGE (distance))
+    return FALSE;
+
+  self->code[0] = 0x48 | (dst->index_is_extended ? 0x04 : 0x00);
+  self->code[1] = 0x8d;
+  self->code[2] = (dst->index << 3) | 0x05;
+  *((gint32 *) (self->code + 3)) = GINT32_TO_LE ((gint32) distance);
+  gum_x86_writer_commit (self, 7);
+  gum_x86_writer_log_reference_here (self, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      address);
+
+  return TRUE;
 }
 
 void
