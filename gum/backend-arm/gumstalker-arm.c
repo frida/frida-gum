@@ -42,8 +42,13 @@
 # define GUM_ARM_ENTRY_NOP 0xe1a00000
 #endif
 #define GUM_ARM_ENTRY_TO_VENEER   0xeafffffc
-#define GUM_THUMB_ENTRY_NOP       0xbf00
-#define GUM_THUMB_ENTRY_TO_VENEER 0xe7fa
+#if __ARM_ARCH_ISA_THUMB >= 2
+# define GUM_THUMB_ENTRY_NOP      0xbf00
+#else
+# define GUM_THUMB_ENTRY_NOP      0x46c0
+#endif
+#define GUM_THUMB_ENTRY_TO_VENEER \
+    (0xe000 | (0x800 - ((GUM_ENTRY_VENEER_SIZE + 4) / 2)))
 
 #define GUM_INSTRUCTION_OFFSET_NONE (-1)
 
@@ -5552,7 +5557,13 @@ _gum_exec_block_write_trampoline (GumExecBlock * block)
 
     gum_exec_block_write_thumb_invalidate_stub (block, cw);
 
+#if __ARM_ARCH_ISA_THUMB >= 2
     gum_thumb_writer_put_instruction_wide (cw, 0xf8df, 0xf000);
+#else
+    gum_thumb_writer_put_arm_veneer_entry (cw);
+    gum_thumb_writer_put_arm_instruction (cw,
+        0xe51ff004); /* ldr pc, [pc, #-4] */
+#endif
     gum_thumb_writer_put_bytes (cw, (guint8 *) &stub, sizeof (stub));
 
     gum_thumb_writer_flush (cw);
@@ -5566,6 +5577,8 @@ _gum_exec_block_write_trampoline (GumExecBlock * block)
 
     gum_exec_block_write_arm_invalidate_stub (block, cw);
 
+    while (gum_arm_writer_offset (cw) != GUM_STALKER_TRAMPOLINE_SIZE - 8)
+      gum_arm_writer_put_nop (cw);
     gum_arm_writer_put_instruction (cw, 0xe51ff004); /* ldr pc, [pc, #-4] */
     gum_arm_writer_put_bytes (cw, (guint8 *) &stub, sizeof (stub));
 
