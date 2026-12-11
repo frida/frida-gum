@@ -113,6 +113,9 @@ static gboolean gum_query_main_thread_stack_range (GumMemoryRange * range);
 static gboolean gum_compute_elf_range_from_link_map (
     const struct link_map * lm, const ElfW(Ehdr) * ehdr,
     GumMemoryRange * range);
+static gboolean gum_compute_vdso_range_from_link_map (
+    const struct link_map * lm, const GumProgramModules * pm,
+    GumMemoryRange * range);
 static GumLinuxNamedRange * gum_find_named_range_containing (
     GHashTable * named_ranges, gconstpointer address);
 static gboolean gum_is_readable_elf_header (const ElfW(Ehdr) * ehdr);
@@ -263,7 +266,8 @@ gum_enumerate_modules_using_r_debug (const GumProgramModules * pm,
     }
 
     if (!gum_compute_elf_range_from_link_map (lm,
-        GSIZE_TO_POINTER (lm->l_addr), &range))
+        GSIZE_TO_POINTER (lm->l_addr), &range) &&
+        !gum_compute_vdso_range_from_link_map (lm, pm, &range))
     {
       GumLinuxNamedRange * named_range;
 
@@ -974,6 +978,25 @@ gum_compute_elf_range_from_link_map (const struct link_map * lm,
     return FALSE;
 
   return GUM_MEMORY_RANGE_INCLUDES (range, GUM_ADDRESS (lm->l_ld));
+}
+
+static gboolean
+gum_compute_vdso_range_from_link_map (const struct link_map * lm,
+                                      const GumProgramModules * pm,
+                                      GumMemoryRange * range)
+{
+  const GumMemoryRange * vdso_range;
+
+  if (pm->vdso == NULL)
+    return FALSE;
+
+  vdso_range = gum_module_get_range (pm->vdso);
+  if (!GUM_MEMORY_RANGE_INCLUDES (vdso_range, GUM_ADDRESS (lm->l_ld)))
+    return FALSE;
+
+  *range = *vdso_range;
+
+  return TRUE;
 }
 
 static GumLinuxNamedRange *
