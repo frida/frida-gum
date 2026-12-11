@@ -68,6 +68,9 @@ static gboolean gum_thumb_writer_put_push_or_pop_regs_va (GumThumbWriter * self,
 static gboolean gum_thumb_writer_put_vector_push_or_pop_range (
     GumThumbWriter * self, guint16 upper_template, arm_reg first_reg,
     arm_reg last_reg);
+static void gum_thumb_writer_put_load_reg_reg (GumThumbWriter * self,
+    guint16 narrow_template, guint16 wide_template, arm_reg dst_reg,
+    arm_reg src_reg);
 static gboolean gum_thumb_writer_put_transfer_reg_reg_offset (
     GumThumbWriter * self, GumThumbMemoryOperation operation, arm_reg left_reg,
     arm_reg right_reg, gsize right_offset);
@@ -1066,17 +1069,37 @@ gum_thumb_writer_put_ldrb_reg_reg (GumThumbWriter * self,
                                    arm_reg dst_reg,
                                    arm_reg src_reg)
 {
-  GumArmRegInfo dst, src;
-
-  gum_arm_reg_describe (dst_reg, &dst);
-  gum_arm_reg_describe (src_reg, &src);
-
-  gum_thumb_writer_put_instruction (self, 0x7800 | (src.index << 3) |
-      dst.index);
+  gum_thumb_writer_put_load_reg_reg (self, 0x7800, 0xf890, dst_reg, src_reg);
 }
 
 void
 gum_thumb_writer_put_ldrh_reg_reg (GumThumbWriter * self,
+                                   arm_reg dst_reg,
+                                   arm_reg src_reg)
+{
+  gum_thumb_writer_put_load_reg_reg (self, 0x8800, 0xf8b0, dst_reg, src_reg);
+}
+
+void
+gum_thumb_writer_put_ldrsb_reg_reg (GumThumbWriter * self,
+                                    arm_reg dst_reg,
+                                    arm_reg src_reg)
+{
+  gum_thumb_writer_put_load_reg_reg (self, 0, 0xf990, dst_reg, src_reg);
+}
+
+void
+gum_thumb_writer_put_ldrsh_reg_reg (GumThumbWriter * self,
+                                    arm_reg dst_reg,
+                                    arm_reg src_reg)
+{
+  gum_thumb_writer_put_load_reg_reg (self, 0, 0xf9b0, dst_reg, src_reg);
+}
+
+static void
+gum_thumb_writer_put_load_reg_reg (GumThumbWriter * self,
+                                   guint16 narrow_template,
+                                   guint16 wide_template,
                                    arm_reg dst_reg,
                                    arm_reg src_reg)
 {
@@ -1085,8 +1108,33 @@ gum_thumb_writer_put_ldrh_reg_reg (GumThumbWriter * self,
   gum_arm_reg_describe (dst_reg, &dst);
   gum_arm_reg_describe (src_reg, &src);
 
-  gum_thumb_writer_put_instruction (self, 0x8800 | (src.index << 3) |
-      dst.index);
+  if (narrow_template != 0 && dst.meta <= GUM_ARM_MREG_R7 &&
+      src.meta <= GUM_ARM_MREG_R7)
+  {
+    gum_thumb_writer_put_instruction (self, narrow_template |
+        (src.index << 3) | dst.index);
+  }
+  else
+  {
+    gum_thumb_writer_put_instruction_wide (self, wide_template | src.index,
+        dst.index << 12);
+  }
+}
+
+void
+gum_thumb_writer_put_ldrd_reg_reg_reg (GumThumbWriter * self,
+                                       arm_reg dst_reg,
+                                       arm_reg dst_reg2,
+                                       arm_reg src_reg)
+{
+  GumArmRegInfo dst, dst2, src;
+
+  gum_arm_reg_describe (dst_reg, &dst);
+  gum_arm_reg_describe (dst_reg2, &dst2);
+  gum_arm_reg_describe (src_reg, &src);
+
+  gum_thumb_writer_put_instruction_wide (self, 0xe9d0 | src.index,
+      (dst.index << 12) | (dst2.index << 8));
 }
 
 gboolean
