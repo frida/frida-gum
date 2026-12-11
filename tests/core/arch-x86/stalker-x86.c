@@ -6548,10 +6548,16 @@ assert_generated_code_does_not_reference_exec_ctx (
   g_assert_cmpuint (scan.exec_ctx_memory->len, ==, 6);
   g_assert_cmpuint (scan.code_ranges[0]->len, !=, 0);
   g_assert_cmpuint (scan.code_ranges[1]->len, ==, scan.code_ranges[0]->len);
-  g_assert_cmpmem (scan.code_ranges[1]->data,
-      scan.code_ranges[1]->len * sizeof (GumMemoryRange),
-      scan.code_ranges[0]->data,
-      scan.code_ranges[0]->len * sizeof (GumMemoryRange));
+  for (i = 0; i != scan.code_ranges[0]->len; i++)
+  {
+    const GumMemoryRange * expected =
+        &g_array_index (scan.code_ranges[0], GumMemoryRange, i);
+    const GumMemoryRange * actual =
+        &g_array_index (scan.code_ranges[1], GumMemoryRange, i);
+
+    g_assert_cmphex (actual->base_address, ==, expected->base_address);
+    g_assert_cmphex (actual->size, ==, expected->size);
+  }
   g_assert_cmpuint (scan.n_code_bytes, !=, 0);
   g_assert_cmpuint (scan.n_embedded_address_hits, !=, 0);
   g_assert_cmpuint (scan.n_references, ==, 0);
