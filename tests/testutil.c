@@ -87,7 +87,6 @@ static void workload_free (void * opaque, void * ptr);
 static void * workload_arena_alloc (void * opaque, size_t nmemb, size_t size);
 static void workload_arena_free (void * opaque, void * ptr);
 #if defined (HAVE_I386) || defined (HAVE_ARM64)
-static void free_rejected_page (gpointer page, gpointer user_data);
 static void put_outside_detour (gpointer mem, gpointer user_data);
 static void put_original_code (gpointer mem, gpointer user_data);
 #endif
@@ -621,10 +620,24 @@ void
 test_util_add_outside_detour (TestOutsideDetour * detour,
                               gpointer function)
 {
-  gsize page_size;
   GumAddressSpec spec;
-  GPtrArray * rejects;
-  GumModule * module;
+  gpointer code;
+
+  spec.near_address = gum_strip_code_pointer (function);
+  spec.max_distance = G_MAXINT32 / 2;
+
+  code = gum_memory_allocate_near (&spec, gum_query_page_size (),
+      gum_query_page_size (), GUM_PAGE_RW);
+  g_assert_nonnull (code);
+
+  test_util_add_outside_detour_at (detour, function, code);
+}
+
+void
+test_util_add_outside_detour_at (TestOutsideDetour * detour,
+                                 gpointer function,
+                                 gpointer code)
+{
   guint8 * resume_at;
 #if defined (HAVE_I386)
   GumX86Writer cw;
@@ -634,29 +647,8 @@ test_util_add_outside_detour (TestOutsideDetour * detour,
   GumArm64Relocator rl;
 #endif
 
-  page_size = gum_query_page_size ();
-
   detour->function = gum_strip_code_pointer (function);
-
-  spec.near_address = detour->function;
-  spec.max_distance = G_MAXINT32 / 2;
-
-  rejects = g_ptr_array_new ();
-  while (TRUE)
-  {
-    detour->code = gum_memory_allocate_near (&spec, page_size, page_size,
-        GUM_PAGE_RW);
-    g_assert_nonnull (detour->code);
-
-    module = gum_process_find_module_by_address (GUM_ADDRESS (detour->code));
-    if (module == NULL)
-      break;
-    g_object_unref (module);
-
-    g_ptr_array_add (rejects, detour->code);
-  }
-  g_ptr_array_foreach (rejects, free_rejected_page, NULL);
-  g_ptr_array_unref (rejects);
+  detour->code = code;
 
 #if defined (HAVE_I386)
   gum_x86_writer_init (&cw, detour->code);
@@ -688,7 +680,7 @@ test_util_add_outside_detour (TestOutsideDetour * detour,
   gum_arm64_writer_clear (&cw);
 #endif
 
-  gum_memory_mark_code (detour->code, page_size);
+  gum_memory_mark_code (detour->code, gum_query_page_size ());
 
   g_assert_cmpuint (detour->size, <=, sizeof (detour->original));
   memcpy (detour->original, detour->function, detour->size);
@@ -702,13 +694,6 @@ test_util_remove_outside_detour (TestOutsideDetour * detour)
   g_assert_true (gum_memory_patch_code (detour->function, detour->size,
       put_original_code, detour));
   gum_memory_free (detour->code, gum_query_page_size ());
-}
-
-static void
-free_rejected_page (gpointer page,
-                    gpointer user_data)
-{
-  gum_memory_free (page, gum_query_page_size ());
 }
 
 static void

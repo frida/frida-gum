@@ -34,6 +34,7 @@
 #endif
 #ifdef HAVE_LINUX
 # include <errno.h>
+# include <link.h>
 # include <sys/prctl.h>
 # include <sys/stat.h>
 # include <sys/syscall.h>
@@ -151,6 +152,9 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_leave_out_blocks_embedding_indirect_user_data)
     TESTENTRY (cache_should_find_address_keeping_block_out)
     TESTENTRY (cache_should_leave_out_blocks_branching_outside_units)
+#ifdef HAVE_LINUX
+    TESTENTRY (cache_should_leave_out_blocks_branching_into_segment_gap)
+#endif
     TESTENTRY (cache_should_serve_other_processes)
     TESTENTRY (cache_should_not_duplicate_blocks_committed_by_other_process)
     TESTENTRY (cache_should_serve_blocks_from_image)
@@ -289,6 +293,9 @@ typedef struct _CacheHelperRun CacheHelperRun;
 typedef struct _HeapReferenceState HeapReferenceState;
 typedef struct _UncacheableAddressState UncacheableAddressState;
 typedef struct _OutsideBranchState OutsideBranchState;
+# ifdef HAVE_LINUX
+typedef struct _SegmentGapSearch SegmentGapSearch;
+# endif
 typedef struct _CacheHeadSlot CacheHeadSlot;
 typedef struct _CacheRecordsHeader CacheRecordsHeader;
 typedef struct _CacheRecordHeader CacheRecordHeader;
@@ -439,6 +446,14 @@ struct _OutsideBranchState
   guint n_entry_transforms;
   guint n_found;
 };
+
+# ifdef HAVE_LINUX
+struct _SegmentGapSearch
+{
+  GumAddress code;
+  gpointer page;
+};
+# endif
 
 struct _CacheHeadSlot
 {
@@ -756,10 +771,16 @@ static void put_address_reference (GumStalkerOutput * output,
     gconstpointer address);
 static void reference_heap_and_find_it (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static void assert_outside_branch_left_out (TestOutsideDetour * detour);
 static void run_outside_branch_workload (const gchar * cache_dir,
     OutsideBranchState * state);
 static void keep_and_find_outside_branch (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+# ifdef HAVE_LINUX
+static gpointer allocate_page_in_segment_gap (gconstpointer code);
+static int find_segment_gap (struct dl_phdr_info * info, size_t size,
+    void * data);
+# endif
 static void run_cache_helper (const gchar * cache_dir,
     const gchar * lzma_cache_dir, gboolean warm, CacheHelperResult * result);
 static gpointer run_cold_cache_helper (gpointer data);
@@ -1698,31 +1719,41 @@ TESTCASE (cache_should_find_address_keeping_block_out)
 
 TESTCASE (cache_should_leave_out_blocks_branching_outside_units)
 {
-  gchar * cache_dir;
   TestOutsideDetour detour;
-  OutsideBranchState first, second;
 
   if (skip_if_cache_is_unavailable ())
     return;
 
-  cache_dir = make_cache_dir ();
   test_util_add_outside_detour (&detour, GUM_FUNCPTR_TO_POINTER (
       cache_workload));
 
-  run_outside_branch_workload (cache_dir, &first);
-  run_outside_branch_workload (cache_dir, &second);
-
-  test_util_remove_outside_detour (&detour);
-
-  g_assert_cmpuint (first.n_entry_transforms, ==, 1);
-  g_assert_cmpuint (first.n_found, ==, 0);
-
-  g_assert_cmpuint (second.n_entry_transforms, ==, 1);
-  g_assert_cmpuint (second.n_transforms, <, first.n_transforms);
-  g_assert_cmpuint (second.n_found, ==, 0);
-
-  remove_cache_dir (cache_dir);
+  assert_outside_branch_left_out (&detour);
 }
+
+#ifdef HAVE_LINUX
+
+TESTCASE (cache_should_leave_out_blocks_branching_into_segment_gap)
+{
+  gpointer gap;
+  TestOutsideDetour detour;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  gap = allocate_page_in_segment_gap (GUM_FUNCPTR_TO_POINTER (cache_workload));
+  if (gap == NULL)
+  {
+    g_print ("<skipping, no unmapped gap between segments> ");
+    return;
+  }
+
+  test_util_add_outside_detour_at (&detour, GUM_FUNCPTR_TO_POINTER (
+      cache_workload), gap);
+
+  assert_outside_branch_left_out (&detour);
+}
+
+#endif
 
 TESTCASE (cache_should_serve_other_processes)
 {
@@ -5516,6 +5547,29 @@ reference_heap_and_find_it (GumStalkerIterator * iterator,
 }
 
 static void
+assert_outside_branch_left_out (TestOutsideDetour * detour)
+{
+  gchar * cache_dir;
+  OutsideBranchState first, second;
+
+  cache_dir = make_cache_dir ();
+
+  run_outside_branch_workload (cache_dir, &first);
+  run_outside_branch_workload (cache_dir, &second);
+
+  test_util_remove_outside_detour (detour);
+
+  g_assert_cmpuint (first.n_entry_transforms, ==, 1);
+  g_assert_cmpuint (first.n_found, ==, 0);
+
+  g_assert_cmpuint (second.n_entry_transforms, ==, 1);
+  g_assert_cmpuint (second.n_transforms, <, first.n_transforms);
+  g_assert_cmpuint (second.n_found, ==, 0);
+
+  remove_cache_dir (cache_dir);
+}
+
+static void
 run_outside_branch_workload (const gchar * cache_dir,
                              OutsideBranchState * state)
 {
@@ -5562,6 +5616,83 @@ keep_and_find_outside_branch (GumStalkerIterator * iterator,
   if (_gum_stalker_iterator_find_uncacheable_address (iterator, &address))
     state->n_found++;
 }
+
+# ifdef HAVE_LINUX
+
+static gpointer
+allocate_page_in_segment_gap (gconstpointer code)
+{
+  SegmentGapSearch search;
+
+  search.code = GUM_ADDRESS (gum_strip_code_pointer ((gpointer) code));
+  search.page = NULL;
+
+  dl_iterate_phdr (find_segment_gap, &search);
+
+  return search.page;
+}
+
+static int
+find_segment_gap (struct dl_phdr_info * info,
+                  size_t size,
+                  void * data)
+{
+  SegmentGapSearch * search = data;
+  gsize page_size;
+  gboolean contains_code;
+  GumAddress previous_end, gap;
+  ElfW(Half) i;
+
+  page_size = gum_query_page_size ();
+
+  contains_code = FALSE;
+  for (i = 0; i != info->dlpi_phnum; i++)
+  {
+    const ElfW(Phdr) * phdr = &info->dlpi_phdr[i];
+    GumAddress start = info->dlpi_addr + phdr->p_vaddr;
+
+    if (phdr->p_type == PT_LOAD && search->code >= start &&
+        search->code < start + phdr->p_memsz)
+    {
+      contains_code = TRUE;
+    }
+  }
+  if (!contains_code)
+    return 0;
+
+  previous_end = G_MAXUINT64;
+  for (i = 0; i != info->dlpi_phnum; i++)
+  {
+    const ElfW(Phdr) * phdr = &info->dlpi_phdr[i];
+    GumAddress start, end;
+
+    if (phdr->p_type != PT_LOAD)
+      continue;
+
+    start = (info->dlpi_addr + phdr->p_vaddr) & ~GUM_ADDRESS (page_size - 1);
+    end = (info->dlpi_addr + phdr->p_vaddr + phdr->p_memsz + page_size - 1) &
+        ~GUM_ADDRESS (page_size - 1);
+
+    for (gap = previous_end; gap < start; gap += page_size)
+    {
+      gpointer page = gum_memory_allocate (GSIZE_TO_POINTER (gap), page_size,
+          page_size, GUM_PAGE_RW);
+
+      if (page == GSIZE_TO_POINTER (gap))
+      {
+        search->page = page;
+        return 1;
+      }
+      gum_memory_free (page, page_size);
+    }
+
+    previous_end = end;
+  }
+
+  return 1;
+}
+
+# endif
 
 static void
 run_cache_helper (const gchar * cache_dir,
