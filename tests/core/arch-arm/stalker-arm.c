@@ -204,6 +204,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_entry_should_be_rerouted_while_executing)
   TESTENTRY (arm_callout_should_be_able_to_write_scratch_registers)
   TESTENTRY (thumb_callout_should_be_able_to_write_scratch_registers)
+  TESTENTRY (thumb2_callout_should_be_able_to_write_scratch_registers)
   TESTENTRY (arm_call_probe_should_be_able_to_write_scratch_registers)
   TESTENTRY (thumb_call_probe_should_be_able_to_write_scratch_registers)
   TESTENTRY (unfollow_should_be_allowed_before_first_transform)
@@ -5518,6 +5519,35 @@ TESTCASE (thumb_callout_should_be_able_to_write_scratch_registers)
   GumAddress code = DUP_TESTCODE (thumb_callout_scratch_registers);
 
   test_callout_writing_scratch_registers (fixture, code, code + 1, 8, 40);
+}
+
+TESTCODE (thumb2_callout_scratch_registers,
+  0x2d, 0xe9, 0x40, 0x4a, /* push.w {r6, r9, r11, lr} */
+  0x00, 0xbf,             /* nop                     */
+  0x1b, 0x46,             /* mov r3, r3              */
+  0x48, 0xb4,             /* push {r3, r6}           */
+  0x48, 0xbc,             /* pop {r3, r6}            */
+  0x2d, 0xe9, 0x48, 0x02, /* push.w {r3, r6, r9}     */
+  0xbd, 0xe8, 0x48, 0x02, /* pop.w {r3, r6, r9}      */
+  0x02, 0x48,             /* ldr r0, regs            */
+  0x80, 0xe8, 0x48, 0x0a, /* stm.w r0, {r3, r6, r9, r11} */
+  0xbd, 0xe8, 0x40, 0x8a, /* pop.w {r6, r9, r11, pc} */
+  0x00, 0xbf,             /* nop                     */
+
+  /* regs:                                           */
+  0x00, 0x00, 0x00, 0x00,
+);
+
+TESTCASE (thumb2_callout_should_be_able_to_write_scratch_registers)
+{
+  GumAddress code;
+
+  if (!check_thumb2_support ())
+    return;
+
+  code = DUP_TESTCODE (thumb2_callout_scratch_registers);
+
+  test_callout_writing_scratch_registers (fixture, code, code + 1, 4, 32);
 }
 
 static void
