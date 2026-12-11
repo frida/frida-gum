@@ -71,12 +71,19 @@ static gboolean gum_thumb_writer_put_vector_push_or_pop_range (
 static gboolean gum_thumb_writer_put_transfer_reg_reg_offset (
     GumThumbWriter * self, GumThumbMemoryOperation operation, arm_reg left_reg,
     arm_reg right_reg, gsize right_offset);
+static gboolean gum_thumb_writer_put_transfer_reg_reg_offset_in_arm (
+    GumThumbWriter * self, GumThumbMemoryOperation operation,
+    const GumArmRegInfo * lr, const GumArmRegInfo * rr, gsize right_offset);
+static void gum_thumb_writer_put_without_flags (GumThumbWriter * self,
+    guint16 insn, guint32 arm_insn);
 static void gum_thumb_writer_put_it_al (GumThumbWriter * self);
 static gboolean gum_thumb_writer_put_add_or_sub_wide_reg_reg_imm (
     GumThumbWriter * self, guint16 upper_template, arm_reg dst_reg,
     arm_reg left_reg, guint16 right_value);
 static void gum_thumb_writer_emit_instruction (GumThumbWriter * self,
     guint16 insn);
+static void gum_thumb_writer_put_arm_excursion (GumThumbWriter * self,
+    guint32 arm_insn);
 
 static gboolean gum_thumb_writer_try_commit_label_refs (GumThumbWriter * self);
 static gboolean gum_thumb_writer_do_commit_label (GumThumbLabelRef * r,
@@ -1194,6 +1201,11 @@ gum_thumb_writer_put_transfer_reg_reg_offset (GumThumbWriter * self,
 
     gum_thumb_writer_put_instruction (self, insn);
   }
+  else if ((self->cpu_features & GUM_CPU_THUMB2) == 0)
+  {
+    return gum_thumb_writer_put_transfer_reg_reg_offset_in_arm (self,
+        operation, &lr, &rr, right_offset);
+  }
   else
   {
     if (right_offset > 4095)
@@ -1204,6 +1216,50 @@ gum_thumb_writer_put_transfer_reg_reg_offset (GumThumbWriter * self,
             rr.index,
         (lr.index << 12) | right_offset);
   }
+
+  return TRUE;
+}
+
+static gboolean
+gum_thumb_writer_put_transfer_reg_reg_offset_in_arm (
+    GumThumbWriter * self,
+    GumThumbMemoryOperation operation,
+    const GumArmRegInfo * lr,
+    const GumArmRegInfo * rr,
+    gsize right_offset)
+{
+  guint32 arm_insn;
+
+  if (right_offset > 4095)
+    return FALSE;
+
+  if (operation == GUM_THUMB_MEMORY_LOAD && lr->meta <= GUM_ARM_MREG_R7 &&
+      rr->meta > GUM_ARM_MREG_R7 && rr->meta != GUM_ARM_MREG_SP &&
+      rr->meta != GUM_ARM_MREG_PC)
+  {
+    if (right_offset <= 124 && (right_offset % 4) == 0)
+    {
+      gum_thumb_writer_put_instruction (self, 0x4640 |
+          ((rr->index - GUM_ARM_MREG_R8) << 3) | lr->index);
+      gum_thumb_writer_put_instruction (self, 0x6800 |
+          (right_offset / 4) << 6 | (lr->index << 3) | lr->index);
+    }
+    else
+    {
+      gum_thumb_writer_add_literal_reference_here (self, right_offset);
+      gum_thumb_writer_put_instruction (self, 0x4800 | (lr->index << 8));
+      gum_thumb_writer_put_instruction (self, 0x4440 |
+          ((rr->index - GUM_ARM_MREG_R8) << 3) | lr->index);
+      gum_thumb_writer_put_instruction (self, 0x6800 |
+          (lr->index << 3) | lr->index);
+    }
+
+    return TRUE;
+  }
+
+  arm_insn = ((operation == GUM_THUMB_MEMORY_LOAD) ? 0xe5900000 : 0xe5800000) |
+      (rr->index << 16) | (lr->index << 12) | right_offset;
+  gum_thumb_writer_put_arm_excursion (self, arm_insn);
 
   return TRUE;
 }
@@ -1221,10 +1277,11 @@ gum_thumb_writer_put_mov_reg_reg (GumThumbWriter * self,
 
   if (dst.meta <= GUM_ARM_MREG_R7 && src.meta <= GUM_ARM_MREG_R7)
   {
-    insn = 0x1c00 | (src.index << 3) | dst.index;
-
     /* Here we emit “ADDS Rd, Rm, #0” so need to suppress flags */
-    gum_thumb_writer_put_it_al (self);
+    gum_thumb_writer_put_without_flags (self,
+        0x1c00 | (src.index << 3) | dst.index,
+        0xe1a00000 | (dst.index << 12) | src.index);
+    return;
   }
   else
   {
@@ -1257,9 +1314,9 @@ gum_thumb_writer_put_mov_reg_u8 (GumThumbWriter * self,
 
   gum_arm_reg_describe (dst_reg, &dst);
 
-  gum_thumb_writer_put_it_al (self);
-  gum_thumb_writer_put_instruction (self, 0x2000 | (dst.index << 8) |
-      imm_value);
+  gum_thumb_writer_put_without_flags (self,
+      0x2000 | (dst.index << 8) | imm_value,
+      0xe3a00000 | (dst.index << 12) | imm_value);
 }
 
 void
@@ -1359,8 +1416,11 @@ gum_thumb_writer_put_add_reg_imm (GumThumbWriter * self,
     if (imm_value < 0)
       sign_mask = 0x0800;
 
-    insn = 0x3000 | sign_mask | (dst.index << 8) | ABS (imm_value);
-    gum_thumb_writer_put_it_al (self);
+    gum_thumb_writer_put_without_flags (self,
+        0x3000 | sign_mask | (dst.index << 8) | ABS (imm_value),
+        ((imm_value < 0) ? 0xe2400000 : 0xe2800000) | (dst.index << 16) |
+            (dst.index << 12) | ABS (imm_value));
+    return TRUE;
   }
 
   gum_thumb_writer_put_instruction (self, insn);
@@ -1401,8 +1461,10 @@ gum_thumb_writer_put_add_reg_reg_reg (GumThumbWriter * self,
   }
   else
   {
-    insn = 0x1800 | (right.index << 6) | (left.index << 3) | dst.index;
-    gum_thumb_writer_put_it_al (self);
+    gum_thumb_writer_put_without_flags (self,
+        0x1800 | (right.index << 6) | (left.index << 3) | dst.index,
+        0xe0800000 | (left.index << 16) | (dst.index << 12) | right.index);
+    return;
   }
 
   gum_thumb_writer_put_instruction (self, insn);
@@ -1459,14 +1521,32 @@ gum_thumb_writer_put_add_reg_reg_imm (GumThumbWriter * self,
     if (right_value < 0)
       sign_mask = 0x0200;
 
-    insn = 0x1c00 | sign_mask | (ABS (right_value) << 6) | (left.index << 3) |
-        dst.index;
-    gum_thumb_writer_put_it_al (self);
+    gum_thumb_writer_put_without_flags (self,
+        0x1c00 | sign_mask | (ABS (right_value) << 6) | (left.index << 3) |
+            dst.index,
+        ((right_value < 0) ? 0xe2400000 : 0xe2800000) | (left.index << 16) |
+            (dst.index << 12) | ABS (right_value));
+    return TRUE;
   }
 
   gum_thumb_writer_put_instruction (self, insn);
 
   return TRUE;
+}
+
+static void
+gum_thumb_writer_put_without_flags (GumThumbWriter * self,
+                                    guint16 insn,
+                                    guint32 arm_insn)
+{
+  if ((self->cpu_features & GUM_CPU_THUMB2) == 0)
+  {
+    gum_thumb_writer_put_arm_excursion (self, arm_insn);
+    return;
+  }
+
+  gum_thumb_writer_put_it_al (self);
+  gum_thumb_writer_put_instruction (self, insn);
 }
 
 static void
@@ -1509,16 +1589,14 @@ gum_thumb_writer_put_sub_reg_reg_reg (GumThumbWriter * self,
                                       arm_reg right_reg)
 {
   GumArmRegInfo dst, left, right;
-  guint16 insn;
 
   gum_arm_reg_describe (dst_reg, &dst);
   gum_arm_reg_describe (left_reg, &left);
   gum_arm_reg_describe (right_reg, &right);
 
-  insn = 0x1a00 | (right.index << 6) | (left.index << 3) | dst.index;
-
-  gum_thumb_writer_put_it_al (self);
-  gum_thumb_writer_put_instruction (self, insn);
+  gum_thumb_writer_put_without_flags (self,
+      0x1a00 | (right.index << 6) | (left.index << 3) | dst.index,
+      0xe0400000 | (left.index << 16) | (dst.index << 12) | right.index);
 }
 
 gboolean
@@ -1632,10 +1710,26 @@ gum_thumb_writer_put_lsl_reg_reg_imm (GumThumbWriter * self,
                                       arm_reg left_reg,
                                       guint8 right_value)
 {
-  gum_thumb_writer_put_it_al (self);
+  GumArmRegInfo dst, left;
 
-  return gum_thumb_writer_put_lsls_reg_reg_imm (self, dst_reg, left_reg,
-      right_value);
+  if ((self->cpu_features & GUM_CPU_THUMB2) != 0)
+  {
+    gum_thumb_writer_put_it_al (self);
+
+    return gum_thumb_writer_put_lsls_reg_reg_imm (self, dst_reg, left_reg,
+        right_value);
+  }
+
+  if (right_value == 0 || right_value > 31)
+    return FALSE;
+
+  gum_arm_reg_describe (dst_reg, &dst);
+  gum_arm_reg_describe (left_reg, &left);
+
+  gum_thumb_writer_put_arm_excursion (self, 0xe1a00000 | (dst.index << 12) |
+      (right_value << 7) | left.index);
+
+  return TRUE;
 }
 
 gboolean
@@ -1788,6 +1882,18 @@ gum_thumb_writer_put_arm_veneer_entry (GumThumbWriter * self)
     gum_thumb_writer_emit_instruction (self, 0x46c0); /* mov r8, r8 */
   gum_thumb_writer_emit_instruction (self, 0x4778); /* bx pc      */
   gum_thumb_writer_emit_instruction (self, 0x46c0); /* mov r8, r8 */
+}
+
+static void
+gum_thumb_writer_put_arm_excursion (GumThumbWriter * self,
+                                    guint32 arm_insn)
+{
+  gum_thumb_writer_put_arm_veneer_entry (self);
+  gum_thumb_writer_put_arm_instruction (self, arm_insn);
+  gum_thumb_writer_put_arm_instruction (self,
+      0xe51ff004); /* ldr pc, [pc, #-4] */
+  gum_thumb_writer_put_word (self, (self->pc + 4) | 1);
+  gum_thumb_writer_maybe_commit_literals (self);
 }
 
 void

@@ -5774,8 +5774,8 @@ gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
   {
     gum_exec_ctx_write_thumb_load_frame_from_cell (
         &slot->cells[GUM_EXEC_CTX_CELL].layout, cw, ARM_REG_R3);
-    gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_R3,
-        G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
+    gum_thumb_writer_put_instruction_wide (cw, 0xf8c3,
+        0xe000 | G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr)); /* str.w lr */
     while (gum_thumb_writer_offset (cw) != GUM_INVALIDATE_STUB_SIZE - 8)
       gum_thumb_writer_put_nop (cw);
     gum_thumb_writer_put_bl_imm (cw, GUM_ADDRESS (
