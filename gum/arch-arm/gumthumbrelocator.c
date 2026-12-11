@@ -61,6 +61,8 @@ static gboolean gum_thumb_relocator_rewrite_b (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_b_cond (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
+static gboolean gum_thumb_relocator_rewrite_bx (GumThumbRelocator * self,
+    GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_bl (GumThumbRelocator * self,
     cs_mode target_mode, GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_cbz (GumThumbRelocator * self,
@@ -474,6 +476,9 @@ gum_thumb_relocator_write_instruction (GumThumbRelocator * self,
         rewritten = gum_thumb_relocator_rewrite_b (self, &ctx);
       else
         rewritten = gum_thumb_relocator_rewrite_b_cond (self, &ctx);
+      break;
+    case ARM_INS_BX:
+      rewritten = gum_thumb_relocator_rewrite_bx (self, &ctx);
       break;
     case ARM_INS_BL:
       rewritten = gum_thumb_relocator_rewrite_bl (self, CS_MODE_THUMB, &ctx);
@@ -1206,6 +1211,21 @@ gum_thumb_relocator_rewrite_b_cond (GumThumbRelocator * self,
   gum_thumb_writer_put_branch_address (ctx->output, target->imm | 1);
 
   gum_thumb_writer_put_label (ctx->output, is_false);
+
+  return TRUE;
+}
+
+static gboolean
+gum_thumb_relocator_rewrite_bx (GumThumbRelocator * self,
+                                GumCodeGenCtx * ctx)
+{
+  const cs_arm_op * target = &ctx->detail->operands[0];
+
+  if (target->reg != ARM_REG_PC)
+    return FALSE;
+
+  gum_thumb_writer_put_ldr_reg_address (ctx->output, ARM_REG_PC,
+      ctx->pc & ~((GumAddress) (4 - 1)));
 
   return TRUE;
 }
