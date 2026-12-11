@@ -25,14 +25,22 @@
 #endif
 
 #define GUM_STALKER_CODE_SLAB_SIZE_DYNAMIC         (4 * 1024 * 1024)
-#define GUM_STALKER_POOL_SLAB_SIZE_DYNAMIC         4096
+#if GLIB_SIZEOF_VOID_P == 8
+# define GUM_STALKER_POOL_SLAB_SIZE_DYNAMIC        (1024 * 1024)
+#else
+# define GUM_STALKER_POOL_SLAB_SIZE_DYNAMIC        4096
+#endif
 #define GUM_STALKER_SLOW_SLAB_SIZE_DYNAMIC         (4 * 1024 * 1024)
 /*
  * If we encounter the `clone` syscall, then we have to burn a page to prevent
  * issues with both threads running in the same page.
  */
 #define GUM_STALKER_BLOCK_WORST_CASE_CAPACITY      (1024 + 8192)
-#define GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY 0
+#if GLIB_SIZEOF_VOID_P == 8
+# define GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY (32 * 1024)
+#else
+# define GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY 0
+#endif
 #define GUM_STALKER_BRANCH_TARGET_SHIFT            0
 #define GUM_STALKER_TAG_EXCLUDED_CALL(t)           ((guint8 *) (t) + 1)
 #if GLIB_SIZEOF_VOID_P == 8
@@ -138,6 +146,7 @@ struct _GumStalker
   GumCpuFeatures cpu_features;
   GumCodeWriteMode code_write_mode;
   gboolean uses_thread_cells;
+  gboolean forces_slotted_code;
 
   GMutex mutex;
   GSList * contexts;
@@ -236,6 +245,10 @@ struct _GumCodeStoreWriters
   GumX86Writer code_writer;
   GumX86Writer slow_writer;
   GumX86Relocator relocator;
+
+  struct _GumStoreRange * range;
+  struct _GumDataSlab * pool;
+  guint pool_scope;
 };
 
 enum

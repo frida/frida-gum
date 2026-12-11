@@ -43,7 +43,11 @@
 
 #define GUM_CODE_SLAB_SIZE_INITIAL  (128 * 1024)
 #define GUM_STALKER_STACK_SIZE      (256 * 1024)
-#define GUM_POOL_SLAB_SIZE_INITIAL  4096
+#if GLIB_SIZEOF_VOID_P == 8
+# define GUM_POOL_SLAB_SIZE_INITIAL (64 * 1024)
+#else
+# define GUM_POOL_SLAB_SIZE_INITIAL 4096
+#endif
 #define GUM_SLOW_SLAB_SIZE_INITIAL  (128 * 1024)
 #define GUM_DATA_SLAB_SIZE_INITIAL  (GUM_CODE_SLAB_SIZE_INITIAL / 5)
 #define GUM_DATA_SLAB_SIZE_DYNAMIC  (GUM_STALKER_CODE_SLAB_SIZE_DYNAMIC / 5)
@@ -429,6 +433,12 @@ static gpointer gum_stalker_obtain_departure_gate (GumStalker * self);
 static gpointer gum_stalker_create_departure_gate (GumStalker * self);
 static void gum_stalker_deinit_departure_gate (void);
 
+static void gum_reset_store_writer (GumX86Writer * cw, GumCodeStore * store,
+    GumDataSlab * pool, gpointer code);
+static gboolean gum_code_store_uses_slots (GumCodeStore * store);
+static GumAddress gum_take_pool_slot (GumX86Writer * cw, GumAddress value,
+    gpointer user_data);
+static gpointer gum_reserve_pool_data (GumCodeStore * store, gsize size);
 static GumExecCtx * gum_exec_ctx_new (GumStalker * self, GumThreadId thread_id,
     GumStalkerTransformer * transformer, GumEventSink * sink);
 static void gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx);
@@ -2424,6 +2434,12 @@ _gum_stalker_force_embedded_cells (GumStalker * self)
   self->uses_thread_cells = FALSE;
 }
 
+void
+_gum_stalker_force_slotted_code (GumStalker * self)
+{
+  self->forces_slotted_code = TRUE;
+}
+
 guint
 _gum_stalker_count_code_ranges (GumStalker * self,
                                 GumThreadId thread_id)
@@ -2792,6 +2808,95 @@ _gum_code_store_writers_clear (GumCodeStoreWriters * self)
   gum_x86_relocator_clear (&self->relocator);
   gum_x86_writer_clear (&self->slow_writer);
   gum_x86_writer_clear (&self->code_writer);
+}
+
+static void
+gum_reset_store_writer (GumX86Writer * cw,
+                        GumCodeStore * store,
+                        GumDataSlab * pool,
+                        gpointer code)
+{
+  GumCodeStoreWriters * writers = &store->writers;
+  GumStoreRange * range;
+
+  gum_x86_writer_reset (cw, code);
+
+  if (!gum_code_store_uses_slots (store))
+    return;
+
+  for (range = store->range;
+      !_gum_store_range_contains_code (range, pool);
+      range = range->next)
+  {
+  }
+
+  writers->range = range;
+  writers->pool = pool;
+  writers->pool_scope = pool->slab.offset;
+
+  cw->addressing = GUM_X86_ADDRESSING_SLOTTED;
+  cw->slot_func = gum_take_pool_slot;
+  cw->slot_data = writers;
+}
+
+static gboolean
+gum_code_store_uses_slots (GumCodeStore * store)
+{
+#if GLIB_SIZEOF_VOID_P == 8
+  GumStalker * stalker = store->stalker;
+
+  if (stalker->code_write_mode == GUM_CODE_WRITE_WHILE_THAWED)
+    return FALSE;
+
+  return store->key.cache_key != NULL || stalker->forces_slotted_code;
+#else
+  return FALSE;
+#endif
+}
+
+static GumAddress
+gum_take_pool_slot (GumX86Writer * cw,
+                    GumAddress value,
+                    gpointer user_data)
+{
+  GumCodeStoreWriters * writers = user_data;
+  GumSlab * slab = &writers->pool->slab;
+  guint64 * slot, * end;
+
+  if (_gum_store_range_contains_code (writers->range,
+        GSIZE_TO_POINTER (value)) &&
+      _gum_stalker_can_jump (cw->pc + 1, value))
+  {
+    return 0;
+  }
+
+  end = _gum_slab_cursor (slab);
+  for (slot = (guint64 *) (slab->data + writers->pool_scope);
+      slot != end;
+      slot++)
+  {
+    if (*slot == value)
+      return GUM_ADDRESS (slot);
+  }
+
+  slot = _gum_slab_reserve (slab, sizeof (guint64));
+  *slot = value;
+
+  return GUM_ADDRESS (slot);
+}
+
+static gpointer
+gum_reserve_pool_data (GumCodeStore * store,
+                       gsize size)
+{
+  GumCodeStoreWriters * writers = &store->writers;
+  GumSlab * slab = &writers->pool->slab;
+  gpointer data;
+
+  data = _gum_slab_reserve (slab, GUM_ALIGN_SIZE (size, sizeof (guint64)));
+  writers->pool_scope = slab->offset;
+
+  return data;
 }
 
 static GumExecCtx *
@@ -3188,7 +3293,7 @@ gum_exec_ctx_write_excluded_call_stub (GumExecCtx * ctx,
   stub = _gum_slab_cursor (slab);
   _gum_stalker_thaw (ctx->stalker, stub, _gum_slab_available (slab));
 
-  gum_x86_writer_reset (cw, stub);
+  gum_reset_store_writer (cw, store, store->code_slab->pool, stub);
   gum_exec_ctx_write_prolog (ctx, GUM_PROLOG_IC, GUM_STACK_SWITCH, cw);
   gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX, GUM_ADDRESS (target));
   gum_x86_writer_put_jmp_address (cw,
@@ -3544,7 +3649,9 @@ gum_exec_ctx_rewrite_block (GumExecCtx * ctx,
   _gum_code_store_maybe_create_new_code_slabs (store, ctx);
   _gum_code_store_maybe_create_new_data_slab (store);
 
-  if (!_gum_store_range_contains_code (store->range, internal_code))
+  if (!_gum_store_range_contains_code (store->range, internal_code) ||
+      _gum_slab_available (&block->code_slab->pool->slab) <
+        GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY)
   {
     _gum_exec_block_replace (block, ctx);
     return;
@@ -3608,6 +3715,7 @@ gum_exec_ctx_write_scratch_slab (GumExecCtx * ctx,
   prev_code_slab = block->code_slab;
   prev_slow_slab = block->slow_slab;
 
+  store->scratch_slab->pool = prev_code_slab->pool;
   block->code_slab = store->scratch_slab;
   block->slow_slab = slow_slab;
   block->slow_start = slow_start;
@@ -3644,11 +3752,11 @@ gum_exec_ctx_compile_block (GumExecCtx * ctx,
   gboolean all_labels_resolved;
   gboolean all_slow_labels_resolved;
 
-  gum_x86_writer_reset (cw, output_code);
-  cw->pc = output_pc;
+  gum_reset_store_writer (cws, store, block->code_slab->pool,
+      block->slow_start);
 
-  gum_x86_writer_reset (cws, block->slow_start);
-  cws->pc = GUM_ADDRESS (block->slow_start);
+  gum_reset_store_writer (cw, store, block->code_slab->pool, output_code);
+  cw->pc = output_pc;
 
   gum_x86_relocator_reset (rl, input_code, cw);
   if (!ctx->stalker->uses_thread_cells)
@@ -3703,6 +3811,12 @@ gum_exec_ctx_compile_block (GumExecCtx * ctx,
   }
 
   gum_x86_writer_put_breakpoint (cw); /* Should never get here */
+
+  if (cws->addressing == GUM_X86_ADDRESSING_SLOTTED)
+  {
+    gum_x86_writer_put_padding (cws,
+        (4 - (gum_x86_writer_offset (cws) & 3)) & 3);
+  }
 
   all_labels_resolved = gum_x86_writer_flush (cw);
   if (!all_labels_resolved)
@@ -3843,7 +3957,9 @@ gum_stalker_iterator_is_out_of_space (GumStalkerIterator * self)
       self->generator_context->instruction->end - block->real_start);
 
   return capacity < GUM_STALKER_BLOCK_WORST_CASE_CAPACITY + snapshot_size +
-      _gum_stalker_get_ic_entry_size (self->exec_context->stalker);
+      _gum_stalker_get_ic_entry_size (self->exec_context->stalker) ||
+      _gum_slab_available (&block->code_slab->pool->slab) <
+        GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY;
 }
 
 void
@@ -4026,9 +4142,16 @@ gum_stalker_iterator_put_callout (GumStalkerIterator * self,
   GumX86Writer * cw = gc->code_writer;
   GumCalloutEntry * entry;
 
-  _gum_code_store_maybe_create_new_data_slab (block->store);
-  entry = _gum_slab_reserve (&block->store->data_slab->slab,
-      sizeof (GumCalloutEntry));
+  if (cw->addressing == GUM_X86_ADDRESSING_SLOTTED)
+  {
+    entry = gum_reserve_pool_data (block->store, sizeof (GumCalloutEntry));
+  }
+  else
+  {
+    _gum_code_store_maybe_create_new_data_slab (block->store);
+    entry = _gum_slab_reserve (&block->store->data_slab->slab,
+        sizeof (GumCalloutEntry));
+  }
   entry->callout = callout;
   entry->uses_user_data = data != NULL &&
       data == block->store->key.user_data &&
@@ -4644,7 +4767,7 @@ _gum_exec_ctx_put_helper (GumExecCtx * ctx,
   };
   GumX86Writer * cw = &ctx->store->writers.code_writer;
 
-  gum_x86_writer_reset (cw, code);
+  gum_reset_store_writer (cw, ctx->store, code_slab->pool, code);
 
   writers[helper] (ctx, cw);
 
@@ -5296,7 +5419,7 @@ _gum_exec_block_write_trampoline (GumExecBlock * block)
   GumX86Writer * cw = &store->writers.code_writer;
   gpointer trampoline = _gum_exec_block_get_trampoline (block);
 
-  gum_x86_writer_reset (cw, trampoline);
+  gum_reset_store_writer (cw, store, block->code_slab->pool, trampoline);
 
   if (store->stalker->uses_thread_cells)
   {
@@ -5308,7 +5431,9 @@ _gum_exec_block_write_trampoline (GumExecBlock * block)
     gum_exec_ctx_write_spill (store->owner, GUM_X86_XAX, cw);
   }
 #if GLIB_SIZEOF_VOID_P == 8
-  if (_gum_stalker_can_jump (cw->pc + GUM_RIP_DISP32_OFFSET,
+  if (cw->addressing == GUM_X86_ADDRESSING_SLOTTED)
+    gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RAX, GUM_ADDRESS (block));
+  else if (_gum_stalker_can_jump (cw->pc + GUM_RIP_DISP32_OFFSET,
         GUM_ADDRESS (block)))
     gum_write_lea_xax_near_address (cw, GUM_ADDRESS (block));
   else
@@ -5373,10 +5498,11 @@ _gum_exec_ctx_put_far_link_stub (GumExecCtx * ctx,
   GumX86Writer * cw = &ctx->store->writers.code_writer;
   GumAddress body = GUM_ADDRESS (target) + GUM_STALKER_BODY_OFFSET;
 
-  gum_x86_writer_reset (cw, code);
+  gum_reset_store_writer (cw, ctx->store, code_slab->pool, code);
 
 #if GLIB_SIZEOF_VOID_P == 8
-  if (_gum_stalker_can_jump (cw->pc + 1, body))
+  if (cw->addressing == GUM_X86_ADDRESSING_SLOTTED ||
+      _gum_stalker_can_jump (cw->pc + 1, body))
     gum_x86_writer_put_jmp_address (cw, body);
   else
     gum_write_jmp_far (cw, body);
@@ -6842,7 +6968,17 @@ gum_exec_block_write_inline_cache_code (GumExecBlock * block,
 
   for (i = 0; i != ctx->stalker->ic_entries; i++)
   {
-    gum_write_mov_reg_data_ptr (cw, GUM_X86_XBX, GUM_ADDRESS (&table[i]));
+    if (cw->addressing == GUM_X86_ADDRESSING_SLOTTED)
+    {
+      gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XBX,
+          GUM_ADDRESS (table));
+      gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XBX,
+          GUM_X86_XBX, i * sizeof (GumIcEntry *));
+    }
+    else
+    {
+      gum_write_mov_reg_data_ptr (cw, GUM_X86_XBX, GUM_ADDRESS (&table[i]));
+    }
     gum_x86_writer_put_test_reg_reg (cw, GUM_X86_XBX, GUM_X86_XBX);
     gum_x86_writer_put_jcc_near_label (cw, X86_INS_JE, miss, GUM_NO_HINT);
     gum_x86_writer_put_cmp_reg_offset_ptr_reg (cw, GUM_X86_XBX,
