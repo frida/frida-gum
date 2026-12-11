@@ -239,6 +239,7 @@ test_arm_stalker_fixture_dup_code (TestArmStalkerFixture * fixture,
   fixture->code_size = ((tpl_size / page_size) + 1) * page_size;
   fixture->code = gum_memory_allocate_near (&spec, fixture->code_size,
       page_size, GUM_PAGE_RW);
+  g_assert_nonnull (fixture->code);
   memcpy (fixture->code, tpl_code, tpl_size);
   gum_memory_mark_code (fixture->code, tpl_size);
 
@@ -296,6 +297,7 @@ test_arm_stalker_fixture_follow_and_invoke (TestArmStalkerFixture * fixture,
   fixture->invoker_size = page_size;
   fixture->invoker = gum_memory_allocate_near (&spec, fixture->invoker_size,
       page_size, GUM_PAGE_RW);
+  g_assert_nonnull (fixture->invoker);
 
   gum_arm_writer_init (&cw, fixture->invoker);
 
