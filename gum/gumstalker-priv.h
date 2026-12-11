@@ -127,6 +127,7 @@ G_GNUC_INTERNAL void _gum_stalker_set_code_range_size (GumStalker * self,
     gsize size);
 G_GNUC_INTERNAL void _gum_stalker_set_jump_reach (gsize reach);
 G_GNUC_INTERNAL void _gum_stalker_force_embedded_cells (GumStalker * self);
+G_GNUC_INTERNAL void _gum_stalker_force_slotted_code (GumStalker * self);
 G_GNUC_INTERNAL guint _gum_stalker_count_code_ranges (GumStalker * self,
     GumThreadId thread_id);
 G_GNUC_INTERNAL guint _gum_stalker_get_current_entry_gate_visits (void);

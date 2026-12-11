@@ -85,6 +85,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (store_should_take_far_forms_beyond_jump_reach)
   TESTENTRY (store_should_take_far_forms_with_embedded_cells)
   TESTENTRY (store_should_stay_private_with_embedded_cells)
+#if GLIB_SIZEOF_VOID_P == 8
+  TESTENTRY (slotted_code_should_not_embed_addresses)
+  TESTENTRY (slotted_code_should_run_rip_relative_operands)
+#endif
   TESTENTRY (conditional_branch_can_be_forced)
 
   TESTENTRY (unconditional_jumps)
@@ -241,6 +245,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (departure_should_not_write_below_stack_pointer)
   TESTENTRY (departure_without_thread_cells_should_stay_within_budget)
   TESTENTRY (run_on_thread_should_not_write_below_stack_pointer)
+#if GLIB_SIZEOF_VOID_P == 8
+  TESTENTRY (slotted_rip_relative_should_not_write_below_stack_pointer)
+  TESTENTRY (slotted_rip_relative_should_not_write_below_sp_without_cells)
+#endif
 #ifdef HAVE_LINUX
   TESTENTRY (syscall_should_not_write_below_stack_pointer)
 # if GLIB_SIZEOF_VOID_P == 4
@@ -7928,6 +7936,364 @@ test_link_observer_notify_backpatch (GumStalkerObserver * observer,
   }
 }
 
+#if GLIB_SIZEOF_VOID_P == 8
+
+typedef struct _EmbeddedAddressScan EmbeddedAddressScan;
+typedef guint (* EmbeddedAddressLeafFunc) (guint x);
+typedef gsize (* RipRelativeFunc) (void);
+
+struct _EmbeddedAddressScan
+{
+  GumStalker * stalker;
+  GumThreadId thread_id;
+  GumAddress code_start;
+  GumAddress code_end;
+  guint n_code_bytes;
+  guint n_addresses;
+};
+
+static guint count_embedded_addresses (GumStalker * stalker);
+static guint run_embedded_address_workload (EmbeddedAddressScan * scan);
+static guint embedded_address_leaf_a (guint x);
+static guint embedded_address_leaf_b (guint x);
+static void scan_from_excluded_code (EmbeddedAddressScan * scan);
+static gpointer scan_for_embedded_addresses (gpointer data);
+static gboolean note_code_range (const GumRangeDetails * details,
+    gpointer user_data);
+static gboolean count_embedded_addresses_in_range (
+    const GumRangeDetails * details, gpointer user_data);
+static gboolean is_known_address (EmbeddedAddressScan * scan, guint64 value);
+static void put_callout_per_block (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void put_rip_relative_operand (GumX86Writer * cw, const guint8 * code,
+    guint size, GumAddress target, guint imm_size);
+
+TESTCASE (slotted_code_should_not_embed_addresses)
+{
+  GumStalker * slotted;
+
+  g_assert_cmpuint (count_embedded_addresses (fixture->stalker), !=, 0);
+
+  slotted = gum_stalker_new ();
+  _gum_stalker_force_slotted_code (slotted);
+  g_assert_cmpuint (count_embedded_addresses (slotted), ==, 0);
+  while (gum_stalker_garbage_collect (slotted))
+    g_usleep (1000);
+  g_object_unref (slotted);
+}
+
+TESTCASE (slotted_code_should_run_rip_relative_operands)
+{
+  const gsize page_size = gum_query_page_size ();
+  const guint8 mov_rax[] = { 0x48, 0x8b, 0x05 };
+  const guint8 add_rax[] = { 0x48, 0x03, 0x05 };
+  const guint8 lea_rcx[] = { 0x48, 0x8d, 0x0d };
+  const guint8 movzx_edx[] = { 0x0f, 0xb6, 0x15 };
+  const guint8 mov_r12[] = { 0x4c, 0x8b, 0x25 };
+  const guint8 mov_r13d[] = { 0x44, 0x8b, 0x2d };
+  const guint8 cmp_dword[] = { 0x81, 0x3d };
+  const guint8 push_qword[] = { 0xff, 0x35 };
+  const guint8 call_qword[] = { 0xff, 0x15 };
+  const guint32 cmp_imm = GUINT32_TO_LE (0x05060708);
+  guint8 * page;
+  guint64 * values;
+  GumAddress callee;
+  gconstpointer not_equal = GSIZE_TO_POINTER (1);
+  GumX86Writer cw;
+  RipRelativeFunc func;
+  CalloutStats stats = { 0, };
+  gsize expected, actual;
+
+  page = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  values = (guint64 *) page;
+  values[0] = G_GUINT64_CONSTANT (0x0102030405060708);
+
+  gum_x86_writer_init (&cw, page + 64);
+  callee = cw.pc;
+  gum_x86_writer_put_mov_reg_u32 (&cw, GUM_X86_EAX, 1000);
+  gum_x86_writer_put_ret (&cw);
+  values[1] = callee;
+
+  func = GUM_POINTER_TO_FUNCPTR (RipRelativeFunc, cw.code);
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_R12);
+  gum_x86_writer_put_push_reg (&cw, GUM_X86_R13);
+  put_rip_relative_operand (&cw, mov_rax, sizeof (mov_rax),
+      GUM_ADDRESS (&values[0]), 0);
+  put_rip_relative_operand (&cw, add_rax, sizeof (add_rax),
+      GUM_ADDRESS (&values[0]), 0);
+  put_rip_relative_operand (&cw, lea_rcx, sizeof (lea_rcx),
+      GUM_ADDRESS (&values[0]), 0);
+  gum_x86_writer_put_mov_reg_reg_ptr (&cw, GUM_X86_RCX, GUM_X86_RCX);
+  gum_x86_writer_put_add_reg_reg (&cw, GUM_X86_RAX, GUM_X86_RCX);
+  put_rip_relative_operand (&cw, movzx_edx, sizeof (movzx_edx),
+      GUM_ADDRESS (&values[0]), 0);
+  gum_x86_writer_put_add_reg_reg (&cw, GUM_X86_RAX, GUM_X86_RDX);
+  put_rip_relative_operand (&cw, mov_r12, sizeof (mov_r12),
+      GUM_ADDRESS (&values[0]), 0);
+  gum_x86_writer_put_add_reg_reg (&cw, GUM_X86_RAX, GUM_X86_R12);
+  put_rip_relative_operand (&cw, mov_r13d, sizeof (mov_r13d),
+      GUM_ADDRESS (&values[0]) + 4, 0);
+  gum_x86_writer_put_add_reg_reg (&cw, GUM_X86_RAX, GUM_X86_R13);
+  put_rip_relative_operand (&cw, cmp_dword, sizeof (cmp_dword),
+      GUM_ADDRESS (&values[0]), sizeof (cmp_imm));
+  gum_x86_writer_put_bytes (&cw, (const guint8 *) &cmp_imm, sizeof (cmp_imm));
+  gum_x86_writer_put_jcc_short_label (&cw, X86_INS_JNE, not_equal,
+      GUM_NO_HINT);
+  gum_x86_writer_put_add_reg_imm (&cw, GUM_X86_RAX, 1);
+  gum_x86_writer_put_label (&cw, not_equal);
+  put_rip_relative_operand (&cw, push_qword, sizeof (push_qword),
+      GUM_ADDRESS (&values[0]), 0);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_RCX);
+  gum_x86_writer_put_add_reg_reg (&cw, GUM_X86_RAX, GUM_X86_RCX);
+  gum_x86_writer_put_mov_reg_reg (&cw, GUM_X86_RDX, GUM_X86_RAX);
+  put_rip_relative_operand (&cw, call_qword, sizeof (call_qword),
+      GUM_ADDRESS (&values[1]), 0);
+  gum_x86_writer_put_add_reg_reg (&cw, GUM_X86_RAX, GUM_X86_RDX);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_R13);
+  gum_x86_writer_put_pop_reg (&cw, GUM_X86_R12);
+  gum_x86_writer_put_ret (&cw);
+  gum_x86_writer_flush (&cw);
+  gum_x86_writer_clear (&cw);
+  gum_memory_mark_code (page, page_size);
+
+  expected = func ();
+  g_assert_cmphex (expected, ==, (5 * G_GUINT64_CONSTANT (0x0102030405060708))
+      + 0x08 + 0x01020304 + 1 + 1000);
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      put_callout_per_block, &stats, NULL);
+  _gum_stalker_force_slotted_code (fixture->stalker);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  actual = func ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmphex (actual, ==, expected);
+  g_assert_cmpuint (stats.n_callouts, >=, 2);
+
+  gum_memory_free (page, page_size);
+}
+
+static guint
+count_embedded_addresses (GumStalker * stalker)
+{
+  GumStalkerTransformer * transformer;
+  CalloutStats stats = { 0, };
+  EmbeddedAddressScan scan;
+  GumMemoryRange excluded;
+
+  transformer = gum_stalker_transformer_make_from_callback (
+      put_callout_per_block, &stats, NULL);
+
+  excluded.base_address = GUM_ADDRESS (
+      GUM_FUNCPTR_TO_POINTER (scan_from_excluded_code));
+  excluded.size = 1;
+  gum_stalker_exclude (stalker, &excluded);
+
+  scan.stalker = stalker;
+  scan.thread_id = gum_process_get_current_thread_id ();
+  scan.code_start = G_MAXUINT64;
+  scan.code_end = 0;
+  scan.n_code_bytes = 0;
+  scan.n_addresses = 0;
+
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  run_embedded_address_workload (&scan);
+  gum_stalker_unfollow_me (stalker);
+
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (stats.n_callouts, !=, 0);
+  g_assert_cmpuint (scan.n_code_bytes, !=, 0);
+
+  return scan.n_addresses;
+}
+
+STALKED_CODE static guint
+run_embedded_address_workload (EmbeddedAddressScan * scan)
+{
+  static EmbeddedAddressLeafFunc leaves[] = {
+    embedded_address_leaf_a,
+    embedded_address_leaf_b,
+  };
+  EmbeddedAddressLeafFunc * volatile table = leaves;
+  guint i, acc = 0;
+
+  for (i = 0; i != 4; i++)
+  {
+    acc = embedded_address_leaf_a (acc);
+    acc = table[i & 1] (acc);
+  }
+
+  scan_from_excluded_code (scan);
+
+  return acc;
+}
+
+STALKED_CODE static guint
+embedded_address_leaf_a (guint x)
+{
+  return x * 3 + 1;
+}
+
+STALKED_CODE static guint
+embedded_address_leaf_b (guint x)
+{
+  return x * 5 + 2;
+}
+
+static GUM_NOINLINE void
+scan_from_excluded_code (EmbeddedAddressScan * scan)
+{
+  g_thread_join (g_thread_new ("stalker-scan", scan_for_embedded_addresses,
+      scan));
+}
+
+static gpointer
+scan_for_embedded_addresses (gpointer data)
+{
+  EmbeddedAddressScan * scan = data;
+
+  _gum_stalker_enumerate_code (scan->stalker, scan->thread_id,
+      note_code_range, scan);
+  _gum_stalker_enumerate_code (scan->stalker, scan->thread_id,
+      count_embedded_addresses_in_range, scan);
+
+  return NULL;
+}
+
+static gboolean
+note_code_range (const GumRangeDetails * details,
+                 gpointer user_data)
+{
+  EmbeddedAddressScan * scan = user_data;
+  const GumMemoryRange * range = details->range;
+
+  scan->code_start = MIN (scan->code_start, range->base_address);
+  scan->code_end = MAX (scan->code_end, range->base_address + range->size);
+
+  return TRUE;
+}
+
+static gboolean
+count_embedded_addresses_in_range (const GumRangeDetails * details,
+                                   gpointer user_data)
+{
+  EmbeddedAddressScan * scan = user_data;
+  csh capstone;
+  cs_insn * insn;
+  const uint8_t * code;
+  size_t remaining;
+  uint64_t address;
+
+  cs_arch_register_x86 ();
+  cs_open (CS_ARCH_X86, CS_MODE_64, &capstone);
+  cs_option (capstone, CS_OPT_DETAIL, CS_OPT_ON);
+  insn = cs_malloc (capstone);
+
+  code = GSIZE_TO_POINTER (details->range->base_address);
+  remaining = details->range->size;
+  address = details->range->base_address;
+  while (remaining != 0)
+  {
+    const cs_x86 * x86;
+    guint i;
+
+    if (!cs_disasm_iter (capstone, &code, &remaining, &address, insn))
+    {
+      code++;
+      remaining--;
+      address++;
+      continue;
+    }
+
+    x86 = &insn->detail->x86;
+    for (i = 0; i != x86->op_count; i++)
+    {
+      const cs_x86_op * op = &x86->operands[i];
+
+      if (op->type == X86_OP_IMM && x86->encoding.imm_size == 8 &&
+          is_known_address (scan, op->imm))
+      {
+        scan->n_addresses++;
+      }
+      else if (op->type == X86_OP_MEM && op->mem.base == X86_REG_RIP &&
+          op->mem.disp == 0 && remaining >= sizeof (guint64))
+      {
+        guint64 literal;
+
+        memcpy (&literal, code, sizeof (literal));
+        if (is_known_address (scan, literal))
+          scan->n_addresses++;
+      }
+    }
+  }
+
+  cs_free (insn, 1);
+  cs_close (&capstone);
+
+  scan->n_code_bytes += details->range->size;
+
+  return TRUE;
+}
+
+static gboolean
+is_known_address (EmbeddedAddressScan * scan,
+                  guint64 value)
+{
+  const guint64 data_reach = 256 * 1024 * 1024;
+  GumModule * module;
+
+  if (value >= scan->code_start && value < scan->code_end + data_reach)
+    return TRUE;
+
+  module = gum_process_find_module_by_address (value);
+  if (module == NULL)
+    return FALSE;
+  g_object_unref (module);
+
+  return TRUE;
+}
+
+static void
+put_callout_per_block (GumStalkerIterator * iterator,
+                       GumStalkerOutput * output,
+                       gpointer user_data)
+{
+  const cs_insn * insn;
+  gboolean is_first_instruction = TRUE;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (is_first_instruction)
+    {
+      gum_stalker_iterator_put_callout (iterator, count_callout, user_data,
+          NULL);
+    }
+
+    gum_stalker_iterator_keep (iterator);
+
+    is_first_instruction = FALSE;
+  }
+}
+
+static void
+put_rip_relative_operand (GumX86Writer * cw,
+                          const guint8 * code,
+                          guint size,
+                          GumAddress target,
+                          guint imm_size)
+{
+  gint32 disp;
+
+  gum_x86_writer_put_bytes (cw, code, size);
+  disp = GINT32_TO_LE ((gint32) (target -
+      (cw->pc + sizeof (disp) + imm_size)));
+  gum_x86_writer_put_bytes (cw, (const guint8 *) &disp, sizeof (disp));
+}
+
+#endif
+
 TESTCASE (conditional_branch_can_be_forced)
 {
   test_forced_branch (fixture, 0x74, TRUE);
@@ -12071,6 +12437,9 @@ typedef enum
   STACK_PROBE_DEPARTURE,
   STACK_PROBE_EMBEDDED_DEPARTURE,
   STACK_PROBE_RUN_ON_THREAD,
+#if GLIB_SIZEOF_VOID_P == 8
+  STACK_PROBE_SLOTTED_RIP_RELATIVE,
+#endif
 #ifdef HAVE_LINUX
   STACK_PROBE_SYSCALL,
 # if GLIB_SIZEOF_VOID_P == 4
@@ -12213,6 +12582,21 @@ TESTCASE (run_on_thread_should_not_write_below_stack_pointer)
   run_guarded_stack_probe (STACK_PROBE_RUN_ON_THREAD);
 }
 
+#if GLIB_SIZEOF_VOID_P == 8
+
+TESTCASE (slotted_rip_relative_should_not_write_below_stack_pointer)
+{
+  run_guarded_stack_probe (STACK_PROBE_SLOTTED_RIP_RELATIVE);
+}
+
+TESTCASE (slotted_rip_relative_should_not_write_below_sp_without_cells)
+{
+  run_guarded_stack_probe_without_thread_cells (
+      STACK_PROBE_SLOTTED_RIP_RELATIVE, 0, 0);
+}
+
+#endif
+
 #ifdef HAVE_LINUX
 
 TESTCASE (syscall_should_not_write_below_stack_pointer)
@@ -12344,6 +12728,10 @@ guarded_stack_probe_run (GuardedStackProbe * self,
   self->stalker = gum_stalker_new ();
   if (embedded_cells)
     _gum_stalker_force_embedded_cells (self->stalker);
+#if GLIB_SIZEOF_VOID_P == 8
+  if (self->kind == STACK_PROBE_SLOTTED_RIP_RELATIVE)
+    _gum_stalker_force_slotted_code (self->stalker);
+#endif
   if (guarded_stack_probe_excludes_target (self))
     gum_stalker_exclude (self->stalker, &self->target);
 
@@ -12621,6 +13009,25 @@ put_guarded_stack_probe (GumX86Writer * cw,
       for (i = 0; i != 8; i++)
         gum_x86_writer_put_nop (cw);
       break;
+#if GLIB_SIZEOF_VOID_P == 8
+    case STACK_PROBE_SLOTTED_RIP_RELATIVE:
+    {
+      const GumAddress data = cw->pc - gum_x86_writer_offset (cw);
+      const guint8 mov_rax[] = { 0x48, 0x8b, 0x05 };
+      const guint8 add_rax[] = { 0x48, 0x03, 0x05 };
+      const guint8 lea_rax[] = { 0x48, 0x8d, 0x05 };
+      const guint8 movzx_eax[] = { 0x0f, 0xb6, 0x05 };
+      const guint8 cmp_dword[] = { 0x83, 0x3d };
+
+      put_rip_relative_operand (cw, mov_rax, sizeof (mov_rax), data, 0);
+      put_rip_relative_operand (cw, add_rax, sizeof (add_rax), data, 0);
+      put_rip_relative_operand (cw, lea_rax, sizeof (lea_rax), data, 0);
+      put_rip_relative_operand (cw, movzx_eax, sizeof (movzx_eax), data, 0);
+      put_rip_relative_operand (cw, cmp_dword, sizeof (cmp_dword), data, 1);
+      gum_x86_writer_put_u8 (cw, 0x05);
+      break;
+    }
+#endif
     case STACK_PROBE_JMP:
       gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX, target);
       gum_x86_writer_put_jmp_reg (cw, GUM_X86_XAX);
