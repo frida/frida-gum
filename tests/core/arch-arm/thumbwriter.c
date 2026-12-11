@@ -61,6 +61,9 @@ TESTLIST_BEGIN (thumbwriter)
   TESTENTRY (ldr_reg_reg)
   TESTENTRY (ldrb_reg_reg)
   TESTENTRY (ldrh_reg_reg)
+  TESTENTRY (ldrsb_reg_reg)
+  TESTENTRY (ldrsh_reg_reg)
+  TESTENTRY (ldrd_reg_reg_reg)
   TESTENTRY (vldr_reg_reg_offset)
   TESTENTRY (str_reg_reg_offset)
   TESTENTRY (str_reg_reg_offset_without_thumb2)
@@ -986,12 +989,42 @@ TESTCASE (ldrb_reg_reg)
 {
   gum_thumb_writer_put_ldrb_reg_reg (&fixture->tw, ARM_REG_R1, ARM_REG_R3);
   assert_output_n_equals (0, 0x7819);
+
+  gum_thumb_writer_put_ldrb_reg_reg (&fixture->tw, ARM_REG_R9, ARM_REG_R3);
+  assert_output_n_equals (1, 0xf893);
+  assert_output_n_equals (2, 0x9000);
 }
 
 TESTCASE (ldrh_reg_reg)
 {
   gum_thumb_writer_put_ldrh_reg_reg (&fixture->tw, ARM_REG_R1, ARM_REG_R3);
   assert_output_n_equals (0, 0x8819);
+
+  gum_thumb_writer_put_ldrh_reg_reg (&fixture->tw, ARM_REG_R1, ARM_REG_R10);
+  assert_output_n_equals (1, 0xf8ba);
+  assert_output_n_equals (2, 0x1000);
+}
+
+TESTCASE (ldrsb_reg_reg)
+{
+  gum_thumb_writer_put_ldrsb_reg_reg (&fixture->tw, ARM_REG_R1, ARM_REG_R3);
+  assert_output_n_equals (0, 0xf993);
+  assert_output_n_equals (1, 0x1000);
+}
+
+TESTCASE (ldrsh_reg_reg)
+{
+  gum_thumb_writer_put_ldrsh_reg_reg (&fixture->tw, ARM_REG_R12, ARM_REG_R3);
+  assert_output_n_equals (0, 0xf9b3);
+  assert_output_n_equals (1, 0xc000);
+}
+
+TESTCASE (ldrd_reg_reg_reg)
+{
+  gum_thumb_writer_put_ldrd_reg_reg_reg (&fixture->tw, ARM_REG_R0, ARM_REG_R1,
+      ARM_REG_R0);
+  assert_output_n_equals (0, 0xe9d0);
+  assert_output_n_equals (1, 0x0100);
 }
 
 TESTCASE (vldr_reg_reg_offset)
