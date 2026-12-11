@@ -2956,6 +2956,9 @@ gum_exec_ctx_new (GumStalker * stalker,
 
   ctx->observer = NULL;
 
+  ctx->continue_excluded_call_impl = gum_exec_ctx_continue_excluded_call;
+  ctx->return_from_excluded_call_impl = gum_exec_ctx_return_from_excluded_call;
+
   ctx->thunks = (guint8 *) ctx + stalker->thunks_offset;
 
   _gum_code_store_key_init (&key, stalker, transformer, ctx->sink_mask,
@@ -2963,6 +2966,7 @@ gum_exec_ctx_new (GumStalker * stalker,
   ctx->transformer = g_object_ref (key.transformer);
   ctx->user_data = key.user_data;
   _gum_code_store_join (stalker, ctx, &key);
+  ctx->excluded_call_returns = ctx->store->excluded_call_returns;
   gum_exec_ctx_select_branch_targets (ctx);
 
   gum_exec_ctx_write_departure_thunk (ctx);
@@ -5257,8 +5261,9 @@ gum_exec_ctx_write_excluded_call_continuation (GumExecCtx * ctx,
   gum_exec_ctx_write_prolog (ctx, GUM_PROLOG_MINIMAL, GUM_STACK_SWITCH, cw);
   gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_MINIMAL,
       GUM_X86_CTX_ARG_REG, cw);
-  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
-      GUM_ADDRESS (gum_exec_ctx_return_from_excluded_call), 1,
+  gum_x86_writer_put_call_reg_offset_ptr_with_aligned_arguments (cw,
+      GUM_CALL_CAPI, GUM_X86_CTX_ARG_REG,
+      G_STRUCT_OFFSET (GumExecCtx, return_from_excluded_call_impl), 1,
       GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG);
   gum_exec_ctx_write_resume (ctx, GUM_PROLOG_MINIMAL, GUM_STACK_SWITCH, cw);
   gum_exec_ctx_write_jmp_spilled (ctx, cw);
@@ -5302,8 +5307,9 @@ gum_exec_ctx_write_excluded_call_helper (GumExecCtx * ctx,
   gum_x86_writer_put_mov_reg_reg (cw, GUM_X86_EDX, GUM_X86_ECX);
   gum_x86_writer_put_and_reg_u32 (cw, GUM_X86_EDX,
       ((guint32) 1 << GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS) - 1);
-  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX,
-      GUM_ADDRESS (store->excluded_call_returns));
+  gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_IC, GUM_X86_XAX, cw);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XAX, GUM_X86_XAX,
+      G_STRUCT_OFFSET (GumExecCtx, excluded_call_returns));
   gum_x86_writer_put_mov_reg_base_index_scale_offset_ptr (cw, GUM_X86_XAX,
       GUM_X86_XAX, GUM_X86_XDX, sizeof (gpointer), 0);
 
@@ -5341,8 +5347,9 @@ gum_exec_ctx_write_excluded_call_helper (GumExecCtx * ctx,
       GUM_X86_CTX_ARG_REG, cw);
   gum_exec_ctx_write_load_app_stack_from_frame (GUM_PROLOG_MINIMAL,
       GUM_X86_XAX, cw);
-  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
-      GUM_ADDRESS (gum_exec_ctx_continue_excluded_call), 2,
+  gum_x86_writer_put_call_reg_offset_ptr_with_aligned_arguments (cw,
+      GUM_CALL_CAPI, GUM_X86_CTX_ARG_REG,
+      G_STRUCT_OFFSET (GumExecCtx, continue_excluded_call_impl), 2,
       GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG,
       GUM_ARG_REGISTER, GUM_X86_XAX);
   gum_exec_ctx_write_resume (ctx, GUM_PROLOG_MINIMAL, GUM_STACK_SWITCH, cw);

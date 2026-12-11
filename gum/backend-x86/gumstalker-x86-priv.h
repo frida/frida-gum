@@ -191,6 +191,7 @@ struct _GumExecCtx
   GumCodeStore * store;
   GumIcEntry ** jump_targets;
   GumIcEntry ** call_targets;
+  GumExcludedCallReturn ** excluded_call_returns;
 
   gpointer user_data;
   GumEventSink * sink;
@@ -213,6 +214,9 @@ struct _GumExecCtx
   gpointer stack_top;
   gpointer * frame;
   gconstpointer activation_target;
+
+  gpointer continue_excluded_call_impl;
+  gpointer return_from_excluded_call_impl;
 
   gpointer thunks;
   gpointer departure_thunk;
