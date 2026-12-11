@@ -298,6 +298,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (
       excluded_indirect_call_should_stay_excluded_after_private_activation)
   TESTENTRY (excluded_direct_call_should_stay_excluded_after_private_activation)
+  TESTENTRY (activation_target_should_run_with_exclusions)
   TESTENTRY (summons_should_unfollow_thread_spinning_in_linked_code)
   TESTENTRY (unfollow_should_summon_thread_that_only_ran_linked_code)
   TESTENTRY (summons_should_unfollow_thread_spinning_among_sharers)
@@ -6443,6 +6444,31 @@ TESTCASE (excluded_direct_call_should_stay_excluded_after_private_activation)
   g_assert_cmpuint (count_execs_at (fixture->sink, excluded_start), ==, 3);
 
   g_object_unref (transformer);
+}
+
+TESTCASE (activation_target_should_run_with_exclusions)
+{
+  gconstpointer excluded_start = GUM_FUNCPTR_TO_POINTER (activation_excluded);
+  GumMemoryRange excluded;
+  guint result;
+
+  excluded.base_address = GUM_ADDRESS (excluded_start);
+  excluded.size = 1;
+  gum_stalker_exclude (fixture->stalker, &excluded);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+
+  fixture->sink->mask = GUM_EXEC;
+
+  gum_stalker_follow_me (fixture->stalker, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  gum_stalker_deactivate (fixture->stalker);
+  gum_stalker_activate (fixture->stalker,
+      GUM_FUNCPTR_TO_POINTER (activation_epilogue));
+  result = activation_epilogue (1);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (result, ==, activation_excluded (1) + 2);
+  g_assert_cmpuint (count_execs_at (fixture->sink, excluded_start), ==, 0);
 }
 
 TESTCASE (summons_should_unfollow_thread_spinning_in_linked_code)
