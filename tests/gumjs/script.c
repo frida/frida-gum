@@ -544,6 +544,9 @@ TESTLIST_BEGIN (script)
     TESTENTRY (follow_with_js_transform_can_embed_declared_region)
     TESTENTRY (follow_with_js_transform_rejects_undeclared_region)
     TESTENTRY (follow_with_js_transform_accepts_undeclared_region_if_marked)
+    TESTENTRY (follow_with_js_transform_leaves_out_block_branching_outside)
+    TESTENTRY (follow_with_js_transform_rejects_region_before_outside_branch)
+    TESTENTRY (follow_with_js_transform_rejects_region_after_outside_branch)
     TESTENTRY (follow_with_js_transform_cache_depends_on_key_and_callouts)
     TESTENTRY (follow_with_js_transform_shares_store_across_threads)
     TESTENTRY (follow_with_js_transform_shares_store_across_callout_functions)
@@ -844,6 +847,8 @@ static void unload_data_module (gpointer handle);
 static void run_js_cache_workload (TestScriptFixture * fixture,
     const TestCacheWorkload * workload, const gchar * follow_options,
     const gchar * expected_error, TestJsCacheRun * run);
+static void test_js_cache_outside_branch_rejection (
+    TestScriptFixture * fixture, const gchar * follow_options);
 static void run_js_cache_workload_on_two_threads (
     TestScriptFixture * fixture, const TestCacheWorkload * workload,
     const gchar * follow_options, TestJsCacheRun * runs);
@@ -7094,6 +7099,76 @@ TESTCASE (follow_with_js_transform_rejects_undeclared_region)
   cache_workload_finalize (&workload);
 }
 
+TESTCASE (follow_with_js_transform_leaves_out_block_branching_outside)
+{
+  TestCacheWorkload workload;
+  TestOutsideDetour detour;
+  gchar * follow_options;
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+  test_util_add_outside_detour (&detour, workload.compress);
+
+  follow_options = g_strdup_printf (CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE,
+      "iterator.putCallout(onEntry);",
+      "key: 'outside', callouts: { onEntry }");
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+  g_free (follow_options);
+
+  test_util_remove_outside_detour (&detour);
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].marked_blocks, ==, 1);
+  g_assert_cmpuint (runs[0].callouts, ==, 1);
+  g_assert_cmpuint (runs[0].mismatches, ==, 0);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].transforms, <, runs[0].transforms);
+  g_assert_cmpuint (runs[1].marked_blocks, ==, 1);
+  g_assert_cmpuint (runs[1].callouts, ==, 1);
+  g_assert_cmpuint (runs[1].mismatches, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_rejects_region_before_outside_branch)
+{
+  gchar * follow_options;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  follow_options = g_strdup_printf (CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE,
+      CACHE_JS_COUNTER_INCREMENT, "key: 'counter'");
+  test_js_cache_outside_branch_rejection (fixture, follow_options);
+  g_free (follow_options);
+}
+
+TESTCASE (follow_with_js_transform_rejects_region_after_outside_branch)
+{
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  test_js_cache_outside_branch_rejection (fixture,
+      "transform(iterator) {"
+      "  let insn = iterator.next();"
+      "  countTransform(insn);"
+      "  iterator.keep();"
+      "  if (insn.address.equals(entry)) {"
+      "    markedBlocks.add(insn.address.toString());"
+      CACHE_JS_COUNTER_INCREMENT
+      "  }"
+      "  while ((insn = iterator.next()) !== null)"
+      "    iterator.keep();"
+      "},"
+      "cache: { key: 'counter' }");
+}
+
 TESTCASE (follow_with_js_transform_accepts_undeclared_region_if_marked)
 {
   TestCacheWorkload workload;
@@ -8326,6 +8401,33 @@ run_js_cache_workload (TestScriptFixture * fixture,
   UNLOAD_SCRIPT ();
 
   sdc_finalize (&worker.channel);
+}
+
+static void
+test_js_cache_outside_branch_rejection (TestScriptFixture * fixture,
+                                        const gchar * follow_options)
+{
+  TestCacheWorkload workload;
+  TestOutsideDetour detour;
+  gchar * expected_error;
+  TestJsCacheRun run;
+
+  cache_workload_init (&workload);
+  test_util_add_outside_detour (&detour, workload.compress);
+
+  expected_error = g_strdup_printf ("Error: reference to 0x%"
+      G_GINT64_MODIFIER "x would make this block uncacheable: declare a "
+      "region covering it in cache.regions, or call "
+      "iterator.markUncacheable() first", GUM_ADDRESS (&run.counter));
+  run_js_cache_workload (fixture, &workload, follow_options, expected_error,
+      &run);
+  g_free (expected_error);
+
+  test_util_remove_outside_detour (&detour);
+  g_assert_cmpuint (run.marked_blocks, ==, 1);
+  g_assert_cmpuint (run.counter, ==, 0);
+
+  cache_workload_finalize (&workload);
 }
 
 static void
