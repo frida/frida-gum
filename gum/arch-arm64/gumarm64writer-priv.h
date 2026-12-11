@@ -11,8 +11,10 @@
 
 G_BEGIN_DECLS
 
+G_GNUC_INTERNAL guint _gum_arm64_writer_count_pending_literals (
+    GumArm64Writer * self);
 G_GNUC_INTERNAL void _gum_arm64_writer_log_pending_literals (
-    GumArm64Writer * self, GumMetalArray * log);
+    GumArm64Writer * self, guint start, GumMetalArray * log);
 
 G_END_DECLS
 

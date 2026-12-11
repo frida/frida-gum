@@ -340,8 +340,18 @@ error:
   }
 }
 
+guint
+_gum_arm64_writer_count_pending_literals (GumArm64Writer * self)
+{
+  if (!gum_arm64_writer_has_literal_refs (self))
+    return 0;
+
+  return self->literal_refs.length;
+}
+
 void
 _gum_arm64_writer_log_pending_literals (GumArm64Writer * self,
+                                        guint start,
                                         GumMetalArray * log)
 {
   guint i;
@@ -349,7 +359,7 @@ _gum_arm64_writer_log_pending_literals (GumArm64Writer * self,
   if (!gum_arm64_writer_has_literal_refs (self))
     return;
 
-  for (i = 0; i != self->literal_refs.length; i++)
+  for (i = start; i < self->literal_refs.length; i++)
   {
     const GumArm64LiteralRef * r =
         gum_metal_array_element_at (&self->literal_refs, i);

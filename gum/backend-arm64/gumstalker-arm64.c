@@ -588,7 +588,7 @@ static void gum_cache_image_write_late_link_stub (
 #endif
 #ifdef GUM_HAVE_STALKER_CACHE
 static void gum_append_code_references (GumMetalArray * references,
-    GumMetalArray * log);
+    GumMetalArray * log, guint start);
 #endif
 static void gum_code_store_write_prolog_with_loaded_ctx (GumCodeStore * store,
     GumPrologType type, GumArm64Writer * cw);
@@ -3861,6 +3861,10 @@ gum_stalker_iterator_keep (GumStalkerIterator * self)
   const cs_insn * insn = gc->instruction->ci;
   GumVirtualizationRequirements requirements;
 
+#ifdef GUM_HAVE_STALKER_CACHE
+  _gum_block_recorder_begin_kept_instruction (&block->store->recorder);
+#endif
+
   requirements = GUM_REQUIRE_NOTHING;
 
   switch (insn->id)
@@ -3942,6 +3946,10 @@ gum_stalker_iterator_keep (GumStalkerIterator * self)
   }
 
   self->requirements = requirements;
+
+#ifdef GUM_HAVE_STALKER_CACHE
+  _gum_block_recorder_end_kept_instruction (&block->store->recorder);
+#endif
 }
 
 GumCpuReg
@@ -4842,11 +4850,14 @@ _gum_code_store_writers_init_logs (GumCodeStoreWriters * self)
 {
   gum_metal_array_init (&self->code_references, sizeof (GumArm64Reference));
   gum_metal_array_init (&self->slow_references, sizeof (GumArm64Reference));
+  gum_metal_array_init (&self->pending_references,
+      sizeof (GumArm64Reference));
 }
 
 void
 _gum_code_store_writers_clear_logs (GumCodeStoreWriters * self)
 {
+  gum_metal_array_free (&self->pending_references);
   gum_metal_array_free (&self->slow_references);
   gum_metal_array_free (&self->code_references);
 }
@@ -4905,7 +4916,7 @@ gum_cache_image_write_helpers (const GumCacheRecipe * recipe,
 
   code->length = (guint8 *) cw.literal_pool - (guint8 *) code->data;
 
-  gum_append_code_references (&templates->helper_references, &references);
+  gum_append_code_references (&templates->helper_references, &references, 0);
 
   cw.reference_log = NULL;
   gum_arm64_writer_clear (&cw);
@@ -5118,39 +5129,66 @@ _gum_code_store_stop_logging_references (GumCodeStore * self,
   writers->slow_writer.reference_log = NULL;
 
   gum_metal_array_remove_all (references);
-  gum_append_code_references (references, &writers->code_references);
-  gum_append_code_references (references, &writers->slow_references);
+  gum_append_code_references (references, &writers->code_references, 0);
+  gum_append_code_references (references, &writers->slow_references, 0);
 }
 
 void
 _gum_code_store_peek_references (GumCodeStore * self,
                                  GumMetalArray * references)
 {
-  GumCodeStoreWriters * writers = &self->writers;
-  GumMetalArray pending;
-
-  gum_metal_array_init (&pending, sizeof (GumArm64Reference));
-  _gum_arm64_writer_log_pending_literals (&writers->code_writer, &pending);
-  _gum_arm64_writer_log_pending_literals (&writers->slow_writer, &pending);
+  GumCodeReferenceMark start = { 0, };
 
   gum_metal_array_remove_all (references);
-  gum_append_code_references (references, &writers->code_references);
-  gum_append_code_references (references, &writers->slow_references);
-  gum_append_code_references (references, &pending);
+  _gum_code_store_collect_references_since (self, &start, references);
+}
 
-  gum_metal_array_free (&pending);
+void
+_gum_code_store_mark_references (GumCodeStore * self,
+                                 GumCodeReferenceMark * mark)
+{
+  GumCodeStoreWriters * writers = &self->writers;
+
+  mark->code_references = writers->code_references.length;
+  mark->slow_references = writers->slow_references.length;
+  mark->code_literals =
+      _gum_arm64_writer_count_pending_literals (&writers->code_writer);
+  mark->slow_literals =
+      _gum_arm64_writer_count_pending_literals (&writers->slow_writer);
+}
+
+void
+_gum_code_store_collect_references_since (GumCodeStore * self,
+                                          const GumCodeReferenceMark * mark,
+                                          GumMetalArray * references)
+{
+  GumCodeStoreWriters * writers = &self->writers;
+  GumMetalArray * pending = &writers->pending_references;
+
+  gum_metal_array_remove_all (pending);
+  _gum_arm64_writer_log_pending_literals (&writers->code_writer,
+      mark->code_literals, pending);
+  _gum_arm64_writer_log_pending_literals (&writers->slow_writer,
+      mark->slow_literals, pending);
+
+  gum_append_code_references (references, &writers->code_references,
+      mark->code_references);
+  gum_append_code_references (references, &writers->slow_references,
+      mark->slow_references);
+  gum_append_code_references (references, pending, 0);
 }
 
 static void
 gum_append_code_references (GumMetalArray * references,
-                            GumMetalArray * log)
+                            GumMetalArray * log,
+                            guint start)
 {
   guint i;
 
   gum_metal_array_ensure_capacity (references,
-      references->length + log->length);
+      references->length + log->length - start);
 
-  for (i = 0; i != log->length; i++)
+  for (i = start; i != log->length; i++)
   {
     const GumArm64Reference * entry = gum_metal_array_element_at (log, i);
     GumCodeReference * reference = gum_metal_array_append (references);

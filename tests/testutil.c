@@ -8,6 +8,11 @@
 
 #include "testutil.h"
 
+#if defined (HAVE_I386)
+# include "gumx86relocator.h"
+#elif defined (HAVE_ARM64)
+# include "gumarm64relocator.h"
+#endif
 #include "valgrind.h"
 #ifdef HAVE_ANDROID
 # include "gum/gumandroid.h"
@@ -81,6 +86,11 @@ static void * workload_alloc (void * opaque, size_t nmemb, size_t size);
 static void workload_free (void * opaque, void * ptr);
 static void * workload_arena_alloc (void * opaque, size_t nmemb, size_t size);
 static void workload_arena_free (void * opaque, void * ptr);
+#if defined (HAVE_I386) || defined (HAVE_ARM64)
+static void free_rejected_page (gpointer page, gpointer user_data);
+static void put_outside_detour (gpointer mem, gpointer user_data);
+static void put_original_code (gpointer mem, gpointer user_data);
+#endif
 static gboolean query_thread_park (GumThreadId thread_id, GumAddress * pc,
     GumAddress * sp);
 static gboolean capture_thread_details (const GumThreadDetails * details,
@@ -604,6 +614,139 @@ test_util_await_thread_parked (GumThreadId thread_id)
     previous_sp = sp;
   }
 }
+
+#if defined (HAVE_I386) || defined (HAVE_ARM64)
+
+void
+test_util_add_outside_detour (TestOutsideDetour * detour,
+                              gpointer function)
+{
+  gsize page_size;
+  GumAddressSpec spec;
+  GPtrArray * rejects;
+  GumModule * module;
+  guint8 * resume_at;
+#if defined (HAVE_I386)
+  GumX86Writer cw;
+  GumX86Relocator rl;
+#else
+  GumArm64Writer cw;
+  GumArm64Relocator rl;
+#endif
+
+  page_size = gum_query_page_size ();
+
+  detour->function = gum_strip_code_pointer (function);
+
+  spec.near_address = detour->function;
+  spec.max_distance = G_MAXINT32 / 2;
+
+  rejects = g_ptr_array_new ();
+  while (TRUE)
+  {
+    detour->code = gum_memory_allocate_near (&spec, page_size, page_size,
+        GUM_PAGE_RW);
+    g_assert_nonnull (detour->code);
+
+    module = gum_process_find_module_by_address (GUM_ADDRESS (detour->code));
+    if (module == NULL)
+      break;
+    g_object_unref (module);
+
+    g_ptr_array_add (rejects, detour->code);
+  }
+  g_ptr_array_foreach (rejects, free_rejected_page, NULL);
+  g_ptr_array_unref (rejects);
+
+#if defined (HAVE_I386)
+  gum_x86_writer_init (&cw, detour->code);
+  gum_x86_relocator_init (&rl, detour->function, &cw);
+  do
+  {
+    detour->size = gum_x86_relocator_read_one (&rl, NULL);
+  }
+  while (detour->size < 5);
+  gum_x86_relocator_write_all (&rl);
+  resume_at = (guint8 *) detour->function + detour->size;
+  gum_x86_writer_put_jmp_address (&cw, GUM_ADDRESS (resume_at));
+  gum_x86_writer_flush (&cw);
+  gum_x86_relocator_clear (&rl);
+  gum_x86_writer_clear (&cw);
+#else
+  gum_arm64_writer_init (&cw, detour->code);
+  gum_arm64_relocator_init (&rl, detour->function, &cw);
+  do
+  {
+    detour->size = gum_arm64_relocator_read_one (&rl, NULL);
+  }
+  while (detour->size < 8);
+  gum_arm64_relocator_write_all (&rl);
+  resume_at = (guint8 *) detour->function + detour->size;
+  gum_arm64_writer_put_branch_address (&cw, GUM_ADDRESS (resume_at));
+  gum_arm64_writer_flush (&cw);
+  gum_arm64_relocator_clear (&rl);
+  gum_arm64_writer_clear (&cw);
+#endif
+
+  gum_memory_mark_code (detour->code, page_size);
+
+  g_assert_cmpuint (detour->size, <=, sizeof (detour->original));
+  memcpy (detour->original, detour->function, detour->size);
+  g_assert_true (gum_memory_patch_code (detour->function, detour->size,
+      put_outside_detour, detour));
+}
+
+void
+test_util_remove_outside_detour (TestOutsideDetour * detour)
+{
+  g_assert_true (gum_memory_patch_code (detour->function, detour->size,
+      put_original_code, detour));
+  gum_memory_free (detour->code, gum_query_page_size ());
+}
+
+static void
+free_rejected_page (gpointer page,
+                    gpointer user_data)
+{
+  gum_memory_free (page, gum_query_page_size ());
+}
+
+static void
+put_outside_detour (gpointer mem,
+                    gpointer user_data)
+{
+  TestOutsideDetour * detour = user_data;
+#if defined (HAVE_I386)
+  GumX86Writer cw;
+
+  gum_x86_writer_init (&cw, mem);
+  cw.pc = GUM_ADDRESS (detour->function);
+  gum_x86_writer_put_jmp_address (&cw, GUM_ADDRESS (detour->code));
+  g_assert_cmpuint (gum_x86_writer_offset (&cw), ==, 5);
+  gum_x86_writer_put_nop_padding (&cw, detour->size - 5);
+  gum_x86_writer_clear (&cw);
+#else
+  GumArm64Writer cw;
+
+  gum_arm64_writer_init (&cw, mem);
+  cw.pc = GUM_ADDRESS (detour->function);
+  g_assert_true (gum_arm64_writer_put_adrp_reg_address (&cw, ARM64_REG_X16,
+      GUM_ADDRESS (detour->code)));
+  g_assert_true (gum_arm64_writer_put_br_reg_no_auth (&cw, ARM64_REG_X16));
+  gum_arm64_writer_clear (&cw);
+#endif
+}
+
+static void
+put_original_code (gpointer mem,
+                   gpointer user_data)
+{
+  TestOutsideDetour * detour = user_data;
+
+  memcpy (mem, detour->original, detour->size);
+}
+
+#endif
 
 static gboolean
 query_thread_park (GumThreadId thread_id,

@@ -61,6 +61,8 @@ struct _GumBlockRecorder
   gsize pool_size;
 
   GumMetalArray references;
+  GumCodeReferenceMark kept_mark;
+  GumMetalArray kept_references;
   GumMetalArray ic_tables;
   GumMetalArray excluded_calls;
   GumMetalArray links;
@@ -627,6 +629,10 @@ G_GNUC_INTERNAL void _gum_block_recorder_note_ic_table (GumBlockRecorder * self,
 G_GNUC_INTERNAL void _gum_block_recorder_set_cache_data (
     GumBlockRecorder * self, gconstpointer data, gsize size);
 G_GNUC_INTERNAL void _gum_block_recorder_mark_uncacheable (
+    GumBlockRecorder * self);
+G_GNUC_INTERNAL void _gum_block_recorder_begin_kept_instruction (
+    GumBlockRecorder * self);
+G_GNUC_INTERNAL void _gum_block_recorder_end_kept_instruction (
     GumBlockRecorder * self);
 G_GNUC_INTERNAL gboolean _gum_block_recorder_find_uncacheable_address (
     GumBlockRecorder * self, GumAddress * address);

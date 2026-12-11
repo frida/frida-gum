@@ -322,6 +322,7 @@ gum_code_store_setup_cache (GumCodeStore * store)
 
   _gum_code_store_writers_init_logs (&store->writers);
   gum_metal_array_init (&recorder->references, sizeof (GumCodeReference));
+  gum_metal_array_init (&recorder->kept_references, sizeof (GumCodeReference));
   gum_metal_array_init (&recorder->ic_tables, sizeof (GumIcEntry **));
   gum_metal_array_init (&recorder->excluded_calls,
       sizeof (GumCachedExcludedCall));
@@ -524,6 +525,7 @@ gum_code_store_teardown_cache (GumCodeStore * store)
   gum_metal_array_free (&recorder->links);
   gum_metal_array_free (&recorder->excluded_calls);
   gum_metal_array_free (&recorder->ic_tables);
+  gum_metal_array_free (&recorder->kept_references);
   gum_metal_array_free (&recorder->references);
   _gum_code_store_writers_clear_logs (&store->writers);
 
