@@ -468,7 +468,7 @@ static gboolean
 gum_arm_insn_is_conditional_and_pc_relative (const cs_insn * insn)
 {
   const cs_arm * arm = &insn->detail->arm;
-  guint8 i;
+  guint8 first_source, i;
 
   switch (insn->id)
   {
@@ -487,6 +487,7 @@ gum_arm_insn_is_conditional_and_pc_relative (const cs_insn * insn)
     case ARM_INS_MOV:
     case ARM_INS_ADD:
     case ARM_INS_SUB:
+    case ARM_INS_BX:
       break;
     default:
       return FALSE;
@@ -495,7 +496,9 @@ gum_arm_insn_is_conditional_and_pc_relative (const cs_insn * insn)
   if (arm->cc == ARM_CC_INVALID || arm->cc == ARM_CC_AL)
     return FALSE;
 
-  for (i = 1; i != arm->op_count; i++)
+  first_source = (insn->id == ARM_INS_PUSH || insn->id == ARM_INS_BX) ? 0 : 1;
+
+  for (i = first_source; i != arm->op_count; i++)
   {
     const cs_arm_op * op = &arm->operands[i];
 
@@ -1202,6 +1205,12 @@ gum_arm_relocator_rewrite_b (GumArmRelocator * self,
                              GumCodeGenCtx * ctx)
 {
   const cs_arm_op * target = &ctx->detail->operands[0];
+
+  if (target->type == ARM_OP_REG && target->reg == ARM_REG_PC)
+  {
+    gum_arm_writer_put_ldr_reg_address (ctx->output, ARM_REG_PC, ctx->pc);
+    return TRUE;
+  }
 
   if (target->type != ARM_OP_IMM)
     return FALSE;
