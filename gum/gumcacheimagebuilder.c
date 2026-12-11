@@ -13,6 +13,11 @@
 
 #ifdef GUM_HAVE_STALKER_CACHE
 
+#define GUM_CACHE_IMAGE_ENTRY_LEAD \
+    ((GUM_STALKER_FIELD_ALIGNMENT - ((GUM_STALKER_TRAMPOLINE_SIZE + \
+        GUM_STALKER_ENTRY_FIELD_OFFSET) % GUM_STALKER_FIELD_ALIGNMENT)) % \
+      GUM_STALKER_FIELD_ALIGNMENT)
+
 typedef struct _GumCacheImageBuilder GumCacheImageBuilder;
 typedef struct _GumCacheImagePlan GumCacheImagePlan;
 typedef struct _GumCacheImageTarget GumCacheImageTarget;
@@ -993,10 +998,12 @@ gum_cache_image_builder_lay_out (GumCacheImageBuilder * self)
     const GumCachedBlockHeader * header = plan->cached.header;
     guint32 sizes[GUM_N_CODE_PARTS];
 
-    sizes[GUM_CODE_PART_FAST] = GUM_STALKER_TRAMPOLINE_SIZE +
+    sizes[GUM_CODE_PART_FAST] = GUM_ALIGN_SIZE (GUM_CACHE_IMAGE_ENTRY_LEAD +
+        GUM_STALKER_TRAMPOLINE_SIZE +
         header->code_size +
         GUM_ALIGN_SIZE (header->real_size, GUM_STALKER_CODE_ALIGNMENT) +
-        (plan->n_late_sites * self->templates.late_link_stub_size);
+        (plan->n_late_sites * self->templates.late_link_stub_size),
+        GUM_STALKER_FIELD_ALIGNMENT);
     sizes[GUM_CODE_PART_SLOW] = header->slow_size;
     sizes[GUM_CODE_PART_POOL] = GUM_CACHE_SLOT_SIZE +
         GUM_ALIGN_SIZE (header->pool_size, GUM_STALKER_SLOT_ALIGNMENT) +
@@ -1028,6 +1035,7 @@ gum_cache_image_builder_lay_out (GumCacheImageBuilder * self)
       plan->offsets[part] = chunk->sizes[part];
       chunk->sizes[part] += sizes[part];
     }
+    plan->offsets[GUM_CODE_PART_FAST] += GUM_CACHE_IMAGE_ENTRY_LEAD;
   }
 
   if (chunk != NULL)
