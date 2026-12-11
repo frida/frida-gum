@@ -537,7 +537,8 @@ static void gum_exec_ctx_write_save_user_data_reg (GumExecCtx * ctx,
     GumX86Reg reg, GumX86Writer * cw);
 static void gum_exec_ctx_write_restore_user_data_reg (GumExecCtx * ctx,
     GumX86Reg reg, GumX86Writer * cw);
-static guint32 gum_thread_cell_offset (GumExecCtxCell cell);
+static guint32 gum_thread_cell_offset (const GumExecCtxSlot * slot,
+    GumExecCtxCell cell);
 
 static void gum_exec_ctx_write_prolog (GumExecCtx * ctx, GumPrologType type,
     GumStackPolicy policy, GumX86Writer * cw);
@@ -2950,9 +2951,11 @@ gum_stalker_create_departure_gate (GumStalker * self)
     gum_x86_writer_put_mov_reg_ptr_u32 (&cw, GUM_X86_XAX,
         GUM_EXEC_CTX_DEPARTED);
     gum_write_mov_reg_thread_ptr (&cw, GUM_X86_XAX,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_SPILL));
+        gum_thread_cell_offset (&_gum_stalker_exec_ctx_slot,
+            GUM_EXEC_CTX_CELL_SPILL));
     gum_write_jmp_thread_ptr (&cw,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_USER_DATA_SAVE));
+        gum_thread_cell_offset (&_gum_stalker_exec_ctx_slot,
+            GUM_EXEC_CTX_CELL_USER_DATA_SAVE));
   }
 
   gum_x86_writer_flush (&cw);
@@ -3230,14 +3233,16 @@ gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx)
     gum_stalker_obtain_departure_gate (stalker);
 
     gum_write_mov_thread_ptr_reg (cw,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_SPILL), GUM_X86_XAX);
+        gum_thread_cell_offset (ctx->store->ctx_slot,
+            GUM_EXEC_CTX_CELL_SPILL), GUM_X86_XAX);
     if (!gum_x86_writer_put_mov_reg_near_ptr (cw, GUM_X86_XAX,
         GUM_ADDRESS (&ctx->departure_target)))
     {
       g_assert_not_reached ();
     }
     gum_write_mov_thread_ptr_reg (cw,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_USER_DATA_SAVE),
+        gum_thread_cell_offset (ctx->store->ctx_slot,
+            GUM_EXEC_CTX_CELL_USER_DATA_SAVE),
         GUM_X86_XAX);
     gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX,
         GUM_ADDRESS (state_location));
@@ -4811,7 +4816,8 @@ gum_exec_ctx_write_save_user_data_reg (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_mov_thread_ptr_reg (cw,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_USER_DATA_SAVE), reg);
+        gum_thread_cell_offset (ctx->store->ctx_slot,
+            GUM_EXEC_CTX_CELL_USER_DATA_SAVE), reg);
   }
   else if (!gum_x86_writer_put_mov_near_ptr_reg (cw,
       GUM_ADDRESS (&gum_exec_ctx_get_embedded_cells (ctx, cw)->user_data_save),
@@ -4829,7 +4835,8 @@ gum_exec_ctx_write_restore_user_data_reg (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_mov_reg_thread_ptr (cw, reg,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_USER_DATA_SAVE));
+        gum_thread_cell_offset (ctx->store->ctx_slot,
+            GUM_EXEC_CTX_CELL_USER_DATA_SAVE));
   }
   else if (!gum_x86_writer_put_mov_reg_near_ptr (cw, reg,
       GUM_ADDRESS (&gum_exec_ctx_get_embedded_cells (ctx, cw)
@@ -4840,10 +4847,10 @@ gum_exec_ctx_write_restore_user_data_reg (GumExecCtx * ctx,
 }
 
 static guint32
-gum_thread_cell_offset (GumExecCtxCell cell)
+gum_thread_cell_offset (const GumExecCtxSlot * slot,
+                        GumExecCtxCell cell)
 {
-  const GumThreadCellLayout * layout =
-      &_gum_stalker_exec_ctx_slot.cells[cell].layout;
+  const GumThreadCellLayout * layout = &slot->cells[cell].layout;
 
   return layout->thread_pointer_bias + layout->value_offset;
 }
@@ -4979,7 +4986,8 @@ gum_exec_ctx_write_load_frame (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_mov_reg_thread_ptr (cw, reg,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_FRAME));
+        gum_thread_cell_offset (ctx->store->ctx_slot,
+            GUM_EXEC_CTX_CELL_FRAME));
     gum_x86_writer_put_bswap_reg (cw, reg);
   }
   else
@@ -5068,7 +5076,8 @@ gum_exec_ctx_write_spill (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_mov_thread_ptr_reg (cw,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_SPILL), reg);
+        gum_thread_cell_offset (ctx->store->ctx_slot,
+            GUM_EXEC_CTX_CELL_SPILL), reg);
   }
   else if (!gum_x86_writer_put_mov_near_ptr_reg (cw,
       GUM_ADDRESS (&gum_exec_ctx_get_embedded_cells (ctx, cw)->spill), reg))
@@ -5085,7 +5094,8 @@ gum_exec_ctx_write_unspill (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_mov_reg_thread_ptr (cw, reg,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_SPILL));
+        gum_thread_cell_offset (ctx->store->ctx_slot,
+            GUM_EXEC_CTX_CELL_SPILL));
   }
   else if (!gum_x86_writer_put_mov_reg_near_ptr (cw, reg,
       GUM_ADDRESS (&gum_exec_ctx_get_embedded_cells (ctx, cw)->spill)))
@@ -5101,7 +5111,8 @@ gum_exec_ctx_write_jmp_spilled (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_jmp_thread_ptr (cw,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_SPILL));
+        gum_thread_cell_offset (ctx->store->ctx_slot,
+            GUM_EXEC_CTX_CELL_SPILL));
   }
   else
   {
@@ -5117,7 +5128,8 @@ gum_exec_ctx_write_jmp_user_data_saved (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_jmp_thread_ptr (cw,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_USER_DATA_SAVE));
+        gum_thread_cell_offset (ctx->store->ctx_slot,
+            GUM_EXEC_CTX_CELL_USER_DATA_SAVE));
   }
   else
   {
@@ -5164,7 +5176,8 @@ gum_write_relocated_insn (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     _gum_x86_relocator_write_one_no_label_spilling_to (rl, GUM_THREAD_SEGMENT,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_SPILL));
+        gum_thread_cell_offset (ctx->store->ctx_slot,
+            GUM_EXEC_CTX_CELL_SPILL));
   }
   else
   {
@@ -5891,7 +5904,8 @@ _gum_exec_block_write_trampoline (GumExecBlock * block)
   if (store->stalker->uses_thread_cells)
   {
     gum_write_mov_thread_ptr_reg (cw,
-        gum_thread_cell_offset (GUM_EXEC_CTX_CELL_SPILL), GUM_X86_XAX);
+        gum_thread_cell_offset (block->store->ctx_slot,
+            GUM_EXEC_CTX_CELL_SPILL), GUM_X86_XAX);
   }
   else
   {
