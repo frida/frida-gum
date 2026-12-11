@@ -55,6 +55,7 @@ struct _GumStalkerCacheTarget
 {
   GumOS os;
   guint32 os_version;
+  guint32 page_size;
 };
 
 struct _GumStalkerCacheImageHeader
