@@ -477,6 +477,7 @@ static void gum_exec_ctx_write_arm_prolog (GumExecCtx * ctx, GumArmWriter * cw,
 static void gum_exec_ctx_write_arm_epilog (GumExecCtx * ctx, GumArmWriter * cw);
 static void gum_exec_ctx_write_arm_epilog_and_resume (GumExecCtx * ctx,
     GumArmWriter * cw);
+static void gum_exec_ctx_write_arm_store_app_stack (GumArmWriter * cw);
 static void gum_exec_ctx_write_arm_restore_registers (GumExecCtx * ctx,
     GumArmWriter * cw);
 static void gum_exec_ctx_write_thumb_prolog_in_arm (GumExecCtx * ctx,
@@ -489,6 +490,7 @@ static void gum_exec_ctx_write_thumb_epilog_and_resume (GumExecCtx * ctx,
     GumThumbWriter * cw);
 static void gum_exec_ctx_write_thumb_epilog_and_resume_in_arm (
     GumExecCtx * ctx, GumThumbWriter * cw);
+static void gum_exec_ctx_write_thumb_store_app_stack (GumThumbWriter * cw);
 static void gum_exec_ctx_write_thumb_restore_registers (GumExecCtx * ctx,
     GumThumbWriter * cw);
 static void gum_exec_ctx_write_arm_load_frame (GumExecCtx * ctx,
@@ -531,7 +533,6 @@ static void gum_exec_ctx_write_thumb_epilog_helper (GumExecCtx * ctx,
     GumArmWriter * cw);
 static void gum_exec_ctx_write_thumb_epilog_and_resume_helper (
     GumExecCtx * ctx, GumArmWriter * cw);
-static void gum_exec_ctx_write_thumb_epilog_helper_head (GumArmWriter * cw);
 static void gum_exec_ctx_write_arm_invalidator (GumExecCtx * ctx,
     GumArmWriter * cw);
 static void gum_exec_ctx_write_thumb_invalidator (GumExecCtx * ctx,
@@ -2323,7 +2324,7 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
       GUM_ARG_ADDRESS, GUM_ADDRESS (ctx),
       GUM_ARG_ADDRESS, GUM_ADDRESS (pc));
 
-  gum_exec_ctx_write_arm_epilog (ctx, cw);
+  gum_exec_ctx_write_arm_restore_registers (ctx, cw);
 
   gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_PC, pc);
 
@@ -4807,23 +4808,35 @@ static void
 gum_exec_ctx_write_arm_epilog (GumExecCtx * ctx,
                                GumArmWriter * cw)
 {
+  gum_exec_ctx_write_arm_store_app_stack (cw);
   gum_exec_ctx_write_arm_restore_registers (ctx, cw);
 
-  gum_arm_writer_put_sub_reg_u16 (cw, ARM_REG_SP, 324);
-  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_SP, ARM_REG_SP, 0);
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_SP, ARM_REG_SP,
+      G_STRUCT_OFFSET (GumExecCtxFrame, app_stack));
 }
 
 static void
 gum_exec_ctx_write_arm_epilog_and_resume (GumExecCtx * ctx,
                                           GumArmWriter * cw)
 {
+  gum_exec_ctx_write_arm_store_app_stack (cw);
   gum_exec_ctx_write_arm_restore_registers (ctx, cw);
 
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_SP,
       G_STRUCT_OFFSET (GumExecCtxFrame, resume_at));
-  gum_arm_writer_put_sub_reg_u16 (cw, ARM_REG_SP, 324);
-  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_SP, ARM_REG_SP, 0);
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_SP, ARM_REG_SP,
+      G_STRUCT_OFFSET (GumExecCtxFrame, app_stack));
   gum_arm_writer_put_bx_reg (cw, ARM_REG_R3);
+}
+
+static void
+gum_exec_ctx_write_arm_store_app_stack (GumArmWriter * cw)
+{
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R4, ARM_REG_R10,
+      G_STRUCT_OFFSET (GumCpuContext, sp));
+  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R4, ARM_REG_R10,
+      GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
+      G_STRUCT_OFFSET (GumExecCtxFrame, app_stack));
 }
 
 static void
@@ -4889,10 +4902,11 @@ gum_exec_ctx_write_thumb_epilog (GumExecCtx * ctx,
     return;
   }
 
+  gum_exec_ctx_write_thumb_store_app_stack (cw);
   gum_exec_ctx_write_thumb_restore_registers (ctx, cw);
 
-  gum_thumb_writer_put_sub_reg_imm (cw, ARM_REG_SP, 324);
-  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_SP, ARM_REG_SP, 0);
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_SP, ARM_REG_SP,
+      G_STRUCT_OFFSET (GumExecCtxFrame, app_stack));
 }
 
 static void
@@ -4928,12 +4942,13 @@ gum_exec_ctx_write_thumb_epilog_and_resume (GumExecCtx * ctx,
     return;
   }
 
+  gum_exec_ctx_write_thumb_store_app_stack (cw);
   gum_exec_ctx_write_thumb_restore_registers (ctx, cw);
 
   gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_SP,
       G_STRUCT_OFFSET (GumExecCtxFrame, resume_at));
-  gum_thumb_writer_put_sub_reg_imm (cw, ARM_REG_SP, 324);
-  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_SP, ARM_REG_SP, 0);
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_SP, ARM_REG_SP,
+      G_STRUCT_OFFSET (GumExecCtxFrame, app_stack));
   gum_thumb_writer_put_bx_reg (cw, ARM_REG_R3);
 }
 
@@ -4955,6 +4970,16 @@ gum_exec_ctx_write_thumb_epilog_and_resume_in_arm (GumExecCtx * ctx,
 
   gum_thumb_writer_skip (cw, gum_arm_writer_offset (&aw));
   gum_arm_writer_clear (&aw);
+}
+
+static void
+gum_exec_ctx_write_thumb_store_app_stack (GumThumbWriter * cw)
+{
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R4, ARM_REG_R10,
+      G_STRUCT_OFFSET (GumCpuContext, sp));
+  gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_R4, ARM_REG_R10,
+      GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
+      G_STRUCT_OFFSET (GumExecCtxFrame, app_stack));
 }
 
 static void
@@ -5307,11 +5332,10 @@ static void
 gum_exec_ctx_write_thumb_epilog_helper (GumExecCtx * ctx,
                                         GumArmWriter * cw)
 {
-  gum_exec_ctx_write_thumb_epilog_helper_head (cw);
-  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_SP,
+  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_R10,
       GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
       G_STRUCT_OFFSET (GumExecCtxFrame, epilog_return));
-
+  gum_exec_ctx_write_arm_store_app_stack (cw);
   gum_exec_ctx_write_arm_restore_registers (ctx, cw);
 
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_PC, ARM_REG_SP,
@@ -5322,26 +5346,7 @@ static void
 gum_exec_ctx_write_thumb_epilog_and_resume_helper (GumExecCtx * ctx,
                                                    GumArmWriter * cw)
 {
-  gum_exec_ctx_write_thumb_epilog_helper_head (cw);
-
-  gum_exec_ctx_write_arm_restore_registers (ctx, cw);
-
-  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_SP,
-      G_STRUCT_OFFSET (GumExecCtxFrame, resume_at));
-  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_SP, ARM_REG_SP,
-      G_STRUCT_OFFSET (GumExecCtxFrame, app_stack));
-  gum_arm_writer_put_bx_reg (cw, ARM_REG_R3);
-}
-
-static void
-gum_exec_ctx_write_thumb_epilog_helper_head (GumArmWriter * cw)
-{
-  gum_arm_writer_put_mov_reg_reg (cw, ARM_REG_SP, ARM_REG_R10);
-  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_SP,
-      G_STRUCT_OFFSET (GumCpuContext, sp));
-  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_SP,
-      GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
-      G_STRUCT_OFFSET (GumExecCtxFrame, app_stack));
+  gum_exec_ctx_write_arm_epilog_and_resume (ctx, cw);
 }
 
 static void
@@ -5431,9 +5436,7 @@ gum_exec_ctx_write_arm_mov_branch_target (GumExecCtx * ctx,
        * target register. Although R12 is not callee saved, the instruction
        * being handled may not represent a function call or return, but rather a
        * transition between blocks within a function and therefore we store and
-       * restore its contents. Note that we do this above the redzone to avoid
-       * clobbering any data stored there, and also do so without modifying SP
-       * since that may be one of the operands of the branch instruction.
+       * restore its contents.
        */
       if (reg == ARM_REG_R12)
       {
@@ -5441,8 +5444,7 @@ gum_exec_ctx_write_arm_mov_branch_target (GumExecCtx * ctx,
             "ARM_REG_R12");
       }
 
-      gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R12, ARM_REG_SP,
-          -GUM_RED_ZONE_SIZE - 4);
+      gum_arm_writer_put_push_regs (cw, 1, ARM_REG_R12);
 
       /*
        * Load the second register value from the context into R12 before adding
@@ -5454,8 +5456,7 @@ gum_exec_ctx_write_arm_mov_branch_target (GumExecCtx * ctx,
       gum_arm_writer_put_add_reg_reg_reg_shift (cw, reg, reg, ARM_REG_R12,
           value->shifter, value->shift_value);
 
-      gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R12, ARM_REG_SP,
-          -GUM_RED_ZONE_SIZE - 4);
+      gum_arm_writer_put_pop_regs (cw, 1, ARM_REG_R12);
 
       break;
     }
@@ -5488,9 +5489,7 @@ gum_exec_ctx_write_arm_mov_branch_target (GumExecCtx * ctx,
        * target register. Although R12 is not callee saved, the instruction
        * being handled may not represent a function call or return, but rather a
        * transition between blocks within a function and therefore we store and
-       * restore its contents. Note that we do this above the redzone to avoid
-       * clobbering any data stored there, and also do so without modifying SP
-       * since that may be one of the operands of the branch instruction.
+       * restore its contents.
        */
       if (reg == ARM_REG_R12)
       {
@@ -5498,8 +5497,7 @@ gum_exec_ctx_write_arm_mov_branch_target (GumExecCtx * ctx,
             "ARM_REG_R12");
       }
 
-      gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R12, ARM_REG_SP,
-          -GUM_RED_ZONE_SIZE - 4);
+      gum_arm_writer_put_push_regs (cw, 1, ARM_REG_R12);
 
       /*
        * Load the second register value from the context into R12 before adding
@@ -5511,8 +5509,7 @@ gum_exec_ctx_write_arm_mov_branch_target (GumExecCtx * ctx,
       gum_arm_writer_put_add_reg_reg_reg_shift (cw, reg, reg, ARM_REG_R12,
           value->shifter, value->shift_value);
 
-      gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R12, ARM_REG_SP,
-          -GUM_RED_ZONE_SIZE - 4);
+      gum_arm_writer_put_pop_regs (cw, 1, ARM_REG_R12);
 
       gum_arm_writer_put_ldr_reg_reg (cw, reg, reg);
 
