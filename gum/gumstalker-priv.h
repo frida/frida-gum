@@ -78,6 +78,10 @@ struct _GumStalkerCacheSpanDetails
 G_GNUC_INTERNAL void _gum_stalker_modify_to_run_on_thread (GumStalker * self,
     GumThreadId thread_id, GumCpuContext * cpu_context,
     GumStalkerRunOnThreadFunc func, gpointer data);
+G_GNUC_INTERNAL GumStalkerTransformer * _gum_stalker_get_current_transformer (
+    void);
+G_GNUC_INTERNAL GumThreadId _gum_stalker_iterator_get_thread_id (
+    GumStalkerIterator * self);
 
 G_GNUC_INTERNAL gboolean gum_stalker_get_current_stack_range (GumStalker * self,
     gpointer * base, gpointer * top);

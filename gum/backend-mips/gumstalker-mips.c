@@ -89,6 +89,18 @@ gum_stalker_is_following_me (GumStalker * self)
   return FALSE;
 }
 
+GumStalkerTransformer *
+_gum_stalker_get_current_transformer (void)
+{
+  return NULL;
+}
+
+GumThreadId
+_gum_stalker_iterator_get_thread_id (GumStalkerIterator * self)
+{
+  return 0;
+}
+
 void
 gum_stalker_follow (GumStalker * self,
                     GumThreadId thread_id,
