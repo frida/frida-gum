@@ -437,6 +437,9 @@ static gint32 gum_thread_cell_get_frame_offset (
 static GumExecCtx * gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
     GumThreadId thread_id);
 
+static GumArmAddressing gum_stalker_choose_call_addressing (
+    GumStalker * self, const GumCodeStoreKey * key);
+
 static GumAddress gum_stalker_translate_unwind_pc (
     GumUnwindPcTranslator * translator, GumAddress code_address);
 static gboolean gum_stalker_install_unwind_resume_context (
@@ -2844,6 +2847,12 @@ _gum_stalker_force_thumb1_code (GumStalker * self)
   self->cpu_features &= ~GUM_CPU_THUMB2;
 }
 
+void
+_gum_stalker_force_absolute_addressing (GumStalker * self)
+{
+  self->forces_absolute_addressing = TRUE;
+}
+
 gsize
 _gum_stalker_snapshot_space_needed_for (GumStalker * self,
                                         gsize real_size)
@@ -2944,17 +2953,25 @@ _gum_code_store_writers_init (GumCodeStoreWriters * self,
                               const GumCodeStoreKey * key)
 {
   GumCpuFeatures cpu_features = stalker->cpu_features;
+  GumArmAddressing addressing =
+      gum_stalker_choose_call_addressing (stalker, key);
+
+  self->call_addressing = addressing;
 
   gum_arm_writer_init (&self->arm_writer, NULL);
   self->arm_writer.cpu_features = cpu_features;
+  self->arm_writer.call_addressing = addressing;
   gum_arm_writer_init (&self->arm_slow_writer, NULL);
   self->arm_slow_writer.cpu_features = cpu_features;
+  self->arm_slow_writer.call_addressing = addressing;
   gum_arm_relocator_init (&self->arm_relocator, NULL, &self->arm_writer);
 
   gum_thumb_writer_init (&self->thumb_writer, NULL);
   self->thumb_writer.cpu_features = cpu_features;
+  self->thumb_writer.call_addressing = addressing;
   gum_thumb_writer_init (&self->thumb_slow_writer, NULL);
   self->thumb_slow_writer.cpu_features = cpu_features;
+  self->thumb_slow_writer.call_addressing = addressing;
   gum_thumb_relocator_init (&self->thumb_relocator, NULL, &self->thumb_writer);
   gum_thumb_relocator_set_it_branch_type (&self->thumb_relocator,
       GUM_IT_BRANCH_LONG);
@@ -2970,6 +2987,21 @@ _gum_code_store_writers_clear (GumCodeStoreWriters * self)
   gum_arm_relocator_clear (&self->arm_relocator);
   gum_arm_writer_clear (&self->arm_slow_writer);
   gum_arm_writer_clear (&self->arm_writer);
+}
+
+static GumArmAddressing
+gum_stalker_choose_call_addressing (GumStalker * self,
+                                    const GumCodeStoreKey * key)
+{
+  if (self->forces_absolute_addressing)
+    return GUM_ARM_ADDRESSING_ABSOLUTE;
+
+#ifdef GUM_HAVE_STALKER_CACHE
+  if (key->cache != NULL && key->cache_key != NULL)
+    return GUM_ARM_ADDRESSING_ABSOLUTE;
+#endif
+
+  return GUM_ARM_ADDRESSING_RELATIVE;
 }
 
 static GumAddress
