@@ -143,6 +143,7 @@ const GumHeapApiList * test_util_heap_apis (void);
 
 void test_util_exclude_runner_code (GumStalker * stalker);
 gconstpointer test_util_get_workload_allocator (void);
+void test_util_await_thread_parked (GumThreadId thread_id);
 
 gboolean gum_is_debugger_present (void);
 guint8 gum_try_read_and_write_at (guint8 * a, guint i,

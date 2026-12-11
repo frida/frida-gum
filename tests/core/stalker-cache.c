@@ -841,10 +841,6 @@ static void cache_refollow_serve (CacheRefollow * self);
 static void cache_refollow_unfollow (CacheRefollow * self);
 static void cache_worker_start (CacheWorker * self, TestWaitKind kind);
 static void cache_worker_serve (CacheWorker * self);
-static void cache_worker_await_waiting (CacheWorker * self);
-static gboolean cache_worker_is_waiting (CacheWorker * self);
-static gboolean capture_thread_state (const GumThreadDetails * details,
-    gpointer user_data);
 static void cache_worker_stop (CacheWorker * self);
 static gpointer run_cache_worker (gpointer data);
 static void serve_cache_workloads (CacheWorker * self);
@@ -6292,7 +6288,7 @@ cache_refollow_serve (CacheRefollow * self)
 static void
 cache_refollow_unfollow (CacheRefollow * self)
 {
-  cache_worker_await_waiting (&self->worker);
+  test_util_await_thread_parked (self->worker.loop.thread_id);
   gum_stalker_unfollow (self->stalker, self->worker.loop.thread_id);
 }
 
@@ -6306,7 +6302,7 @@ cache_worker_start (CacheWorker * self,
   while (self->loop.thread_id == 0)
     g_thread_yield ();
 
-  cache_worker_await_waiting (self);
+  test_util_await_thread_parked (self->loop.thread_id);
 }
 
 static void
@@ -6326,47 +6322,6 @@ cache_worker_serve (CacheWorker * self)
     g_usleep (1000);
   }
   g_assert_cmpuint (self->loop.iterations, !=, iterations);
-}
-
-static void
-cache_worker_await_waiting (CacheWorker * self)
-{
-  gint64 deadline;
-
-  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
-  while (!cache_worker_is_waiting (self) &&
-      g_get_monotonic_time () < deadline)
-  {
-    g_usleep (1000);
-  }
-  g_assert_true (cache_worker_is_waiting (self));
-}
-
-static gboolean
-cache_worker_is_waiting (CacheWorker * self)
-{
-  GumThreadDetails details;
-
-  details.id = self->loop.thread_id;
-  details.state = GUM_THREAD_RUNNING;
-  gum_process_enumerate_threads (capture_thread_state, &details,
-      GUM_THREAD_FLAGS_STATE);
-
-  return details.state == GUM_THREAD_WAITING;
-}
-
-static gboolean
-capture_thread_state (const GumThreadDetails * details,
-                      gpointer user_data)
-{
-  GumThreadDetails * captured = user_data;
-
-  if (details->id != captured->id)
-    return TRUE;
-
-  captured->state = details->state;
-
-  return FALSE;
 }
 
 static void
