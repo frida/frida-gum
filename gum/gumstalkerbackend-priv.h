@@ -124,7 +124,8 @@ G_GNUC_INTERNAL void _gum_stalker_unalias_code (gpointer code, gsize size,
 G_GNUC_INTERNAL gsize _gum_stalker_snapshot_space_needed_for (GumStalker * self,
     gsize real_size);
 G_GNUC_INTERNAL gsize _gum_stalker_get_ic_entry_size (GumStalker * self);
-G_GNUC_INTERNAL void _gum_code_store_writers_init (GumCodeStoreWriters * self);
+G_GNUC_INTERNAL void _gum_code_store_writers_init (GumCodeStoreWriters * self,
+    GumStalker * stalker);
 G_GNUC_INTERNAL void _gum_code_store_writers_clear (GumCodeStoreWriters * self);
 
 G_GNUC_INTERNAL void _gum_exec_ctx_compile_new_block (GumExecCtx * ctx,

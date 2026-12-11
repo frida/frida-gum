@@ -2997,7 +2997,8 @@ _gum_stalker_resolve_indirect_jump (gconstpointer code)
 }
 
 void
-_gum_code_store_writers_init (GumCodeStoreWriters * self)
+_gum_code_store_writers_init (GumCodeStoreWriters * self,
+                              GumStalker * stalker)
 {
   gum_x86_writer_init (&self->code_writer, NULL);
   gum_x86_writer_init (&self->slow_writer, NULL);

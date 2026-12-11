@@ -4724,7 +4724,8 @@ gum_exec_ctx_publish_excluded_call_target (GumExecCtx * ctx,
 }
 
 void
-_gum_code_store_writers_init (GumCodeStoreWriters * self)
+_gum_code_store_writers_init (GumCodeStoreWriters * self,
+                              GumStalker * stalker)
 {
   gum_arm64_writer_init (&self->code_writer, NULL);
   self->code_writer.call_addressing = GUM_ARM64_ADDRESSING_ABSOLUTE;

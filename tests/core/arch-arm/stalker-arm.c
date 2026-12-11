@@ -192,6 +192,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_callout)
   TESTENTRY (thumb_callout)
   TESTENTRY (thumb_callout_should_preserve_flags_and_registers)
+  TESTENTRY (thumb1_callout_should_preserve_flags_and_registers)
   TESTENTRY (arm_transformer_should_be_able_to_replace_call_with_callout)
   TESTENTRY (arm_transformer_should_be_able_to_replace_jumpout_with_callout)
   TESTENTRY (arm_many_callouts_should_not_overflow_literal_pool)
@@ -200,6 +201,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_backpatch_should_not_clobber_literals)
   TESTENTRY (arm_backpatch_should_only_rewrite_a_link_literal)
   TESTENTRY (thumb_backpatch_should_only_rewrite_a_link_literal)
+  TESTENTRY (thumb1_backpatch_should_only_rewrite_a_link_literal)
   TESTENTRY (arm_entry_should_be_rerouted_while_executing)
   TESTENTRY (thumb_entry_should_be_rerouted_while_executing)
   TESTENTRY (arm_callout_should_be_able_to_write_scratch_registers)
@@ -4772,6 +4774,14 @@ TESTCASE (thumb_callout_should_preserve_flags_and_registers)
   g_assert_cmpuint (state.n, ==, 4);
 }
 
+TESTCASE (thumb1_callout_should_preserve_flags_and_registers)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_arm_stalker_thumb_callout_should_preserve_flags_and_registers (fixture,
+      data);
+}
+
 static void
 transform_thumb_flag_probes (GumStalkerIterator * iterator,
                              GumStalkerOutput * output,
@@ -5103,6 +5113,14 @@ TESTCASE (thumb_backpatch_should_only_rewrite_a_link_literal)
       CS_MODE_THUMB);
 }
 
+TESTCASE (thumb1_backpatch_should_only_rewrite_a_link_literal)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_arm_stalker_thumb_backpatch_should_only_rewrite_a_link_literal (fixture,
+      data);
+}
+
 static void
 test_backpatch_rewriting_link_literals (TestArmStalkerFixture * fixture,
                                         const guint32 * code,
@@ -5241,8 +5259,10 @@ is_link_site_at (const guint8 * code,
   static const guint8 arm_ldr_pc[] = { 0x04, 0xf0, 0x1f, 0xe5 };
   static const guint8 thumb_ldr_pc[] = { 0xdf, 0xf8, 0x00, 0xf0 };
 
-  return memcmp (code + offset,
-      (mode == CS_MODE_THUMB) ? thumb_ldr_pc : arm_ldr_pc, 4) == 0;
+  if (mode == CS_MODE_THUMB && memcmp (code + offset, thumb_ldr_pc, 4) == 0)
+    return TRUE;
+
+  return memcmp (code + offset, arm_ldr_pc, 4) == 0;
 }
 
 #define REROUTE_ROUNDS 1000

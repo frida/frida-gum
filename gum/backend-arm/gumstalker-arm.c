@@ -529,6 +529,7 @@ static void gum_exec_ctx_write_thumb_restore_svc_state (GumExecCtx * ctx,
 
 static void gum_exec_ctx_write_thumb_prolog_helper (GumExecCtx * ctx,
     GumArmWriter * cw);
+static gsize gum_exec_ctx_arm_frame_literal_size (void);
 static void gum_exec_ctx_write_thumb_epilog_helper (GumExecCtx * ctx,
     GumArmWriter * cw);
 static void gum_exec_ctx_write_thumb_epilog_and_resume_helper (
@@ -2616,6 +2617,12 @@ _gum_stalker_generated_code_is_thread_agnostic (void)
   return _gum_stalker_exec_ctx_slot.has_layout;
 }
 
+void
+_gum_stalker_force_thumb1_code (GumStalker * self)
+{
+  self->cpu_features &= ~GUM_CPU_THUMB2;
+}
+
 gsize
 _gum_stalker_snapshot_space_needed_for (GumStalker * self,
                                         gsize real_size)
@@ -2711,9 +2718,10 @@ _gum_stalker_resolve_indirect_jump (gconstpointer code)
 }
 
 void
-_gum_code_store_writers_init (GumCodeStoreWriters * self)
+_gum_code_store_writers_init (GumCodeStoreWriters * self,
+                              GumStalker * stalker)
 {
-  GumCpuFeatures cpu_features = gum_query_cpu_features ();
+  GumCpuFeatures cpu_features = stalker->cpu_features;
 
   gum_arm_writer_init (&self->arm_writer, NULL);
   self->arm_writer.cpu_features = cpu_features;
@@ -2722,7 +2730,9 @@ _gum_code_store_writers_init (GumCodeStoreWriters * self)
   gum_arm_relocator_init (&self->arm_relocator, NULL, &self->arm_writer);
 
   gum_thumb_writer_init (&self->thumb_writer, NULL);
+  self->thumb_writer.cpu_features = cpu_features;
   gum_thumb_writer_init (&self->thumb_slow_writer, NULL);
+  self->thumb_slow_writer.cpu_features = cpu_features;
   gum_thumb_relocator_init (&self->thumb_relocator, NULL, &self->thumb_writer);
   gum_thumb_relocator_set_it_branch_type (&self->thumb_relocator,
       GUM_IT_BRANCH_LONG);
@@ -5319,13 +5329,24 @@ gum_exec_ctx_write_thumb_prolog_helper (GumExecCtx * ctx,
   gum_exec_ctx_write_arm_prolog (ctx, cw, GUM_ARM_PROLOG_ATTACHED);
 
   gum_arm_writer_put_add_reg_reg_imm (cw, ARM_REG_R0, ARM_REG_LR,
-      sizeof (guint32) | 1);
+      gum_exec_ctx_arm_frame_literal_size () | 1);
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_R10,
       GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
       G_STRUCT_OFFSET (GumExecCtxFrame, prolog_lr));
   gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_R10,
       G_STRUCT_OFFSET (GumCpuContext, lr));
   gum_arm_writer_put_bx_reg (cw, ARM_REG_R0);
+}
+
+static gsize
+gum_exec_ctx_arm_frame_literal_size (void)
+{
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+  if (_gum_stalker_exec_ctx_slot.has_layout)
+    return 0;
+#endif
+
+  return sizeof (gpointer);
 }
 
 static void
