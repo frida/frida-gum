@@ -268,6 +268,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_clone_child_should_keep_registers_and_flags)
   TESTENTRY (arm_clone3_child_should_keep_registers_and_flags)
   TESTENTRY (thumb_clone3_child_should_keep_registers_and_flags)
+  TESTENTRY (arm_vfork_child_should_start_unfollowed)
+  TESTENTRY (thumb_vfork_child_should_start_unfollowed)
+  TESTENTRY (vfork_child_should_be_able_to_exit)
+  TESTENTRY (vfork_child_should_be_able_to_exec)
 #endif
   TESTENTRY (heap_api)
 
@@ -8603,6 +8607,206 @@ static gboolean
 clone3_is_supported (void)
 {
   return syscall (__NR_clone3, NULL, 0) == -1 && errno != ENOSYS;
+}
+
+typedef enum _TestVforkAction TestVforkAction;
+typedef guint (* VforkIssuerFunc) (void);
+
+enum _TestVforkAction
+{
+  TEST_VFORK_EXIT,
+  TEST_VFORK_EXEC
+};
+
+#define VFORK_CHILD_EXIT_CODE 42
+
+static void test_vfork_child (TestArmStalkerFixture * fixture,
+    GumAddress issuer, gsize child_start, gsize child_end);
+static void test_vfork_from_c (TestArmStalkerFixture * fixture,
+    TestVforkAction action);
+static gint issue_vfork (TestVforkAction action, guint * canary);
+
+TESTCODE (arm_vfork_issuer,
+  0xf0, 0x4f, 0x2d, 0xe9, /* push {r4-r11, lr}    */
+  0x33, 0x30, 0xa0, 0xe3, /* mov r3, #0x33        */
+  0x66, 0x60, 0xa0, 0xe3, /* mov r6, #0x66        */
+  0x99, 0x90, 0xa0, 0xe3, /* mov r9, #0x99        */
+  0xbb, 0xb0, 0xa0, 0xe3, /* mov r11, #0xbb       */
+  0xbe, 0x70, 0xa0, 0xe3, /* mov r7, #190         */
+  0x00, 0x00, 0x00, 0xef, /* svc 0                */
+  0x00, 0x00, 0x50, 0xe3, /* cmp r0, #0           */
+  0x04, 0x00, 0x00, 0x1a, /* bne parent           */
+                          /* child:               */
+  0x01, 0x30, 0xa0, 0xe3, /* mov r3, #1           */
+  0xff, 0xff, 0xff, 0xea, /* b child_exit         */
+                          /* child_exit:          */
+  0x2a, 0x00, 0xa0, 0xe3, /* mov r0, #42          */
+  0x01, 0x70, 0xa0, 0xe3, /* mov r7, #1           */
+  0x00, 0x00, 0x00, 0xef, /* svc 0                */
+                          /* parent:              */
+  0xff, 0xff, 0xff, 0xea, /* b check              */
+                          /* check:               */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0           */
+  0x33, 0x00, 0x53, 0xe3, /* cmp r3, #0x33        */
+  0x01, 0x00, 0x80, 0x13, /* orrne r0, r0, #1     */
+  0x66, 0x00, 0x56, 0xe3, /* cmp r6, #0x66        */
+  0x02, 0x00, 0x80, 0x13, /* orrne r0, r0, #2     */
+  0x99, 0x00, 0x59, 0xe3, /* cmp r9, #0x99        */
+  0x04, 0x00, 0x80, 0x13, /* orrne r0, r0, #4     */
+  0xbb, 0x00, 0x5b, 0xe3, /* cmp r11, #0xbb       */
+  0x08, 0x00, 0x80, 0x13, /* orrne r0, r0, #8     */
+  0xf0, 0x8f, 0xbd, 0xe8  /* pop {r4-r11, pc}     */
+);
+
+TESTCODE (thumb_vfork_issuer,
+  0xf0, 0xb5, /* push {r4-r7, lr}   */
+  0x4c, 0x46, /* mov r4, r9         */
+  0x5d, 0x46, /* mov r5, r11        */
+  0x30, 0xb4, /* push {r4, r5}      */
+  0x33, 0x23, /* movs r3, #0x33     */
+  0x66, 0x26, /* movs r6, #0x66     */
+  0x99, 0x20, /* movs r0, #0x99     */
+  0x81, 0x46, /* mov r9, r0         */
+  0xbb, 0x20, /* movs r0, #0xbb     */
+  0x83, 0x46, /* mov r11, r0        */
+  0xbe, 0x27, /* movs r7, #190      */
+  0x00, 0xdf, /* svc 0              */
+  0x00, 0x28, /* cmp r0, #0         */
+  0x04, 0xd1, /* bne parent         */
+              /* child:             */
+  0x01, 0x23, /* movs r3, #1        */
+  0xff, 0xe7, /* b child_exit       */
+              /* child_exit:        */
+  0x2a, 0x20, /* movs r0, #42       */
+  0x01, 0x27, /* movs r7, #1        */
+  0x00, 0xdf, /* svc 0              */
+              /* parent:            */
+  0xff, 0xe7, /* b check            */
+              /* check:             */
+  0x00, 0x20, /* movs r0, #0        */
+  0x33, 0x2b, /* cmp r3, #0x33      */
+  0x00, 0xd0, /* beq 1f             */
+  0x01, 0x30, /* adds r0, #1        */
+              /* 1:                 */
+  0x66, 0x2e, /* cmp r6, #0x66      */
+  0x00, 0xd0, /* beq 2f             */
+  0x02, 0x30, /* adds r0, #2        */
+              /* 2:                 */
+  0x49, 0x46, /* mov r1, r9         */
+  0x99, 0x29, /* cmp r1, #0x99      */
+  0x00, 0xd0, /* beq 3f             */
+  0x04, 0x30, /* adds r0, #4        */
+              /* 3:                 */
+  0x59, 0x46, /* mov r1, r11        */
+  0xbb, 0x29, /* cmp r1, #0xbb      */
+  0x00, 0xd0, /* beq 4f             */
+  0x08, 0x30, /* adds r0, #8        */
+              /* 4:                 */
+  0x30, 0xbc, /* pop {r4, r5}       */
+  0xa1, 0x46, /* mov r9, r4         */
+  0xab, 0x46, /* mov r11, r5        */
+  0xf0, 0xbd  /* pop {r4-r7, pc}    */
+);
+
+TESTCASE (arm_vfork_child_should_start_unfollowed)
+{
+  test_vfork_child (fixture, DUP_TESTCODE (arm_vfork_issuer), 36, 56);
+}
+
+TESTCASE (thumb_vfork_child_should_start_unfollowed)
+{
+  test_vfork_child (fixture, DUP_TESTCODE (thumb_vfork_issuer) + 1, 28, 38);
+}
+
+static void
+test_vfork_child (TestArmStalkerFixture * fixture,
+                  GumAddress issuer,
+                  gsize child_start,
+                  gsize child_end)
+{
+  GumAddress code;
+  guint corrupted_regs;
+  int status;
+  guint i;
+
+  code = issuer & ~1;
+
+  fixture->sink->mask = GUM_COMPILE;
+  corrupted_regs = FOLLOW_AND_INVOKE (issuer);
+
+  g_assert_cmpint (waitpid (-1, &status, 0), >, 0);
+  g_assert_true (WIFEXITED (status));
+  g_assert_cmpint (WEXITSTATUS (status), ==, VFORK_CHILD_EXIT_CODE);
+
+  g_assert_cmpuint (corrupted_regs, ==, 0);
+
+  for (i = 0; i != fixture->sink->events->length; i++)
+  {
+    const GumCompileEvent * ev =
+        &g_array_index (fixture->sink->events, GumEvent, i).compile;
+    GumAddress start = GUM_ADDRESS (ev->start) & ~1;
+
+    g_assert_false (start >= code + child_start && start < code + child_end);
+  }
+
+  g_assert_false (gum_stalker_is_following_me (fixture->stalker));
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+}
+
+TESTCASE (vfork_child_should_be_able_to_exit)
+{
+  test_vfork_from_c (fixture, TEST_VFORK_EXIT);
+}
+
+TESTCASE (vfork_child_should_be_able_to_exec)
+{
+  test_vfork_from_c (fixture, TEST_VFORK_EXEC);
+}
+
+static void
+test_vfork_from_c (TestArmStalkerFixture * fixture,
+                   TestVforkAction action)
+{
+  guint canary = 0x1234;
+  gint status;
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  status = issue_vfork (action, &canary);
+  g_assert_true (gum_stalker_is_following_me (fixture->stalker));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_false (gum_stalker_is_following_me (fixture->stalker));
+  g_assert_cmpuint (canary, ==, 0x1234);
+  g_assert_true (WIFEXITED (status));
+  g_assert_cmpint (WEXITSTATUS (status), ==, VFORK_CHILD_EXIT_CODE);
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+}
+
+STALKED_CODE static gint
+issue_vfork (TestVforkAction action,
+             guint * canary)
+{
+  pid_t pid;
+  int status;
+
+  pid = vfork ();
+  if (pid == 0)
+  {
+    if (action == TEST_VFORK_EXEC)
+    {
+      char * argv[] = { "/nonexistent", NULL };
+
+      execve (argv[0], argv, environ);
+    }
+
+    _exit (VFORK_CHILD_EXIT_CODE);
+  }
+
+  *canary ^= 0x5555;
+  waitpid (pid, &status, 0);
+  *canary ^= 0x5555;
+
+  return status;
 }
 
 #endif
