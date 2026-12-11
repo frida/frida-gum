@@ -874,7 +874,7 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
     right_reg = target;
   }
 
-  if (right->shift.value == 0 && ctx->detail->op_count < 4)
+  if (right->shift.type == ARM_SFT_INVALID && ctx->detail->op_count < 4)
   {
     /*
      * We have no shift to apply, so we start our calculation with the value of
@@ -1025,7 +1025,7 @@ gum_arm_relocator_rewrite_sub (GumArmRelocator * self,
       gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
     }
   }
-  else if (left->reg == right->reg && right->shift.value == 0)
+  else if (left->reg == right->reg && right->shift.type == ARM_SFT_INVALID)
   {
     /* Handle 'SUB Rd, PC, PC'. */
     gum_arm_writer_put_sub_reg_reg_reg (ctx->output, target, target, target);
@@ -1036,7 +1036,7 @@ gum_arm_relocator_rewrite_sub (GumArmRelocator * self,
      * Whilst technically possible, it seems quite unlikely that anyone would
      * want to perform any shifting operations on the PC itself.
      */
-    g_assert (right->shift.value == 0);
+    g_assert (right->shift.type == ARM_SFT_INVALID);
 
     /* Handle 'SUB Rd, Rn, PC'. */
     gum_arm_relocator_put_original_value (ctx, target, left->reg,
