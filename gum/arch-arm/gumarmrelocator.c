@@ -42,6 +42,8 @@ static gboolean gum_arm_relocator_rewrite_vldr (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_str (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
+static gboolean gum_arm_relocator_rewrite_stm (GumArmRelocator * self,
+    GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_mov (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_add (GumArmRelocator * self,
@@ -318,6 +320,13 @@ gum_arm_relocator_write_one (GumArmRelocator * self)
     case ARM_INS_STR:
       rewritten = gum_arm_relocator_rewrite_str (self, &ctx);
       break;
+    case ARM_INS_PUSH:
+    case ARM_INS_STM:
+    case ARM_INS_STMDA:
+    case ARM_INS_STMDB:
+    case ARM_INS_STMIB:
+      rewritten = gum_arm_relocator_rewrite_stm (self, &ctx);
+      break;
     case ARM_INS_MOV:
       rewritten = gum_arm_relocator_rewrite_mov (self, &ctx);
       break;
@@ -470,6 +479,11 @@ gum_arm_insn_is_conditional_and_pc_relative (const cs_insn * insn)
     case ARM_INS_LDRH:
     case ARM_INS_VLDR:
     case ARM_INS_STR:
+    case ARM_INS_PUSH:
+    case ARM_INS_STM:
+    case ARM_INS_STMDA:
+    case ARM_INS_STMDB:
+    case ARM_INS_STMIB:
     case ARM_INS_MOV:
     case ARM_INS_ADD:
     case ARM_INS_SUB:
@@ -795,6 +809,97 @@ gum_arm_relocator_rewrite_str (GumArmRelocator * self,
     gum_arm_writer_put_pop_regs (ctx->output, 2, address_reg, value_reg);
   else
     gum_arm_writer_put_pop_regs (ctx->output, 1, address_reg);
+
+  return TRUE;
+}
+
+static gboolean
+gum_arm_relocator_rewrite_stm (GumArmRelocator * self,
+                               GumCodeGenCtx * ctx)
+{
+  const cs_arm * arm = ctx->detail;
+  guint8 first_index;
+  gint n;
+  arm_reg base_reg, scratch_reg;
+  gboolean writeback, stores_below_sp;
+  gssize pc_offset;
+  guint32 insn;
+
+  if (ctx->insn->id == ARM_INS_PUSH)
+  {
+    base_reg = ARM_REG_SP;
+    writeback = TRUE;
+    first_index = 0;
+  }
+  else
+  {
+    base_reg = arm->operands[0].reg;
+    writeback = arm->writeback;
+    first_index = 1;
+  }
+
+  if (arm->operands[arm->op_count - 1].reg != ARM_REG_PC ||
+      base_reg == ARM_REG_PC)
+  {
+    return FALSE;
+  }
+
+  n = arm->op_count - first_index;
+
+  switch (ctx->insn->id)
+  {
+    case ARM_INS_STM:
+      pc_offset = writeback ? -4 : 4 * (n - 1);
+      break;
+    case ARM_INS_STMIB:
+      pc_offset = writeback ? 0 : 4 * n;
+      break;
+    case ARM_INS_STMDA:
+      pc_offset = writeback ? 4 * n : 0;
+      break;
+    default:
+      pc_offset = writeback ? (4 * n) - 4 : -4;
+      break;
+  }
+
+  memcpy (&insn, ctx->insn->bytes, sizeof (insn));
+  gum_arm_writer_put_instruction (ctx->output,
+      (GUINT32_FROM_LE (insn) & ~0xf0000000) | 0xe0000000);
+
+  if (gum_arm_relocator_borrow_scratch_regs (self, ctx, &scratch_reg, 1))
+  {
+    gum_arm_writer_put_ldr_reg_address (ctx->output, scratch_reg, ctx->pc);
+    gum_arm_writer_put_str_reg_reg_offset (ctx->output, scratch_reg, base_reg,
+        pc_offset);
+    return TRUE;
+  }
+
+  stores_below_sp = base_reg == ARM_REG_SP && !writeback &&
+      (ctx->insn->id == ARM_INS_STMDA || ctx->insn->id == ARM_INS_STMDB);
+  if (stores_below_sp)
+  {
+    gum_arm_writer_put_sub_reg_reg_imm (ctx->output, ARM_REG_SP, ARM_REG_SP,
+        4 * n);
+    pc_offset += 4 * n;
+  }
+
+  scratch_reg = (base_reg != ARM_REG_R0) ? ARM_REG_R0 : ARM_REG_R1;
+
+  gum_arm_writer_put_push_regs (ctx->output, 1, scratch_reg);
+  if (base_reg == ARM_REG_SP)
+    pc_offset += sizeof (guint32);
+
+  gum_arm_writer_put_ldr_reg_address (ctx->output, scratch_reg, ctx->pc);
+  gum_arm_writer_put_str_reg_reg_offset (ctx->output, scratch_reg, base_reg,
+      pc_offset);
+
+  gum_arm_writer_put_pop_regs (ctx->output, 1, scratch_reg);
+
+  if (stores_below_sp)
+  {
+    gum_arm_writer_put_add_reg_reg_imm (ctx->output, ARM_REG_SP, ARM_REG_SP,
+        4 * n);
+  }
 
   return TRUE;
 }
