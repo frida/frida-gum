@@ -82,6 +82,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (b_imm_a1_negative_should_be_rewritten)
   TESTENTRY (bx_pc_should_be_rewritten)
   TESTENTRY (bx_cond_pc_should_be_rewritten)
+  TESTENTRY (pld_literal_should_be_dropped)
   TESTENTRY (b_cond_imm_a1_positive_should_be_rewritten)
   TESTENTRY (b_cond_imm_a1_negative_should_be_rewritten)
   TESTENTRY (bl_imm_a1_positive_should_be_rewritten)
@@ -113,6 +114,13 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (relocated_push_with_pc_should_match_native)
   TESTENTRY (relocated_stmdb_sp_with_pc_should_match_native)
   TESTENTRY (relocated_bx_pc_should_match_native)
+  TESTENTRY (relocated_eor_with_pc_should_match_native)
+  TESTENTRY (relocated_adcs_with_pc_should_match_native)
+  TESTENTRY (relocated_movs_with_shifted_pc_should_match_native)
+  TESTENTRY (relocated_ldrd_literal_should_match_native)
+  TESTENTRY (relocated_str_of_pc_relative_to_sp_should_match_native)
+  TESTENTRY (relocated_eor_into_pc_should_match_native)
+  TESTENTRY (relocated_push_of_pc_via_str_should_match_native)
 #endif
 TESTLIST_END ()
 
@@ -242,6 +250,20 @@ TESTCASE (stm_with_pc_should_use_lent_scratch_reg)
       1 << 3);
 }
 
+TESTCASE (pld_literal_should_be_dropped)
+{
+  const guint32 input[] = {
+    GUINT32_TO_LE (0xf5dff008), /* pld [pc, #8] */
+  };
+
+  SETUP_RELOCATOR_WITH (input);
+
+  g_assert_cmpuint (gum_arm_relocator_read_one (&fixture->rl, NULL), ==, 4);
+  g_assert_true (gum_arm_relocator_write_one (&fixture->rl));
+  gum_arm_writer_flush (&fixture->aw);
+  g_assert_cmpuint (gum_arm_writer_offset (&fixture->aw), ==, 0);
+}
+
 typedef struct _BranchScenario BranchScenario;
 #ifdef HAVE_ARM
 typedef enum _StrIndex StrIndex;
@@ -292,6 +314,7 @@ enum _ProofResult
   PROOF_RESULT_LANDING,
   PROOF_RESULT_STACK_WORD,
   PROOF_RESULT_WORD_BELOW_STACK,
+  PROOF_RESULT_STACK_TOP,
 };
 #endif
 
@@ -1985,6 +2008,71 @@ TESTCASE (relocated_bx_pc_should_match_native)
   gum_memory_free (native, page_size);
 }
 
+TESTCASE (relocated_eor_with_pc_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe02f3001, PROOF_RESULT_R3, 0);
+  g_assert_cmphex (arm_proof_run (&proof, 0x5a5a), ==, proof.pc ^ 0x5a5a);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_adcs_with_pc_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe0bf3001, PROOF_RESULT_R3, 0);
+  proof.flags = 1 << 29;
+  g_assert_cmphex (arm_proof_run (&proof, 2), ==, proof.pc + 3);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_movs_with_shifted_pc_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe1b0308f, PROOF_RESULT_R3, 0);
+  g_assert_cmphex (arm_proof_run (&proof, 0), ==, proof.pc << 1);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_ldrd_literal_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe1cf20d4, PROOF_RESULT_R3, 0);
+  g_assert_cmphex (arm_proof_run (&proof, 0), ==, 0x13371337);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_str_of_pc_relative_to_sp_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe50df004, PROOF_RESULT_WORD_BELOW_STACK,
+      0);
+  g_assert_cmphex (arm_proof_run (&proof, 0), ==, proof.pc);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_push_of_pc_via_str_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe52df004, PROOF_RESULT_STACK_TOP, 0);
+  g_assert_cmphex (arm_proof_run (&proof, 0), ==, proof.pc);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_eor_into_pc_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe02ff001, PROOF_RESULT_LANDING, 0);
+  g_assert_cmpuint (arm_proof_run (&proof, proof.landing ^ proof.pc), ==, 1);
+  arm_proof_finalize (&proof);
+}
+
 #endif
 
 static void
@@ -2182,6 +2270,7 @@ arm_proof_init (ArmProof * proof,
     0xe3a00000, /* mov r0, #0          */
     0xe59d0004, /* ldr r0, [sp, #4]    */
     0xe51d0004, /* ldr r0, [sp, #-4]   */
+    0xe59d0000, /* ldr r0, [sp]        */
   };
   const guint32 harness[] = {
     0xe92d4010, /* push {r4, lr}       */

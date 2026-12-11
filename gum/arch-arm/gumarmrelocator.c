@@ -6,6 +6,7 @@
 
 #include "gumarmrelocator.h"
 
+#include "gumarmreg.h"
 #include "gummemory.h"
 
 #define GUM_MAX_INPUT_INSN_COUNT (100)
@@ -24,6 +25,7 @@ struct _GumCodeGenCtx
 static gboolean gum_arm_branch_is_unconditional (const cs_insn * insn);
 static gboolean gum_arm_insn_is_conditional_and_pc_relative (
     const cs_insn * insn);
+static gboolean gum_arm_insn_reads_pc (const cs_insn * insn);
 static gboolean gum_reg_dest_is_pc (const cs_insn * insn);
 static gboolean gum_reg_list_contains_pc (const cs_insn * insn,
     guint8 start_index);
@@ -57,6 +59,29 @@ static gboolean gum_arm_relocator_rewrite_b (GumArmRelocator * self,
     cs_mode target_mode, GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_bl (GumArmRelocator * self,
     cs_mode target_mode, GumCodeGenCtx * ctx);
+static gboolean gum_arm_relocator_rewrite_by_substitution (
+    GumArmRelocator * self, GumCodeGenCtx * ctx);
+static gboolean gum_arm_insn_can_be_substituted (const cs_insn * insn);
+static arm_reg gum_arm_relocator_pick_destination (GumArmRelocator * self,
+    GumCodeGenCtx * ctx);
+static gboolean gum_arm_insn_writes_pc (const cs_insn * insn);
+static gboolean gum_arm_relocator_put_substitute_on_stack (
+    GumArmRelocator * self, GumCodeGenCtx * ctx);
+static gboolean gum_arm_insn_compute_gap_below_sp (const cs_insn * insn,
+    guint32 * gap_size);
+static gboolean gum_arm_insn_writes_sp (const cs_insn * insn);
+static arm_reg gum_arm_relocator_pick_unreferenced (GumArmRelocator * self,
+    const cs_insn * insn, arm_reg taken_reg);
+static gboolean gum_arm_relocator_substitute (GumArmRelocator * self,
+    const cs_insn * insn, arm_reg pc_reg, arm_reg sp_reg, guint32 * word);
+static gboolean gum_arm_relocator_decodes_as_substitute (
+    GumArmRelocator * self, guint32 candidate, const cs_insn * original,
+    arm_reg pc_reg, arm_reg sp_reg, cs_insn * decoded);
+static gboolean gum_arm_reg_is_substitute (arm_reg original,
+    arm_reg candidate, arm_reg pc_reg, arm_reg sp_reg);
+static gboolean gum_arm_insn_references_any (const cs_insn * insn,
+    arm_reg reg);
+static guint32 gum_arm_insn_read_word (const cs_insn * insn);
 
 GumArmRelocator *
 gum_arm_relocator_new (gconstpointer input_code,
@@ -353,6 +378,9 @@ gum_arm_relocator_write_one (GumArmRelocator * self)
       break;
   }
 
+  if (!rewritten && gum_arm_insn_reads_pc (insn))
+    rewritten = gum_arm_relocator_rewrite_by_substitution (self, &ctx);
+
   if (!rewritten)
     gum_arm_writer_put_bytes (ctx.output, insn->bytes, insn->size);
 
@@ -490,7 +518,8 @@ gum_arm_insn_is_conditional_and_pc_relative (const cs_insn * insn)
     case ARM_INS_BX:
       break;
     default:
-      return FALSE;
+      return arm->cc != ARM_CC_INVALID && arm->cc != ARM_CC_AL &&
+          gum_arm_insn_reads_pc (insn);
   }
 
   if (arm->cc == ARM_CC_INVALID || arm->cc == ARM_CC_AL)
@@ -504,6 +533,42 @@ gum_arm_insn_is_conditional_and_pc_relative (const cs_insn * insn)
 
     if (op->type == ARM_OP_REG && op->reg == ARM_REG_PC)
       return TRUE;
+
+    if (op->type == ARM_OP_MEM &&
+        (op->mem.base == ARM_REG_PC || op->mem.index == ARM_REG_PC))
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+static gboolean
+gum_arm_insn_reads_pc (const cs_insn * insn)
+{
+  const cs_arm * arm = &insn->detail->arm;
+  guint8 i;
+
+  switch (insn->id)
+  {
+    case ARM_INS_B:
+    case ARM_INS_BL:
+    case ARM_INS_BLX:
+      return FALSE;
+    default:
+      break;
+  }
+
+  for (i = 0; i != arm->op_count; i++)
+  {
+    const cs_arm_op * op = &arm->operands[i];
+
+    if (op->type == ARM_OP_REG && op->reg == ARM_REG_PC &&
+        (op->access & CS_AC_READ) != 0)
+    {
+      return TRUE;
+    }
 
     if (op->type == ARM_OP_MEM &&
         (op->mem.base == ARM_REG_PC || op->mem.index == ARM_REG_PC))
@@ -914,8 +979,11 @@ gum_arm_relocator_rewrite_mov (GumArmRelocator * self,
   const cs_arm_op * dst = &ctx->detail->operands[0];
   const cs_arm_op * src = &ctx->detail->operands[1];
 
-  if (src->type != ARM_OP_REG || src->reg != ARM_REG_PC)
+  if (src->type != ARM_OP_REG || src->reg != ARM_REG_PC ||
+      src->shift.type != ARM_SFT_INVALID || ctx->detail->update_flags)
+  {
     return FALSE;
+  }
 
   gum_arm_writer_put_ldr_reg_address (ctx->output, dst->reg, ctx->pc);
   return TRUE;
@@ -939,7 +1007,7 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
     right = l;
   }
 
-  if (left->reg != ARM_REG_PC)
+  if (left->reg != ARM_REG_PC || ctx->detail->update_flags)
     return FALSE;
 
   if (dst->reg != ARM_REG_PC && dst->reg != ARM_REG_SP)
@@ -1082,7 +1150,7 @@ gum_arm_relocator_rewrite_sub (GumArmRelocator * self,
 
   pc_is_involved = (left->type == ARM_OP_REG && left->reg == ARM_REG_PC) ||
       (right->type == ARM_OP_REG && right->reg == ARM_REG_PC);
-  if (!pc_is_involved)
+  if (!pc_is_involved || ctx->detail->update_flags)
     return FALSE;
 
   if (dst->reg != ARM_REG_PC && dst->reg != ARM_REG_SP)
@@ -1235,4 +1303,480 @@ gum_arm_relocator_rewrite_bl (GumArmRelocator * self,
   gum_arm_writer_put_ldr_reg_address (ctx->output, ARM_REG_PC,
       (target_mode == CS_MODE_THUMB) ? target->imm | 1 : target->imm);
   return TRUE;
+}
+
+static gboolean
+gum_arm_relocator_rewrite_by_substitution (GumArmRelocator * self,
+                                           GumCodeGenCtx * ctx)
+{
+  arm_reg pc_reg;
+  guint32 word;
+
+  switch (ctx->insn->id)
+  {
+    case ARM_INS_PLD:
+    case ARM_INS_PLDW:
+    case ARM_INS_PLI:
+      return TRUE;
+    default:
+      break;
+  }
+
+  if (!gum_arm_insn_can_be_substituted (ctx->insn))
+    return FALSE;
+
+  pc_reg = gum_arm_relocator_pick_destination (self, ctx);
+  if (pc_reg == ARM_REG_INVALID &&
+      !gum_arm_relocator_borrow_scratch_regs (self, ctx, &pc_reg, 1))
+  {
+    return gum_arm_relocator_put_substitute_on_stack (self, ctx);
+  }
+
+  if (!gum_arm_relocator_substitute (self, ctx->insn, pc_reg,
+      ARM_REG_INVALID, &word))
+  {
+    return FALSE;
+  }
+
+  gum_arm_writer_put_ldr_reg_address (ctx->output, pc_reg, ctx->pc);
+  gum_arm_writer_put_instruction (ctx->output, word);
+  if (gum_arm_insn_writes_pc (ctx->insn))
+    gum_arm_writer_put_mov_reg_reg (ctx->output, ARM_REG_PC, pc_reg);
+
+  return TRUE;
+}
+
+static gboolean
+gum_arm_insn_can_be_substituted (const cs_insn * insn)
+{
+  const cs_arm * arm = &insn->detail->arm;
+  guint32 word;
+  gboolean is_data_processing;
+  guint8 i;
+
+  word = gum_arm_insn_read_word (insn);
+  if ((word >> 28) == 0xf)
+    return FALSE;
+
+  is_data_processing = ((word >> 26) & 3) == 0 && (word & 0x90) != 0x90;
+
+  for (i = 0; i != arm->op_count; i++)
+  {
+    const cs_arm_op * op = &arm->operands[i];
+
+    if (op->shift.type >= ARM_SFT_ASR_REG)
+      return FALSE;
+
+    if (op->type == ARM_OP_REG && op->reg == ARM_REG_PC &&
+        (op->access & CS_AC_WRITE) != 0 &&
+        (!is_data_processing || arm->update_flags))
+    {
+      return FALSE;
+    }
+
+    if (op->type == ARM_OP_MEM &&
+        (op->mem.index == ARM_REG_PC ||
+         (arm->writeback && op->mem.base == ARM_REG_PC)))
+    {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+static arm_reg
+gum_arm_relocator_pick_destination (GumArmRelocator * self,
+                                    GumCodeGenCtx * ctx)
+{
+  const cs_arm_op * dst = &ctx->detail->operands[0];
+  cs_regs regs_read, regs_written;
+  uint8_t num_regs_read, num_regs_written;
+  guint i;
+
+  if (dst->type != ARM_OP_REG || dst->access != CS_AC_WRITE ||
+      dst->reg == ARM_REG_PC || dst->reg == ARM_REG_SP)
+  {
+    return ARM_REG_INVALID;
+  }
+
+  cs_regs_access (self->capstone, ctx->insn, regs_read, &num_regs_read,
+      regs_written, &num_regs_written);
+
+  for (i = 0; i != num_regs_read; i++)
+  {
+    if (regs_read[i] == dst->reg)
+      return ARM_REG_INVALID;
+  }
+
+  return dst->reg;
+}
+
+static gboolean
+gum_arm_insn_writes_pc (const cs_insn * insn)
+{
+  const cs_arm * arm = &insn->detail->arm;
+  guint8 i;
+
+  for (i = 0; i != arm->op_count; i++)
+  {
+    const cs_arm_op * op = &arm->operands[i];
+
+    if (op->type == ARM_OP_REG && op->reg == ARM_REG_PC &&
+        (op->access & CS_AC_WRITE) != 0)
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+static gboolean
+gum_arm_relocator_put_substitute_on_stack (GumArmRelocator * self,
+                                           GumCodeGenCtx * ctx)
+{
+  arm_reg pc_reg, sp_reg, exit_reg;
+  guint32 word, gap_size, slot_size, pushed_size;
+  gboolean uses_sp_reg;
+
+  if (!gum_arm_insn_compute_gap_below_sp (ctx->insn, &gap_size))
+    return FALSE;
+
+  pc_reg = gum_arm_relocator_pick_unreferenced (self, ctx->insn,
+      ARM_REG_INVALID);
+  sp_reg = gum_arm_relocator_pick_unreferenced (self, ctx->insn, pc_reg);
+
+  uses_sp_reg = gum_arm_insn_references_any (ctx->insn, ARM_REG_SP);
+  if (!gum_arm_relocator_substitute (self, ctx->insn, pc_reg,
+      uses_sp_reg ? sp_reg : ARM_REG_INVALID, &word))
+  {
+    return FALSE;
+  }
+
+  if (gum_arm_insn_writes_pc (ctx->insn))
+    exit_reg = ARM_REG_PC;
+  else if (uses_sp_reg && gum_arm_insn_writes_sp (ctx->insn))
+    exit_reg = ARM_REG_SP;
+  else
+    exit_reg = ARM_REG_INVALID;
+
+  if (exit_reg == ARM_REG_PC && gap_size != 0)
+    return FALSE;
+
+  slot_size = (exit_reg != ARM_REG_INVALID) ? sizeof (guint32) : 0;
+  if (gap_size + slot_size != 0)
+  {
+    gum_arm_writer_put_sub_reg_u32 (ctx->output, ARM_REG_SP,
+        gap_size + slot_size);
+  }
+
+  if (uses_sp_reg)
+  {
+    gum_arm_writer_put_push_regs (ctx->output, 2, pc_reg, sp_reg);
+    pushed_size = 2 * sizeof (guint32);
+  }
+  else
+  {
+    gum_arm_writer_put_push_regs (ctx->output, 1, pc_reg);
+    pushed_size = sizeof (guint32);
+  }
+
+  gum_arm_writer_put_ldr_reg_address (ctx->output, pc_reg, ctx->pc);
+  if (uses_sp_reg)
+  {
+    gum_arm_writer_put_add_reg_reg_imm (ctx->output, sp_reg, ARM_REG_SP,
+        pushed_size);
+    if (slot_size + gap_size != 0)
+    {
+      gum_arm_writer_put_add_reg_u32 (ctx->output, sp_reg,
+          slot_size + gap_size);
+    }
+  }
+
+  gum_arm_writer_put_instruction (ctx->output, word);
+
+  if (exit_reg != ARM_REG_INVALID)
+  {
+    gum_arm_writer_put_str_reg_reg_offset (ctx->output,
+        (exit_reg == ARM_REG_PC) ? pc_reg : sp_reg, ARM_REG_SP, pushed_size);
+  }
+
+  if (uses_sp_reg)
+    gum_arm_writer_put_pop_regs (ctx->output, 2, pc_reg, sp_reg);
+  else
+    gum_arm_writer_put_pop_regs (ctx->output, 1, pc_reg);
+
+  switch (exit_reg)
+  {
+    case ARM_REG_PC:
+      gum_arm_writer_put_pop_regs (ctx->output, 1, ARM_REG_PC);
+      break;
+    case ARM_REG_SP:
+      gum_arm_writer_put_ldr_reg_reg_offset (ctx->output, ARM_REG_SP,
+          ARM_REG_SP, 0);
+      break;
+    default:
+      if (gap_size != 0)
+        gum_arm_writer_put_add_reg_u32 (ctx->output, ARM_REG_SP, gap_size);
+      break;
+  }
+
+  return TRUE;
+}
+
+static gboolean
+gum_arm_insn_compute_gap_below_sp (const cs_insn * insn,
+                                   guint32 * gap_size)
+{
+  const cs_arm * arm = &insn->detail->arm;
+  guint8 i;
+
+  *gap_size = 0;
+
+  for (i = 0; i != arm->op_count; i++)
+  {
+    const cs_arm_op * op = &arm->operands[i];
+    gint32 disp;
+
+    if (op->type != ARM_OP_MEM)
+      continue;
+
+    if (op->mem.index == ARM_REG_SP)
+      return FALSE;
+
+    if (op->mem.base != ARM_REG_SP)
+      continue;
+
+    if (op->mem.index != ARM_REG_INVALID)
+      return FALSE;
+
+    disp = op->subtracted ? -ABS (op->mem.disp) : op->mem.disp;
+    if (disp < 0)
+      *gap_size = (-disp + 7) & ~7;
+  }
+
+  return TRUE;
+}
+
+static gboolean
+gum_arm_insn_writes_sp (const cs_insn * insn)
+{
+  const cs_arm * arm = &insn->detail->arm;
+  guint8 i;
+
+  for (i = 0; i != arm->op_count; i++)
+  {
+    const cs_arm_op * op = &arm->operands[i];
+
+    if (op->type == ARM_OP_REG && op->reg == ARM_REG_SP &&
+        (op->access & CS_AC_WRITE) != 0)
+    {
+      return TRUE;
+    }
+
+    if (op->type == ARM_OP_MEM && op->mem.base == ARM_REG_SP &&
+        arm->writeback)
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+static arm_reg
+gum_arm_relocator_pick_unreferenced (GumArmRelocator * self,
+                                     const cs_insn * insn,
+                                     arm_reg taken_reg)
+{
+  arm_reg candidate = ARM_REG_R0;
+
+  while (candidate == taken_reg ||
+      gum_arm_insn_references_reg (self, insn, candidate) ||
+      gum_arm_insn_references_any (insn, candidate))
+  {
+    candidate++;
+  }
+
+  return candidate;
+}
+
+static gboolean
+gum_arm_relocator_substitute (GumArmRelocator * self,
+                              const cs_insn * insn,
+                              arm_reg pc_reg,
+                              arm_reg sp_reg,
+                              guint32 * word)
+{
+  static const guint8 field_offsets[] = { 16, 12, 8, 0 };
+  guint32 substituted;
+  cs_insn * decoded;
+  gboolean complete;
+  guint i;
+
+  substituted = gum_arm_insn_read_word (insn);
+
+  decoded = cs_malloc (self->capstone);
+
+  for (i = 0; i != G_N_ELEMENTS (field_offsets); i++)
+  {
+    guint offset = field_offsets[i];
+    guint field = (substituted >> offset) & 0xf;
+    arm_reg replacement;
+    GumArmRegInfo ri;
+    guint32 candidate;
+
+    if (field == 15)
+      replacement = pc_reg;
+    else if (field == 13 && sp_reg != ARM_REG_INVALID)
+      replacement = sp_reg;
+    else
+      continue;
+
+    gum_arm_reg_describe (replacement, &ri);
+    candidate = (substituted & ~(0xfU << offset)) | (ri.index << offset);
+
+    if (gum_arm_relocator_decodes_as_substitute (self, candidate, insn,
+        pc_reg, sp_reg, decoded))
+    {
+      substituted = candidate;
+    }
+  }
+
+  complete = gum_arm_relocator_decodes_as_substitute (self, substituted, insn,
+      pc_reg, sp_reg, decoded) &&
+      !gum_arm_insn_references_any (decoded, ARM_REG_PC) &&
+      (sp_reg == ARM_REG_INVALID ||
+       !gum_arm_insn_references_any (decoded, ARM_REG_SP));
+
+  cs_free (decoded, 1);
+
+  if (!complete)
+    return FALSE;
+
+  *word = substituted;
+
+  return TRUE;
+}
+
+static gboolean
+gum_arm_relocator_decodes_as_substitute (GumArmRelocator * self,
+                                         guint32 candidate,
+                                         const cs_insn * original,
+                                         arm_reg pc_reg,
+                                         arm_reg sp_reg,
+                                         cs_insn * decoded)
+{
+  guint32 code = GUINT32_TO_LE (candidate);
+  const uint8_t * code_ptr = (const uint8_t *) &code;
+  size_t size = sizeof (code);
+  uint64_t address = original->address;
+  const cs_arm * a, * b;
+  guint8 i;
+
+  if (!cs_disasm_iter (self->capstone, &code_ptr, &size, &address, decoded))
+    return FALSE;
+
+  a = &original->detail->arm;
+  b = &decoded->detail->arm;
+
+  if (decoded->id != original->id || b->cc != a->cc ||
+      b->update_flags != a->update_flags || b->writeback != a->writeback ||
+      b->post_index != a->post_index || b->op_count != a->op_count)
+  {
+    return FALSE;
+  }
+
+  for (i = 0; i != a->op_count; i++)
+  {
+    const cs_arm_op * x = &a->operands[i];
+    const cs_arm_op * y = &b->operands[i];
+
+    if (y->type != x->type || y->subtracted != x->subtracted ||
+        y->shift.type != x->shift.type || y->shift.value != x->shift.value ||
+        y->vector_index != x->vector_index || y->access != x->access)
+    {
+      return FALSE;
+    }
+
+    switch (x->type)
+    {
+      case ARM_OP_REG:
+        if (!gum_arm_reg_is_substitute (x->reg, y->reg, pc_reg, sp_reg))
+          return FALSE;
+        break;
+      case ARM_OP_MEM:
+        if (!gum_arm_reg_is_substitute (x->mem.base, y->mem.base, pc_reg,
+            sp_reg) ||
+            y->mem.index != x->mem.index || y->mem.scale != x->mem.scale ||
+            y->mem.disp != x->mem.disp || y->mem.lshift != x->mem.lshift)
+        {
+          return FALSE;
+        }
+        break;
+      case ARM_OP_FP:
+        if (y->fp != x->fp)
+          return FALSE;
+        break;
+      default:
+        if (y->imm != x->imm)
+          return FALSE;
+        break;
+    }
+  }
+
+  return TRUE;
+}
+
+static gboolean
+gum_arm_reg_is_substitute (arm_reg original,
+                           arm_reg candidate,
+                           arm_reg pc_reg,
+                           arm_reg sp_reg)
+{
+  if (candidate == original)
+    return TRUE;
+
+  if (original == ARM_REG_PC)
+    return candidate == pc_reg;
+
+  if (original == ARM_REG_SP)
+    return candidate == sp_reg;
+
+  return FALSE;
+}
+
+static gboolean
+gum_arm_insn_references_any (const cs_insn * insn,
+                             arm_reg reg)
+{
+  const cs_arm * arm = &insn->detail->arm;
+  guint8 i;
+
+  for (i = 0; i != arm->op_count; i++)
+  {
+    const cs_arm_op * op = &arm->operands[i];
+
+    if (op->type == ARM_OP_REG && op->reg == reg)
+      return TRUE;
+
+    if (op->type == ARM_OP_MEM &&
+        (op->mem.base == reg || op->mem.index == reg))
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+static guint32
+gum_arm_insn_read_word (const cs_insn * insn)
+{
+  guint32 word;
+
+  memcpy (&word, insn->bytes, sizeof (word));
+
+  return GUINT32_FROM_LE (word);
 }
