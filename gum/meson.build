@@ -306,6 +306,11 @@ if host_arch in ['x86', 'x86_64']
     'gumexecctxslot.c',
     'gumcodestore.c',
     'gumexecblock.c',
+    'gumcachedblock.c',
+    'gumblockrecorder.c',
+    'gumcacheimage.c',
+    'gumstoreimage.c',
+    'gumcacheimagebuilder.c',
   ]
   if cc.get_argument_syntax() != 'msvc'
     gum_sources += 'backend-x86' / 'gumstalker-x86-glue.S'

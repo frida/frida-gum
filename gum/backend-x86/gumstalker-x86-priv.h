@@ -39,7 +39,9 @@
 #else
 # define GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY 0
 #endif
+#define GUM_STALKER_CODE_ALIGNMENT                 1
 #define GUM_STALKER_BRANCH_TARGET_SHIFT            0
+#define GUM_STALKER_SLOT_ALIGNMENT                 8
 #define GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS 10
 #define GUM_STALKER_TAG_EXCLUDED_CALL(t)           ((guint8 *) (t) + 1)
 #if GLIB_SIZEOF_VOID_P == 8
@@ -56,14 +58,20 @@
 #else
 # define GUM_STALKER_TRAMPOLINE_SIZE               18
 #endif
-#define GUM_STALKER_FAR_LINK_STUB_MAX_SIZE         16
+#define GUM_STALKER_FAR_LINK_STUB_MAX_SIZE         40
 #define GUM_STALKER_BODY_OFFSET                    0
 #define GUM_STALKER_ENTRY_FIELD_OFFSET             1
+#define GUM_STALKER_FIELD_ALIGNMENT                4
+
+#define GUM_LATE_LINK_STUB_MAX_SIZE                64
 
 G_BEGIN_DECLS
 
 typedef guint GumExecCtxMode;
 typedef struct _GumEmbeddedCells GumEmbeddedCells;
+#ifdef GUM_HAVE_STALKER_CACHE
+typedef struct _GumCacheImageStubTemplates GumCacheImageStubTemplates;
+#endif
 #ifdef HAVE_WINDOWS
 # if GLIB_SIZEOF_VOID_P == 8
 typedef DWORD64 GumNativeRegisterValue;
@@ -102,6 +110,7 @@ struct _GumStalker
   gsize shared_code_range_size;
   gsize private_code_range_size;
   gsize entry_reach;
+  volatile gint entry_gate_visits;
   gsize range_header_size;
 
   gsize store_header_size;
@@ -139,6 +148,15 @@ struct _GumStalker
   GumCodeWriteMode code_write_mode;
   gboolean uses_thread_cells;
   gboolean forces_slotted_code;
+#ifdef GUM_HAVE_STALKER_CACHE
+  gchar * cache_dir;
+  GumStalkerCache * cache;
+  gsize cache_image_span_size;
+  gsize cache_journal_threshold;
+  GumStalkerCacheLoadMode cache_load_mode;
+  GumStalkerCacheObstacle cache_obstacle;
+  volatile gint cached_block_loads;
+#endif
 
   GMutex mutex;
   GSList * contexts;
@@ -242,6 +260,11 @@ struct _GumCodeStoreWriters
   struct _GumStoreRange * range;
   struct _GumDataSlab * pool;
   guint pool_scope;
+
+#ifdef GUM_HAVE_STALKER_CACHE
+  GumMetalArray code_references;
+  GumMetalArray slow_references;
+#endif
 };
 
 enum
@@ -254,6 +277,22 @@ enum
   GUM_HELPER_EXCLUDED_CALL_CONTINUATION,
   GUM_HELPER_EXCLUDED_CALL,
 };
+
+#ifdef GUM_HAVE_STALKER_CACHE
+
+struct _GumCacheImageStubTemplates
+{
+  guint8 trampoline[GUM_STALKER_TRAMPOLINE_SIZE];
+  guint32 trampoline_literal_reference;
+  guint32 trampoline_invalidator_reference;
+  guint8 far_link_stub[GUM_STALKER_FAR_LINK_STUB_MAX_SIZE];
+  guint32 far_link_stub_reference;
+  guint8 late_link_stub[GUM_LATE_LINK_STUB_MAX_SIZE];
+  guint32 late_link_stub_cell_loads[2];
+  guint32 late_link_stub_miss;
+};
+
+#endif
 
 G_END_DECLS
 
