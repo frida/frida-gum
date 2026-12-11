@@ -198,6 +198,7 @@ TESTLIST_BEGIN (stalker_cache)
 #endif
 #ifdef HAVE_LINUX
     TESTENTRY (cache_should_leave_out_module_deleted_after_loading)
+    TESTENTRY (cache_should_identify_mapped_file_by_its_own_device)
 #endif
 #if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
     TESTENTRY (cache_should_leave_out_module_in_memfd)
@@ -4373,6 +4374,43 @@ TESTCASE (cache_should_leave_out_module_deleted_after_loading)
 
   remove_cache_dir (module_dir);
   g_free (module_path);
+}
+
+TESTCASE (cache_should_identify_mapped_file_by_its_own_device)
+{
+  gchar * maps, ** lines, ** line, ** fields, * other_line;
+  const GumAddress address = GUM_ADDRESS (remove_cache_dir);
+  guint8 own_id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
+  guint8 other_id[GUM_STALKER_CACHE_UNIT_ID_SIZE];
+
+  g_assert_true (g_file_get_contents ("/proc/self/maps", &maps, NULL, NULL));
+  lines = g_strsplit (maps, "\n", -1);
+
+  for (line = lines; *line != NULL; line++)
+  {
+    guint64 start, end;
+
+    if (sscanf (*line, "%" G_GINT64_MODIFIER "x-%" G_GINT64_MODIFIER "x",
+        &start, &end) == 2 && address >= start && address < end)
+    {
+      break;
+    }
+  }
+  g_assert_nonnull (*line);
+
+  fields = g_strsplit (*line, " ", 5);
+  g_assert_cmpuint (g_strv_length (fields), ==, 5);
+  other_line = g_strjoin (" ", fields[0], fields[1], fields[2], "fff:fffff",
+      fields[4], NULL);
+
+  g_assert_true (_gum_stalker_cache_identify_mapping (*line, own_id));
+  g_assert_true (_gum_stalker_cache_identify_mapping (other_line, other_id));
+  g_assert_cmpmem (other_id, sizeof (other_id), own_id, sizeof (own_id));
+
+  g_free (other_line);
+  g_strfreev (fields);
+  g_strfreev (lines);
+  g_free (maps);
 }
 
 #endif
@@ -9403,13 +9441,12 @@ mapping_has_file_identity (GumAddress address)
   for (line = lines; *line != NULL; line++)
   {
     guint64 start, end, inode;
-    guint dev_major, dev_minor;
     gint path_offset = 0;
     struct stat st;
 
     if (sscanf (*line, "%" G_GINT64_MODIFIER "x-%" G_GINT64_MODIFIER "x %*s "
-        "%*x %x:%x %" G_GINT64_MODIFIER "u %n", &start, &end, &dev_major,
-        &dev_minor, &inode, &path_offset) != 5)
+        "%*x %*x:%*x %" G_GINT64_MODIFIER "u %n", &start, &end, &inode,
+        &path_offset) != 3)
     {
       continue;
     }
@@ -9418,8 +9455,6 @@ mapping_has_file_identity (GumAddress address)
       continue;
 
     has_identity = stat (*line + path_offset, &st) == 0 &&
-        major (st.st_dev) == dev_major &&
-        minor (st.st_dev) == dev_minor &&
         st.st_ino == inode;
     break;
   }
