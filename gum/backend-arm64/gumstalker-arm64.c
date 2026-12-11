@@ -17,6 +17,7 @@
 #include "gumarm64reader.h"
 #include "gumarm64relocator.h"
 #include "gumarm64writer.h"
+#include "gumarm64writer-priv.h"
 #include "gumcodestore-priv.h"
 #include "gummemory-priv.h"
 #include "gummemory.h"
@@ -3966,6 +3967,16 @@ gum_stalker_iterator_mark_uncacheable (GumStalkerIterator * self)
 #endif
 }
 
+#ifdef GUM_HAVE_STALKER_CACHE
+gboolean
+_gum_stalker_iterator_find_uncacheable_address (GumStalkerIterator * self,
+                                                GumAddress * address)
+{
+  return _gum_block_recorder_find_uncacheable_address (
+      &self->exec_block->store->recorder, address);
+}
+#endif
+
 static void
 gum_generator_context_release_user_data_reg (GumGeneratorContext * gc,
                                              GumArm64Writer * cw)
@@ -5054,6 +5065,25 @@ _gum_code_store_stop_logging_references (GumCodeStore * self,
   gum_metal_array_remove_all (references);
   gum_append_code_references (references, &writers->code_references);
   gum_append_code_references (references, &writers->slow_references);
+}
+
+void
+_gum_code_store_peek_references (GumCodeStore * self,
+                                 GumMetalArray * references)
+{
+  GumCodeStoreWriters * writers = &self->writers;
+  GumMetalArray pending;
+
+  gum_metal_array_init (&pending, sizeof (GumArm64Reference));
+  _gum_arm64_writer_log_pending_literals (&writers->code_writer, &pending);
+  _gum_arm64_writer_log_pending_literals (&writers->slow_writer, &pending);
+
+  gum_metal_array_remove_all (references);
+  gum_append_code_references (references, &writers->code_references);
+  gum_append_code_references (references, &writers->slow_references);
+  gum_append_code_references (references, &pending);
+
+  gum_metal_array_free (&pending);
 }
 
 static void

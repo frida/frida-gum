@@ -123,6 +123,7 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_leave_out_transformer_without_key)
     TESTENTRY (cache_should_leave_out_blocks_referencing_heap)
     TESTENTRY (cache_should_leave_out_blocks_embedding_indirect_user_data)
+    TESTENTRY (cache_should_find_address_keeping_block_out)
     TESTENTRY (cache_should_serve_other_processes)
     TESTENTRY (cache_should_not_duplicate_blocks_committed_by_other_process)
     TESTENTRY (cache_should_serve_blocks_from_image)
@@ -246,6 +247,7 @@ typedef enum _HeapReferenceKind HeapReferenceKind;
 typedef struct _CacheHelperResult CacheHelperResult;
 typedef struct _CacheHelperRun CacheHelperRun;
 typedef struct _HeapReferenceState HeapReferenceState;
+typedef struct _UncacheableAddressState UncacheableAddressState;
 typedef struct _CacheHeadSlot CacheHeadSlot;
 typedef struct _CacheRecordsHeader CacheRecordsHeader;
 typedef struct _CacheRecordHeader CacheRecordHeader;
@@ -377,6 +379,13 @@ struct _HeapReferenceState
   guint n_transforms;
   guint n_callouts;
   guint * heap_counter;
+};
+
+struct _UncacheableAddressState
+{
+  guint * heap_counter;
+  guint n_transforms;
+  guint n_mismatches;
 };
 
 struct _CacheHeadSlot
@@ -690,6 +699,9 @@ static void forget_callout_data (gpointer data);
 static guint run_user_data_embedding_workload (const gchar * cache_dir,
     GumStalkerUserDataUse user_data_use);
 static void embed_user_data_and_keep (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void put_address_reference (GumArm64Writer * cw, gconstpointer address);
+static void reference_heap_and_find_it (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void run_cache_helper (const gchar * cache_dir,
     const gchar * lzma_cache_dir, gboolean warm, CacheHelperResult * result);
@@ -1561,6 +1573,38 @@ TESTCASE (cache_should_leave_out_blocks_embedding_indirect_user_data)
 
   remove_cache_dir (indirect_cache_dir);
   remove_cache_dir (embedded_cache_dir);
+}
+
+TESTCASE (cache_should_find_address_keeping_block_out)
+{
+  gchar * cache_dir;
+  UncacheableAddressState state;
+  GumStalkerTransformer * inner, * transformer;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  state.heap_counter = g_new0 (guint, 1);
+  state.n_transforms = 0;
+  state.n_mismatches = 0;
+
+  inner = gum_stalker_transformer_make_from_callback (
+      reference_heap_and_find_it, &state, NULL);
+  transformer = gum_stalker_transformer_make_cacheable (inner,
+      "uncacheable-address", NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL,
+      NULL, NULL);
+  g_object_unref (inner);
+
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
+      ==, cache_workload (CACHE_WORKLOAD_ITERATIONS));
+
+  g_assert_cmpuint (state.n_transforms, >=, 4);
+  g_assert_cmpuint (state.n_mismatches, ==, 0);
+
+  g_object_unref (transformer);
+  g_free (state.heap_counter);
+  remove_cache_dir (cache_dir);
 }
 
 TESTCASE (cache_should_serve_other_processes)
@@ -4992,21 +5036,67 @@ embed_user_data_and_keep (GumStalkerIterator * iterator,
   {
     if (is_first)
     {
-      gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
-          CACHE_TEST_FRAME_SIZE);
-      gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X16,
-          ARM64_REG_SP, 0);
-      gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X16,
-          GUM_ADDRESS (user_data));
-      gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X16,
-          ARM64_REG_SP, 0);
-      gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
-          CACHE_TEST_FRAME_SIZE);
-
+      put_address_reference (cw, user_data);
       is_first = FALSE;
     }
 
     gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+put_address_reference (GumArm64Writer * cw,
+                       gconstpointer address)
+{
+  gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
+      CACHE_TEST_FRAME_SIZE);
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X16, ARM64_REG_SP, 0);
+  gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X16,
+      GUM_ADDRESS (address));
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X16, ARM64_REG_SP, 0);
+  gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
+      CACHE_TEST_FRAME_SIZE);
+}
+
+static void
+reference_heap_and_find_it (GumStalkerIterator * iterator,
+                            GumStalkerOutput * output,
+                            gpointer user_data)
+{
+  UncacheableAddressState * state = user_data;
+  const guint variant = state->n_transforms++ % 4;
+  gboolean is_first = TRUE;
+  gboolean expected, found;
+  GumAddress address;
+
+  while (gum_stalker_iterator_next (iterator, NULL))
+  {
+    if (is_first)
+    {
+      if (variant == 1 || variant == 3)
+      {
+        put_address_reference (output->writer.arm64, state->heap_counter);
+      }
+      else if (variant == 2)
+      {
+        gum_stalker_iterator_put_callout (iterator, bump_heap_counter,
+            state->heap_counter, NULL);
+      }
+      is_first = FALSE;
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+
+  if (variant == 3)
+    gum_stalker_iterator_mark_uncacheable (iterator);
+
+  expected = variant == 1 || variant == 2;
+  found = _gum_stalker_iterator_find_uncacheable_address (iterator, &address);
+  if (found != expected ||
+      (found && address != GUM_ADDRESS (state->heap_counter)))
+  {
+    state->n_mismatches++;
   }
 }
 
