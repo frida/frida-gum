@@ -5058,10 +5058,7 @@ gum_exec_ctx_write_thumb_arm_sync_shadow (GumExecCtx * ctx,
   guint32 literals[3];
   guint i;
 
-  if ((cw->pc & 3) != 0)
-    gum_thumb_writer_put_nop (cw);
-  gum_thumb_writer_put_instruction (cw, 0x4778); /* bx pc      */
-  gum_thumb_writer_put_instruction (cw, 0x46c0); /* mov r8, r8 */
+  gum_thumb_writer_put_arm_veneer_entry (cw);
 
   gum_thumb_writer_put_arm_instruction (cw,
       0xe59fe014); /* ldr lr, [pc, #20] */
@@ -5080,8 +5077,7 @@ gum_exec_ctx_write_thumb_arm_sync_shadow (GumExecCtx * ctx,
   literals[0] = GPOINTER_TO_SIZE (ctx->frame);
   literals[1] = return_address;
   literals[2] = (cw->pc + sizeof (literals)) | 1;
-  for (i = 0; i != G_N_ELEMENTS (literals); i++)
-    gum_thumb_writer_put_arm_instruction (cw, literals[i]);
+  gum_thumb_writer_put_bytes (cw, (const guint8 *) literals, sizeof (literals));
 }
 
 #ifdef HAVE_LINUX
@@ -5105,18 +5101,19 @@ gum_exec_ctx_write_arm_leave_if_cloned_child (GumArmWriter * cw,
                                               gconstpointer child_resume_at)
 {
   guint32 resume_at = GPOINTER_TO_SIZE (child_resume_at);
-  const guint16 code[] = {
+  guint16 code[] = {
     GUINT16_TO_LE (0xf003), GUINT16_TO_LE (0xe24f), /* sub pc, pc, #3 */
     GUINT16_TO_LE (0xb920),                         /* cbnz r0, parent */
     GUINT16_TO_LE (0xf8df), GUINT16_TO_LE (0xf004), /* ldr.w pc, resume_at */
     GUINT16_TO_LE (0xbf00),                         /* nop */
     /* resume_at: */
-    GUINT16_TO_LE (resume_at & 0xffff), GUINT16_TO_LE (resume_at >> 16),
+    0x0000, 0x0000,
     /* parent: */
     GUINT16_TO_LE (0x4778),                         /* bx pc */
     GUINT16_TO_LE (0xbf00),                         /* nop */
   };
 
+  memcpy (&code[6], &resume_at, sizeof (resume_at));
   gum_arm_writer_put_bytes (cw, (const guint8 *) code, sizeof (code));
 }
 
@@ -5762,13 +5759,10 @@ _gum_exec_ctx_put_far_link_stub (GumExecCtx * ctx,
                                  gpointer target)
 {
   GumArmWriter * cw = &ctx->store->writers.arm_writer;
-  guint32 target_le = GUINT32_TO_LE (GPOINTER_TO_SIZE (target));
 
   gum_arm_writer_reset (cw, code);
 
-  gum_arm_writer_put_instruction (cw, 0xe51ff004); /* ldr pc, [pc, #-4] */
-  gum_arm_writer_put_bytes (cw, (guint8 *) &target_le, sizeof (target_le));
-
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_PC, GUM_ADDRESS (target));
   gum_arm_writer_flush (cw);
 
   return gum_arm_writer_offset (cw);
