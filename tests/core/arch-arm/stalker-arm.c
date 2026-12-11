@@ -536,6 +536,9 @@ static void modify_to_return_true_after_three_calls (
     gpointer user_data);
 static void invalidate_after_three_calls (GumCpuContext * cpu_context,
     gpointer user_data);
+static gboolean check_thread_modification_support (void);
+static void leave_thread_unmodified (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
 static void test_invalidation_for_specific_thread_with_target (
     GumAddress target, TestArmStalkerFixture * fixture);
 static void start_invalidation_target (InvalidationTarget * target,
@@ -5893,6 +5896,9 @@ invalidate_after_three_calls (GumCpuContext * cpu_context,
 
 TESTCASE (arm_invalidation_for_specific_thread_should_be_supported)
 {
+  if (!check_thread_modification_support ())
+    return;
+
   test_invalidation_for_specific_thread_with_target (
       DUP_TESTCODE (arm_test_is_finished),
       fixture);
@@ -5900,9 +5906,41 @@ TESTCASE (arm_invalidation_for_specific_thread_should_be_supported)
 
 TESTCASE (thumb_invalidation_for_specific_thread_should_be_supported)
 {
+  if (!check_thread_modification_support ())
+    return;
+
   test_invalidation_for_specific_thread_with_target (
       DUP_TESTCODE (thumb_test_is_finished) + 1,
       fixture);
+}
+
+static gboolean
+check_thread_modification_support (void)
+{
+  GThread * thread;
+  gboolean done = FALSE;
+  GumThreadId thread_id;
+  gboolean supported;
+
+  thread = create_sleeping_dummy_thread_sync (&done, &thread_id);
+
+  supported = gum_process_modify_thread (thread_id, leave_thread_unmodified,
+      NULL, GUM_MODIFY_THREAD_FLAGS_NONE);
+
+  done = TRUE;
+  g_thread_join (thread);
+
+  if (!supported)
+    g_test_skip ("Other threads cannot be modified here");
+
+  return supported;
+}
+
+static void
+leave_thread_unmodified (GumThreadId thread_id,
+                         GumCpuContext * cpu_context,
+                         gpointer user_data)
+{
 }
 
 static void
@@ -6584,6 +6622,9 @@ TESTCASE (invalidation_should_leave_pending_return_intact)
 {
   BlockingCallLoop loop;
 
+  if (!check_thread_modification_support ())
+    return;
+
   blocking_call_loop_start (&loop, fixture);
 
   blocking_call_loop_hold (&loop);
@@ -7203,7 +7244,12 @@ TESTCASE (follow_thread)
   GumThreadId thread_id;
 #ifdef HAVE_LINUX
   int prev_dumpable;
+#endif
 
+  if (!check_thread_modification_support ())
+    return;
+
+#ifdef HAVE_LINUX
   /* Android spawns non-debuggable applications as not dumpable by default. */
   prev_dumpable = prctl (PR_GET_DUMPABLE);
   prctl (PR_SET_DUMPABLE, 0);
@@ -7265,6 +7311,9 @@ TESTCASE (unfollow_should_handle_terminated_thread)
 {
   guint i;
 
+  if (!check_thread_modification_support ())
+    return;
+
   for (i = 0; i != 10; i++)
   {
     StalkerDummyChannel channel;
@@ -7310,6 +7359,9 @@ run_stalked_into_termination (gpointer data)
 
 TESTCASE (unfollow_should_take_effect_in_chained_code)
 {
+  if (!check_thread_modification_support ())
+    return;
+
   test_unfollow_of_looping_thread (fixture, TEST_WAIT_NONE);
 }
 
@@ -7317,6 +7369,9 @@ TESTCASE (unfollow_should_take_effect_in_chained_code)
 
 TESTCASE (unfollow_should_take_effect_after_blocking_read)
 {
+  if (!check_thread_modification_support ())
+    return;
+
   test_unfollow_of_looping_thread (fixture, TEST_WAIT_READ);
 }
 
@@ -7324,11 +7379,17 @@ TESTCASE (unfollow_should_take_effect_after_blocking_read)
 
 TESTCASE (unfollow_should_take_effect_after_sleep)
 {
+  if (!check_thread_modification_support ())
+    return;
+
   test_unfollow_of_looping_thread (fixture, TEST_WAIT_SLEEP);
 }
 
 TESTCASE (unfollow_should_take_effect_after_condition_wait)
 {
+  if (!check_thread_modification_support ())
+    return;
+
   test_unfollow_of_looping_thread (fixture, TEST_WAIT_CONDITION);
 }
 
@@ -7379,6 +7440,9 @@ TESTCASE (unfollow_should_not_recompile_summoned_blocks)
   gint n_compiles_before_unfollow;
   guint i;
   gint64 deadline;
+
+  if (!check_thread_modification_support ())
+    return;
 
   wait_loop_init (&loop, TEST_WAIT_NONE);
 
@@ -7543,6 +7607,9 @@ wait_loop_wait (WaitLoop * self)
 TESTCASE (unfollow_should_take_effect_after_call_from_transform)
 {
   BlockingCallLoop loop;
+
+  if (!check_thread_modification_support ())
+    return;
 
   blocking_call_loop_start (&loop, fixture);
 
@@ -8435,6 +8502,9 @@ TESTCASE (run_on_thread_other)
   RunOnThreadCtx ctx;
   gboolean accepted;
 
+  if (!check_thread_modification_support ())
+    return;
+
   thread = create_sleeping_dummy_thread_sync (&done, &other_id);
 
   this_id = gum_process_get_current_thread_id ();
@@ -8457,6 +8527,9 @@ TESTCASE (run_on_thread_other_sync)
   GumThreadId other_id, this_id;
   RunOnThreadCtx ctx;
   gboolean accepted;
+
+  if (!check_thread_modification_support ())
+    return;
 
   thread = create_sleeping_dummy_thread_sync (&done, &other_id);
 
