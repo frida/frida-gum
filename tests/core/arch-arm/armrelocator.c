@@ -275,7 +275,9 @@ struct _ArmProof
   gsize page_size;
   guint32 * native;
   guint32 * relocated;
+  guint32 * relocated_with_lent_regs;
   gpointer stack;
+  guint8 * native_stack;
   gpointer extra_page;
   guint32 pc;
   guint32 sp;
@@ -302,12 +304,16 @@ static void assert_relocated_str_matches_native (
 static void arm_proof_init (ArmProof * proof,
     TestArmRelocatorFixture * fixture, guint32 insn, ProofResult result,
     guint32 stack_distance);
+static guint32 * arm_proof_relocate (ArmProof * proof, const arm_reg * lent,
+    guint n_lent);
 static void arm_proof_land_at (ArmProof * proof, guint32 address);
 static void arm_proof_store_at (ArmProof * proof, guint32 address,
     guint32 value);
 static gpointer arm_proof_allocate_at (ArmProof * proof, guint32 address);
 static guint32 arm_proof_store (ArmProof * proof, guint32 value);
 static guint32 arm_proof_run (ArmProof * proof, guint32 r1);
+static guint32 arm_proof_run_code (ArmProof * proof, gconstpointer code,
+    guint32 r1);
 static void arm_proof_finalize (ArmProof * proof);
 #endif
 
@@ -2191,7 +2197,7 @@ arm_proof_init (ArmProof * proof,
     0xe1a0d004, /* mov sp, r4          */
     0xe8bd8010, /* pop {r4, pc}        */
   };
-  guint i;
+  const arm_reg lent[] = { ARM_REG_R12, ARM_REG_R3 };
 
   proof->fixture = fixture;
   proof->page_size = gum_query_page_size ();
@@ -2205,18 +2211,10 @@ arm_proof_init (ArmProof * proof,
   proof->pc = GPOINTER_TO_SIZE (proof->native) + (4 * sizeof (guint32)) + 8;
   proof->landing = GPOINTER_TO_SIZE (proof->native) + (9 * sizeof (guint32));
 
-  proof->relocated = gum_memory_allocate (NULL, proof->page_size,
-      proof->page_size, GUM_PAGE_RW);
-  gum_arm_writer_reset (&fixture->aw, proof->relocated);
   gum_arm_relocator_init (&fixture->rl, proof->native, &fixture->aw);
-  for (i = 0; i != 8; i++)
-  {
-    if (gum_arm_relocator_read_one (&fixture->rl, NULL) == 0)
-      break;
-  }
-  gum_arm_relocator_write_all (&fixture->rl);
-  gum_arm_writer_flush (&fixture->aw);
-  gum_memory_mark_code (proof->relocated, gum_arm_writer_offset (&fixture->aw));
+  proof->relocated = arm_proof_relocate (proof, NULL, 0);
+  proof->relocated_with_lent_regs = arm_proof_relocate (proof, lent,
+      G_N_ELEMENTS (lent));
 
   if (stack_distance == 0)
   {
@@ -2235,6 +2233,33 @@ arm_proof_init (ArmProof * proof,
     g_assert_nonnull (proof->stack);
   }
   proof->sp = GPOINTER_TO_SIZE (proof->stack) + proof->page_size;
+  proof->native_stack = g_malloc (proof->page_size);
+}
+
+static guint32 *
+arm_proof_relocate (ArmProof * proof,
+                    const arm_reg * lent,
+                    guint n_lent)
+{
+  TestArmRelocatorFixture * fixture = proof->fixture;
+  guint32 * code;
+  guint i;
+
+  code = gum_memory_allocate (NULL, proof->page_size, proof->page_size,
+      GUM_PAGE_RW);
+  gum_arm_writer_reset (&fixture->aw, code);
+  gum_arm_relocator_reset (&fixture->rl, proof->native, &fixture->aw);
+  gum_arm_relocator_set_scratch_regs (&fixture->rl, lent, n_lent);
+  for (i = 0; i != 8; i++)
+  {
+    if (gum_arm_relocator_read_one (&fixture->rl, NULL) == 0)
+      break;
+  }
+  gum_arm_relocator_write_all (&fixture->rl);
+  gum_arm_writer_flush (&fixture->aw);
+  gum_memory_mark_code (code, gum_arm_writer_offset (&fixture->aw));
+
+  return code;
 }
 
 static void
@@ -2295,20 +2320,35 @@ static guint32
 arm_proof_run (ArmProof * proof,
                guint32 r1)
 {
-  guint32 (* run) (guint32 sp, guint32 r1, guint32 flags);
-  guint32 native_result, relocated_result;
+  guint32 native_result;
 
-  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32, guint32),
-      proof->native);
-  native_result = run (proof->sp, r1, proof->flags);
+  native_result = arm_proof_run_code (proof, proof->native, r1);
+  memcpy (proof->native_stack, proof->stack, proof->page_size);
 
-  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32, guint32),
-      proof->relocated);
-  relocated_result = run (proof->sp, r1, proof->flags);
+  g_assert_cmphex (arm_proof_run_code (proof, proof->relocated, r1), ==,
+      native_result);
 
-  g_assert_cmphex (relocated_result, ==, native_result);
+  g_assert_cmphex (arm_proof_run_code (proof,
+      proof->relocated_with_lent_regs, r1), ==, native_result);
+  g_assert_cmpint (memcmp (proof->stack, proof->native_stack,
+      proof->page_size), ==, 0);
 
   return native_result;
+}
+
+static guint32
+arm_proof_run_code (ArmProof * proof,
+                    gconstpointer code,
+                    guint32 r1)
+{
+  guint32 (* run) (guint32 sp, guint32 r1, guint32 flags);
+
+  memset (proof->stack, 0xa5, proof->page_size);
+
+  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32, guint32),
+      code);
+
+  return run (proof->sp, r1, proof->flags);
 }
 
 static void
@@ -2316,7 +2356,9 @@ arm_proof_finalize (ArmProof * proof)
 {
   if (proof->extra_page != NULL)
     gum_memory_free (proof->extra_page, proof->page_size);
+  g_free (proof->native_stack);
   gum_memory_free (proof->stack, proof->page_size);
+  gum_memory_free (proof->relocated_with_lent_regs, proof->page_size);
   gum_memory_free (proof->relocated, proof->page_size);
   gum_memory_free (proof->native, proof->page_size);
 }

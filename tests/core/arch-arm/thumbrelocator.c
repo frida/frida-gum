@@ -2226,6 +2226,9 @@ TESTCASE (eob_and_eoi_on_add_into_pc)
 #ifdef HAVE_ARM
 
 typedef enum _ThumbProofResult ThumbProofResult;
+typedef struct _ThumbProofRun ThumbProofRun;
+typedef struct _ThumbProofVariant ThumbProofVariant;
+typedef enum _ThumbProofScratch ThumbProofScratch;
 
 enum _ThumbProofResult
 {
@@ -2234,11 +2237,43 @@ enum _ThumbProofResult
   THUMB_PROOF_RESULT_LANDING,
 };
 
+struct _ThumbProofRun
+{
+  TestThumbRelocatorFixture * fixture;
+  gsize page_size;
+  guint16 * native;
+  gpointer stack;
+  guint8 * native_stack;
+};
+
+enum _ThumbProofScratch
+{
+  THUMB_PROOF_SCRATCH_NONE,
+  THUMB_PROOF_SCRATCH_LENT,
+};
+
+struct _ThumbProofVariant
+{
+  ThumbProofScratch scratch;
+  GumCpuFeatures features;
+};
+
 static gboolean check_thumb2_support (void);
 static guint32 run_relocated_and_native (TestThumbRelocatorFixture * fixture,
     guint32 insn, ThumbProofResult result, guint32 r1);
+static guint32 thumb_proof_run_relocated (ThumbProofRun * run,
+    const ThumbProofVariant * variant, guint32 r1);
+static guint32 thumb_proof_run_code (ThumbProofRun * run, gconstpointer code,
+    guint32 r1);
 static guint32 run_table_branch (TestThumbRelocatorFixture * fixture,
     const guint16 * code, gsize size, guint32 r0, guint32 r1);
+
+static const ThumbProofVariant thumb_proof_variants[] = {
+  { THUMB_PROOF_SCRATCH_NONE, ~((GumCpuFeatures) 0) },
+  { THUMB_PROOF_SCRATCH_LENT, ~((GumCpuFeatures) 0) },
+  { THUMB_PROOF_SCRATCH_NONE, ~GUM_CPU_THUMB2 },
+  { THUMB_PROOF_SCRATCH_LENT, ~GUM_CPU_THUMB2 },
+};
 
 TESTCASE (relocated_ldr_into_pc_should_match_native)
 {
@@ -2471,52 +2506,100 @@ run_relocated_and_native (TestThumbRelocatorFixture * fixture,
     0x46a5, /* mov sp, r4           */
     0xbd10, /* pop {r4, pc}         */
   };
-  gsize page_size;
-  guint16 * native, * relocated;
-  guint8 * stack;
-  guint32 literal, native_result, relocated_result;
-  guint32 (* run) (gpointer stack_top, guint32 r1);
+  ThumbProofRun run;
+  guint32 literal, native_result;
+  guint i;
 
-  page_size = gum_query_page_size ();
+  run.fixture = fixture;
+  run.page_size = gum_query_page_size ();
 
-  native = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  run.native = gum_memory_allocate (NULL, run.page_size, run.page_size,
+      GUM_PAGE_RW);
   literal = (result == THUMB_PROOF_RESULT_LANDING)
-      ? GPOINTER_TO_SIZE (native + 10) | 1
+      ? GPOINTER_TO_SIZE (run.native + 10) | 1
       : 0x13371337;
   harness[8] = literal & 0xffff;
   harness[9] = literal >> 16;
-  memcpy (native, harness, sizeof (harness));
-  gum_memory_mark_code (native, sizeof (harness));
+  memcpy (run.native, harness, sizeof (harness));
+  gum_memory_mark_code (run.native, sizeof (harness));
 
-  relocated = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  run.stack = gum_memory_allocate (NULL, run.page_size, run.page_size,
+      GUM_PAGE_RW);
+  run.native_stack = g_malloc (run.page_size);
+
+  native_result = thumb_proof_run_code (&run, run.native, r1);
+  memcpy (run.native_stack, run.stack, run.page_size);
+
+  for (i = 0; i != G_N_ELEMENTS (thumb_proof_variants); i++)
+  {
+    g_assert_cmphex (thumb_proof_run_relocated (&run,
+        &thumb_proof_variants[i], r1), ==, native_result);
+  }
+
+  g_free (run.native_stack);
+  gum_memory_free (run.stack, run.page_size);
+  gum_memory_free (run.native, run.page_size);
+
+  return native_result;
+}
+
+static guint32
+thumb_proof_run_relocated (ThumbProofRun * run,
+                           const ThumbProofVariant * variant,
+                           guint32 r1)
+{
+  TestThumbRelocatorFixture * fixture = run->fixture;
+  const arm_reg lent[] = { ARM_REG_R12, ARM_REG_R3 };
+  guint16 * relocated;
+  guint32 result;
+
+  relocated = gum_memory_allocate (NULL, run->page_size, run->page_size,
+      GUM_PAGE_RW);
   gum_thumb_writer_reset (&fixture->tw, relocated);
-  fixture->tw.cpu_features = gum_query_cpu_features ();
-  gum_thumb_relocator_reset (&fixture->rl, native, &fixture->tw);
+  fixture->tw.cpu_features = gum_query_cpu_features () & variant->features;
+  gum_thumb_relocator_reset (&fixture->rl, run->native, &fixture->tw);
+  if (variant->scratch == THUMB_PROOF_SCRATCH_LENT)
+  {
+    gum_thumb_relocator_set_scratch_regs (&fixture->rl, lent,
+        G_N_ELEMENTS (lent));
+  }
+  else
+  {
+    gum_thumb_relocator_set_scratch_regs (&fixture->rl, NULL, 0);
+  }
   while (!gum_thumb_relocator_eob (&fixture->rl))
     g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, NULL), !=, 0);
   gum_thumb_relocator_write_all (&fixture->rl);
   gum_thumb_writer_flush (&fixture->tw);
   gum_memory_mark_code (relocated, gum_thumb_writer_offset (&fixture->tw));
 
-  stack = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  result = thumb_proof_run_code (run, relocated, r1);
 
-  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (gpointer, guint32),
-      GPOINTER_TO_SIZE (native) | 1);
-  native_result = run (stack + page_size, r1);
+  if (variant->scratch == THUMB_PROOF_SCRATCH_LENT)
+  {
+    g_assert_cmpint (memcmp (run->stack, run->native_stack, run->page_size),
+        ==, 0);
+  }
 
-  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (gpointer, guint32),
-      GPOINTER_TO_SIZE (relocated) | 1);
-  relocated_result = run (stack + page_size, r1);
+  gum_memory_free (relocated, run->page_size);
 
-  g_assert_cmphex (relocated_result, ==, native_result);
-
-  gum_memory_free (stack, page_size);
-  gum_memory_free (relocated, page_size);
-  gum_memory_free (native, page_size);
-
-  return native_result;
+  return result;
 }
 
+static guint32
+thumb_proof_run_code (ThumbProofRun * run,
+                      gconstpointer code,
+                      guint32 r1)
+{
+  guint32 (* func) (gpointer stack_top, guint32 r1);
+
+  memset (run->stack, 0xa5, run->page_size);
+
+  func = GUM_POINTER_TO_FUNCPTR (guint32 (*) (gpointer, guint32),
+      GPOINTER_TO_SIZE (code) | 1);
+
+  return func ((guint8 *) run->stack + run->page_size, r1);
+}
 
 static guint32
 run_table_branch (TestThumbRelocatorFixture * fixture,
@@ -2525,10 +2608,12 @@ run_table_branch (TestThumbRelocatorFixture * fixture,
                   guint32 r0,
                   guint32 r1)
 {
+  const arm_reg lent[] = { ARM_REG_R12, ARM_REG_R3 };
   gsize page_size;
   guint16 * native, * relocated;
   guint32 (* run) (guint32 r0, guint32 r1);
-  guint32 native_result, relocated_result;
+  guint32 native_result;
+  guint i;
 
   page_size = gum_query_page_size ();
 
@@ -2536,25 +2621,42 @@ run_table_branch (TestThumbRelocatorFixture * fixture,
   memcpy (native, code, size);
   gum_memory_mark_code (native, size);
 
-  relocated = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
-  gum_thumb_writer_reset (&fixture->tw, relocated);
-  gum_thumb_relocator_init (&fixture->rl, native, &fixture->tw);
-  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, NULL), ==, 4);
-  gum_thumb_relocator_write_all (&fixture->rl);
-  gum_thumb_writer_flush (&fixture->tw);
-  gum_memory_mark_code (relocated, gum_thumb_writer_offset (&fixture->tw));
-
   run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32),
       GPOINTER_TO_SIZE (native) | 1);
   native_result = run (r0, r1);
 
-  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32),
-      GPOINTER_TO_SIZE (relocated) | 1);
-  relocated_result = run (r0, r1);
+  for (i = 0; i != G_N_ELEMENTS (thumb_proof_variants); i++)
+  {
+    const ThumbProofVariant * variant = &thumb_proof_variants[i];
 
-  g_assert_cmpuint (relocated_result, ==, native_result);
+    relocated = gum_memory_allocate (NULL, page_size, page_size,
+        GUM_PAGE_RW);
+    gum_thumb_writer_reset (&fixture->tw, relocated);
+    fixture->tw.cpu_features =
+        gum_query_cpu_features () & variant->features;
+    gum_thumb_relocator_reset (&fixture->rl, native, &fixture->tw);
+    if (variant->scratch == THUMB_PROOF_SCRATCH_LENT)
+    {
+      gum_thumb_relocator_set_scratch_regs (&fixture->rl, lent,
+          G_N_ELEMENTS (lent));
+    }
+    else
+    {
+      gum_thumb_relocator_set_scratch_regs (&fixture->rl, NULL, 0);
+    }
+    g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, NULL), ==,
+        4);
+    gum_thumb_relocator_write_all (&fixture->rl);
+    gum_thumb_writer_flush (&fixture->tw);
+    gum_memory_mark_code (relocated, gum_thumb_writer_offset (&fixture->tw));
 
-  gum_memory_free (relocated, page_size);
+    run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32),
+        GPOINTER_TO_SIZE (relocated) | 1);
+    g_assert_cmpuint (run (r0, r1), ==, native_result);
+
+    gum_memory_free (relocated, page_size);
+  }
+
   gum_memory_free (native, page_size);
 
   return native_result;
