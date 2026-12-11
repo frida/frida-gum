@@ -173,6 +173,7 @@ struct _GumEmbeddedCells
 struct _GumExecCtx
 {
   volatile gint state;
+  GumExecCtx * successor;
   volatile gint departure_held;
   gconstpointer departure_hold_pc;
   GumExecCtxMode mode;
