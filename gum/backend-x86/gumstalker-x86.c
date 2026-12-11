@@ -1893,6 +1893,7 @@ gum_stalker_do_invalidate (GumExecCtx * ctx,
   block = _gum_code_store_lookup_block (store, address);
   if (block != NULL)
     gum_stalker_invalidate_block (ctx, block, activation);
+  _gum_code_store_forget_detached_block (store, address);
 
   _gum_code_store_unlock (store);
 }
@@ -3377,6 +3378,8 @@ gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
   gum_spinlock_acquire (&store->code_lock);
 
   block = _gum_address_map_lookup (&store->mappings, real_address);
+  if (block == NULL && ctx->activation_target != NULL)
+    block = _gum_code_store_lookup_detached_block (store, real_address);
   if (block != NULL)
   {
     const gint trust_threshold = ctx->stalker->trust_threshold;
@@ -3460,6 +3463,7 @@ gum_exec_ctx_build_block (GumExecCtx * ctx,
       (block->flags & GUM_EXEC_BLOCK_FOLLOWS_EXCLUDED_CALL) != 0)
   {
     _gum_exec_block_add_flags (block, GUM_EXEC_BLOCK_DETACHED);
+    _gum_code_store_add_detached_block (store, block);
   }
   else
   {
