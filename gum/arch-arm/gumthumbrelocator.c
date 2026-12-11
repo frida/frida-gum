@@ -36,6 +36,9 @@ static gboolean gum_reg_list_contains_pc (const cs_insn * insn,
 
 static arm_reg gum_thumb_relocator_borrow_scratch_reg (
     GumThumbRelocator * self, GumCodeGenCtx * ctx);
+static gboolean gum_thumb_relocator_borrow_scratch_regs (
+    GumThumbRelocator * self, GumCodeGenCtx * ctx, arm_reg * regs,
+    guint n_regs);
 static gboolean gum_thumb_insn_references_reg (GumThumbRelocator * self,
     const cs_insn * insn, arm_reg reg);
 
@@ -67,6 +70,10 @@ static gboolean gum_thumb_relocator_rewrite_bl (GumThumbRelocator * self,
     cs_mode target_mode, GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_cbz (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
+static gboolean gum_thumb_relocator_rewrite_tbb (GumThumbRelocator * self,
+    GumCodeGenCtx * ctx);
+static void gum_thumb_relocator_put_original_value (GumCodeGenCtx * ctx,
+    arm_reg dst_reg, arm_reg src_reg, guint32 pushed_size);
 static gboolean gum_thumb_relocator_rewrite_it_child (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_it_block_start (
@@ -490,6 +497,10 @@ gum_thumb_relocator_write_instruction (GumThumbRelocator * self,
     case ARM_INS_CBNZ:
       rewritten = gum_thumb_relocator_rewrite_cbz (self, &ctx);
       break;
+    case ARM_INS_TBB:
+    case ARM_INS_TBH:
+      rewritten = gum_thumb_relocator_rewrite_tbb (self, &ctx);
+      break;
     case ARM_INS_IT:
       rewritten = gum_thumb_relocator_rewrite_it_block_start (self, &ctx);
       break;
@@ -772,12 +783,27 @@ static arm_reg
 gum_thumb_relocator_borrow_scratch_reg (GumThumbRelocator * self,
                                         GumCodeGenCtx * ctx)
 {
+  arm_reg reg;
+
+  if (!gum_thumb_relocator_borrow_scratch_regs (self, ctx, &reg, 1))
+    return ARM_REG_INVALID;
+
+  return reg;
+}
+
+static gboolean
+gum_thumb_relocator_borrow_scratch_regs (GumThumbRelocator * self,
+                                         GumCodeGenCtx * ctx,
+                                         arm_reg * regs,
+                                         guint n_regs)
+{
   gboolean needs_low_reg;
+  guint n_found = 0;
   guint i;
 
   needs_low_reg = (ctx->output->cpu_features & GUM_CPU_THUMB2) == 0;
 
-  for (i = 0; i != self->n_scratch_regs; i++)
+  for (i = 0; i != self->n_scratch_regs && n_found != n_regs; i++)
   {
     arm_reg reg = self->scratch_regs[i];
 
@@ -787,12 +813,16 @@ gum_thumb_relocator_borrow_scratch_reg (GumThumbRelocator * self,
     if (gum_thumb_insn_references_reg (self, ctx->insn, reg))
       continue;
 
-    self->clobbered_regs |= 1 << (reg - ARM_REG_R0);
-
-    return reg;
+    regs[n_found++] = reg;
   }
 
-  return ARM_REG_INVALID;
+  if (n_found != n_regs)
+    return FALSE;
+
+  for (i = 0; i != n_regs; i++)
+    self->clobbered_regs |= 1 << (regs[i] - ARM_REG_R0);
+
+  return TRUE;
 }
 
 static gboolean
@@ -1268,6 +1298,92 @@ gum_thumb_relocator_rewrite_cbz (GumThumbRelocator * self,
   gum_thumb_writer_put_label (ctx->output, is_false);
 
   return TRUE;
+}
+
+static gboolean
+gum_thumb_relocator_rewrite_tbb (GumThumbRelocator * self,
+                                 GumCodeGenCtx * ctx)
+{
+  const cs_arm_op * table = &ctx->detail->operands[0];
+  arm_reg base_reg, index_reg, regs[3];
+  guint32 pushed_size;
+
+  base_reg = table->mem.base;
+  index_reg = table->mem.index;
+
+  if (gum_thumb_relocator_borrow_scratch_regs (self, ctx, regs, 2))
+  {
+    pushed_size = 0;
+  }
+  else
+  {
+    guint n, r;
+
+    n = 0;
+    for (r = ARM_REG_R0; n != G_N_ELEMENTS (regs); r++)
+    {
+      if (r != base_reg && r != index_reg)
+        regs[n++] = r;
+    }
+
+    gum_thumb_writer_put_push_regs (ctx->output, 3, regs[0], regs[1],
+        regs[2]);
+    pushed_size = G_N_ELEMENTS (regs) * sizeof (guint32);
+  }
+
+  gum_thumb_relocator_put_original_value (ctx, regs[0], base_reg,
+      pushed_size);
+  gum_thumb_relocator_put_original_value (ctx, regs[1], index_reg,
+      pushed_size);
+  gum_thumb_writer_put_add_reg_reg (ctx->output, regs[0], regs[1]);
+  if (ctx->insn->id == ARM_INS_TBB)
+  {
+    gum_thumb_writer_put_ldrb_reg_reg (ctx->output, regs[0], regs[0]);
+  }
+  else
+  {
+    gum_thumb_writer_put_add_reg_reg (ctx->output, regs[0], regs[1]);
+    gum_thumb_writer_put_ldrh_reg_reg (ctx->output, regs[0], regs[0]);
+  }
+
+  gum_thumb_writer_put_add_reg_reg (ctx->output, regs[0], regs[0]);
+  gum_thumb_writer_put_ldr_reg_address (ctx->output, regs[1], ctx->pc | 1);
+  gum_thumb_writer_put_add_reg_reg (ctx->output, regs[0], regs[1]);
+
+  if (pushed_size == 0)
+  {
+    gum_thumb_writer_put_mov_reg_reg (ctx->output, ARM_REG_PC, regs[0]);
+  }
+  else
+  {
+    gum_thumb_writer_put_str_reg_reg_offset (ctx->output, regs[0],
+        ARM_REG_SP, 2 * sizeof (guint32));
+    gum_thumb_writer_put_pop_regs (ctx->output, 3, regs[0], regs[1],
+        ARM_REG_PC);
+  }
+
+  return TRUE;
+}
+
+static void
+gum_thumb_relocator_put_original_value (GumCodeGenCtx * ctx,
+                                        arm_reg dst_reg,
+                                        arm_reg src_reg,
+                                        guint32 pushed_size)
+{
+  if (src_reg == ARM_REG_PC)
+  {
+    gum_thumb_writer_put_ldr_reg_address (ctx->output, dst_reg, ctx->pc);
+  }
+  else if (src_reg == ARM_REG_SP)
+  {
+    gum_thumb_writer_put_add_reg_reg_imm (ctx->output, dst_reg, ARM_REG_SP,
+        pushed_size);
+  }
+  else
+  {
+    gum_thumb_writer_put_mov_reg_reg (ctx->output, dst_reg, src_reg);
+  }
 }
 
 static gboolean
