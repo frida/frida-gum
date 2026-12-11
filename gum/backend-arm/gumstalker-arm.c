@@ -280,6 +280,7 @@ struct _GumStalkerIterator
 
   GumInstruction instruction;
   GumIteratorState state;
+  gsize data_size;
 };
 
 enum _GumBranchTargetType
@@ -1736,6 +1737,12 @@ GumStalkerTransformer *
 _gum_stalker_get_current_transformer (void)
 {
   return gum_stalker_get_exec_ctx ()->transformer;
+}
+
+GumStalkerTransformer *
+_gum_stalker_get_current_store_transformer (void)
+{
+  return gum_stalker_get_exec_ctx ()->store->key.transformer;
 }
 
 GumThreadId
@@ -3638,6 +3645,7 @@ gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
   iterator.exec_context = ctx;
   iterator.exec_block = block;
   iterator.generator_context = &gc;
+  iterator.data_size = 0;
 
   iterator.instruction.ci = NULL;
   iterator.instruction.start = NULL;
@@ -3729,6 +3737,7 @@ gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
   iterator.exec_context = ctx;
   iterator.exec_block = block;
   iterator.generator_context = &gc;
+  iterator.data_size = 0;
 
   iterator.instruction.ci = NULL;
   iterator.instruction.start = NULL;
@@ -3810,6 +3819,9 @@ gum_stalker_iterator_next (GumStalkerIterator * self,
 
   if (self->state == GUM_ITERATOR_CLOSED)
     return FALSE;
+
+  if (gc->instruction != NULL)
+    self->data_size = 0;
 
   if (gc->is_thumb)
     has_next = gum_stalker_iterator_thumb_next (self, insn);
@@ -4775,6 +4787,30 @@ gum_stalker_invoke_callout (GumExecCtx * ctx,
   ctx->pending_calls--;
 
   gum_exec_ctx_seed_scratch_shadow_from_cpu_context (ctx, cpu_context);
+}
+
+gpointer
+_gum_stalker_iterator_reserve_data (GumStalkerIterator * self,
+                                    gsize size)
+{
+  gpointer data;
+
+  size = GUM_ALIGN_SIZE (size, 8);
+  if (self->data_size + size > GUM_STALKER_INSTRUCTION_DATA_CAPACITY)
+    return NULL;
+  self->data_size += size;
+
+  data = _gum_code_store_reserve_data (self->exec_block->store, size);
+  memset (data, 0, size);
+
+  return data;
+}
+
+gboolean
+_gum_stalker_iterator_note_address (GumStalkerIterator * self,
+                                    gconstpointer * field)
+{
+  return TRUE;
 }
 
 void

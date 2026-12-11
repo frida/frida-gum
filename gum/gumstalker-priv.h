@@ -47,6 +47,8 @@
 # define GUM_HAVE_SHARED_CODE_STORES 1
 #endif
 
+#define GUM_STALKER_INSTRUCTION_DATA_CAPACITY 4096
+
 G_BEGIN_DECLS
 
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -80,8 +82,14 @@ G_GNUC_INTERNAL void _gum_stalker_modify_to_run_on_thread (GumStalker * self,
     GumStalkerRunOnThreadFunc func, gpointer data);
 G_GNUC_INTERNAL GumStalkerTransformer * _gum_stalker_get_current_transformer (
     void);
+G_GNUC_INTERNAL GumStalkerTransformer *
+    _gum_stalker_get_current_store_transformer (void);
 G_GNUC_INTERNAL GumThreadId _gum_stalker_iterator_get_thread_id (
     GumStalkerIterator * self);
+G_GNUC_INTERNAL gpointer _gum_stalker_iterator_reserve_data (
+    GumStalkerIterator * self, gsize size);
+G_GNUC_INTERNAL gboolean _gum_stalker_iterator_note_address (
+    GumStalkerIterator * self, gconstpointer * field);
 
 G_GNUC_INTERNAL gboolean gum_stalker_get_current_stack_range (GumStalker * self,
     gpointer * base, gpointer * top);

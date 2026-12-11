@@ -491,6 +491,8 @@ G_GNUC_INTERNAL void _gum_code_store_key_init (GumCodeStoreKey * self,
     GumEventType sink_mask, GumThreadId thread_id);
 G_GNUC_INTERNAL void _gum_code_store_maybe_create_new_code_slabs (
     GumCodeStore * store, GumExecCtx * ctx);
+G_GNUC_INTERNAL gpointer _gum_code_store_reserve_data (GumCodeStore * store,
+    gsize size);
 G_GNUC_INTERNAL void _gum_code_store_maybe_create_new_data_slab (
     GumCodeStore * store);
 G_GNUC_INTERNAL void _gum_code_slab_init_scratch (GumCodeSlab * scratch_slab,
@@ -614,6 +616,8 @@ G_GNUC_INTERNAL void _gum_block_recorder_start (GumBlockRecorder * self,
     const GumStalkerCacheUnit * unit);
 G_GNUC_INTERNAL void _gum_block_recorder_note_callout (GumBlockRecorder * self,
     GumAddress location, const GumCalloutEntry * entry);
+G_GNUC_INTERNAL gboolean _gum_block_recorder_note_address (
+    GumBlockRecorder * self, GumAddress location, GumAddress value);
 G_GNUC_INTERNAL void _gum_block_recorder_note_call_check (
     GumBlockRecorder * self, gconstpointer target, gboolean is_excluded);
 G_GNUC_INTERNAL void _gum_block_recorder_note_link (GumBlockRecorder * self,

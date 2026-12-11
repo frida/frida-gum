@@ -93,6 +93,26 @@ _gum_block_recorder_note_callout (GumBlockRecorder * self,
       GUM_ADDRESS (entry->next));
 }
 
+gboolean
+_gum_block_recorder_note_address (GumBlockRecorder * self,
+                                  GumAddress location,
+                                  GumAddress value)
+{
+  GumCodeReference reference;
+
+  if (!self->active)
+    return TRUE;
+
+  _gum_code_store_log_address (self->store, location, value);
+
+  reference.kind = GUM_CODE_REFERENCE_ADDRESS;
+  reference.form = GUM_CACHED_FIXUP_FORM_SLOT;
+  reference.field = location;
+  reference.target = value;
+
+  return gum_block_recorder_can_resolve_reference (self, &reference);
+}
+
 void
 _gum_block_recorder_note_call_check (GumBlockRecorder * self,
                                      gconstpointer target,

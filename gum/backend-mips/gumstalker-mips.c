@@ -95,6 +95,12 @@ _gum_stalker_get_current_transformer (void)
   return NULL;
 }
 
+GumStalkerTransformer *
+_gum_stalker_get_current_store_transformer (void)
+{
+  return NULL;
+}
+
 GumThreadId
 _gum_stalker_iterator_get_thread_id (GumStalkerIterator * self)
 {
@@ -225,6 +231,20 @@ gum_stalker_iterator_put_callout (GumStalkerIterator * self,
                                   gpointer data,
                                   GDestroyNotify data_destroy)
 {
+}
+
+gpointer
+_gum_stalker_iterator_reserve_data (GumStalkerIterator * self,
+                                    gsize size)
+{
+  return NULL;
+}
+
+gboolean
+_gum_stalker_iterator_note_address (GumStalkerIterator * self,
+                                    gconstpointer * field)
+{
+  return TRUE;
 }
 
 void
