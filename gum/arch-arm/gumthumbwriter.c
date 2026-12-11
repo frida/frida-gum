@@ -290,6 +290,14 @@ _gum_thumb_writer_log_pending_literals (GumThumbWriter * self,
 }
 
 void
+_gum_thumb_writer_put_address (GumThumbWriter * self,
+                               GumAddress address)
+{
+  gum_thumb_writer_put_word (self, address,
+      GUM_ARM_REFERENCE_ADDRESS_LITERAL);
+}
+
+void
 gum_thumb_writer_commit_literals (GumThumbWriter * self)
 {
   guint16 * branch;

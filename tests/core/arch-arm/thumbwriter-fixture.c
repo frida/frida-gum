@@ -5,6 +5,7 @@
  */
 
 #include "gumthumbwriter.h"
+#include "gumthumbwriter-priv.h"
 
 #include "testutil.h"
 
