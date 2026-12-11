@@ -273,9 +273,8 @@ TESTCASE (near_call_to_arm_at_unaligned_pc)
   gum_thumb_writer_put_branch_link_address (&fixture->tw,
       fixture->tw.pc + 0x102);
   assert_output_n_equals (0, 0xbf00); /* nop */
-  assert_output_n_equals (1, 0xbf00); /* nop */
-  assert_output_n_equals (2, 0xf000); /* blx pc + 0xfc */
-  assert_output_n_equals (3, 0xe87e);
+  assert_output_n_equals (1, 0xf000); /* blx align(pc, 4) + 0x100 */
+  assert_output_n_equals (2, 0xe880);
 }
 
 TESTCASE (cbz_reg_label)

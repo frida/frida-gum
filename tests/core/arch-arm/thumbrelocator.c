@@ -609,8 +609,7 @@ TESTCASE (bl_sequence_should_be_rewritten)
   const guint16 expected_output[] = {
     GUINT16_TO_LE (0xb573),      /* push {r0, r1, r4, r5, r6, lr} */
     GUINT16_TO_LE (0xf615), GUINT16_TO_LE (0xfa1b), /* bl 0x1543c */
-    GUINT16_TO_LE (0xbf00),      /* nop                           */
-    GUINT16_TO_LE (0xf60f), GUINT16_TO_LE (0xeaf0), /* blx 0xf5ec */
+    GUINT16_TO_LE (0xf60f), GUINT16_TO_LE (0xeaf2), /* blx 0xf5ec */
   };
   const cs_insn * insn = NULL;
 
@@ -970,9 +969,8 @@ TESTCASE (blx_imm_near_unaligned_should_be_rewritten)
     ARM_INS_BLX,
     { 0xf001, 0xe91a }, 2, 4,   /* blx pc + 0x1234       */
     {
-      0xbf00,                   /* nop                   */
-      0xf001, 0xea18,           /* blx 0x1838            */
-    }, 3,
+      0xf001, 0xea1a,           /* blx 0x1838            */
+    }, 2,
     -1, 0,
     -1, 0
   };
@@ -1008,9 +1006,8 @@ TESTCASE (blx_imm_near_unaligned_should_be_rewritten_without_thumb2)
     ARM_INS_BLX,
     { 0xf001, 0xe91a }, 2, 4,   /* blx pc + 0x1234       */
     {
-      0x46c0,                   /* mov r8, r8            */
-      0xf001, 0xea18,           /* blx 0x1838            */
-    }, 3,
+      0xf001, 0xea1a,           /* blx 0x1838            */
+    }, 2,
     -1, 0,
     -1, 0
   };

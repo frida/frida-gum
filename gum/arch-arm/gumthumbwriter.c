@@ -549,8 +549,6 @@ gum_thumb_writer_put_branch_link_address (GumThumbWriter * self,
     }
     else
     {
-      if ((self->pc & 3) != 0)
-        gum_thumb_writer_put_nop (self);
       gum_thumb_writer_put_blx_imm (self, address);
     }
   }
@@ -679,10 +677,14 @@ gum_thumb_writer_put_branch_imm (GumThumbWriter * self,
       gint32 i;
       guint32 u;
     } distance;
+    GumAddress base;
     guint16 i1, i2;
 
-    distance.i = ((gint32) (target & ~((GumAddress) 1)) -
-        (gint32) (self->pc + 4)) / 2;
+    base = self->pc + 4;
+    if (!thumb)
+      base &= ~((GumAddress) 3);
+
+    distance.i = ((gint32) (target & ~((GumAddress) 1)) - (gint32) base) / 2;
 
     s =  (distance.u >> 23) & 1;
     i1 = (distance.u >> 22) & 1;
