@@ -133,6 +133,9 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_ldr_pc_post_index_imm_negative)
   TESTENTRY (arm_ldr_pc_shift)
   TESTENTRY (arm_sub_pc)
+  TESTENTRY (arm_sub_pc_reg)
+  TESTENTRY (arm_ldr_pc_index)
+  TESTENTRY (arm_ldr_pc_subtracted_index)
   TESTENTRY (arm_add_pc)
   TESTENTRY (arm_ldmia_pc)
 
@@ -155,6 +158,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_mov_pc_pc)
   TESTENTRY (thumb_ldr_pc_literal_at_unaligned_pc)
   TESTENTRY (thumb_ldr_pc_negative_literal)
+  TESTENTRY (thumb2_ldr_pc_shifted_index)
+  TESTENTRY (thumb2_ldr_pc_negative_offset)
 
   TESTENTRY (arm_call_probe)
   TESTENTRY (thumb_call_probe)
@@ -3296,6 +3301,71 @@ TESTCASE (arm_sub_pc)
   GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 1, end, func + 24);
 }
 
+TESTCODE (arm_sub_pc_reg,
+  0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0    */
+  0x18, 0x10, 0x8f, 0xe2, /* add r1, pc, 24    */
+  0x08, 0x20, 0xa0, 0xe3, /* mov r2, 8         */
+  0x02, 0xf0, 0x41, 0xe0, /* sub pc, r1, r2    */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10          */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10          */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10          */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, 1     */
+  0x0e, 0xf0, 0xa0, 0xe1, /* mov pc, lr        */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10          */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10          */
+  0x02, 0x00, 0x80, 0xe2, /* add r0, r0, 2     */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr        */
+);
+
+TESTCASE (arm_sub_pc_reg)
+{
+  INVOKE_ARM_EXPECTING (GUM_NOTHING, arm_sub_pc_reg, 1);
+}
+
+TESTCODE (arm_ldr_pc_index,
+  0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0       */
+  0x20, 0x30, 0x8f, 0xe2, /* add r3, pc, 32       */
+  0x10, 0xc0, 0x8f, 0xe2, /* add r12, pc, 16      */
+  0x18, 0x10, 0x2d, 0xe9, /* push {r3, r4, r12}   */
+  0x04, 0x20, 0xa0, 0xe3, /* mov r2, 4            */
+  0x04, 0x10, 0x8d, 0xe2, /* add r1, sp, 4        */
+  0x02, 0xf0, 0x91, 0xe7, /* ldr pc, [r1, r2]     */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10             */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, 1        */
+  0x0c, 0xd0, 0x8d, 0xe2, /* add sp, sp, 12       */
+  0x0e, 0xf0, 0xa0, 0xe1, /* mov pc, lr           */
+  0x02, 0x00, 0x80, 0xe2, /* add r0, r0, 2        */
+  0x0c, 0xd0, 0x8d, 0xe2, /* add sp, sp, 12       */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr           */
+);
+
+TESTCASE (arm_ldr_pc_index)
+{
+  INVOKE_ARM_EXPECTING (GUM_NOTHING, arm_ldr_pc_index, 1);
+}
+
+TESTCODE (arm_ldr_pc_subtracted_index,
+  0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0       */
+  0x14, 0x30, 0x8f, 0xe2, /* add r3, pc, 20       */
+  0x1c, 0xc0, 0x8f, 0xe2, /* add r12, pc, 28      */
+  0x18, 0x10, 0x2d, 0xe9, /* push {r3, r4, r12}   */
+  0x04, 0x20, 0xa0, 0xe3, /* mov r2, 4            */
+  0x04, 0x10, 0x8d, 0xe2, /* add r1, sp, 4        */
+  0x02, 0xf0, 0x11, 0xe7, /* ldr pc, [r1, -r2]    */
+  0xf0, 0x01, 0xf0, 0xe7, /* udf 0x10             */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, 1        */
+  0x0c, 0xd0, 0x8d, 0xe2, /* add sp, sp, 12       */
+  0x0e, 0xf0, 0xa0, 0xe1, /* mov pc, lr           */
+  0x02, 0x00, 0x80, 0xe2, /* add r0, r0, 2        */
+  0x0c, 0xd0, 0x8d, 0xe2, /* add sp, sp, 12       */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr           */
+);
+
+TESTCASE (arm_ldr_pc_subtracted_index)
+{
+  INVOKE_ARM_EXPECTING (GUM_NOTHING, arm_ldr_pc_subtracted_index, 1);
+}
+
 TESTCODE (arm_add_pc,
   0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0 */
   0x04, 0xf0, 0x8f, 0xe2, /* add pc, pc, 4  */
@@ -3842,6 +3912,63 @@ TESTCODE (thumb_mov_pc_pc,
 TESTCASE (thumb_mov_pc_pc)
 {
   INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_mov_pc_pc, 2);
+}
+
+TESTCODE (thumb2_ldr_pc_shifted_index,
+  0x00, 0xb5,             /* push {lr}                  */
+  0x00, 0x20,             /* movs r0, 0                 */
+  0x05, 0xa3,             /* adr r3, right              */
+  0x01, 0x33,             /* adds r3, 1                 */
+  0x08, 0xb4,             /* push {r3}                  */
+  0x06, 0xa1,             /* adr r1, wrong              */
+  0x01, 0x31,             /* adds r1, 1                 */
+  0x02, 0xb4,             /* push {r1}                  */
+  0x69, 0x46,             /* mov r1, sp                 */
+  0x01, 0x22,             /* movs r2, 1                 */
+  0x51, 0xf8, 0x22, 0xf0, /* ldr.w pc, [r1, r2, lsl #2] */
+  0x00, 0xbf,             /* nop                        */
+  0x00, 0xbf,             /* nop                        */
+  /* right:                                             */
+  0x01, 0x30,             /* adds r0, 1                 */
+  0x02, 0xb0,             /* add sp, 8                  */
+  0x00, 0xbd,             /* pop {pc}                   */
+  0x00, 0xbf,             /* nop                        */
+  /* wrong:                                             */
+  0x02, 0x30,             /* adds r0, 2                 */
+  0x02, 0xb0,             /* add sp, 8                  */
+  0x00, 0xbd,             /* pop {pc}                   */
+);
+
+TESTCASE (thumb2_ldr_pc_shifted_index)
+{
+  if (!check_thumb2_support ())
+    return;
+
+  INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb2_ldr_pc_shifted_index, 1);
+}
+
+TESTCODE (thumb2_ldr_pc_negative_offset,
+  0x00, 0xb5,             /* push {lr}                  */
+  0x00, 0x20,             /* movs r0, 0                 */
+  0x03, 0xa3,             /* adr r3, target             */
+  0x01, 0x33,             /* adds r3, 1                 */
+  0x08, 0xb4,             /* push {r3}                  */
+  0x01, 0xa9,             /* add r1, sp, 4              */
+  0x51, 0xf8, 0x04, 0xfc, /* ldr.w pc, [r1, #-4]        */
+  0x00, 0xbf,             /* nop                        */
+  0x00, 0xbf,             /* nop                        */
+  /* target:                                            */
+  0x01, 0x30,             /* adds r0, 1                 */
+  0x01, 0xb0,             /* add sp, 4                  */
+  0x00, 0xbd,             /* pop {pc}                   */
+);
+
+TESTCASE (thumb2_ldr_pc_negative_offset)
+{
+  if (!check_thumb2_support ())
+    return;
+
+  INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb2_ldr_pc_negative_offset, 1);
 }
 
 TESTCODE (thumb_ldr_pc_literal_at_unaligned_pc,
