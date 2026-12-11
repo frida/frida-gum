@@ -117,6 +117,9 @@ G_GNUC_INTERNAL gboolean _gum_stalker_cache_identify_mapping (
 
 G_GNUC_INTERNAL void _gum_stalker_cache_query_target (
     GumStalkerCacheTarget * target);
+#ifdef HAVE_DARWIN
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_runs_translated (void);
+#endif
 G_GNUC_INTERNAL void _gum_stalker_cache_hash_identity (gconstpointer identity,
     gsize size, guint8 * id);
 

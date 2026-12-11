@@ -153,6 +153,11 @@ _gum_stalker_cache_fs_map_private (GumStalkerCacheFsHandle handle,
   view->base = NULL;
   view->size = 0;
 
+#ifdef HAVE_DARWIN
+  if (_gum_stalker_cache_runs_translated ())
+    return NULL;
+#endif
+
   if (!gum_system_maps_files_executable (handle))
     return NULL;
 
