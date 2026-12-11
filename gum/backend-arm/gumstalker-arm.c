@@ -6603,6 +6603,8 @@ gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
   gum_arm_writer_put_mov_reg_cpsr (cw, ARM_REG_R6);
   gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R7, __NR_clone);
   gum_arm_writer_put_b_cond_label (cw, ARM_CC_EQ, clone);
+  gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R7, __NR_vfork);
+  gum_arm_writer_put_b_cond_label (cw, ARM_CC_EQ, clone);
   gum_arm_writer_put_ldr_reg_u32 (cw, ARM_REG_R3, __NR_clone3);
   gum_arm_writer_put_sub_reg_reg_reg (cw, ARM_REG_R3, ARM_REG_R7, ARM_REG_R3);
   gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R3, 0);
@@ -6650,6 +6652,7 @@ gum_exec_block_write_arm_svc_dispatch (GumExecCtx * ctx,
 {
   gum_arm_writer_put_mov_reg_cpsr (cw, ARM_REG_R6);
   gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R7, __NR_clone);
+  gum_arm_writer_put_instruction (cw, 0x135700be); /* cmpne r7, #190 */
   gum_arm_writer_put_instruction (cw, 0x12473e1b); /* subne r3, r7, #0x1b0 */
   gum_arm_writer_put_instruction (cw, 0x13530003); /* cmpne r3, #3 */
   gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, not_clone);
@@ -6744,6 +6747,8 @@ gum_exec_block_virtualize_thumb_svc_insn (GumExecBlock * block,
 
   gum_thumb_writer_put_mov_reg_cpsr (cw, ARM_REG_R6);
   gum_thumb_writer_put_cmp_reg_imm (cw, ARM_REG_R7, __NR_clone);
+  gum_thumb_writer_put_b_cond_label (cw, ARM_CC_EQ, clone);
+  gum_thumb_writer_put_cmp_reg_imm (cw, ARM_REG_R7, __NR_vfork);
   gum_thumb_writer_put_b_cond_label (cw, ARM_CC_EQ, clone);
   gum_thumb_writer_put_subw_reg_reg_imm (cw, ARM_REG_R3, ARM_REG_R7,
       __NR_clone3);
