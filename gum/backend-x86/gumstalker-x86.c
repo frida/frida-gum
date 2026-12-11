@@ -674,6 +674,8 @@ static void gum_exec_block_put_clone_check (GumExecBlock * block,
 static void gum_exec_block_put_aligned_syscall (GumExecBlock * block,
     GumGeneratorContext * gc, const guint8 * syscall_insn,
     gsize syscall_size, gconstpointer child_resume_at);
+static void gum_exec_block_put_page_padding (GumExecBlock * block,
+    GumGeneratorContext * gc);
 #endif
 #if GLIB_SIZEOF_VOID_P == 4 && defined (HAVE_WINDOWS)
 static GumVirtualizationRequirements
@@ -6980,21 +6982,10 @@ gum_exec_block_put_aligned_syscall (GumExecBlock * block,
                                     gconstpointer child_resume_at)
 {
   GumX86Writer * cw = gc->code_writer;
-  gsize page_mask;
-  guint pad, i;
-  gconstpointer start = cw->code + 1;
   gconstpointer child = cw->code + 2;
   gconstpointer end = cw->code + 3;
 
-  page_mask = gum_query_page_size () - 1;
-
-  gum_x86_writer_put_jmp_near_label (cw, start);
-
-  pad = (page_mask + 1 - (cw->pc & page_mask)) & page_mask;
-  for (i = 0; i != pad; i++)
-    gum_x86_writer_put_breakpoint (cw);
-
-  gum_x86_writer_put_label (cw, start);
+  gum_exec_block_put_page_padding (block, gc);
 
   gum_x86_writer_put_bytes (cw, syscall_insn, syscall_size);
   gum_x86_writer_put_bytes (cw, gum_xchg_xax_xcx_code,
@@ -7010,11 +7001,33 @@ gum_exec_block_put_aligned_syscall (GumExecBlock * block,
       sizeof (gum_xchg_xax_xcx_code));
   gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (child_resume_at));
 
+  gum_exec_block_put_page_padding (block, gc);
+
+  gum_x86_writer_put_label (cw, end);
+}
+
+static void
+gum_exec_block_put_page_padding (GumExecBlock * block,
+                                 GumGeneratorContext * gc)
+{
+  GumX86Writer * cw = gc->code_writer;
+  GumStalker * stalker = gc->ctx->stalker;
+  gsize page_mask;
+  guint pad, i;
+  gconstpointer page_start = cw->code + 1;
+
+  if (stalker->code_write_mode != GUM_CODE_WRITE_WHILE_THAWED)
+    return;
+
+  page_mask = stalker->page_size - 1;
+
+  gum_x86_writer_put_jmp_near_label (cw, page_start);
+
   pad = (page_mask + 1 - (cw->pc & page_mask)) & page_mask;
   for (i = 0; i != pad; i++)
     gum_x86_writer_put_breakpoint (cw);
 
-  gum_x86_writer_put_label (cw, end);
+  gum_x86_writer_put_label (cw, page_start);
 }
 
 #endif
