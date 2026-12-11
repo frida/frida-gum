@@ -67,6 +67,9 @@
 #define GUM_EVENT_TYPE_compile GumCompileEvent
 #define GUM_EVENT_TYPE_NAME_compile GUM_COMPILE
 
+#define WORKLOAD_INPUT_SIZE 65536
+#define WORKLOAD_INPUT_SEED 0x9e3779b9
+
 #define GUM_ASSERT_EVENT_ADDR(TYPE, INDEX, FIELD, VALUE)                  \
     {                                                                     \
       GUM_EVENT_TYPE_ ## TYPE * ev;                                       \
@@ -123,7 +126,7 @@ struct _TestArmStalkerFixture
   GumStalker * stalker;
   GumStalkerTransformer * transformer;
   GumFakeEventSink * sink;
-  const GumMemoryRange * runner_range;
+  const GumMemoryRange * workload_input;
 
   guint8 * code;
   gsize code_size;
@@ -184,6 +187,8 @@ static void test_arm_stalker_fixture_setup (TestArmStalkerFixture * fixture,
     gconstpointer data);
 static void test_arm_stalker_fixture_teardown (TestArmStalkerFixture * fixture,
     gconstpointer data);
+static const GumMemoryRange * get_workload_input (void);
+static guint32 next_workload_random (guint32 * state);
 static GumAddress test_arm_stalker_fixture_dup_code (
     TestArmStalkerFixture * fixture, const guint32 * tpl_code, guint tpl_size);
 static GumAddress invoke_arm_expecting_return_value (
@@ -203,7 +208,7 @@ test_arm_stalker_fixture_setup (TestArmStalkerFixture * fixture,
   test_util_exclude_runner_code (fixture->stalker);
   fixture->transformer = NULL;
   fixture->sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
-  fixture->runner_range = gum_module_get_range (gum_process_get_main_module ());
+  fixture->workload_input = get_workload_input ();
 }
 
 static void
@@ -219,6 +224,60 @@ test_arm_stalker_fixture_teardown (TestArmStalkerFixture * fixture,
 
   if (fixture->code != NULL)
     gum_memory_free (fixture->code, fixture->code_size);
+}
+
+static const GumMemoryRange *
+get_workload_input (void)
+{
+  static guint8 data[WORKLOAD_INPUT_SIZE];
+  static GumMemoryRange range;
+  static gsize initialized = FALSE;
+
+  if (g_once_init_enter (&initialized))
+  {
+    guint32 state = WORKLOAD_INPUT_SEED;
+    gsize offset = 0;
+
+    while (offset != WORKLOAD_INPUT_SIZE)
+    {
+      guint32 r = next_workload_random (&state);
+      gsize n = MIN (4 + ((r >> 2) & 31), WORKLOAD_INPUT_SIZE - offset);
+      gsize i;
+
+      if (offset >= 256 && (r & 3) != 0)
+      {
+        gsize distance = 1 + ((r >> 8) % offset);
+
+        for (i = 0; i != n; i++, offset++)
+          data[offset] = data[offset - distance];
+      }
+      else
+      {
+        for (i = 0; i != n; i++, offset++)
+          data[offset] = next_workload_random (&state) >> 27;
+      }
+    }
+
+    range.base_address = GUM_ADDRESS (data);
+    range.size = sizeof (data);
+
+    g_once_init_leave (&initialized, TRUE);
+  }
+
+  return &range;
+}
+
+static guint32
+next_workload_random (guint32 * state)
+{
+  guint32 x = *state;
+
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  *state = x;
+
+  return x;
 }
 
 static GumAddress
