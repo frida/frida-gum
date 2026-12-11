@@ -932,7 +932,7 @@ gum_linux_do_modify_thread (gpointer data)
   gum_await_ack (fd, GUM_ACK_READY, NULL);
 
   res = gum_libc_ptrace (PTRACE_ATTACH, ctx->thread_id, NULL, NULL);
-  if (res == -1)
+  if (res < 0)
     goto failed_to_attach;
   attached = TRUE;
 
@@ -956,7 +956,7 @@ gum_linux_do_modify_thread (gpointer data)
 
     res = gum_get_regs (ctx->thread_id, NT_PRSTATUS, &ctx->regs_data,
         &regs_size);
-    if (res == -1)
+    if (res < 0)
       goto failed_to_read;
   }
   else
@@ -971,13 +971,13 @@ gum_linux_do_modify_thread (gpointer data)
             G_STRUCT_OFFSET (struct user, u_debugreg) +
             (offset * sizeof (gpointer))),
           &ctx->regs_data.debug.dr0 + i);
-      if (res == -1)
+      if (res < 0)
         goto failed_to_read;
     }
 #elif defined (HAVE_ARM)
     guint32 info;
     res = gum_libc_ptrace (PTRACE_GETHBPREGS, ctx->thread_id, 0, &info);
-    if (res == -1)
+    if (res < 0)
       goto failed_to_read;
 
     debug_regs_count = (ctx->regs_type == GUM_REGS_DEBUG_BREAK)
@@ -990,20 +990,20 @@ gum_linux_do_modify_thread (gpointer data)
     {
       res = gum_libc_ptrace (PTRACE_GETHBPREGS, ctx->thread_id,
           GSIZE_TO_POINTER (num), &ctx->regs_data.debug.vr[i]);
-      if (res == -1)
+      if (res < 0)
         goto failed_to_read;
       num += step;
 
       res = gum_libc_ptrace (PTRACE_GETHBPREGS, ctx->thread_id,
           GSIZE_TO_POINTER (num), &ctx->regs_data.debug.cr[i]);
-      if (res == -1)
+      if (res < 0)
         goto failed_to_read;
       num += step;
     }
 #elif defined (HAVE_ARM64)
     res = gum_get_regs (ctx->thread_id, debug_regs_type, &debug_regs,
         &debug_regs_size);
-    if (res == -1)
+    if (res < 0)
       goto failed_to_read;
 
     debug_regs_count = debug_regs.dbg_info & 0xff;
@@ -1016,7 +1016,7 @@ gum_linux_do_modify_thread (gpointer data)
 #elif defined (HAVE_MIPS)
     res = gum_libc_ptrace (PTRACE_GET_WATCH_REGS, ctx->thread_id,
         &ctx->regs_data.debug, NULL);
-    if (res == -1)
+    if (res < 0)
       goto failed_to_read;
 #endif
   }
@@ -1027,7 +1027,7 @@ gum_linux_do_modify_thread (gpointer data)
   {
     res = gum_set_regs (ctx->thread_id, NT_PRSTATUS, &ctx->regs_data,
         sizeof (GumGPRegs));
-    if (res == -1)
+    if (res < 0)
       goto failed_to_write;
   }
   else
@@ -1041,7 +1041,7 @@ gum_linux_do_modify_thread (gpointer data)
             G_STRUCT_OFFSET (struct user, u_debugreg) +
             (offset * sizeof (gpointer))),
           GSIZE_TO_POINTER ((&ctx->regs_data.debug.dr0)[i]));
-      if (res == -1)
+      if (res < 0)
         goto failed_to_write;
     }
 #elif defined (HAVE_ARM)
@@ -1051,13 +1051,13 @@ gum_linux_do_modify_thread (gpointer data)
     {
       res = gum_libc_ptrace (PTRACE_SETHBPREGS, ctx->thread_id,
           GSIZE_TO_POINTER (num), &ctx->regs_data.debug.vr[i]);
-      if (res == -1)
+      if (res < 0)
         goto failed_to_write;
       num += step;
 
       res = gum_libc_ptrace (PTRACE_SETHBPREGS, ctx->thread_id,
           GSIZE_TO_POINTER (num), &ctx->regs_data.debug.cr[i]);
-      if (res == -1)
+      if (res < 0)
         goto failed_to_write;
       num += step;
     }
@@ -1071,12 +1071,12 @@ gum_linux_do_modify_thread (gpointer data)
     res = gum_set_regs (ctx->thread_id, debug_regs_type, &debug_regs,
         G_STRUCT_OFFSET (struct user_hwdebug_state, dbg_regs) +
         debug_regs_count * 16);
-    if (res == -1)
+    if (res < 0)
       goto failed_to_write;
 #elif defined (HAVE_MIPS)
     res = gum_libc_ptrace (PTRACE_SET_WATCH_REGS, ctx->thread_id,
         &ctx->regs_data.debug, NULL);
-    if (res == -1)
+    if (res < 0)
       goto failed_to_write;
 #endif
   }
@@ -1085,7 +1085,7 @@ gum_linux_do_modify_thread (gpointer data)
       GINT_TO_POINTER (SIGCONT));
 
   attached = FALSE;
-  if (res == -1)
+  if (res < 0)
     goto failed_to_detach;
 
   gum_put_ack (fd, GUM_ACK_WROTE_REGISTERS);
@@ -1143,7 +1143,7 @@ gum_await_ack (gint fd,
   gssize res;
 
   res = GUM_TEMP_FAILURE_RETRY (gum_libc_read (fd, &value, sizeof (value)));
-  if (res == -1)
+  if (res < 0)
   {
     if (received_ack != NULL)
       *received_ack = GUM_ACK_INVALID;
