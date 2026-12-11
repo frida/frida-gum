@@ -41,7 +41,6 @@ struct GumV8CallbackTransformer
 {
   GObject parent;
 
-  GumThreadId thread_id;
   Global<Function> * callback;
   gboolean cacheable;
   GumV8Callout * callouts;
@@ -107,8 +106,6 @@ static GArray * gum_v8_cache_regions_get (Local<Object> value,
 static void gum_v8_cache_region_clear (GumStalkerCacheRegion * region);
 static gboolean gum_v8_callback_transformer_declare_callouts (
     GumV8CallbackTransformer * self, Local<Array> callouts, GumV8Core * core);
-static void gum_v8_callback_transformer_add_callout_region (
-    GumV8CallbackTransformer * self, GArray * regions);
 static GumV8FollowAnchor * gum_v8_follow_anchor_new (GumV8Stalker * module,
     const GumV8Args * args, gconstpointer transform, gconstpointer on_event,
     gconstpointer restore);
@@ -133,8 +130,9 @@ G_DEFINE_TYPE_EXTENDED (GumV8CallbackTransformer,
                         G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_TRANSFORMER,
                             gum_v8_callback_transformer_iface_init))
 
-static GumV8Callout * gum_v8_stalker_iterator_find_declared_callout (
-    GumV8StalkerIterator * self, Local<Function> callback, Isolate * isolate);
+static gboolean gum_v8_stalker_iterator_find_declared_callout (
+    GumV8StalkerIterator * self, Local<Function> callback, Isolate * isolate,
+    guint * index);
 
 static GumV8StalkerDefaultIterator *
     gum_v8_stalker_default_iterator_new_persistent (GumV8Stalker * parent);
@@ -179,6 +177,8 @@ GUMJS_DECLARE_FUNCTION (gumjs_stalker_special_iterator_release_user_data_reg)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_special_iterator_mark_uncacheable)
 
 static void gum_v8_callout_free (GumV8Callout * callout);
+static void gum_v8_declared_callout_on_invoke (GumCpuContext * cpu_context,
+    gpointer index);
 static void gum_v8_callout_on_invoke (GumCpuContext * cpu_context,
     GumV8Callout * self);
 
@@ -680,12 +680,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   so.user_data = user_data;
 
   GumStalkerTransformer * transformer = NULL;
+  GumV8CallbackTransformer * cbt = NULL;
 
   if (!transformer_callback_js.IsEmpty ())
   {
-    auto cbt = (GumV8CallbackTransformer *)
+    cbt = (GumV8CallbackTransformer *)
         g_object_new (GUM_V8_TYPE_CALLBACK_TRANSFORMER, NULL);
-    cbt->thread_id = thread_id;
     cbt->callback = new Global<Function> (isolate, transformer_callback_js);
     cbt->module = module;
 
@@ -707,10 +707,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
       return;
     }
 
-    if (!transformer_callback_js.IsEmpty ())
+    if (cbt != NULL)
     {
-      auto cbt = GUM_V8_CALLBACK_TRANSFORMER_CAST (transformer);
-
       cbt->cacheable = TRUE;
 
       if (!gum_v8_callback_transformer_declare_callouts (cbt, cache_callouts,
@@ -721,8 +719,6 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
         g_array_free (exclusions, TRUE);
         return;
       }
-
-      gum_v8_callback_transformer_add_callout_region (cbt, cache_regions);
     }
 
     auto cacheable_transformer = gum_stalker_transformer_make_cacheable (
@@ -745,6 +741,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     transformer = excluding_transformer;
   }
   g_array_free (exclusions, TRUE);
+
+  if (cbt != NULL)
+    g_object_set_data (G_OBJECT (transformer), "gumjs-transformer", cbt);
 
   if (transformer_callback_c != NULL || so.on_event != NULL ||
       cache_restore != NULL)
@@ -857,21 +856,6 @@ gum_v8_callback_transformer_declare_callouts (GumV8CallbackTransformer * self,
   }
 
   return TRUE;
-}
-
-static void
-gum_v8_callback_transformer_add_callout_region (
-    GumV8CallbackTransformer * self,
-    GArray * regions)
-{
-  if (self->n_callouts == 0)
-    return;
-
-  GumStalkerCacheRegion region;
-  region.name = g_strdup ("gumjs-callouts");
-  region.range.base_address = GUM_ADDRESS (self->callouts);
-  region.range.size = self->n_callouts * sizeof (GumV8Callout);
-  g_array_append_val (regions, region);
 }
 
 static GumV8FollowAnchor *
@@ -1238,7 +1222,8 @@ gum_v8_callback_transformer_transform_block (
   }
 
   if (transform_failed)
-    gum_stalker_unfollow (module->stalker, self->thread_id);
+    gum_stalker_unfollow (module->stalker,
+        _gum_stalker_iterator_get_thread_id (iterator));
 }
 
 static gboolean
@@ -1417,13 +1402,12 @@ gum_v8_stalker_iterator_put_callout (GumV8StalkerIterator * self,
 
   if (!callback_js.IsEmpty ())
   {
-    auto declared_callout = gum_v8_stalker_iterator_find_declared_callout (
-        self, callback_js, isolate);
-    if (declared_callout != NULL)
+    guint index;
+    if (gum_v8_stalker_iterator_find_declared_callout (self, callback_js,
+        isolate, &index))
     {
       gum_stalker_iterator_put_callout (self->handle,
-          (GumStalkerCallout) gum_v8_callout_on_invoke, declared_callout,
-          NULL);
+          gum_v8_declared_callout_on_invoke, GSIZE_TO_POINTER (index), NULL);
       return;
     }
 
@@ -1450,10 +1434,11 @@ gum_v8_stalker_iterator_put_callout (GumV8StalkerIterator * self,
   }
 }
 
-static GumV8Callout *
+static gboolean
 gum_v8_stalker_iterator_find_declared_callout (GumV8StalkerIterator * self,
                                                Local<Function> callback,
-                                               Isolate * isolate)
+                                               Isolate * isolate,
+                                               guint * index)
 {
   auto transformer = self->transformer;
 
@@ -1463,10 +1448,13 @@ gum_v8_stalker_iterator_find_declared_callout (GumV8StalkerIterator * self,
 
     if (Local<Function>::New (isolate, *callout->callback)->StrictEquals (
         callback))
-      return callout;
+    {
+      *index = i;
+      return TRUE;
+    }
   }
 
-  return NULL;
+  return FALSE;
 }
 
 static void
@@ -1792,6 +1780,17 @@ gum_v8_callout_free (GumV8Callout * callout)
   delete callout->callback;
 
   g_slice_free (GumV8Callout, callout);
+}
+
+static void
+gum_v8_declared_callout_on_invoke (GumCpuContext * cpu_context,
+                                   gpointer index)
+{
+  auto transformer = (GumV8CallbackTransformer *) g_object_get_data (
+      G_OBJECT (_gum_stalker_get_current_transformer ()), "gumjs-transformer");
+
+  gum_v8_callout_on_invoke (cpu_context,
+      &transformer->callouts[GPOINTER_TO_SIZE (index)]);
 }
 
 static void
