@@ -57,15 +57,19 @@ TESTLIST_BEGIN (thumbwriter)
   TESTENTRY (ldr_pc_should_reach_target_without_thumb2)
 #endif
   TESTENTRY (ldr_reg_reg_offset)
+  TESTENTRY (ldr_reg_reg_offset_without_thumb2)
   TESTENTRY (ldr_reg_reg)
   TESTENTRY (ldrb_reg_reg)
   TESTENTRY (ldrh_reg_reg)
   TESTENTRY (vldr_reg_reg_offset)
   TESTENTRY (str_reg_reg_offset)
+  TESTENTRY (str_reg_reg_offset_without_thumb2)
   TESTENTRY (str_reg_reg)
   TESTENTRY (mov_reg_reg)
+  TESTENTRY (mov_reg_reg_without_thumb2)
   TESTENTRY (mov_reg_u8)
   TESTENTRY (add_reg_imm)
+  TESTENTRY (add_reg_imm_without_thumb2)
   TESTENTRY (add_reg_reg_reg)
   TESTENTRY (add_reg_reg)
   TESTENTRY (add_reg_reg_imm)
@@ -947,6 +951,27 @@ TESTCASE (ldr_reg_reg_offset)
   assert_output_n_equals (10, 0xc00c);
 }
 
+TESTCASE (ldr_reg_reg_offset_without_thumb2)
+{
+  guint16 ldr_literal;
+
+  fixture->tw.cpu_features = 0;
+
+  gum_thumb_writer_put_ldr_reg_reg_offset (&fixture->tw, ARM_REG_R3,
+      ARM_REG_R12, 16);
+  gum_thumb_writer_put_ldr_reg_reg_offset (&fixture->tw, ARM_REG_R0,
+      ARM_REG_R10, 364);
+  gum_thumb_writer_flush (&fixture->tw);
+
+  assert_output_n_equals (0, 0x4663); /* mov r3, r12 */
+  assert_output_n_equals (1, 0x691b); /* ldr r3, [r3, #16] */
+  ldr_literal = GUINT16_FROM_LE (((guint16 *) fixture->output)[2]);
+  g_assert_cmphex (ldr_literal & 0xff00, ==, 0x4800); /* ldr r0, [pc, #x] */
+  assert_output_word_n_equals ((8 + (ldr_literal & 0xff) * 4) / 2, 364);
+  assert_output_n_equals (3, 0x4450); /* add r0, r10 */
+  assert_output_n_equals (4, 0x6800); /* ldr r0, [r0] */
+}
+
 TESTCASE (ldr_reg_reg)
 {
   gum_thumb_writer_put_ldr_reg_reg (&fixture->tw, ARM_REG_R0, ARM_REG_R0);
@@ -1033,6 +1058,24 @@ TESTCASE (str_reg_reg_offset)
   assert_output_n_equals (10, 0xc018);
 }
 
+TESTCASE (str_reg_reg_offset_without_thumb2)
+{
+  GumAddress start = fixture->tw.pc;
+
+  fixture->tw.cpu_features = 0;
+
+  gum_thumb_writer_put_str_reg_reg_offset (&fixture->tw, ARM_REG_R0,
+      ARM_REG_R10, 344);
+  gum_thumb_writer_flush (&fixture->tw);
+
+  g_assert_cmpuint (gum_thumb_writer_offset (&fixture->tw), ==, 16);
+  assert_output_n_equals (0, 0x4778); /* bx pc */
+  assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
+  assert_output_word_n_equals (2, 0xe58a0158); /* str r0, [r10, #344] */
+  assert_output_word_n_equals (4, 0xe51ff004); /* ldr pc, [pc, #-4] */
+  assert_output_word_n_equals (6, (start + 16) | 1);
+}
+
 TESTCASE (str_reg_reg)
 {
   gum_thumb_writer_put_str_reg_reg (&fixture->tw, ARM_REG_R0, ARM_REG_R0);
@@ -1072,6 +1115,24 @@ TESTCASE (mov_reg_reg)
 
   gum_thumb_writer_put_mov_reg_reg (&fixture->tw, ARM_REG_PC, ARM_REG_LR);
   assert_output_n_equals (11, 0x46f7);
+}
+
+TESTCASE (mov_reg_reg_without_thumb2)
+{
+  GumAddress start = fixture->tw.pc;
+
+  fixture->tw.cpu_features = 0;
+
+  gum_thumb_writer_put_mov_reg_reg (&fixture->tw, ARM_REG_R0, ARM_REG_R1);
+  gum_thumb_writer_put_mov_reg_reg (&fixture->tw, ARM_REG_R8, ARM_REG_R1);
+  gum_thumb_writer_flush (&fixture->tw);
+
+  assert_output_n_equals (0, 0x4778); /* bx pc */
+  assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
+  assert_output_word_n_equals (2, 0xe1a00001); /* mov r0, r1 */
+  assert_output_word_n_equals (4, 0xe51ff004); /* ldr pc, [pc, #-4] */
+  assert_output_word_n_equals (6, (start + 16) | 1);
+  assert_output_n_equals (8, 0x4688); /* mov r8, r1 */
 }
 
 TESTCASE (mov_reg_u8)
@@ -1117,6 +1178,27 @@ TESTCASE (add_reg_imm)
 
   g_assert_false (gum_thumb_writer_put_add_reg_imm (&fixture->tw, ARM_REG_R8,
       4));
+}
+
+TESTCASE (add_reg_imm_without_thumb2)
+{
+  GumAddress start = fixture->tw.pc;
+
+  fixture->tw.cpu_features = 0;
+
+  gum_thumb_writer_put_nop (&fixture->tw);
+  gum_thumb_writer_put_sub_reg_imm (&fixture->tw, ARM_REG_R1, 3);
+  gum_thumb_writer_put_add_reg_imm (&fixture->tw, ARM_REG_SP, 8);
+  gum_thumb_writer_flush (&fixture->tw);
+
+  assert_output_n_equals (0, 0x46c0); /* mov r8, r8 */
+  assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
+  assert_output_n_equals (2, 0x4778); /* bx pc */
+  assert_output_n_equals (3, 0x46c0); /* mov r8, r8 */
+  assert_output_word_n_equals (4, 0xe2411003); /* sub r1, r1, #3 */
+  assert_output_word_n_equals (6, 0xe51ff004); /* ldr pc, [pc, #-4] */
+  assert_output_word_n_equals (8, (start + 20) | 1);
+  assert_output_n_equals (10, 0xb002); /* add sp, #8 */
 }
 
 TESTCASE (add_reg_reg_reg)
