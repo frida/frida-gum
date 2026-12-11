@@ -762,6 +762,7 @@ struct _TestCacheWorkload
   guint8 * input;
   gsize input_size;
   guint32 expected_checksum;
+  TestUtilWorkloadArena * arena;
 };
 
 struct _TestJsCacheRun
@@ -8113,6 +8114,8 @@ cache_workload_init (TestCacheWorkload * self)
   ret = compress (self->input, self->input_size, 1,
       test_util_get_workload_allocator (), &self->expected_checksum);
   g_assert_cmpint (ret, ==, CACHE_WORKLOAD_STREAM_END);
+
+  self->arena = test_util_workload_arena_new ();
 }
 
 static void
@@ -8132,6 +8135,7 @@ cache_workload_finalize (TestCacheWorkload * self)
   g_dir_close (dir);
   g_assert_cmpint (g_rmdir (self->cache_dir), ==, 0);
 
+  test_util_workload_arena_free (self->arena);
   g_free (self->input);
   g_free (self->escaped_cache_dir);
   g_free (self->cache_dir);
@@ -8300,6 +8304,7 @@ run_js_cache_workload (TestScriptFixture * fixture,
       &run->mismatches,
       &run->marked_blocks);
 
+  test_util_workload_arena_reset (workload->arena);
   sdc_put_follow_confirmation (&worker.channel);
   sdc_await_run_confirmation (&worker.channel);
 
@@ -8434,6 +8439,7 @@ run_js_cache_workload_on_two_threads (TestScriptFixture * fixture,
 
   for (i = 0; i != 2; i++)
   {
+    test_util_workload_arena_reset (workload->arena);
     sdc_put_follow_confirmation (&workers[i].channel);
     sdc_await_run_confirmation (&workers[i].channel);
 
@@ -8477,7 +8483,8 @@ run_cache_workload_in_worker (gpointer data)
   compress = GUM_POINTER_TO_FUNCPTR (TestCacheWorkloadFunc,
       gum_sign_code_pointer (workload->compress));
   ret = compress (workload->input, workload->input_size, 1,
-      test_util_get_workload_allocator (), &worker->checksum);
+      test_util_workload_arena_get_allocator (workload->arena),
+      &worker->checksum);
   g_assert_cmpint (ret, ==, CACHE_WORKLOAD_STREAM_END);
 
   sdc_put_run_confirmation (&worker->channel);
@@ -8523,6 +8530,7 @@ test_cache_runner_run (TestCacheRunner * self,
   g_mutex_lock (&self->mutex);
   n_completed = self->n_completed;
   self->preset = preset;
+  test_util_workload_arena_reset (self->workload->arena);
   g_cond_broadcast (&self->cond);
   while (self->n_completed == n_completed)
     g_cond_wait (&self->cond, &self->mutex);
@@ -8578,7 +8586,7 @@ run_cache_runner (gpointer data)
     g_mutex_unlock (&self->mutex);
 
     ret = compress (workload->input, workload->input_size, preset,
-        test_util_get_workload_allocator (), &checksum);
+        test_util_workload_arena_get_allocator (workload->arena), &checksum);
     g_assert_cmpint (ret, ==, CACHE_WORKLOAD_STREAM_END);
 
     g_mutex_lock (&self->mutex);
@@ -8598,6 +8606,8 @@ run_cache_workload (TestScriptFixture * fixture,
                     const gchar * follow_options)
 {
   guint loads;
+
+  test_util_workload_arena_reset (workload->arena);
 
   COMPILE_AND_LOAD_SCRIPT (
       "Stalker.cacheDir = '%s';"
@@ -8619,7 +8629,7 @@ run_cache_workload (TestScriptFixture * fixture,
       follow_options,
       workload->input,
       workload->input_size,
-      test_util_get_workload_allocator ());
+      test_util_workload_arena_get_allocator (workload->arena));
   EXPECT_SEND_MESSAGE_WITH ("%u", workload->expected_checksum);
   EXPECT_NO_MESSAGES ();
 

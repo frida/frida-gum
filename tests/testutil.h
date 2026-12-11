@@ -117,6 +117,8 @@
 
 G_BEGIN_DECLS
 
+typedef struct _TestUtilWorkloadArena TestUtilWorkloadArena;
+
 G_GNUC_INTERNAL void _test_util_init (void);
 G_GNUC_INTERNAL void _test_util_deinit (void);
 
@@ -143,6 +145,11 @@ const GumHeapApiList * test_util_heap_apis (void);
 
 void test_util_exclude_runner_code (GumStalker * stalker);
 gconstpointer test_util_get_workload_allocator (void);
+TestUtilWorkloadArena * test_util_workload_arena_new (void);
+void test_util_workload_arena_free (TestUtilWorkloadArena * self);
+gconstpointer test_util_workload_arena_get_allocator (
+    TestUtilWorkloadArena * self);
+void test_util_workload_arena_reset (TestUtilWorkloadArena * self);
 void test_util_await_thread_parked (GumThreadId thread_id);
 
 gboolean gum_is_debugger_present (void);

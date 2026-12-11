@@ -51,6 +51,15 @@
 #define TEST_UTIL_PARK_DEADLINE_SECONDS 30
 #define TEST_UTIL_DARWIN_UNIX_SYSCALL(n) ((2 << 24) | (n))
 #define TEST_UTIL_LINUX_ERESTARTSYS 512
+#define TEST_UTIL_WORKLOAD_ARENA_SIZE (32 * 1024 * 1024)
+#define TEST_UTIL_WORKLOAD_ARENA_ALIGNMENT 64
+
+struct _TestUtilWorkloadArena
+{
+  lzma_allocator allocator;
+  guint8 * base;
+  gsize used;
+};
 
 #define TESTCASE(NAME) \
     void test_testutil_ ## NAME (void)
@@ -70,6 +79,8 @@ static gboolean exclude_runner_code_section (const GumSectionDetails * details,
     gpointer user_data);
 static void * workload_alloc (void * opaque, size_t nmemb, size_t size);
 static void workload_free (void * opaque, void * ptr);
+static void * workload_arena_alloc (void * opaque, size_t nmemb, size_t size);
+static void workload_arena_free (void * opaque, void * ptr);
 static gboolean query_thread_park (GumThreadId thread_id, GumAddress * pc,
     GumAddress * sp);
 static gboolean capture_thread_details (const GumThreadDetails * details,
@@ -502,6 +513,63 @@ workload_free (void * opaque,
                void * ptr)
 {
   g_free (ptr);
+}
+
+TestUtilWorkloadArena *
+test_util_workload_arena_new (void)
+{
+  TestUtilWorkloadArena * arena;
+
+  arena = g_new0 (TestUtilWorkloadArena, 1);
+  arena->allocator.alloc = workload_arena_alloc;
+  arena->allocator.free = workload_arena_free;
+  arena->allocator.opaque = arena;
+  arena->base = g_malloc (TEST_UTIL_WORKLOAD_ARENA_SIZE);
+
+  return arena;
+}
+
+void
+test_util_workload_arena_free (TestUtilWorkloadArena * self)
+{
+  g_free (self->base);
+  g_free (self);
+}
+
+gconstpointer
+test_util_workload_arena_get_allocator (TestUtilWorkloadArena * self)
+{
+  return &self->allocator;
+}
+
+void
+test_util_workload_arena_reset (TestUtilWorkloadArena * self)
+{
+  self->used = 0;
+}
+
+static void *
+workload_arena_alloc (void * opaque,
+                      size_t nmemb,
+                      size_t size)
+{
+  TestUtilWorkloadArena * self = opaque;
+  gsize offset, aligned_size;
+
+  offset = self->used;
+  aligned_size = GUM_ALIGN_SIZE (nmemb * size,
+      TEST_UTIL_WORKLOAD_ARENA_ALIGNMENT);
+  g_assert_cmpuint (aligned_size, <=,
+      TEST_UTIL_WORKLOAD_ARENA_SIZE - offset);
+  self->used += aligned_size;
+
+  return self->base + offset;
+}
+
+static void
+workload_arena_free (void * opaque,
+                     void * ptr)
+{
 }
 
 void
