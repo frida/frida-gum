@@ -3246,14 +3246,19 @@ gum_exec_ctx_switch_block (GumExecCtx * ctx,
   }
   else
   {
+    const gboolean reached_activation_target =
+        start_address == ctx->activation_target;
+
+    if (reached_activation_target)
+      gum_exec_ctx_complete_activation (ctx);
+
     ctx->current_block = gum_exec_ctx_obtain_block_for (ctx, start_address,
         &ctx->resume_at);
 
-    if (start_address == ctx->activation_target)
+    if (reached_activation_target)
     {
       _gum_exec_block_add_flags (ctx->current_block,
           GUM_EXEC_BLOCK_ACTIVATION_TARGET);
-      gum_exec_ctx_complete_activation (ctx);
     }
 
     gum_exec_ctx_maybe_unfollow (ctx, start_address);
