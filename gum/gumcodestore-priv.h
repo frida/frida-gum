@@ -25,6 +25,9 @@ typedef struct _GumCodeStoreKey GumCodeStoreKey;
 typedef struct _GumPoolGeometry GumPoolGeometry;
 typedef struct _GumAddressMap GumAddressMap;
 typedef struct _GumAddressMapEntry GumAddressMapEntry;
+#ifdef GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS
+typedef struct _GumExcludedCallReturn GumExcludedCallReturn;
+#endif
 typedef struct _GumPendingActivation GumPendingActivation;
 typedef struct _GumStoreRange GumStoreRange;
 typedef guint GumExecBlockFlags;
@@ -147,6 +150,9 @@ struct _GumCodeStore
   guint branch_target_index_bits;
   GumIcEntry ** branch_targets;
   GumAddressMap excluded_call_targets;
+#ifdef GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS
+  GumExcludedCallReturn ** excluded_call_returns;
+#endif
 
   gpointer helpers[GUM_STALKER_N_HELPERS];
 
@@ -292,6 +298,15 @@ struct _GumIcEntry
   gpointer real_start;
   gpointer code_start;
 };
+
+#ifdef GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS
+struct _GumExcludedCallReturn
+{
+  gpointer real_address;
+  gpointer continuation;
+  GumExcludedCallReturn * next;
+};
+#endif
 
 #ifdef GUM_HAVE_STALKER_CACHE
 

@@ -13,6 +13,11 @@
 
 #define GUM_DATA_BLOCK_MIN_CAPACITY (sizeof (GumExecBlock) + 1024)
 #define GUM_DEPARTURE_HOLD_MSEC 100
+#ifdef GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS
+# define GUM_EXCLUDED_CALL_RETURNS_SIZE \
+    (((gsize) 1 << GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS) * \
+     sizeof (GumExcludedCallReturn *))
+#endif
 
 static GumCodeStore * gum_code_store_find_shared (GumStalker * stalker,
     const GumCodeStoreKey * key);
@@ -240,6 +245,10 @@ gum_code_store_new (GumStalker * stalker,
         store->branch_target_index_bits),
       stalker->page_size, GUM_PAGE_RW);
   gum_address_map_init (&store->excluded_call_targets, store);
+#ifdef GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS
+  store->excluded_call_returns = gum_memory_allocate (NULL,
+      GUM_EXCLUDED_CALL_RETURNS_SIZE, stalker->page_size, GUM_PAGE_RW);
+#endif
 
   gum_metal_array_init (&store->pending_activations,
       sizeof (GumPendingActivation));
@@ -480,6 +489,10 @@ gum_code_store_free (GumCodeStore * store)
   gum_memory_free (store->branch_targets,
       _gum_code_store_compute_branch_targets_size (
         store->branch_target_index_bits));
+#ifdef GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS
+  gum_memory_free (store->excluded_call_returns,
+      GUM_EXCLUDED_CALL_RETURNS_SIZE);
+#endif
 
   range = store->range;
   while (range != NULL)
