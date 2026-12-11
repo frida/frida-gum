@@ -95,6 +95,7 @@ G_GNUC_INTERNAL guint _gum_stalker_count_code_ranges (GumStalker * self,
     GumThreadId thread_id);
 G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
     void);
+G_GNUC_INTERNAL void _gum_stalker_force_thumb1_code (GumStalker * self);
 #endif
 
 #ifdef HAVE_ARM64

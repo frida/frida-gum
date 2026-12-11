@@ -201,7 +201,7 @@ gum_code_store_new (GumStalker * stalker,
   store->ref_count = 1;
   store->ctx_slot = &_gum_stalker_exec_ctx_slot;
 
-  _gum_code_store_writers_init (&store->writers);
+  _gum_code_store_writers_init (&store->writers, stalker);
 
   store->transform_block_impl =
       GUM_STALKER_TRANSFORMER_GET_IFACE (key->transformer)->transform_block;
