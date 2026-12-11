@@ -51,6 +51,8 @@ static gboolean gum_thumb_relocator_rewrite_mov (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_add (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
+static gboolean gum_thumb_relocator_rewrite_add_pc (GumThumbRelocator * self,
+    GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_sub (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_pc_offset (
@@ -1008,11 +1010,7 @@ gum_thumb_relocator_rewrite_add (GumThumbRelocator * self,
   arm_reg temp_reg;
 
   if (dst->reg == ARM_REG_PC)
-  {
-    /* FIXME: ADD targeting PC not yet supported. */
-    g_assert_not_reached ();
-    return FALSE;
-  }
+    return gum_thumb_relocator_rewrite_add_pc (self, ctx);
 
   if (ctx->detail->op_count == 3)
     return gum_thumb_relocator_rewrite_pc_offset (self, ctx, 1);
@@ -1058,6 +1056,85 @@ gum_thumb_relocator_rewrite_add (GumThumbRelocator * self,
   gum_thumb_writer_put_ldr_reg_address (ctx->output, temp_reg, ctx->pc);
   gum_thumb_writer_put_add_reg_reg (ctx->output, dst->reg, temp_reg);
   gum_thumb_writer_put_pop_regs (ctx->output, 1, temp_reg);
+
+  return TRUE;
+}
+
+static gboolean
+gum_thumb_relocator_rewrite_add_pc (GumThumbRelocator * self,
+                                    GumCodeGenCtx * ctx)
+{
+  const cs_arm * arm = ctx->detail;
+  arm_reg sources[2], scratch_reg, placeholder_reg;
+  guint n_sources, i, n_pc_sources;
+  guint32 pushed_size;
+  GumAddress constant;
+
+  if (arm->op_count == 2)
+  {
+    sources[0] = ARM_REG_PC;
+    sources[1] = arm->operands[1].reg;
+  }
+  else
+  {
+    sources[0] = arm->operands[1].reg;
+    sources[1] = arm->operands[2].reg;
+  }
+  n_sources = G_N_ELEMENTS (sources);
+
+  n_pc_sources = 0;
+  for (i = 0; i != n_sources; i++)
+  {
+    if (sources[i] == ARM_REG_PC)
+      n_pc_sources++;
+  }
+
+  if (n_pc_sources != 1)
+    return FALSE;
+
+  scratch_reg = gum_thumb_relocator_borrow_scratch_reg (self, ctx);
+  if (scratch_reg != ARM_REG_INVALID)
+  {
+    pushed_size = 0;
+  }
+  else
+  {
+    scratch_reg = (sources[0] != ARM_REG_R0 && sources[1] != ARM_REG_R0)
+        ? ARM_REG_R0
+        : ARM_REG_R1;
+    placeholder_reg = (scratch_reg == ARM_REG_R0) ? ARM_REG_R1 : ARM_REG_R2;
+
+    gum_thumb_writer_put_push_regs (ctx->output, 2, scratch_reg,
+        placeholder_reg);
+    pushed_size = 2 * sizeof (guint32);
+  }
+
+  constant = ctx->pc;
+  for (i = 0; i != n_sources; i++)
+  {
+    if (sources[i] == ARM_REG_SP)
+      constant += pushed_size;
+  }
+
+  gum_thumb_writer_put_ldr_reg_address (ctx->output, scratch_reg, constant);
+  for (i = 0; i != n_sources; i++)
+  {
+    if (sources[i] != ARM_REG_PC)
+      gum_thumb_writer_put_add_reg_reg (ctx->output, scratch_reg, sources[i]);
+  }
+
+  if (pushed_size == 0)
+  {
+    gum_thumb_writer_put_mov_reg_reg (ctx->output, ARM_REG_PC, scratch_reg);
+  }
+  else
+  {
+    gum_thumb_writer_put_or_reg_reg_imm (ctx->output, scratch_reg,
+        scratch_reg, 1);
+    gum_thumb_writer_put_str_reg_reg_offset (ctx->output, scratch_reg,
+        ARM_REG_SP, 4);
+    gum_thumb_writer_put_pop_regs (ctx->output, 2, scratch_reg, ARM_REG_PC);
+  }
 
   return TRUE;
 }
