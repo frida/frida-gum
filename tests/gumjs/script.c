@@ -550,6 +550,19 @@ TESTLIST_BEGIN (script)
     TESTENTRY (follow_with_js_transform_does_not_share_store_across_names)
     TESTENTRY (follow_with_js_transform_unfollows_only_failing_thread)
     TESTENTRY (follow_with_js_transform_calls_out_to_running_follow)
+    TESTENTRY (follow_with_js_transform_can_pass_data_to_callout)
+    TESTENTRY (follow_with_js_transform_can_pass_data_to_callout_when_cached)
+    TESTENTRY (follow_with_js_transform_rebases_pointers_in_callout_data)
+    TESTENTRY (follow_with_js_transform_tracks_modules_in_callout_data)
+    TESTENTRY (follow_with_js_transform_keeps_callout_data_from_restore)
+    TESTENTRY (follow_with_js_transform_keeps_data_of_many_callouts)
+    TESTENTRY (follow_with_js_transform_keeps_callout_data_across_slabs)
+    TESTENTRY (follow_with_js_transform_limits_callout_data_per_instruction)
+    TESTENTRY (follow_with_js_transform_keeps_callout_data_across_invalidation)
+    TESTENTRY (follow_with_js_transform_keeps_callout_data_across_refollow)
+    TESTENTRY (follow_with_js_transform_keeps_callout_data_per_script)
+    TESTENTRY (follow_with_js_transform_rejects_uncacheable_callout_data)
+    TESTENTRY (follow_with_js_transform_accepts_callout_data_if_marked)
     TESTENTRY (follow_with_cache_callouts_is_validated)
     TESTENTRY (cache_dir_should_be_refused_without_exec_ctx_slot_layout)
     TESTENTRY (cache_dir_should_be_refused_without_own_unit)
@@ -758,6 +771,7 @@ struct _TestJsCacheRun
   guint32 callouts;
   guint32 mismatches;
   guint32 marked_blocks;
+  guint32 data_is_shared;
   guint64 counter;
 };
 
@@ -823,6 +837,9 @@ static gpointer run_stalked_through_nested_functions (gpointer data);
 #if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
 static void cache_workload_init (TestCacheWorkload * self);
 static void cache_workload_finalize (TestCacheWorkload * self);
+static gpointer load_data_module_copy (const gchar * name,
+    const gchar * export_name, const gchar * path, gpointer * handle);
+static void unload_data_module (gpointer handle);
 static void run_js_cache_workload (TestScriptFixture * fixture,
     const TestCacheWorkload * workload, const gchar * follow_options,
     const gchar * expected_error, TestJsCacheRun * run);
@@ -6539,6 +6556,13 @@ run_stalked_through_nested_functions (gpointer data)
 #else
 # define CACHE_WORKLOAD_MODULE_FILENAME "stalker-workload.so"
 #endif
+#if defined (HAVE_WINDOWS)
+# define CACHE_DATA_MODULE_SUFFIX ".dll"
+#elif defined (HAVE_DARWIN)
+# define CACHE_DATA_MODULE_SUFFIX ".dylib"
+#else
+# define CACHE_DATA_MODULE_SUFFIX ".so"
+#endif
 
 #define CACHE_COUNTING_CMODULE_TEMPLATE \
     "const workload = Process.getModuleByAddress(compress);" \
@@ -6745,6 +6769,41 @@ TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
   cache_workload_finalize (&workload);
 }
 
+#define CACHE_JS_SAVING_CALLOUT_CODE \
+    "const workloadModule = Process.getModuleByAddress(entry);" \
+    "Process.enumerateModules()" \
+    "    .filter(m => !m.base.equals(workloadModule.base))" \
+    "    .forEach(m => Stalker.exclude(m));" \
+    "const results = { transforms: 0, checks: [] };" \
+    "let saved = null;" \
+    "function check(data) {" \
+    "  const result = [];" \
+    "  const intact = d => d.kind === 'entry' && d.list[0] === 1 &&" \
+    "      d.list[1].equals(entry);" \
+    "  if (intact(data) && (saved === null || intact(saved)))" \
+    "    result.push('intact');" \
+    "  if (saved !== null && data !== saved)" \
+    "    result.push('new');" \
+    "  results.checks.push(result.join(','));" \
+    "  if (saved === null)" \
+    "    saved = data;" \
+    "}" \
+    "function makeSavingOptions(key, onEntry) {" \
+    "  return {" \
+    "    transform(iterator) {" \
+    "      let insn = iterator.next();" \
+    "      if (insn.address.equals(entry)) {" \
+    "        results.transforms++;" \
+    "        iterator.putCallout(onEntry," \
+    "            { kind: 'entry', list: [1, entry] });" \
+    "      }" \
+    "      do {" \
+    "        iterator.keep();" \
+    "      } while ((insn = iterator.next()) !== null);" \
+    "    }," \
+    "    cache: { key, callouts: { onEntry } }" \
+    "  };" \
+    "}"
 #define CACHE_JS_KEEPING_FOLLOW_OPTIONS_TEMPLATE \
     "transform(iterator) {" \
     "  let insn = iterator.next();" \
@@ -7097,6 +7156,8 @@ TESTCASE (follow_with_js_transform_shares_store_across_threads)
   run_js_cache_workload_on_two_threads (fixture, &workload,
       "sameOptions", runs);
 
+  g_assert_true (runs[1].data_is_shared);
+
   g_assert_cmpuint (runs[0].transforms, >, 0);
   g_assert_cmpuint (runs[0].loads, ==, 0);
   g_assert_cmpuint (runs[0].callouts, ==, 1);
@@ -7127,6 +7188,8 @@ TESTCASE (follow_with_js_transform_shares_store_across_callout_functions)
       "  data: ptr(1 + i)"
       "}", runs);
 
+  g_assert_true (runs[1].data_is_shared);
+
   g_assert_cmpuint (runs[0].transforms, >, 0);
   g_assert_cmpuint (runs[0].loads, ==, 0);
   g_assert_cmpuint (runs[0].callouts, ==, 1);
@@ -7152,6 +7215,8 @@ TESTCASE (follow_with_js_transform_does_not_share_store_across_names)
 
   run_js_cache_workload_on_two_threads (fixture, &workload,
       "makeOptions('pair', ['onEntry', 'onOther'][i], makeOnEntry(i))", runs);
+
+  g_assert_false (runs[1].data_is_shared);
 
   g_assert_cmpuint (runs[0].transforms, >, 0);
   g_assert_cmpuint (runs[0].loads, ==, 0);
@@ -7332,6 +7397,641 @@ TESTCASE (follow_with_js_transform_calls_out_to_running_follow)
   cache_workload_finalize (&workload);
 }
 
+TESTCASE (follow_with_js_transform_can_pass_data_to_callout)
+{
+  TestCacheWorkload workload;
+  TestJsCacheRun run;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  run_js_cache_workload (fixture, &workload,
+      "transform(iterator) {"
+      "  let insn = iterator.next();"
+      "  if (insn.address.equals(entry))"
+      "    iterator.putCallout(onEntryWithOpaqueData, opaqueData);"
+      "  do {"
+      "    iterator.keep();"
+      "  } while ((insn = iterator.next()) !== null);"
+      "}", NULL, &run);
+
+  g_assert_cmpuint (run.callouts, ==, 1);
+  g_assert_cmpuint (run.mismatches, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_can_pass_data_to_callout_when_cached)
+{
+  TestCacheWorkload workload;
+  gchar * follow_options;
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  follow_options = g_strdup_printf (CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE,
+      "iterator.putCallout(onEntryWithData, entryData);",
+      "key: 'data', callouts: { onEntryWithData }");
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+  g_free (follow_options);
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].callouts, ==, 1);
+  g_assert_cmpuint (runs[0].mismatches, ==, 0);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].transforms, ==, 0);
+  g_assert_cmpuint (runs[1].callouts, ==, 1);
+  g_assert_cmpuint (runs[1].mismatches, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_rebases_pointers_in_callout_data)
+{
+  TestCacheWorkload workload;
+  gchar * follow_options;
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  follow_options = g_strdup_printf (CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE,
+      "iterator.putCallout(onEntryCounting, { counter });",
+      "key: 'data', callouts: { onEntryCounting },"
+      "regions: [{ name: 'counter', base: counter, size: 8 }]");
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+  g_free (follow_options);
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].counter, ==, 1);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].transforms, ==, 0);
+  g_assert_cmpuint (runs[1].counter, ==, 1);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_tracks_modules_in_callout_data)
+{
+  const gchar * names[2] = { "stalker-cache-target",
+      "module-observer-target" };
+  const gchar * export_names[2] = { "stalker_cache_target_get_counter",
+      "gum_module_observer_target_function" };
+  TestCacheWorkload workload;
+  gchar * module_dir, * module_path;
+  TestJsCacheRun runs[2];
+  gpointer targets[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+  module_dir = g_dir_make_tmp ("gum-callout-data-XXXXXX", NULL);
+  module_path = g_build_filename (module_dir,
+      "callout-data-target" CACHE_DATA_MODULE_SUFFIX, NULL);
+
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+  {
+    gpointer handle;
+    gchar * callout_code, * follow_options;
+
+    targets[i] = load_data_module_copy (names[i], export_names[i],
+        module_path, &handle);
+
+    callout_code = g_strdup_printf ("iterator.putCallout("
+        "onEntryRecordingTarget, { counter, target: ptr('0x%"
+        G_GSIZE_MODIFIER "x') });", GPOINTER_TO_SIZE (targets[i]));
+    follow_options = g_strdup_printf (CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE,
+        callout_code,
+        "key: 'data', callouts: { onEntryRecordingTarget },"
+        "regions: [{ name: 'counter', base: counter, size: 8 }]");
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+    g_free (follow_options);
+    g_free (callout_code);
+
+    unload_data_module (handle);
+    g_assert_cmpint (g_unlink (module_path), ==, 0);
+  }
+
+  g_assert_true (targets[1] != targets[0]);
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].callouts, ==, 1);
+  g_assert_cmphex (runs[0].counter, ==, GPOINTER_TO_SIZE (targets[0]));
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].transforms, >, 0);
+  g_assert_cmpuint (runs[1].callouts, ==, 1);
+  g_assert_cmphex (runs[1].counter, ==, GPOINTER_TO_SIZE (targets[1]));
+
+  g_assert_cmpint (g_rmdir (module_dir), ==, 0);
+  g_free (module_path);
+  g_free (module_dir);
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_keeps_callout_data_from_restore)
+{
+  TestCacheWorkload workload;
+  guint n_restores[2], n_with_data[2];
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+  {
+    gchar * cache_options, * follow_options;
+
+    n_restores[i] = 0;
+    n_with_data[i] = 0;
+
+    cache_options = g_strdup_printf (
+        "key: 'data', callouts: { onEntryWithData },"
+        "restore: (globalThis.restoreModule = new CModule(`"
+        "#include <gum/gumstalker.h>\n"
+        "extern guint numRestores;\n"
+        "extern guint numWithData;\n"
+        "void\n"
+        "restore (const GumStalkerCachedBlock * blocks, guint n,\n"
+        "    const GumStalkerCachedBlock * requested,\n"
+        "    GumStalkerRestoreResult * results, gpointer user_data)\n"
+        "{\n"
+        "  guint i;\n"
+        "  for (i = 0; i != n; i++)\n"
+        "  {\n"
+        "    numRestores++;\n"
+        "    if (blocks[i].cache_data_size != 0)\n"
+        "      numWithData++;\n"
+        "  }\n"
+        "}\n"
+        "`, {"
+        "  numRestores: ptr(%" G_GSIZE_FORMAT "),"
+        "  numWithData: ptr(%" G_GSIZE_FORMAT ")"
+        "})).restore",
+        GPOINTER_TO_SIZE (&n_restores[i]),
+        GPOINTER_TO_SIZE (&n_with_data[i]));
+    follow_options = g_strdup_printf (CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE,
+        "iterator.putCallout(onEntryWithData, entryData);", cache_options);
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+    g_free (follow_options);
+    g_free (cache_options);
+  }
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].callouts, ==, 1);
+  g_assert_cmpuint (runs[0].mismatches, ==, 0);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].callouts, ==, 1);
+  g_assert_cmpuint (runs[1].mismatches, ==, 0);
+  g_assert_cmpuint (n_restores[1], >=, runs[1].loads);
+  g_assert_cmpuint (n_with_data[1], ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_keeps_data_of_many_callouts)
+{
+  TestCacheWorkload workload;
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+  {
+    run_js_cache_workload (fixture, &workload,
+        "transform(iterator) {"
+        "  let insn = iterator.next();"
+        "  countTransform(insn);"
+        "  if (insn.address.equals(entry)) {"
+        "    for (let i = 0; i !== 30; i++)"
+        "      iterator.putCallout(onEntryInSequence,"
+        "          { i, s: 'x'.repeat(87) });"
+        "  }"
+        "  do {"
+        "    iterator.keep();"
+        "  } while ((insn = iterator.next()) !== null);"
+        "},"
+        "cache: { key: 'many', callouts: { onEntryInSequence } }",
+        NULL, &runs[i]);
+  }
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].callouts, ==, 30);
+  g_assert_cmpuint (runs[0].mismatches, ==, 0);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].transforms, ==, 0);
+  g_assert_cmpuint (runs[1].callouts, ==, 30);
+  g_assert_cmpuint (runs[1].mismatches, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_keeps_callout_data_across_slabs)
+{
+  TestCacheWorkload workload;
+  TestCacheWorkloadFunc compress;
+  TestJsCacheRun runs[2];
+  guint i;
+  gint ret;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+  workload.input_size = 512;
+  compress = GUM_POINTER_TO_FUNCPTR (TestCacheWorkloadFunc,
+      gum_sign_code_pointer (workload.compress));
+  ret = compress (workload.input, workload.input_size, 1,
+      test_util_get_workload_allocator (), &workload.expected_checksum);
+  g_assert_cmpint (ret, ==, CACHE_WORKLOAD_STREAM_END);
+
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+  {
+    run_js_cache_workload (fixture, &workload,
+        "transform(iterator) {"
+        "  let insn;"
+        "  while ((insn = iterator.next()) !== null) {"
+        "    if (isWorkload(insn.address) && numTransforms++ < 16) {"
+        "      for (let i = 0; i !== 4; i++) {"
+        "        iterator.putCallout(onInstruction,"
+        "            { pc: insn.address, i, pad: 'x'.repeat(951) });"
+        "      }"
+        "    }"
+        "    iterator.keep();"
+        "  }"
+        "},"
+        "cache: { key: 'every', callouts: { onInstruction } }",
+        NULL, &runs[i]);
+  }
+
+  g_assert_cmpuint (runs[0].loads, ==, 0);
+  g_assert_cmpuint (runs[0].transforms, >, 0);
+  g_assert_cmpuint (runs[0].callouts, >, 0);
+  g_assert_cmpuint (runs[0].mismatches, ==, 0);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].transforms, <, runs[0].transforms / 4);
+  g_assert_cmpuint (runs[1].callouts, ==, runs[0].callouts);
+  g_assert_cmpuint (runs[1].mismatches, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_limits_callout_data_per_instruction)
+{
+  TestCacheWorkload workload;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.cacheDir = '%s';"
+      "function onBlock() {}"
+      "function tryPutCallout(iterator, data) {"
+      "  try {"
+      "    iterator.putCallout(onBlock, data);"
+      "    send('ok');"
+      "  } catch (e) {"
+      "    send(e.message);"
+      "  }"
+      "}"
+      "Stalker.follow(%" G_GSIZE_FORMAT ", {"
+      "  transform(iterator) {"
+      "    iterator.next();"
+      "    tryPutCallout(iterator, 'x'.repeat(4071));"
+      "    tryPutCallout(iterator, 'x'.repeat(4070));"
+      "    tryPutCallout(iterator, 'x');"
+      "    throw new Error('done');"
+      "  },"
+      "  cache: { key: 'limiting', callouts: { onBlock } }"
+      "});",
+      workload.escaped_cache_dir,
+      gum_process_get_current_thread_id ());
+  g_usleep (1);
+  EXPECT_SEND_MESSAGE_WITH ("\"callout data takes 4104 bytes, but the "
+      "callouts of one instruction can carry at most 4096 bytes in total\"");
+  EXPECT_SEND_MESSAGE_WITH ("\"ok\"");
+  EXPECT_SEND_MESSAGE_WITH ("\"callout data takes 32 bytes, but the "
+      "callouts of one instruction can carry at most 4096 bytes in total\"");
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: done");
+  EXPECT_NO_MESSAGES ();
+
+  g_assert_false (
+      gum_stalker_is_following_me (gum_script_get_stalker (fixture->script)));
+
+  UNLOAD_SCRIPT ();
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_keeps_callout_data_across_invalidation)
+{
+  TestCacheWorkload workload;
+  TestCacheRunner runner;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+  test_cache_runner_start (&runner, &workload, FALSE);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "Stalker.cacheDir = '%s';"
+      "const threadId = %" G_GSIZE_FORMAT ";"
+      "const entry = " GUM_PTR_CONST ".strip();"
+      CACHE_JS_SAVING_CALLOUT_CODE
+      "function onEntry(context, data) {"
+      "  if (saved === null)"
+      "    Stalker.invalidate(threadId, entry);"
+      "  check(data);"
+      "}"
+      "Stalker.follow(threadId, makeSavingOptions('invalidation', onEntry));"
+      "recv('stop', () => {"
+      "  Stalker.unfollow(threadId);"
+      "  Stalker.flush();"
+      "  send(results);"
+      "});",
+      workload.escaped_cache_dir,
+      runner.thread_id,
+      workload.compress);
+
+  test_cache_runner_run (&runner, 1);
+  test_cache_runner_run (&runner, 1);
+
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH (
+      "{\"transforms\":2,\"checks\":[\"intact\",\"intact,new\"]}");
+  EXPECT_NO_MESSAGES ();
+
+  test_cache_runner_stop (&runner);
+
+  UNLOAD_SCRIPT ();
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_keeps_callout_data_across_refollow)
+{
+  TestCacheWorkload workload;
+  TestCacheRunner runner;
+  GumStalker * stalker;
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+  test_cache_runner_start (&runner, &workload, FALSE);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "Stalker.cacheDir = '%s';"
+      "const threadId = %" G_GSIZE_FORMAT ";"
+      "const entry = " GUM_PTR_CONST ".strip();"
+      CACHE_JS_SAVING_CALLOUT_CODE
+      "function onEntry(context, data) {"
+      "  check(data);"
+      "}"
+      "Stalker.follow(threadId, makeSavingOptions('refollow', onEntry));"
+      "recv('unfollow', () => {"
+      "  Stalker.unfollow(threadId);"
+      "  send('unfollowed');"
+      "});"
+      "recv('follow', () => {"
+      "  Stalker.follow(threadId, makeSavingOptions('refollow', onEntry));"
+      "  send('followed');"
+      "});"
+      "recv('stop', () => {"
+      "  Stalker.unfollow(threadId);"
+      "  Stalker.flush();"
+      "  send(results);"
+      "});",
+      workload.escaped_cache_dir,
+      runner.thread_id,
+      workload.compress);
+
+  test_cache_runner_run (&runner, 1);
+
+  POST_MESSAGE ("{\"type\":\"unfollow\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"unfollowed\"");
+  test_cache_runner_run (&runner, 1);
+
+  stalker = gum_script_get_stalker (fixture->script);
+  for (i = 0; i != 1000 && gum_stalker_garbage_collect (stalker); i++)
+    g_usleep (G_USEC_PER_SEC / 100);
+  g_assert_false (gum_stalker_garbage_collect (stalker));
+
+  POST_MESSAGE ("{\"type\":\"follow\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"followed\"");
+  test_cache_runner_run (&runner, 1);
+
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH (
+      "{\"transforms\":1,\"checks\":[\"intact\",\"intact,new\"]}");
+  EXPECT_NO_MESSAGES ();
+
+  test_cache_runner_stop (&runner);
+
+  UNLOAD_SCRIPT ();
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_keeps_callout_data_per_script)
+{
+  TestCacheWorkload workload;
+  TestCacheRunner runners[2];
+  TestJsCacheRun run;
+  GumScript * scripts[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  run_js_cache_workload (fixture, &workload,
+      "transform(iterator) {"
+      "  let insn = iterator.next();"
+      "  countTransform(insn);"
+      "  if (insn.address.equals(entry))"
+      "    iterator.putCallout(onEntry, { kind: 'entry', list: [1, entry] });"
+      "  do {"
+      "    iterator.keep();"
+      "  } while ((insn = iterator.next()) !== null);"
+      "},"
+      "cache: { key: 'per-script', callouts: { onEntry } }",
+      NULL, &run);
+  g_assert_cmpuint (run.loads, ==, 0);
+
+  for (i = 0; i != G_N_ELEMENTS (runners); i++)
+  {
+    gchar * source;
+    GError * error = NULL;
+
+    test_cache_runner_start (&runners[i], &workload, FALSE);
+
+    source = g_strdup_printf (
+        "Stalker.cacheDir = '%s';"
+        "const name = 'script%u';"
+        "const threadId = %" G_GSIZE_FORMAT ";"
+        "const entry = " GUM_PTR_CONST ".strip();"
+        CACHE_JS_SAVING_CALLOUT_CODE
+        "function onEntry(context, data) {"
+        "  if (data.owner === undefined)"
+        "    data.owner = name;"
+        "  if (data.owner !== name)"
+        "    results.checks.push('foreign');"
+        "  check(data);"
+        "}"
+        "Stalker.follow(threadId, makeSavingOptions('per-script', onEntry));"
+        "recv('stop', () => {"
+        "  Stalker.unfollow(threadId);"
+        "  Stalker.flush();"
+        "  send(results);"
+        "});",
+        workload.escaped_cache_dir,
+        i,
+        runners[i].thread_id,
+        GPOINTER_TO_SIZE (workload.compress));
+    scripts[i] = gum_script_backend_create_sync (fixture->backend, "other",
+        source, NULL, NULL, &error);
+    g_assert_no_error (error);
+    g_free (source);
+    gum_script_set_message_handler (scripts[i],
+        test_script_fixture_store_message, fixture, NULL);
+    gum_script_load_sync (scripts[i], NULL);
+  }
+
+  for (i = 0; i != G_N_ELEMENTS (runners); i++)
+    test_cache_runner_run (&runners[i], 1);
+  for (i = 0; i != G_N_ELEMENTS (runners); i++)
+    test_cache_runner_run (&runners[i], 1);
+
+  for (i = 0; i != G_N_ELEMENTS (runners); i++)
+  {
+    g_assert_cmpuint (_gum_stalker_get_cached_block_loads (
+        gum_script_get_stalker (scripts[i])), >, 0);
+
+    gum_script_post (scripts[i], "{\"type\":\"stop\"}", NULL);
+    EXPECT_SEND_MESSAGE_WITH (
+        "{\"transforms\":0,\"checks\":[\"intact\",\"intact\"]}");
+  }
+  EXPECT_NO_MESSAGES ();
+
+  for (i = 0; i != G_N_ELEMENTS (runners); i++)
+  {
+    test_cache_runner_stop (&runners[i]);
+    gum_script_unload_sync (scripts[i], NULL);
+    g_object_unref (scripts[i]);
+  }
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_rejects_uncacheable_callout_data)
+{
+  TestCacheWorkload workload;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.cacheDir = '%s';"
+      "function onBlock() {}"
+      "Stalker.follow(%" G_GSIZE_FORMAT ", {"
+      "  transform(iterator) {"
+      "    iterator.next();"
+      "    const buffer = Memory.alloc(8);"
+      "    try {"
+      "      iterator.putCallout(onBlock, { buffer });"
+      "    } catch (e) {"
+      "      send(e.message.replace(buffer.toString(), '$buffer'));"
+      "    }"
+      "    iterator.putCallout(onBlock, { callback() {} });"
+      "  },"
+      "  cache: { key: 'rejecting', callouts: { onBlock } }"
+      "});",
+      workload.escaped_cache_dir,
+      gum_process_get_current_thread_id ());
+  g_usleep (1);
+  EXPECT_SEND_MESSAGE_WITH ("\"pointer $buffer in callout data would make "
+      "this block uncacheable: declare a region covering it in "
+      "cache.regions, or call iterator.markUncacheable() first\"");
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER,
+      "Error: callout data cannot be cached: a function is not a JSON value "
+      "or NativePointer; call iterator.markUncacheable() first to pass it "
+      "as is");
+  EXPECT_NO_MESSAGES ();
+
+  g_assert_false (
+      gum_stalker_is_following_me (gum_script_get_stalker (fixture->script)));
+
+  UNLOAD_SCRIPT ();
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (follow_with_js_transform_accepts_callout_data_if_marked)
+{
+  TestCacheWorkload workload;
+  gchar * follow_options;
+  TestJsCacheRun runs[2];
+  guint i;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  follow_options = g_strdup_printf (CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE,
+      "iterator.markUncacheable();"
+      "iterator.putCallout(onEntryWithOpaqueData, opaqueData);",
+      "key: 'data', callouts: { onEntryWithOpaqueData }");
+  for (i = 0; i != G_N_ELEMENTS (runs); i++)
+    run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
+  g_free (follow_options);
+
+  g_assert_cmpuint (runs[0].callouts, ==, 1);
+  g_assert_cmpuint (runs[0].mismatches, ==, 0);
+
+  g_assert_cmpuint (runs[1].loads, >, 0);
+  g_assert_cmpuint (runs[1].transforms, >, 0);
+  g_assert_cmpuint (runs[1].callouts, ==, 1);
+  g_assert_cmpuint (runs[1].mismatches, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
 TESTCASE (follow_with_cache_callouts_is_validated)
 {
   COMPILE_AND_LOAD_SCRIPT (
@@ -7420,6 +8120,59 @@ cache_workload_finalize (TestCacheWorkload * self)
   g_free (self->cache_dir);
 }
 
+static gpointer
+load_data_module_copy (const gchar * name,
+                       const gchar * export_name,
+                       const gchar * path,
+                       gpointer * handle)
+{
+  gchar * data_dir, * filename, * source_path, * contents;
+  gsize size;
+  gpointer export;
+
+  data_dir = test_util_get_data_dir ();
+  filename = g_strconcat (name, CACHE_DATA_MODULE_SUFFIX, NULL);
+  source_path = g_build_filename (data_dir, filename, NULL);
+  g_assert_true (g_file_get_contents (source_path, &contents, &size, NULL));
+  g_assert_true (g_file_set_contents (path, contents, size, NULL));
+
+#ifdef HAVE_WINDOWS
+  {
+    gunichar2 * path_utf16;
+
+    path_utf16 = g_utf8_to_utf16 (path, -1, NULL, NULL, NULL);
+    *handle = LoadLibraryW ((LPCWSTR) path_utf16);
+    g_free (path_utf16);
+    g_assert_nonnull (*handle);
+
+    export = GUM_FUNCPTR_TO_POINTER (GetProcAddress (*handle, export_name));
+  }
+#else
+  *handle = dlopen (path, RTLD_NOW | RTLD_LOCAL);
+  g_assert_nonnull (*handle);
+
+  export = dlsym (*handle, export_name);
+#endif
+  g_assert_nonnull (export);
+
+  g_free (contents);
+  g_free (source_path);
+  g_free (filename);
+  g_free (data_dir);
+
+  return gum_strip_code_pointer (export);
+}
+
+static void
+unload_data_module (gpointer handle)
+{
+#ifdef HAVE_WINDOWS
+  g_assert_true (FreeLibrary (handle));
+#else
+  g_assert_cmpint (dlclose (handle), ==, 0);
+#endif
+}
+
 static void
 run_js_cache_workload (TestScriptFixture * fixture,
                        const TestCacheWorkload * workload,
@@ -7465,6 +8218,47 @@ run_js_cache_workload (TestScriptFixture * fixture,
       "function onEntry(context) {"
       "  numCallouts++;"
       "  if (!context.pc.equals(entry))"
+      "    numMismatches++;"
+      "}"
+      "const entryData = {"
+      "  kind: 'entry',"
+      "  n: 42,"
+      "  list: [1, 'two', null, true],"
+      "  nested: { pointer: entry }"
+      "};"
+      "function onEntryWithData(context, data) {"
+      "  numCallouts++;"
+      "  if (!context.pc.equals(entry) || data.kind !== 'entry' ||"
+      "      data.n !== 42 ||"
+      "      JSON.stringify(data.list) !== '[1,\"two\",null,true]' ||"
+      "      !data.nested.pointer.equals(entry))"
+      "    numMismatches++;"
+      "}"
+      "let nextIndex = 0;"
+      "function onEntryInSequence(context, data) {"
+      "  numCallouts++;"
+      "  if (!context.pc.equals(entry) || data.i !== nextIndex ||"
+      "      data.s !== 'x'.repeat(87))"
+      "    numMismatches++;"
+      "  nextIndex = (nextIndex + 1) %% 30;"
+      "}"
+      "function onInstruction(context, data) {"
+      "  numCallouts++;"
+      "  if (!context.pc.equals(data.pc) || data.pad.length !== 951)"
+      "    numMismatches++;"
+      "}"
+      "function onEntryCounting(context, data) {"
+      "  numCallouts++;"
+      "  data.counter.writeU64(data.counter.readU64().add(1));"
+      "}"
+      "function onEntryRecordingTarget(context, data) {"
+      "  numCallouts++;"
+      "  data.counter.writePointer(data.target);"
+      "}"
+      "const opaqueData = { callback() {}, buffer: Memory.alloc(8) };"
+      "function onEntryWithOpaqueData(context, data) {"
+      "  numCallouts++;"
+      "  if (data !== opaqueData)"
       "    numMismatches++;"
       "}"
       "gc();"
@@ -7543,6 +8337,7 @@ run_js_cache_workload_on_two_threads (TestScriptFixture * fixture,
       "const threadIds = [%" G_GSIZE_FORMAT ", %" G_GSIZE_FORMAT "];"
       "const callouts = [0, 0];"
       "const mismatches = [0, 0];"
+      "const receivedData = [];"
       "let numTransforms = 0;"
       "const entry = " GUM_PTR_CONST ".strip();"
       "const workloadModule = Process.getModuleByAddress(entry);"
@@ -7558,7 +8353,7 @@ run_js_cache_workload_on_two_threads (TestScriptFixture * fixture,
       "          insn.address.compare(workloadEnd) < 0)"
       "        numTransforms++;"
       "      if (insn.address.equals(entry))"
-      "        iterator.putCallout(callout);"
+      "        iterator.putCallout(callout, { site: 'entry' });"
       "      do {"
       "        iterator.keep();"
       "      } while ((insn = iterator.next()) !== null);"
@@ -7571,17 +8366,19 @@ run_js_cache_workload_on_two_threads (TestScriptFixture * fixture,
       "  };"
       "}"
       "function makeOnEntry(i) {"
-      "  return context => {"
+      "  return (context, data) => {"
       "    callouts[i]++;"
+      "    receivedData[i] = data;"
       "    if (Process.getCurrentThreadId() !== threadIds[i] ||"
-      "        !context.pc.equals(entry))"
+      "        !context.pc.equals(entry) || data.site !== 'entry')"
       "      mismatches[i]++;"
       "  };"
       "}"
-      "function onEntryOfEither(context) {"
+      "function onEntryOfEither(context, data) {"
       "  const i = threadIds.indexOf(Process.getCurrentThreadId());"
       "  callouts[i]++;"
-      "  if (!context.pc.equals(entry))"
+      "  receivedData[i] = data;"
+      "  if (!context.pc.equals(entry) || data.site !== 'entry')"
       "    mismatches[i]++;"
       "}"
       "const sameOptions = makeOptions('pair', 'onEntry', onEntryOfEither);"
@@ -7600,6 +8397,8 @@ run_js_cache_workload_on_two_threads (TestScriptFixture * fixture,
       "  " GUM_PTR_CONST ".writeU32(mismatches[0]);"
       "  " GUM_PTR_CONST ".writeU32(callouts[1]);"
       "  " GUM_PTR_CONST ".writeU32(mismatches[1]);"
+      "  " GUM_PTR_CONST ".writeU32("
+      "      Number(receivedData[0] === receivedData[1]));"
       "  send('stopped');"
       "});",
       workload->escaped_cache_dir,
@@ -7610,7 +8409,8 @@ run_js_cache_workload_on_two_threads (TestScriptFixture * fixture,
       &runs[0].callouts,
       &runs[0].mismatches,
       &runs[1].callouts,
-      &runs[1].mismatches);
+      &runs[1].mismatches,
+      &runs[1].data_is_shared);
 
   stalker = gum_script_get_stalker (fixture->script);
   loads = 0;
