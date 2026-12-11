@@ -26,6 +26,8 @@
 # include <psapi.h>
 #else
 # include <fcntl.h>
+# include <pthread.h>
+# include <signal.h>
 # include <unistd.h>
 # include <sys/mman.h>
 #endif
@@ -53,6 +55,7 @@
 #define USER_DATA_WORKLOAD_ITERATIONS 1000
 #define USER_DATA_PROBE_FRAME_SIZE (128 + 16)
 #define SHARING_WORKLOAD_ITERATIONS 1000
+#define SIGNAL_STORM_ITERATIONS 200000
 #define ACTIVATION_WINDOW_COUNT 10000
 #define SHARING_CHURN_THREAD_COUNT 6
 #define SHARING_CHURN_ROUNDS 120
@@ -289,6 +292,9 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (departure_should_not_write_below_stack_pointer)
   TESTENTRY (departure_without_thread_cells_should_stay_within_budget)
   TESTENTRY (run_on_thread_should_not_write_below_stack_pointer)
+#ifndef HAVE_WINDOWS
+  TESTENTRY (callout_context_should_survive_signals)
+#endif
   TESTENTRY (performance)
   TESTENTRY (compile_performance)
   TESTENTRY (multithreaded_performance)
@@ -8360,6 +8366,208 @@ noop_run_on_thread_func (const GumCpuContext * cpu_context,
                          gpointer user_data)
 {
 }
+
+#ifndef HAVE_WINDOWS
+
+typedef struct _RegisterSnapshot RegisterSnapshot;
+typedef void (* RegisterSnapshotFunc) (RegisterSnapshot * snapshot);
+typedef struct _SignalStorm SignalStorm;
+
+struct _RegisterSnapshot
+{
+  GumArm64VectorReg v_in[32];
+  GumArm64VectorReg v_out[32];
+  guint64 x_out[29];
+};
+
+struct _SignalStorm
+{
+  pthread_t target;
+  volatile gint running;
+  volatile gint stop;
+};
+
+static gsize put_register_snapshot_loop (GumArm64Writer * cw);
+static gboolean is_snapshot_register (guint index);
+static guint64 snapshot_register_value (guint index);
+static gpointer signal_storm_main (gpointer data);
+static void scribble_on_signal (int signum);
+
+static char signal_storm_loop_tag;
+static volatile gint signal_storm_hits;
+
+TESTCASE (callout_context_should_survive_signals)
+{
+  RegisterSnapshot snapshot;
+  guint32 * tpl;
+  GumArm64Writer cw;
+  RegisterSnapshotFunc func;
+  SignalStorm storm;
+  struct sigaction action, old_action;
+  GThread * thread;
+  guint i;
+
+  for (i = 0; i != G_N_ELEMENTS (snapshot.v_in); i++)
+    memset (snapshot.v_in[i].q, 0x40 + i, sizeof (snapshot.v_in[i].q));
+  memset (snapshot.v_out, 0, sizeof (snapshot.v_out));
+  memset (snapshot.x_out, 0, sizeof (snapshot.x_out));
+
+  tpl = g_malloc (gum_query_page_size ());
+  gum_arm64_writer_init (&cw, tpl);
+  func = (RegisterSnapshotFunc) test_arm64_stalker_fixture_dup_code (fixture,
+      tpl, put_register_snapshot_loop (&cw));
+  gum_arm64_writer_clear (&cw);
+  g_free (tpl);
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      callout_transform, NULL, NULL);
+
+  memset (&action, 0, sizeof (action));
+  action.sa_handler = scribble_on_signal;
+  action.sa_flags = SA_RESTART;
+  sigemptyset (&action.sa_mask);
+  sigaction (SIGUSR2, &action, &old_action);
+
+  storm.target = pthread_self ();
+  storm.running = FALSE;
+  storm.stop = FALSE;
+  signal_storm_hits = 0;
+  thread = g_thread_new ("signal-storm", signal_storm_main, &storm);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  g_atomic_int_set (&storm.running, TRUE);
+  func (&snapshot);
+  g_atomic_int_set (&storm.stop, TRUE);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_thread_join (thread);
+  sigaction (SIGUSR2, &old_action, NULL);
+
+  g_assert_cmpint (g_atomic_int_get (&signal_storm_hits), >, 0);
+  for (i = 0; i != G_N_ELEMENTS (snapshot.v_in); i++)
+    g_assert_cmpmem (snapshot.v_out[i].q, 16, snapshot.v_in[i].q, 16);
+  for (i = 0; i != G_N_ELEMENTS (snapshot.x_out); i++)
+  {
+    if (is_snapshot_register (i))
+      g_assert_cmphex (snapshot.x_out[i], ==, snapshot_register_value (i));
+  }
+}
+
+static gsize
+put_register_snapshot_loop (GumArm64Writer * cw)
+{
+  guint i;
+
+  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X20);
+  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X21, ARM64_REG_X22);
+  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X23, ARM64_REG_X24);
+  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X25, ARM64_REG_X26);
+  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X27, ARM64_REG_X28);
+  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X0, ARM64_REG_LR);
+
+  for (i = 0; i != 32; i += 2)
+  {
+    gum_arm64_writer_put_ldp_reg_reg_reg_offset (cw,
+        ARM64_REG_Q0 + i, ARM64_REG_Q1 + i, ARM64_REG_X0,
+        G_STRUCT_OFFSET (RegisterSnapshot, v_in) +
+        i * sizeof (GumArm64VectorReg), GUM_INDEX_SIGNED_OFFSET);
+  }
+  for (i = 0; i != 29; i++)
+  {
+    if (is_snapshot_register (i))
+    {
+      gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X0 + i,
+          snapshot_register_value (i));
+    }
+  }
+  gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X15,
+      SIGNAL_STORM_ITERATIONS);
+
+  gum_arm64_writer_put_label (cw, &signal_storm_loop_tag);
+  gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_X15, ARM64_REG_X15, 1);
+  gum_arm64_writer_put_cbnz_reg_label (cw, ARM64_REG_X15,
+      &signal_storm_loop_tag);
+
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X15, ARM64_REG_SP, 0);
+  for (i = 0; i != 32; i += 2)
+  {
+    gum_arm64_writer_put_stp_reg_reg_reg_offset (cw,
+        ARM64_REG_Q0 + i, ARM64_REG_Q1 + i, ARM64_REG_X15,
+        G_STRUCT_OFFSET (RegisterSnapshot, v_out) +
+        i * sizeof (GumArm64VectorReg), GUM_INDEX_SIGNED_OFFSET);
+  }
+  for (i = 0; i != 29; i++)
+  {
+    if (is_snapshot_register (i))
+    {
+      gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X0 + i,
+          ARM64_REG_X15,
+          G_STRUCT_OFFSET (RegisterSnapshot, x_out) + i * sizeof (guint64));
+    }
+  }
+
+  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X0, ARM64_REG_LR);
+  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X27, ARM64_REG_X28);
+  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X25, ARM64_REG_X26);
+  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X23, ARM64_REG_X24);
+  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X21, ARM64_REG_X22);
+  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X20);
+  gum_arm64_writer_put_ret (cw);
+
+  gum_arm64_writer_flush (cw);
+
+  return gum_arm64_writer_offset (cw);
+}
+
+static gboolean
+is_snapshot_register (guint index)
+{
+  return index < 15 || index > 18;
+}
+
+static guint64
+snapshot_register_value (guint index)
+{
+  return G_GUINT64_CONSTANT (0x5157000000000000) +
+      index * G_GUINT64_CONSTANT (0x0101010101);
+}
+
+static gpointer
+signal_storm_main (gpointer data)
+{
+  SignalStorm * storm = data;
+
+  while (!g_atomic_int_get (&storm->running))
+    g_thread_yield ();
+
+  while (!g_atomic_int_get (&storm->stop))
+  {
+    gint hits = g_atomic_int_get (&signal_storm_hits);
+
+    pthread_kill (storm->target, SIGUSR2);
+
+    while (g_atomic_int_get (&signal_storm_hits) == hits &&
+        !g_atomic_int_get (&storm->stop))
+    {
+    }
+  }
+
+  return NULL;
+}
+
+static void
+scribble_on_signal (int signum)
+{
+  volatile guint8 scratch[2048];
+  guint i;
+
+  for (i = 0; i != sizeof (scratch); i++)
+    scratch[i] = 0xa5;
+
+  g_atomic_int_inc (&signal_storm_hits);
+}
+
+#endif
 
 static char blr_loop_tag;
 static char blr_callee_tag;

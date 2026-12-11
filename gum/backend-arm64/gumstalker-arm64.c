@@ -4492,8 +4492,9 @@ gum_write_prolog_helper (GumPrologType type,
 {
   gint i;
 
-  gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_X19, ARM64_REG_SP,
+  gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
       sizeof (GumCpuContext));
+  gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X19, ARM64_REG_SP);
 
 #ifndef G_OS_NONE
   for (i = 0; i != 32; i += 2)
@@ -4539,26 +4540,25 @@ gum_write_prolog_helper (GumPrologType type,
       G_STRUCT_OFFSET (GumCpuContext, pc));
 
   gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X0, ARM64_REG_SP,
-      PROLOG_SAVED_SP_OFFSET);
+      sizeof (GumCpuContext) + PROLOG_SAVED_SP_OFFSET);
   gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X0, ARM64_REG_X19,
       G_STRUCT_OFFSET (GumCpuContext, sp));
 
   gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X0, ARM64_REG_SP,
-      PROLOG_SAVED_LR_OFFSET);
+      sizeof (GumCpuContext) + PROLOG_SAVED_LR_OFFSET);
   gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X0, ARM64_REG_X19,
       G_STRUCT_OFFSET (GumCpuContext, lr));
 
   gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X0, ARM64_REG_SP,
-      PROLOG_SAVED_X19_OFFSET);
+      sizeof (GumCpuContext) + PROLOG_SAVED_X19_OFFSET);
   gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X0, ARM64_REG_X19,
       G_STRUCT_OFFSET (GumCpuContext, x[19]));
   gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X0, ARM64_REG_SP,
-      PROLOG_SAVED_X20_OFFSET);
+      sizeof (GumCpuContext) + PROLOG_SAVED_X20_OFFSET);
   gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X0, ARM64_REG_X19,
       G_STRUCT_OFFSET (GumCpuContext, x[20]));
 
   gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X20, ARM64_REG_X19);
-  gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_SP, ARM64_REG_X19);
 
   gum_arm64_writer_put_br_reg_no_auth (cw, ARM64_REG_LR);
 }
