@@ -866,6 +866,7 @@ static gboolean skip_if_cache_is_unavailable (void);
 static void assert_cache_dir_refused (TestScriptFixture * fixture,
     GumStalkerCacheObstacle obstacle, const gchar * reason);
 #endif
+static void assert_cache_refusal_is_explained (const GError * error);
 
 static gpointer sleeping_dummy (gpointer data);
 G_GNUC_UNUSED static gpointer named_sleeper (gpointer data);
@@ -6989,6 +6990,9 @@ TESTCASE (follow_with_js_transform_can_call_declared_callout_when_cached)
 
 TESTCASE (follow_with_js_transform_rejects_undeclared_callout)
 {
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   COMPILE_AND_LOAD_SCRIPT (
       EXCLUDE_TEST_RUNNER_CODE
       "Stalker.follow(%" G_GSIZE_FORMAT ", {"
@@ -8127,6 +8131,9 @@ TESTCASE (follow_with_js_transform_accepts_callout_data_if_marked)
 
 TESTCASE (follow_with_cache_callouts_is_validated)
 {
+  if (skip_if_cache_is_unavailable ())
+    return;
+
   COMPILE_AND_LOAD_SCRIPT (
       "function tryFollow(options) {"
       "  try {"
@@ -8746,13 +8753,20 @@ run_cache_workload (TestScriptFixture * fixture,
 static gboolean
 skip_if_cache_is_unavailable (void)
 {
-  g_type_class_unref (g_type_class_ref (GUM_TYPE_STALKER));
+  GumStalker * stalker;
+  gboolean supported;
+  GError * error = NULL;
 
-  if (_gum_stalker_generated_code_is_thread_agnostic ())
+  stalker = gum_stalker_new ();
+  supported = gum_stalker_check_cache_support (stalker, &error);
+  g_object_unref (stalker);
+
+  if (supported)
     return FALSE;
 
-  g_test_skip ("Code stores are private: no ExecCtx slot readable by "
-      "generated code");
+  assert_cache_refusal_is_explained (error);
+  g_print ("<skipping, %s> ", error->message);
+  g_error_free (error);
 
   return TRUE;
 }
@@ -8778,6 +8792,9 @@ assert_cache_dir_refused (TestScriptFixture * fixture,
   gchar * cache_dir, * escaped_cache_dir;
   GumStalker * stalker;
   TestScriptMessageItem * item;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
 
   cache_dir = g_dir_make_tmp ("gum-stalker-cache-XXXXXX", NULL);
   g_assert_nonnull (cache_dir);
@@ -8824,48 +8841,72 @@ assert_cache_dir_refused (TestScriptFixture * fixture,
 
 TESTCASE (cache_dir_can_be_set)
 {
+  GumStalker * stalker;
+  gboolean supported;
+  GError * error = NULL;
   gchar * cache_dir, * escaped_cache_dir;
 
-#ifdef GUM_HAVE_STALKER_CACHE
-  if (skip_if_cache_is_unavailable ())
-    return;
-#endif
+  stalker = gum_stalker_new ();
+  supported = gum_stalker_check_cache_support (stalker, &error);
+  g_object_unref (stalker);
 
   cache_dir = g_dir_make_tmp ("gum-stalker-cache-XXXXXX", NULL);
   g_assert_nonnull (cache_dir);
   escaped_cache_dir = g_strescape (cache_dir, NULL);
 
-#ifdef GUM_HAVE_STALKER_CACHE
-  COMPILE_AND_LOAD_SCRIPT (
-      "send(Stalker.cacheDir);"
-      "Stalker.cacheDir = '%s';"
-      "send(Stalker.cacheDir === '%s');"
-      "Stalker.cacheDir = null;"
-      "send(Stalker.cacheDir);",
-      escaped_cache_dir,
-      escaped_cache_dir);
-  EXPECT_SEND_MESSAGE_WITH ("null");
-  EXPECT_SEND_MESSAGE_WITH ("true");
-  EXPECT_SEND_MESSAGE_WITH ("null");
-#else
-  COMPILE_AND_LOAD_SCRIPT (
-      "try {"
-      "  Stalker.cacheDir = '%s';"
-      "} catch (e) {"
-      "  send(e.message);"
-      "}"
-      "send(Stalker.cacheDir);",
-      escaped_cache_dir);
-  EXPECT_SEND_MESSAGE_WITH (
-      "\"stalker's code cache is not supported on this platform\"");
-  EXPECT_SEND_MESSAGE_WITH ("null");
-#endif
+  if (supported)
+  {
+    COMPILE_AND_LOAD_SCRIPT (
+        "send(Stalker.cacheDir);"
+        "Stalker.cacheDir = '%s';"
+        "send(Stalker.cacheDir === '%s');"
+        "Stalker.cacheDir = null;"
+        "send(Stalker.cacheDir);",
+        escaped_cache_dir,
+        escaped_cache_dir);
+    EXPECT_SEND_MESSAGE_WITH ("null");
+    EXPECT_SEND_MESSAGE_WITH ("true");
+    EXPECT_SEND_MESSAGE_WITH ("null");
+  }
+  else
+  {
+    assert_cache_refusal_is_explained (error);
+
+    COMPILE_AND_LOAD_SCRIPT (
+        "try {"
+        "  Stalker.cacheDir = '%s';"
+        "} catch (e) {"
+        "  send(e.message);"
+        "}"
+        "send(Stalker.cacheDir);",
+        escaped_cache_dir);
+    EXPECT_SEND_MESSAGE_WITH ("\"%c%s\"", g_ascii_tolower (error->message[0]),
+        error->message + 1);
+    EXPECT_SEND_MESSAGE_WITH ("null");
+
+    g_error_free (error);
+  }
   EXPECT_NO_MESSAGES ();
 
   UNLOAD_SCRIPT ();
   g_assert_cmpint (g_rmdir (cache_dir), ==, 0);
   g_free (escaped_cache_dir);
   g_free (cache_dir);
+}
+
+static void
+assert_cache_refusal_is_explained (const GError * error)
+{
+#if !(defined (HAVE_I386) || defined (HAVE_ARM64)) || \
+    (defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4)
+  g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
+#elif defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
+    defined (HAVE_GLIBC) || (defined (HAVE_ANDROID) && defined (HAVE_ARM64))
+  g_assert_no_error (error);
+#else
+  g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
+  g_assert_false (_gum_stalker_generated_code_is_thread_agnostic ());
+#endif
 }
 
 TESTCASE (stalker_events_can_be_parsed)
