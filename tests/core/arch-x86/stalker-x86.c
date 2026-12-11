@@ -19,6 +19,9 @@
 # include <unistd.h>
 #endif
 
+#ifdef HAVE_DARWIN
+# include <pthread.h>
+#endif
 #ifdef HAVE_LINUX
 # include <errno.h>
 # include <pthread.h>
@@ -123,6 +126,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (indirect_jump_with_immediate_and_scaled_register)
   TESTENTRY (indirect_call_should_reach_targets_beyond_inline_cache)
   TESTENTRY (direct_call_with_register)
+  TESTENTRY (segment_relative_call_with_displacement)
+  TESTENTRY (segment_relative_call_with_base_and_index)
 #if GLIB_SIZEOF_VOID_P == 8
   TESTENTRY (direct_call_with_extended_register)
 #endif
@@ -9535,6 +9540,163 @@ TESTCASE (indirect_call_with_esp_and_dword_immediate)
   call_template.ia32_padding_instruction_count = 5;
 
   invoke_call_from_template (fixture, &call_template);
+}
+
+static gint invoke_segment_relative_call (TestStalkerFixture * fixture,
+    const guint8 * call_template, gsize call_size, guint prefix_offset,
+    guint disp_offset);
+static gint32 set_segment_slot (gpointer value);
+static guint8 segment_prefix (void);
+
+#ifdef HAVE_LINUX
+static __thread gpointer segment_slot;
+#endif
+
+TESTCASE (segment_relative_call_with_displacement)
+{
+#if GLIB_SIZEOF_VOID_P == 8
+  const guint8 call[] = {
+    0x00, 0xff, 0x14, 0x25,             /* call seg:[disp32]    */
+          0x00, 0x00, 0x00, 0x00,
+  };
+#else
+  const guint8 call[] = {
+    0x00, 0xff, 0x15,                   /* call seg:[disp32]    */
+          0x00, 0x00, 0x00, 0x00,
+  };
+#endif
+
+  g_assert_cmpint (invoke_segment_relative_call (fixture, call, sizeof (call),
+      0, sizeof (call) - sizeof (gint32)), ==, 1337);
+}
+
+TESTCASE (segment_relative_call_with_base_and_index)
+{
+#if GLIB_SIZEOF_VOID_P == 8
+  const guint8 call[] = {
+    0x48, 0xc7, 0xc1,                   /* mov rcx, offset      */
+          0x00, 0x00, 0x00, 0x00,
+    0x31, 0xd2,                         /* xor edx, edx         */
+    0x00, 0xff, 0x14, 0x11,             /* call seg:[rcx + rdx] */
+  };
+  const guint prefix_offset = 9;
+  const guint disp_offset = 3;
+#else
+  const guint8 call[] = {
+    0xb9, 0x00, 0x00, 0x00, 0x00,       /* mov ecx, offset      */
+    0x31, 0xd2,                         /* xor edx, edx         */
+    0x00, 0xff, 0x14, 0x11,             /* call seg:[ecx + edx] */
+  };
+  const guint prefix_offset = 7;
+  const guint disp_offset = 1;
+#endif
+
+  g_assert_cmpint (invoke_segment_relative_call (fixture, call, sizeof (call),
+      prefix_offset, disp_offset), ==, 1337);
+}
+
+static gint
+invoke_segment_relative_call (TestStalkerFixture * fixture,
+                              const guint8 * call_template,
+                              gsize call_size,
+                              guint prefix_offset,
+                              guint disp_offset)
+{
+  const guint8 epilog[] = {
+    0xc3,                               /* ret                  */
+
+    0xb8, 0x39, 0x05, 0x00, 0x00,       /* mov eax, 1337        */
+    0xc3,                               /* ret                  */
+  };
+  guint8 code[32];
+  guint8 * func;
+  gint32 offset;
+  gint ret;
+
+  memcpy (code, call_template, call_size);
+  memcpy (code + call_size, epilog, sizeof (epilog));
+  code[prefix_offset] = segment_prefix ();
+  offset = GINT32_TO_LE (set_segment_slot (NULL));
+  memcpy (code + disp_offset, &offset, sizeof (offset));
+
+  func = test_stalker_fixture_dup_code (fixture, code,
+      call_size + sizeof (epilog));
+  set_segment_slot (func + call_size + 1);
+
+  ret = test_stalker_fixture_follow_and_invoke (fixture,
+      GUM_POINTER_TO_FUNCPTR (StalkerTestFunc, func), 0);
+
+  set_segment_slot (NULL);
+
+  return ret;
+}
+
+static gint32
+set_segment_slot (gpointer value)
+{
+#if defined (HAVE_WINDOWS)
+  static gsize index_value = 0;
+  DWORD index;
+
+  if (g_once_init_enter (&index_value))
+    g_once_init_leave (&index_value, TlsAlloc () + 1);
+  index = index_value - 1;
+  g_assert_cmpuint (index, <, 64);
+
+  g_assert_true (TlsSetValue (index, value));
+
+# if GLIB_SIZEOF_VOID_P == 8
+  return 0x1480 + (index * sizeof (gpointer));
+# else
+  return 0xe10 + (index * sizeof (gpointer));
+# endif
+#elif defined (HAVE_DARWIN)
+  static gsize key_value = 0;
+  pthread_key_t key;
+
+  if (g_once_init_enter (&key_value))
+  {
+    g_assert_cmpint (pthread_key_create (&key, NULL), ==, 0);
+    g_once_init_leave (&key_value, key + 1);
+  }
+  key = key_value - 1;
+
+  g_assert_cmpint (pthread_setspecific (key, value), ==, 0);
+
+  return key * sizeof (gpointer);
+#else
+  guint8 * thread_pointer;
+
+# if GLIB_SIZEOF_VOID_P == 8
+  asm ("movq %%fs:0, %0" : "=r" (thread_pointer));
+# else
+  asm ("movl %%gs:0, %0" : "=r" (thread_pointer));
+# endif
+
+  segment_slot = value;
+
+  return (guint8 *) &segment_slot - thread_pointer;
+#endif
+}
+
+static guint8
+segment_prefix (void)
+{
+#if defined (HAVE_WINDOWS)
+# if GLIB_SIZEOF_VOID_P == 8
+  return 0x65;
+# else
+  return 0x64;
+# endif
+#elif defined (HAVE_DARWIN)
+  return 0x65;
+#else
+# if GLIB_SIZEOF_VOID_P == 8
+  return 0x64;
+# else
+  return 0x65;
+# endif
+#endif
 }
 
 TESTCASE (direct_call_with_register)

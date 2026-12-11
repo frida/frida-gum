@@ -5394,6 +5394,7 @@ gum_exec_ctx_get_branch_target_address (GumExecCtx * ctx,
         gum_x86_reg_from_capstone (target->base), target->origin_ip, gc, cw);
     gum_exec_ctx_load_real_register_into (ctx, GUM_X86_XDX,
         gum_x86_reg_from_capstone (target->index), target->origin_ip, gc, cw);
+    gum_write_segment_prefix (target->pfx_seg, cw);
     gum_x86_writer_put_mov_reg_base_index_scale_offset_ptr (cw, GUM_X86_XAX,
         GUM_X86_XAX, GUM_X86_XDX, target->scale,
         target->relative_offset);
