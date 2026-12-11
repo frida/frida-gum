@@ -941,7 +941,7 @@ gum_arm_writer_put_mov_reg_reg_shift (GumArmWriter * self,
   gum_arm_reg_describe (dst_reg, &rd);
   gum_arm_reg_describe (src_reg, &rs);
 
-  is_noop = dst_reg == src_reg && shift_value == 0;
+  is_noop = dst_reg == src_reg && shift_value == 0 && shift != ARM_SFT_RRX;
   if (is_noop)
     return;
 
@@ -1382,6 +1382,7 @@ gum_arm_shiftify (arm_shifter shifter)
       code = 2;
       break;
     case ARM_SFT_ROR:
+    case ARM_SFT_RRX:
       code = 3;
       break;
     default:
