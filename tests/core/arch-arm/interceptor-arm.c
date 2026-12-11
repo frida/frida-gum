@@ -12,6 +12,7 @@ TESTLIST_BEGIN (interceptor_arm)
 #endif
   TESTENTRY (attach_to_thumb_thunk_reading_lr)
   TESTENTRY (attach_to_thumb_function_reading_lr)
+  TESTENTRY (attach_to_thumb_thunk_passing_lr)
 TESTLIST_END ()
 
 #ifndef HAVE_IOS
@@ -35,15 +36,15 @@ TESTCASE (attach_to_unaligned_function)
   page = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RWX);
   code = page + 2;
 
-  /* Aligned on a 2 byte boundary and minimum 8 bytes long */
+  /* Aligned on a 2 byte boundary and minimum 14 bytes long */
   gum_thumb_writer_init (&tw, code);
   gum_thumb_writer_put_push_regs (&tw, 8,
       ARM_REG_R1, ARM_REG_R2, ARM_REG_R3, ARM_REG_R4, ARM_REG_R5, ARM_REG_R6,
       ARM_REG_R7, ARM_REG_LR);
-  gum_thumb_writer_put_push_regs (&tw, 5,
-      ARM_REG_R8, ARM_REG_R9, ARM_REG_R10, ARM_REG_R11, ARM_REG_R12);
-  gum_thumb_writer_put_pop_regs (&tw, 5,
-      ARM_REG_R8, ARM_REG_R9, ARM_REG_R10, ARM_REG_R11, ARM_REG_R12);
+  gum_thumb_writer_put_nop (&tw);
+  gum_thumb_writer_put_nop (&tw);
+  gum_thumb_writer_put_nop (&tw);
+  gum_thumb_writer_put_nop (&tw);
   gum_thumb_writer_put_ldr_reg_u32 (&tw, ARM_REG_R0, 1337);
   gum_thumb_writer_put_pop_regs (&tw, 8,
       ARM_REG_R1, ARM_REG_R2, ARM_REG_R3, ARM_REG_R4, ARM_REG_R5, ARM_REG_R6,
@@ -90,11 +91,18 @@ struct _GumEmitLrFuncContext
 static gpointer allocate_code_near_module_header (gsize size);
 static void gum_emit_lr_thunk (gpointer mem, gpointer user_data);
 static void gum_emit_lr_func (gpointer mem, gpointer user_data);
+static void gum_emit_lr_passing_thunk (gpointer mem, gpointer user_data);
 
 TESTCASE (attach_to_thumb_thunk_reading_lr)
 {
   gsize code_size;
   GumEmitLrThunkContext ctx;
+
+  if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
+  {
+    g_test_skip ("Redirecting a 4-byte thunk needs Thumb-2");
+    return;
+  }
 
   code_size = gum_query_page_size ();
 
@@ -210,6 +218,61 @@ gum_emit_lr_func (gpointer mem,
   gum_thumb_writer_put_nop (&tw);
   gum_thumb_writer_put_mov_reg_reg (&tw, ARM_REG_R0, ARM_REG_LR);
   gum_thumb_writer_put_pop_regs (&tw, 1, ARM_REG_PC);
+
+  gum_thumb_writer_clear (&tw);
+}
+
+TESTCASE (attach_to_thumb_thunk_passing_lr)
+{
+  gsize code_size;
+  GumEmitLrThunkContext ctx;
+
+  code_size = gum_query_page_size ();
+
+  ctx.code = allocate_code_near_module_header (code_size);
+  ctx.run = NULL;
+  ctx.thunk = NULL;
+  ctx.expected_lr = 0;
+
+  gum_memory_patch_code (ctx.code, code_size, gum_emit_lr_passing_thunk, &ctx);
+
+  g_assert_cmphex (ctx.run (), ==, ctx.expected_lr);
+
+  interceptor_fixture_attach (fixture, 0, ctx.thunk, '>', '<');
+  g_assert_cmphex (ctx.run (), ==, ctx.expected_lr);
+  g_assert_cmpstr (fixture->result->str, ==, "><");
+
+  interceptor_fixture_detach (fixture, 0);
+  gum_memory_free (ctx.code, code_size);
+}
+
+static void
+gum_emit_lr_passing_thunk (gpointer mem,
+                           gpointer user_data)
+{
+  GumEmitLrThunkContext * ctx = user_data;
+  GumThumbWriter tw;
+  const gchar * thunk_start = "thunk_start";
+  const gchar * inner_start = "inner_start";
+
+  gum_thumb_writer_init (&tw, mem);
+  tw.pc = GUM_ADDRESS (ctx->code);
+
+  ctx->run = GSIZE_TO_POINTER (tw.pc | 1);
+  gum_thumb_writer_put_push_regs (&tw, 1, ARM_REG_LR);
+  gum_thumb_writer_put_bl_label (&tw, thunk_start);
+  ctx->expected_lr = tw.pc | 1;
+  gum_thumb_writer_put_pop_regs (&tw, 1, ARM_REG_PC);
+
+  ctx->thunk = GSIZE_TO_POINTER (tw.pc | 1);
+  gum_thumb_writer_put_label (&tw, thunk_start);
+  gum_thumb_writer_put_push_regs (&tw, 2, ARM_REG_R4, ARM_REG_LR);
+  gum_thumb_writer_put_mov_reg_reg (&tw, ARM_REG_R0, ARM_REG_LR);
+  gum_thumb_writer_put_bl_label (&tw, inner_start);
+  gum_thumb_writer_put_pop_regs (&tw, 2, ARM_REG_R4, ARM_REG_PC);
+
+  gum_thumb_writer_put_label (&tw, inner_start);
+  gum_thumb_writer_put_bx_reg (&tw, ARM_REG_LR);
 
   gum_thumb_writer_clear (&tw);
 }

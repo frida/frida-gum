@@ -56,7 +56,6 @@ static void gum_thumb_writer_put_argument_list_setup_va (GumThumbWriter * self,
     guint n_args, va_list args);
 static void gum_thumb_writer_put_argument_list_teardown (GumThumbWriter * self,
     guint n_args);
-static void gum_thumb_writer_put_arm_veneer_entry (GumThumbWriter * self);
 static void gum_thumb_writer_put_word (GumThumbWriter * self, guint32 word);
 static void gum_thumb_writer_put_branch_imm (GumThumbWriter * self,
     GumAddress target, gboolean link, gboolean thumb);
@@ -571,15 +570,6 @@ gum_thumb_writer_put_branch_link_address (GumThumbWriter * self,
     gum_thumb_writer_put_word (self, address);
     gum_thumb_writer_maybe_commit_literals (self);
   }
-}
-
-static void
-gum_thumb_writer_put_arm_veneer_entry (GumThumbWriter * self)
-{
-  if ((self->pc & 3) != 0)
-    gum_thumb_writer_emit_instruction (self, 0x46c0); /* mov r8, r8 */
-  gum_thumb_writer_emit_instruction (self, 0x4778); /* bx pc      */
-  gum_thumb_writer_emit_instruction (self, 0x46c0); /* mov r8, r8 */
 }
 
 static void
@@ -1789,6 +1779,15 @@ gum_thumb_writer_put_instruction_wide (GumThumbWriter * self,
   self->pc += 4;
 
   gum_thumb_writer_maybe_commit_literals (self);
+}
+
+void
+gum_thumb_writer_put_arm_veneer_entry (GumThumbWriter * self)
+{
+  if ((self->pc & 3) != 0)
+    gum_thumb_writer_emit_instruction (self, 0x46c0); /* mov r8, r8 */
+  gum_thumb_writer_emit_instruction (self, 0x4778); /* bx pc      */
+  gum_thumb_writer_emit_instruction (self, 0x46c0); /* mov r8, r8 */
 }
 
 void

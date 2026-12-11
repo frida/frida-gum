@@ -715,6 +715,22 @@ gum_insert_deflector (gpointer cave,
     gum_thumb_writer_put_ldr_reg_address (&tw, ARM_REG_PC,
         GUM_ADDRESS (ctx->dedicated_target));
   }
+  else if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
+  {
+    GumArmWriter aw;
+
+    gum_arm_writer_init (&aw, cave);
+    aw.pc = ctx->pc;
+    gum_arm_writer_put_ldr_reg_address (&aw, ARM_REG_PC,
+        GUM_ADDRESS (dispatcher->thunk));
+    gum_arm_writer_flush (&aw);
+    g_assert (gum_arm_writer_offset (&aw) <= ctx->max_size);
+    gum_arm_writer_clear (&aw);
+
+    dispatcher->trampoline = GSIZE_TO_POINTER (ctx->pc);
+
+    return;
+  }
   else
   {
     gum_thumb_writer_init (&tw, cave);
@@ -765,6 +781,29 @@ gum_write_thunk (gpointer thunk,
 {
 # if defined (HAVE_ARM)
   GumThumbWriter tw;
+
+  if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
+  {
+    GumArmWriter aw;
+
+    gum_arm_writer_init (&aw, thunk);
+    aw.cpu_features = gum_query_cpu_features ();
+    aw.pc = GUM_ADDRESS (dispatcher->thunk);
+
+    gum_arm_writer_put_push_regs (&aw, 2, ARM_REG_R9, ARM_REG_R12);
+
+    gum_arm_writer_put_call_address_with_arguments (&aw,
+        GUM_ADDRESS (gum_code_deflector_dispatcher_lookup), 2,
+        GUM_ARG_ADDRESS, GUM_ADDRESS (dispatcher),
+        GUM_ARG_REGISTER, ARM_REG_LR);
+
+    gum_arm_writer_put_pop_regs (&aw, 2, ARM_REG_R9, ARM_REG_R12);
+
+    gum_arm_writer_put_bx_reg (&aw, ARM_REG_R0);
+    gum_arm_writer_clear (&aw);
+
+    return;
+  }
 
   gum_thumb_writer_init (&tw, thunk);
   tw.pc = GUM_ADDRESS (dispatcher->thunk);
