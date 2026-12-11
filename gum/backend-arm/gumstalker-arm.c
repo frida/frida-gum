@@ -7,6 +7,7 @@
 
 #include "gumstalker.h"
 
+#include "gum-init.h"
 #include "gumarmreg.h"
 #include "gumarmreader.h"
 #include "gumcodestore-priv.h"
@@ -17,6 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef HAVE_SYS_AUXV_H
+# include <sys/auxv.h>
+#endif
 #ifdef HAVE_LINUX
 # include <unwind.h>
 # include <sys/syscall.h>
@@ -51,6 +55,8 @@
     (0xe000 | (0x800 - ((GUM_ENTRY_VENEER_SIZE + 4) / 2)))
 
 #define GUM_INSTRUCTION_OFFSET_NONE (-1)
+
+#define GUM_ARM_DMB_ISH 0xf57ff05b
 
 #define GUM_EXEC_CTX_CELL 0
 #define GUM_THREAD_CELL_OFFSET_LIMIT 4096
@@ -411,11 +417,17 @@ static gboolean gum_stalker_install_unwind_resume_context (
 static GumExecCtx * gum_exec_ctx_new (GumStalker * self, GumThreadId thread_id,
     GumStalkerTransformer * transformer, GumEventSink * sink);
 static void gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx);
+static gpointer gum_stalker_obtain_departure_gate (GumStalker * self);
+static gpointer gum_stalker_create_departure_gate (GumStalker * self);
+static gboolean gum_cpu_has_dmb (void);
+static void gum_stalker_deinit_departure_gate (void);
 static void gum_exec_ctx_free (GumExecCtx * ctx);
 static void gum_exec_ctx_dispose (GumExecCtx * ctx);
 static gboolean gum_exec_ctx_maybe_unfollow (GumExecCtx * ctx,
     gpointer resume_at);
 static void gum_exec_ctx_unfollow (GumExecCtx * ctx, gpointer resume_at);
+static void gum_exec_ctx_mark_departed (GumExecCtx * ctx);
+static gboolean gum_exec_ctx_has_departed (GumExecCtx * ctx);
 static gboolean gum_exec_ctx_has_executed (GumExecCtx * ctx);
 static gpointer gum_exec_ctx_switch_block (GumExecCtx * ctx,
     GumExecBlock * block, gpointer start_address, gpointer from_insn);
@@ -703,6 +715,7 @@ G_DEFINE_TYPE_WITH_CODE (GumStalker, gum_stalker, G_TYPE_OBJECT,
                              gum_stalker_unwind_translator_iface_init))
 
 static gpointer gum_thread_exit_address;
+static gpointer gum_departure_gate;
 
 gboolean
 gum_stalker_is_supported (void)
@@ -1615,12 +1628,7 @@ gboolean
 gum_stalker_garbage_collect (GumStalker * self)
 {
   gboolean have_pending_garbage;
-  GumThreadId current_thread_id;
-  gint64 now;
   GSList * cur;
-
-  current_thread_id = gum_process_get_current_thread_id ();
-  now = g_get_monotonic_time ();
 
 rescan:
   GUM_STALKER_LOCK (self);
@@ -1628,14 +1636,8 @@ rescan:
   for (cur = self->contexts; cur != NULL; cur = cur->next)
   {
     GumExecCtx * ctx = cur->data;
-    gboolean destroy_pending_and_thread_likely_back_in_original_code;
 
-    destroy_pending_and_thread_likely_back_in_original_code =
-        g_atomic_int_get (&ctx->state) == GUM_EXEC_CTX_DESTROY_PENDING &&
-        (ctx->thread_id == current_thread_id ||
-        now - ctx->destroy_pending_since > 20000);
-
-    if (destroy_pending_and_thread_likely_back_in_original_code ||
+    if (gum_exec_ctx_has_departed (ctx) ||
         !gum_process_has_thread (ctx->thread_id))
     {
       GUM_STALKER_UNLOCK (self);
@@ -1889,7 +1891,10 @@ _gum_stalker_do_activate (GumStalker * self,
         gum_exec_ctx_obtain_block_for (ctx, ret_addr, &code_address);
 
     if (gum_exec_ctx_maybe_unfollow (ctx, ret_addr))
+    {
+      gum_exec_ctx_mark_departed (ctx);
       return ret_addr;
+    }
 
     return code_address;
   }
@@ -2327,7 +2332,8 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
 
   gum_exec_ctx_write_arm_restore_registers (ctx, cw);
 
-  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_PC, pc);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_PC,
+      GUM_ADDRESS (ctx->departure_thunk));
 
   gum_arm_writer_flush (cw);
   _gum_stalker_freeze (self, cw->base, gum_arm_writer_offset (cw));
@@ -2879,12 +2885,78 @@ gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx)
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
       gum_scratch_shadow_offset (ARM_REG_R3));
   gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_SP, 0);
-  gum_arm_writer_put_pop_regs (cw, 2, ARM_REG_R3, ARM_REG_PC);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R3,
+      GUM_ADDRESS (&ctx->departure_mark));
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_PC,
+      GUM_ADDRESS (gum_stalker_obtain_departure_gate (stalker)));
   gum_arm_writer_flush (cw);
 
   ctx->infect_thunk = gum_arm_writer_cur (cw);
 
   _gum_stalker_freeze (stalker, cw->base, gum_arm_writer_offset (cw));
+}
+
+static gpointer
+gum_stalker_obtain_departure_gate (GumStalker * self)
+{
+  static gsize gonce_value;
+
+  if (g_once_init_enter (&gonce_value))
+  {
+    gum_departure_gate = gum_stalker_create_departure_gate (self);
+
+    _gum_register_destructor (gum_stalker_deinit_departure_gate);
+
+    g_once_init_leave (&gonce_value, TRUE);
+  }
+
+  return gum_departure_gate;
+}
+
+static gpointer
+gum_stalker_create_departure_gate (GumStalker * self)
+{
+  gpointer gate;
+  GumArmWriter cw;
+
+  gate = gum_memory_allocate (NULL, self->page_size, self->page_size,
+      (self->code_write_mode == GUM_CODE_WRITE_IN_PLACE)
+          ? GUM_PAGE_RWX
+          : GUM_PAGE_RW);
+
+  _gum_stalker_thaw (self, gate, self->page_size);
+  gum_arm_writer_init (&cw, gate);
+
+  if (gum_cpu_has_dmb ())
+    gum_arm_writer_put_instruction (&cw, GUM_ARM_DMB_ISH);
+  gum_arm_writer_put_str_reg_reg_offset (&cw, ARM_REG_R3, ARM_REG_R3, 0);
+  gum_arm_writer_put_pop_regs (&cw, 2, ARM_REG_R3, ARM_REG_PC);
+
+  gum_arm_writer_flush (&cw);
+  _gum_stalker_freeze (self, gate, gum_arm_writer_offset (&cw));
+  gum_arm_writer_clear (&cw);
+
+  return gate;
+}
+
+static gboolean
+gum_cpu_has_dmb (void)
+{
+#if __ARM_ARCH >= 7
+  return TRUE;
+#elif defined (HAVE_SYS_AUXV_H)
+  const gchar * platform = (const gchar *) getauxval (AT_PLATFORM);
+
+  return platform != NULL && platform[0] == 'v' && atoi (platform + 1) >= 7;
+#else
+  return FALSE;
+#endif
+}
+
+static void
+gum_stalker_deinit_departure_gate (void)
+{
+  gum_memory_free (gum_departure_gate, gum_query_page_size ());
 }
 
 static void
@@ -2935,8 +3007,19 @@ gum_exec_ctx_unfollow (GumExecCtx * ctx,
 
   gum_stalker_detach_exec_ctx ();
 
-  ctx->destroy_pending_since = g_get_monotonic_time ();
   g_atomic_int_set (&ctx->state, GUM_EXEC_CTX_DESTROY_PENDING);
+}
+
+static void
+gum_exec_ctx_mark_departed (GumExecCtx * ctx)
+{
+  g_atomic_pointer_set (&ctx->departure_mark, &ctx->departure_mark);
+}
+
+static gboolean
+gum_exec_ctx_has_departed (GumExecCtx * ctx)
+{
+  return g_atomic_pointer_get (&ctx->departure_mark) == &ctx->departure_mark;
 }
 
 static gboolean

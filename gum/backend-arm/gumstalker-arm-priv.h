@@ -118,7 +118,6 @@ struct _GumExecCtx
   GumExecCtxFrame * frame;
   gpointer stack_base;
   gpointer stack_top;
-  gint64 destroy_pending_since;
 
   GumStalker * stalker;
   GumThreadId thread_id;
@@ -144,6 +143,7 @@ struct _GumExecCtx
   gconstpointer activation_target;
 
   gpointer departure_target;
+  gpointer departure_mark;
 
   gpointer thunks;
   gpointer departure_thunk;
