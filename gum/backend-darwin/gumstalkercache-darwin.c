@@ -90,6 +90,10 @@ _gum_stalker_cache_module_tracker_enumerate_modules (
         user_data);
   }
 
+  gum_stalker_cache_module_tracker_add_image (self,
+      (const struct mach_header_64 *) self->image_infos->dyldImageLoadAddress,
+      func, user_data);
+
   if (self->shared_cache_base != 0)
   {
     GumStalkerCacheModule shared_cache;
