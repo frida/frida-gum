@@ -22,6 +22,7 @@ TESTLIST_BEGIN (armwriter)
   TESTENTRY (vpush_range)
   TESTENTRY (vpop_range)
   TESTENTRY (ldrh_reg_reg_offset)
+  TESTENTRY (mov_reg_reg_rrx)
   TESTENTRY (vldr_reg_reg_offset)
   TESTENTRY (mrc)
   TESTENTRY (rev_reg_reg)
@@ -248,6 +249,17 @@ TESTCASE (ldrh_reg_reg_offset)
 
   g_assert_false (gum_arm_writer_put_ldrh_reg_reg_offset (&fixture->aw,
       ARM_REG_R0, ARM_REG_R1, 256));
+}
+
+TESTCASE (mov_reg_reg_rrx)
+{
+  gum_arm_writer_put_mov_reg_reg_shift (&fixture->aw, ARM_REG_R0, ARM_REG_R1,
+      ARM_SFT_RRX, 0);
+  assert_output_n_equals (0, 0xe1a00061);
+
+  gum_arm_writer_put_mov_reg_reg_shift (&fixture->aw, ARM_REG_R2, ARM_REG_R2,
+      ARM_SFT_RRX, 0);
+  assert_output_n_equals (1, 0xe1a02062);
 }
 
 TESTCASE (vldr_reg_reg_offset)
