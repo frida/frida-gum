@@ -100,6 +100,12 @@ test_relocator_fixture_assert_output_equals (TestRelocatorFixture * fixture,
   g_assert_true (same_content);
 }
 
+#if GLIB_SIZEOF_VOID_P == 8
+static void assert_reference_equals (GumMetalArray * log, guint index,
+    GumX86ReferenceKind kind, guint size, GumAddress field, GumAddress pc,
+    GumAddress target);
+#endif
+
 static const guint8 cleared_outbuf[TEST_OUTBUF_SIZE] = { 0, };
 
 #define SETUP_RELOCATOR_WITH(CODE) \
