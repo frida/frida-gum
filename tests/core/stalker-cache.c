@@ -21,6 +21,7 @@
 #include <lzma.h>
 #include <glib/gstdio.h>
 #ifdef HAVE_WINDOWS
+# include <errno.h>
 # include <windows.h>
 # include <psapi.h>
 #else
@@ -82,6 +83,7 @@
 # define CACHE_DELTA_PRESET (9 | LZMA_PRESET_EXTREME)
 # define CACHE_EXTRA_PRESET 0
 # define CACHE_KEEP_JOURNAL G_MAXSIZE
+# define CACHE_FILE_RELEASE_TIMEOUT G_USEC_PER_SEC
 # define CACHE_BUILD_IMAGES 0
 # define CACHE_HELPER_RESULT_FORMAT "lzma_transforms=%u transforms=%u " \
     "blocks=%" G_GUINT64_FORMAT " callouts=%" G_GUINT64_FORMAT
@@ -893,6 +895,7 @@ static gchar * make_cache_dir (void);
 static GumStalker * make_cache_stalker (const gchar * cache_dir,
     gsize journal_threshold);
 static void remove_cache_dir (gchar * cache_dir);
+static void remove_file_once_released (const gchar * path);
 static void remove_cache_records (const gchar * cache_dir);
 static void clear_cache_dir (const gchar * cache_dir);
 static gchar * copy_cache_dir (const gchar * cache_dir);
@@ -6895,13 +6898,32 @@ remove_cache_dir (gchar * cache_dir)
   {
     gchar * path = g_build_filename (cache_dir, name, NULL);
 
-    g_assert_cmpint (g_unlink (path), ==, 0);
+    remove_file_once_released (path);
     g_free (path);
   }
   g_dir_close (dir);
 
   g_assert_cmpint (g_rmdir (cache_dir), ==, 0);
   g_free (cache_dir);
+}
+
+static void
+remove_file_once_released (const gchar * path)
+{
+#ifdef HAVE_WINDOWS
+  gint64 deadline;
+
+  deadline = g_get_monotonic_time () + CACHE_FILE_RELEASE_TIMEOUT;
+
+  while (g_unlink (path) != 0)
+  {
+    g_assert_cmpint (errno, ==, EACCES);
+    g_assert_cmpint (g_get_monotonic_time (), <, deadline);
+    g_usleep (1000);
+  }
+#else
+  g_assert_cmpint (g_unlink (path), ==, 0);
+#endif
 }
 
 static void
@@ -7073,7 +7095,7 @@ remove_cache_files (const gchar * cache_dir,
       continue;
 
     path = g_build_filename (cache_dir, name, NULL);
-    g_assert_cmpint (g_unlink (path), ==, 0);
+    remove_file_once_released (path);
     g_free (path);
   }
   g_dir_close (dir);
