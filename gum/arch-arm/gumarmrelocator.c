@@ -46,6 +46,8 @@ static gboolean gum_arm_relocator_rewrite_str (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_stm (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
+static gboolean gum_arm_relocator_borrow_stored_scratch_reg (
+    GumArmRelocator * self, arm_reg base_reg, arm_reg * reg);
 static gboolean gum_arm_relocator_rewrite_mov (GumArmRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_add (GumArmRelocator * self,
@@ -890,7 +892,7 @@ gum_arm_relocator_rewrite_stm (GumArmRelocator * self,
   gint n;
   arm_reg base_reg, scratch_reg;
   gboolean writeback, stores_below_sp;
-  gssize pc_offset;
+  gssize pc_offset, slot_below_sp;
   guint32 insn;
 
   if (ctx->insn->id == ARM_INS_PUSH)
@@ -934,11 +936,27 @@ gum_arm_relocator_rewrite_stm (GumArmRelocator * self,
   gum_arm_writer_put_instruction (ctx->output,
       (GUINT32_FROM_LE (insn) & ~0xf0000000) | 0xe0000000);
 
-  if (gum_arm_relocator_borrow_scratch_regs (self, ctx, &scratch_reg, 1))
+  if (gum_arm_relocator_borrow_scratch_regs (self, ctx, &scratch_reg, 1) ||
+      gum_arm_relocator_borrow_stored_scratch_reg (self, base_reg,
+          &scratch_reg))
   {
+    slot_below_sp = (base_reg == ARM_REG_SP && pc_offset < 0) ? -pc_offset : 0;
+    if (slot_below_sp != 0)
+    {
+      gum_arm_writer_put_sub_reg_reg_imm (ctx->output, ARM_REG_SP, ARM_REG_SP,
+          slot_below_sp);
+    }
+
     gum_arm_writer_put_ldr_reg_address (ctx->output, scratch_reg, ctx->pc);
     gum_arm_writer_put_str_reg_reg_offset (ctx->output, scratch_reg, base_reg,
-        pc_offset);
+        pc_offset + slot_below_sp);
+
+    if (slot_below_sp != 0)
+    {
+      gum_arm_writer_put_add_reg_reg_imm (ctx->output, ARM_REG_SP, ARM_REG_SP,
+          slot_below_sp);
+    }
+
     return TRUE;
   }
 
@@ -970,6 +988,28 @@ gum_arm_relocator_rewrite_stm (GumArmRelocator * self,
   }
 
   return TRUE;
+}
+
+static gboolean
+gum_arm_relocator_borrow_stored_scratch_reg (GumArmRelocator * self,
+                                             arm_reg base_reg,
+                                             arm_reg * reg)
+{
+  guint i;
+
+  for (i = 0; i != self->n_scratch_regs; i++)
+  {
+    arm_reg candidate = self->scratch_regs[i];
+
+    if (candidate != base_reg)
+    {
+      *reg = candidate;
+      self->clobbered_regs |= 1 << (candidate - ARM_REG_R0);
+      return TRUE;
+    }
+  }
+
+  return FALSE;
 }
 
 static gboolean
