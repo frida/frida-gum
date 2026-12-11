@@ -467,6 +467,7 @@ _gum_memory_read_page_into (gconstpointer address,
     GumPageProtection prot;
 
     success = gum_memory_get_protection (address, len, &readable_size, &prot) &&
+        readable_size == len &&
         (prot & GUM_PAGE_READ) != 0;
     if (success)
       memcpy (buffer, address, len);
