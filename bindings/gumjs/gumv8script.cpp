@@ -257,6 +257,7 @@ G_DEFINE_TYPE_EXTENDED (GumV8Script,
                             gum_v8_script_iface_init))
 
 static guint gum_v8_script_signals[LAST_SIGNAL] = { 0, };
+static gsize gum_v8_last_isolate_serial = 0;
 
 static void
 gum_v8_script_class_init (GumV8ScriptClass * klass)
@@ -360,6 +361,8 @@ gum_v8_script_constructed (GObject * object)
   isolate->SetMicrotasksPolicy (MicrotasksPolicy::kExplicit);
   isolate->SetHostImportModuleDynamicallyCallback (gum_import_module);
   self->isolate = isolate;
+  self->isolate_serial =
+      (gsize) g_atomic_pointer_add (&gum_v8_last_isolate_serial, 1) + 1;
 
   {
     Locker locker (isolate);
