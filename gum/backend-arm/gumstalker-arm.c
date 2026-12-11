@@ -161,6 +161,7 @@ static void gum_insn_get_scratch_access (GumGeneratorContext * gc,
 static guint16 gum_scratch_mask_of_regs (const uint16_t * regs,
     guint n_regs);
 static arm_reg gum_insn_writeback_base (const cs_insn * insn);
+static gboolean gum_insn_is_post_indexed_by_register (const cs_insn * insn);
 static guint16 gum_instruction_written_scratch_mask (
     GumGeneratorContext * gc);
 static guint16 gum_instruction_touched_scratch_mask (
@@ -1109,7 +1110,7 @@ gum_insn_writeback_base (const cs_insn * insn)
   const cs_arm * arm = &insn->detail->arm;
   guint i;
 
-  if (!arm->writeback)
+  if (!arm->writeback && !gum_insn_is_post_indexed_by_register (insn))
     return ARM_REG_INVALID;
 
   for (i = 0; i != arm->op_count; i++)
@@ -1122,6 +1123,29 @@ gum_insn_writeback_base (const cs_insn * insn)
     return arm->operands[0].reg;
 
   return ARM_REG_INVALID;
+}
+
+static gboolean
+gum_insn_is_post_indexed_by_register (const cs_insn * insn)
+{
+  const cs_arm * arm = &insn->detail->arm;
+
+  switch (insn->id)
+  {
+    case ARM_INS_VLD1:
+    case ARM_INS_VLD2:
+    case ARM_INS_VLD3:
+    case ARM_INS_VLD4:
+    case ARM_INS_VST1:
+    case ARM_INS_VST2:
+    case ARM_INS_VST3:
+    case ARM_INS_VST4:
+      return arm->op_count >= 2 &&
+          arm->operands[arm->op_count - 2].type == ARM_OP_MEM &&
+          arm->operands[arm->op_count - 1].type == ARM_OP_REG;
+    default:
+      return FALSE;
+  }
 }
 
 static guint16

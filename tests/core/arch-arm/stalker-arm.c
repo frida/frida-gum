@@ -184,6 +184,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_lent_reg_should_be_restored_after_it_child_taken)
   TESTENTRY (thumb_lent_reg_should_be_restored_after_it_child_not_taken)
   TESTENTRY (arm_insn_touching_all_scratch_regs_should_relocate)
+#ifdef HAVE_LINUX
+  TESTENTRY (arm_vector_post_index_should_keep_shadow_current)
+  TESTENTRY (thumb_vector_post_index_should_keep_shadow_current)
+#endif
   TESTENTRY (thumb_user_data_reg_should_be_lent_as_last_resort)
   TESTENTRY (arm_callout_should_see_target_regs_while_user_data_reg_is_held)
   TESTENTRY (arm_user_data_reg_should_hold_target_value_once_released)
@@ -4343,6 +4347,94 @@ TESTCASE (arm_pop_of_scratch_regs_should_keep_shadow_current)
 {
   INVOKE_ARM_EXPECTING (GUM_NOTHING, arm_pop_scratch_regs_code, 42);
 }
+
+#ifdef HAVE_LINUX
+
+#define TEST_AT_HWCAP 16
+#define TEST_HWCAP_NEON (1 << 12)
+
+static gboolean check_neon_support (void);
+static guint32 query_hwcap (void);
+
+TESTCODE (arm_vector_post_index_code,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}         */
+  0x10, 0xd0, 0x4d, 0xe2, /* sub sp, sp, #16       */
+  0x0d, 0x30, 0xa0, 0xe1, /* mov r3, sp            */
+  0x08, 0xc0, 0xa0, 0xe3, /* mov ip, #8            */
+  0x0c, 0x07, 0x03, 0xf4, /* vst1.8 {d0}, [r3], ip */
+  0xff, 0xff, 0xff, 0xea, /* b next                */
+                          /* next:                 */
+  0x0d, 0x00, 0xa0, 0xe1, /* mov r0, sp            */
+  0x00, 0x00, 0x43, 0xe0, /* sub r0, r3, r0        */
+  0x10, 0xd0, 0x8d, 0xe2, /* add sp, sp, #16       */
+  0x10, 0x80, 0xbd, 0xe8  /* pop {r4, pc}          */
+);
+
+TESTCODE (thumb_vector_post_index_code,
+  0x10, 0xb5,             /* push {r4, lr}         */
+  0x84, 0xb0,             /* sub sp, #16           */
+  0x6b, 0x46,             /* mov r3, sp            */
+  0x08, 0x22,             /* movs r2, #8           */
+  0x23, 0xf9, 0x02, 0x07, /* vld1.8 {d0}, [r3], r2 */
+  0xff, 0xe7,             /* b next                */
+                          /* next:                 */
+  0x68, 0x46,             /* mov r0, sp            */
+  0x18, 0x1a,             /* subs r0, r3, r0       */
+  0x04, 0xb0,             /* add sp, #16           */
+  0x10, 0xbd              /* pop {r4, pc}          */
+);
+
+TESTCASE (arm_vector_post_index_should_keep_shadow_current)
+{
+  if (!check_neon_support ())
+    return;
+
+  INVOKE_ARM_EXPECTING (GUM_NOTHING, arm_vector_post_index_code, 8);
+}
+
+TESTCASE (thumb_vector_post_index_should_keep_shadow_current)
+{
+  if (!check_neon_support ())
+    return;
+
+  INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_vector_post_index_code, 8);
+}
+
+static gboolean
+check_neon_support (void)
+{
+  if ((query_hwcap () & TEST_HWCAP_NEON) == 0)
+  {
+    g_test_skip ("CPU does not support NEON");
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+static guint32
+query_hwcap (void)
+{
+  gchar * auxv;
+  gsize size, i;
+  guint32 hwcap = 0;
+
+  g_assert_true (g_file_get_contents ("/proc/self/auxv", &auxv, &size, NULL));
+
+  for (i = 0; i + 8 <= size; i += 8)
+  {
+    const guint32 * entry = (const guint32 *) (auxv + i);
+
+    if (entry[0] == TEST_AT_HWCAP)
+      hwcap = entry[1];
+  }
+
+  g_free (auxv);
+
+  return hwcap;
+}
+
+#endif
 
 TESTCODE (thumb_user_data_reg_code,
   0xc0, 0x46,
