@@ -531,7 +531,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (transform_can_call_native_callback)
     TESTENTRY (transform_can_call_native_callback_of_other_script)
 #endif
-#if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
+#ifdef GUM_HAVE_STALKER_CACHE
     TESTENTRY (follow_with_default_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
@@ -834,7 +834,7 @@ static gpointer run_stalked_until_finish_confirmation (gpointer data);
 static gpointer run_stalked_through_target_function (gpointer data);
 static gpointer run_stalked_through_nested_functions (gpointer data);
 #endif
-#if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
+#ifdef GUM_HAVE_STALKER_CACHE
 static void cache_workload_init (TestCacheWorkload * self);
 static void cache_workload_finalize (TestCacheWorkload * self);
 static gpointer load_data_module_copy (const gchar * name,
@@ -6545,7 +6545,7 @@ run_stalked_through_nested_functions (gpointer data)
 
 #endif
 
-#if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
+#ifdef GUM_HAVE_STALKER_CACHE
 
 #define CACHE_WORKLOAD_INPUT_SIZE (64 * 1024)
 #define CACHE_WORKLOAD_STREAM_END 1
@@ -6602,7 +6602,7 @@ run_stalked_through_nested_functions (gpointer data)
     "          NULL);\n" \
     "    }\n" \
     "    gum_stalker_iterator_keep (iterator);\n" \
-    "    n++;\n" \
+    "    n += insn->size;\n" \
     "  }\n" \
     "\n" \
     "  %s\n" \
@@ -6633,7 +6633,7 @@ run_stalked_through_nested_functions (gpointer data)
     "\n" \
     "    numRestores++;\n" \
     "    if (block->cache_data_size != sizeof (guint32) ||\n" \
-    "        *n * 4 != block->real_size ||\n" \
+    "        *n != block->real_size ||\n" \
     "        results[i] != GUM_STALKER_RESTORE_ACCEPTED ||\n" \
     "        user_data != (gpointer) 3)\n" \
     "    {\n" \
@@ -6827,13 +6827,18 @@ TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
     "  } while ((insn = iterator.next()) !== null);" \
     "}," \
     "cache: { %s }"
-#define CACHE_JS_COUNTER_FOLLOW_OPTIONS_TEMPLATE \
-    "transform(iterator) {" \
-    "  let insn = iterator.next();" \
-    "  countTransform(insn);" \
-    "  if (isWorkload(insn.address) && iterator.memoryAccess === 'open') {" \
-    "    markedBlocks.add(insn.address.toString());" \
-    "    %s" \
+#if defined (HAVE_I386)
+# define CACHE_JS_COUNTER_INCREMENT \
+    "    iterator.putLeaRegRegOffset('xsp', 'xsp', -128);" \
+    "    iterator.putPushfx();" \
+    "    iterator.putPushReg('xax');" \
+    "    iterator.putMovRegAddress('xax', counter);" \
+    "    iterator.putIncRegPtr('qword', 'xax');" \
+    "    iterator.putPopReg('xax');" \
+    "    iterator.putPopfx();" \
+    "    iterator.putLeaRegRegOffset('xsp', 'xsp', 128);"
+#elif defined (HAVE_ARM64)
+# define CACHE_JS_COUNTER_INCREMENT \
     "    iterator.putStpRegRegRegOffset('x16', 'x17', 'sp', -144," \
     "        'pre-adjust');" \
     "    iterator.putLdrRegAddress('x16', counter);" \
@@ -6841,7 +6846,16 @@ TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
     "    iterator.putAddRegRegImm('x17', 'x17', 1);" \
     "    iterator.putStrRegRegOffset('x17', 'x16', 0);" \
     "    iterator.putLdpRegRegRegOffset('x16', 'x17', 'sp', 144," \
-    "        'post-adjust');" \
+    "        'post-adjust');"
+#endif
+#define CACHE_JS_COUNTER_FOLLOW_OPTIONS_TEMPLATE \
+    "transform(iterator) {" \
+    "  let insn = iterator.next();" \
+    "  countTransform(insn);" \
+    "  if (isWorkload(insn.address) && iterator.memoryAccess === 'open') {" \
+    "    markedBlocks.add(insn.address.toString());" \
+    "    %s" \
+    CACHE_JS_COUNTER_INCREMENT \
     "  }" \
     "  do {" \
     "    iterator.keep();" \
@@ -8697,7 +8711,7 @@ TESTCASE (cache_dir_can_be_set)
 {
   gchar * cache_dir, * escaped_cache_dir;
 
-#if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
+#ifdef GUM_HAVE_STALKER_CACHE
   if (skip_if_cache_is_unavailable ())
     return;
 #endif
@@ -8706,7 +8720,7 @@ TESTCASE (cache_dir_can_be_set)
   g_assert_nonnull (cache_dir);
   escaped_cache_dir = g_strescape (cache_dir, NULL);
 
-#if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
+#ifdef GUM_HAVE_STALKER_CACHE
   COMPILE_AND_LOAD_SCRIPT (
       "send(Stalker.cacheDir);"
       "Stalker.cacheDir = '%s';"
