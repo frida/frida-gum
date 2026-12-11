@@ -47,7 +47,9 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_compile_events_should_be_emitted_once_per_block)
   TESTENTRY (thumb_compile_events_should_be_emitted_once_per_block)
   TESTENTRY (arm_nested_call_events_generated)
+  TESTENTRY (absolute_arm_nested_call_events_generated)
   TESTENTRY (thumb_nested_call_events_generated)
+  TESTENTRY (absolute_thumb_nested_call_events_generated)
   TESTENTRY (arm_nested_ret_events_generated)
   TESTENTRY (thumb_nested_ret_events_generated)
   TESTENTRY (arm_unmodified_lr)
@@ -217,6 +219,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_callout)
   TESTENTRY (thumb_callout_should_preserve_flags_and_registers)
   TESTENTRY (thumb1_callout_should_preserve_flags_and_registers)
+  TESTENTRY (absolute_thumb1_callout_should_preserve_flags_and_registers)
   TESTENTRY (arm_transformer_should_be_able_to_replace_call_with_callout)
   TESTENTRY (arm_transformer_should_be_able_to_replace_jumpout_with_callout)
   TESTENTRY (arm_many_callouts_should_not_overflow_literal_pool)
@@ -226,6 +229,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_backpatch_should_only_rewrite_a_link_literal)
   TESTENTRY (thumb_backpatch_should_only_rewrite_a_link_literal)
   TESTENTRY (thumb1_backpatch_should_only_rewrite_a_link_literal)
+  TESTENTRY (absolute_thumb1_backpatch_should_only_rewrite_a_link_literal)
   TESTENTRY (arm_entry_should_be_rerouted_while_executing)
   TESTENTRY (thumb_entry_should_be_rerouted_while_executing)
   TESTENTRY (arm_callout_should_be_able_to_write_scratch_registers)
@@ -292,6 +296,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_clone3_child_should_start_unfollowed)
   TESTENTRY (arm_clone_child_should_keep_registers_and_flags)
   TESTENTRY (thumb_clone_child_should_keep_registers_and_flags)
+  TESTENTRY (absolute_thumb_clone_child_should_keep_registers_and_flags)
+  TESTENTRY (absolute_thumb1_clone_child_should_keep_registers_and_flags)
   TESTENTRY (arm_clone3_child_should_keep_registers_and_flags)
   TESTENTRY (thumb_clone3_child_should_keep_registers_and_flags)
   TESTENTRY (arm_vfork_child_should_start_unfollowed)
@@ -1023,6 +1029,13 @@ TESTCODE (thumb_nested_call,
   0x00, 0xbd              /* pop {pc}        */
 );
 
+TESTCASE (absolute_arm_nested_call_events_generated)
+{
+  _gum_stalker_force_absolute_addressing (fixture->stalker);
+
+  test_arm_stalker_arm_nested_call_events_generated (fixture, data);
+}
+
 TESTCASE (thumb_nested_call_events_generated)
 {
   GumAddress func;
@@ -1046,6 +1059,13 @@ TESTCASE (thumb_nested_call_events_generated)
   GUM_ASSERT_EVENT_ADDR (call, 3, location, func + 10 + 1);
   GUM_ASSERT_EVENT_ADDR (call, 3, target, func + 26 + 1);
   GUM_ASSERT_EVENT_ADDR (call, 3, depth, 1);
+}
+
+TESTCASE (absolute_thumb_nested_call_events_generated)
+{
+  _gum_stalker_force_absolute_addressing (fixture->stalker);
+
+  test_arm_stalker_thumb_nested_call_events_generated (fixture, data);
 }
 
 TESTCASE (arm_nested_ret_events_generated)
@@ -5430,6 +5450,15 @@ TESTCASE (thumb1_callout_should_preserve_flags_and_registers)
       data);
 }
 
+TESTCASE (absolute_thumb1_callout_should_preserve_flags_and_registers)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+  _gum_stalker_force_absolute_addressing (fixture->stalker);
+
+  test_arm_stalker_thumb_callout_should_preserve_flags_and_registers (fixture,
+      data);
+}
+
 static void
 transform_thumb_flag_probes (GumStalkerIterator * iterator,
                              GumStalkerOutput * output,
@@ -5760,6 +5789,15 @@ TESTCASE (thumb_backpatch_should_only_rewrite_a_link_literal)
 TESTCASE (thumb1_backpatch_should_only_rewrite_a_link_literal)
 {
   _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_arm_stalker_thumb_backpatch_should_only_rewrite_a_link_literal (fixture,
+      data);
+}
+
+TESTCASE (absolute_thumb1_backpatch_should_only_rewrite_a_link_literal)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+  _gum_stalker_force_absolute_addressing (fixture->stalker);
 
   test_arm_stalker_thumb_backpatch_should_only_rewrite_a_link_literal (fixture,
       data);
@@ -9008,6 +9046,23 @@ TESTCASE (arm_clone_child_should_keep_registers_and_flags)
 
 TESTCASE (thumb_clone_child_should_keep_registers_and_flags)
 {
+  test_clone_child_keeps_registers_and_flags (fixture,
+      DUP_TESTCODE (thumb_clone_probe_spawner) + 1, __NR_clone);
+}
+
+TESTCASE (absolute_thumb_clone_child_should_keep_registers_and_flags)
+{
+  _gum_stalker_force_absolute_addressing (fixture->stalker);
+
+  test_clone_child_keeps_registers_and_flags (fixture,
+      DUP_TESTCODE (thumb_clone_probe_spawner) + 1, __NR_clone);
+}
+
+TESTCASE (absolute_thumb1_clone_child_should_keep_registers_and_flags)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+  _gum_stalker_force_absolute_addressing (fixture->stalker);
+
   test_clone_child_keeps_registers_and_flags (fixture,
       DUP_TESTCODE (thumb_clone_probe_spawner) + 1, __NR_clone);
 }

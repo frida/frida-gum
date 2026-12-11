@@ -10,10 +10,12 @@
 #include "gum-init.h"
 #include "gumarmreg.h"
 #include "gumarmreader.h"
+#include "gumarmwriter-priv.h"
 #include "gumcodestore-priv.h"
 #include "gummemory.h"
 #include "gumunwindbroker-priv.h"
 #include "gumthumbreader.h"
+#include "gumthumbwriter-priv.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -543,6 +545,12 @@ static void gum_exec_ctx_write_thumb_epilog_and_resume (GumExecCtx * ctx,
     GumThumbWriter * cw);
 static void gum_exec_ctx_write_thumb_epilog_and_resume_in_arm (
     GumExecCtx * ctx, GumThumbWriter * cw);
+static void gum_arm_writer_init_within_thumb (GumArmWriter * aw,
+    GumThumbWriter * tw);
+static void gum_exec_ctx_write_arm_helper_call (GumArmWriter * cw,
+    gconstpointer helper);
+static void gum_exec_ctx_write_arm_helper_jump (GumArmWriter * cw,
+    gconstpointer helper);
 static void gum_exec_ctx_write_thumb_store_app_stack (GumThumbWriter * cw);
 static void gum_exec_ctx_write_thumb_restore_registers (GumExecCtx * ctx,
     GumThumbWriter * cw);
@@ -5301,15 +5309,13 @@ gum_exec_ctx_write_thumb_prolog_in_arm (GumExecCtx * ctx,
 
   gum_thumb_writer_put_arm_veneer_entry (cw);
 
-  gum_arm_writer_init (&aw, cw->code);
-  aw.cpu_features = cw->cpu_features;
-  aw.pc = cw->pc;
+  gum_arm_writer_init_within_thumb (&aw, cw);
 
   gum_exec_ctx_write_arm_load_frame (ctx, &aw, ARM_REG_R3);
   gum_arm_writer_put_str_reg_reg_offset (&aw, ARM_REG_LR, ARM_REG_R3,
       G_STRUCT_OFFSET (GumExecCtxFrame, prolog_lr));
-  gum_arm_writer_put_bl_imm (&aw,
-      GUM_ADDRESS (ctx->store->helpers[GUM_HELPER_THUMB_PROLOG]));
+  gum_exec_ctx_write_arm_helper_call (&aw,
+      ctx->store->helpers[GUM_HELPER_THUMB_PROLOG]);
   gum_arm_writer_flush (&aw);
 
   gum_thumb_writer_skip (cw, gum_arm_writer_offset (&aw));
@@ -5429,12 +5435,10 @@ gum_exec_ctx_write_thumb_epilog_in_arm (GumExecCtx * ctx,
 
   gum_thumb_writer_put_arm_veneer_entry (cw);
 
-  gum_arm_writer_init (&aw, cw->code);
-  aw.cpu_features = cw->cpu_features;
-  aw.pc = cw->pc;
+  gum_arm_writer_init_within_thumb (&aw, cw);
 
-  gum_arm_writer_put_bl_imm (&aw,
-      GUM_ADDRESS (ctx->store->helpers[GUM_HELPER_THUMB_EPILOG]));
+  gum_exec_ctx_write_arm_helper_call (&aw,
+      ctx->store->helpers[GUM_HELPER_THUMB_EPILOG]);
   gum_arm_writer_put_ldr_reg_reg_offset (&aw, ARM_REG_SP, ARM_REG_SP,
       G_STRUCT_OFFSET (GumExecCtxFrame, app_stack));
   gum_arm_writer_put_ldr_reg_address (&aw, ARM_REG_PC, (aw.pc + 8) | 1);
@@ -5472,16 +5476,58 @@ gum_exec_ctx_write_thumb_epilog_and_resume_in_arm (GumExecCtx * ctx,
 
   gum_thumb_writer_put_arm_veneer_entry (cw);
 
-  gum_arm_writer_init (&aw, cw->code);
-  aw.cpu_features = cw->cpu_features;
-  aw.pc = cw->pc;
+  gum_arm_writer_init_within_thumb (&aw, cw);
 
-  gum_arm_writer_put_b_imm (&aw, GUM_ADDRESS (
-      ctx->store->helpers[GUM_HELPER_THUMB_EPILOG_AND_RESUME]));
+  gum_exec_ctx_write_arm_helper_jump (&aw,
+      ctx->store->helpers[GUM_HELPER_THUMB_EPILOG_AND_RESUME]);
   gum_arm_writer_flush (&aw);
 
   gum_thumb_writer_skip (cw, gum_arm_writer_offset (&aw));
   gum_arm_writer_clear (&aw);
+}
+
+static void
+gum_arm_writer_init_within_thumb (GumArmWriter * aw,
+                                  GumThumbWriter * tw)
+{
+  gum_arm_writer_init (aw, tw->code);
+  aw->pc = tw->pc;
+  aw->cpu_features = tw->cpu_features;
+  aw->reference_log = tw->reference_log;
+  aw->call_addressing = tw->call_addressing;
+}
+
+static void
+gum_exec_ctx_write_arm_helper_call (GumArmWriter * cw,
+                                    gconstpointer helper)
+{
+  if (cw->call_addressing == GUM_ARM_ADDRESSING_RELATIVE)
+  {
+    gum_arm_writer_put_bl_imm (cw, GUM_ADDRESS (helper));
+    return;
+  }
+
+  cw->literal_commit_inhibit++;
+  gum_arm_writer_put_instruction (cw, 0xe28fe004); /* add lr, pc, #4    */
+  gum_arm_writer_put_instruction (cw, 0xe51ff004); /* ldr pc, [pc, #-4] */
+  _gum_arm_writer_put_address (cw, GUM_ADDRESS (helper));
+  cw->literal_commit_inhibit--;
+}
+
+static void
+gum_exec_ctx_write_arm_helper_jump (GumArmWriter * cw,
+                                    gconstpointer helper)
+{
+  if (cw->call_addressing == GUM_ARM_ADDRESSING_RELATIVE)
+  {
+    gum_arm_writer_put_b_imm (cw, GUM_ADDRESS (helper));
+    return;
+  }
+
+  cw->literal_commit_inhibit++;
+  gum_arm_writer_put_instruction (cw, 0xe51ff004); /* ldr pc, [pc, #-4] */
+  _gum_arm_writer_put_address (cw, GUM_ADDRESS (helper));
+  cw->literal_commit_inhibit--;
 }
 
 static void
@@ -5698,7 +5744,7 @@ gum_exec_ctx_write_thumb_arm_sync_shadow (GumExecCtx * ctx,
                                           GumThumbWriter * cw,
                                           GumAddress return_address)
 {
-  guint32 literals[3];
+  GumAddress resume;
   guint i;
 
   gum_thumb_writer_put_arm_veneer_entry (cw);
@@ -5717,10 +5763,10 @@ gum_exec_ctx_write_thumb_arm_sync_shadow (GumExecCtx * ctx,
   gum_thumb_writer_put_arm_instruction (cw,
       0xe59ff004); /* ldr pc, [pc, #4] */
 
-  literals[0] = GPOINTER_TO_SIZE (ctx->frame);
-  literals[1] = return_address;
-  literals[2] = (cw->pc + sizeof (literals)) | 1;
-  gum_thumb_writer_put_bytes (cw, (const guint8 *) literals, sizeof (literals));
+  resume = (cw->pc + (3 * sizeof (guint32))) | 1;
+  _gum_thumb_writer_put_address (cw, GUM_ADDRESS (ctx->frame));
+  _gum_thumb_writer_put_address (cw, return_address);
+  _gum_thumb_writer_put_address (cw, resume);
 }
 
 #ifdef HAVE_LINUX
@@ -5743,21 +5789,22 @@ static void
 gum_exec_ctx_write_arm_leave_if_cloned_child (GumArmWriter * cw,
                                               gconstpointer child_resume_at)
 {
-  guint32 resume_at = GPOINTER_TO_SIZE (child_resume_at);
-  guint16 code[] = {
+  const guint16 head[] = {
     GUINT16_TO_LE (0xf003), GUINT16_TO_LE (0xe24f), /* sub pc, pc, #3 */
     GUINT16_TO_LE (0xb920),                         /* cbnz r0, parent */
     GUINT16_TO_LE (0xf8df), GUINT16_TO_LE (0xf004), /* ldr.w pc, resume_at */
     GUINT16_TO_LE (0xbf00),                         /* nop */
-    /* resume_at: */
-    0x0000, 0x0000,
-    /* parent: */
+  };
+  const guint16 parent[] = {
     GUINT16_TO_LE (0x4778),                         /* bx pc */
     GUINT16_TO_LE (0xbf00),                         /* nop */
   };
 
-  memcpy (&code[6], &resume_at, sizeof (resume_at));
-  gum_arm_writer_put_bytes (cw, (const guint8 *) code, sizeof (code));
+  cw->literal_commit_inhibit++;
+  gum_arm_writer_put_bytes (cw, (const guint8 *) head, sizeof (head));
+  _gum_arm_writer_put_address (cw, GUM_ADDRESS (child_resume_at));
+  gum_arm_writer_put_bytes (cw, (const guint8 *) parent, sizeof (parent));
+  cw->literal_commit_inhibit--;
 }
 
 # endif
@@ -7150,9 +7197,7 @@ gum_exec_block_write_thumb_svc_in_arm (GumExecBlock * block,
   gum_thumb_writer_commit_literals (cw);
   gum_thumb_writer_put_arm_veneer_entry (cw);
 
-  gum_arm_writer_init (&aw, cw->code);
-  aw.cpu_features = cw->cpu_features;
-  aw.pc = cw->pc;
+  gum_arm_writer_init_within_thumb (&aw, cw);
 
   gum_exec_block_write_arm_svc_dispatch (ctx, &aw, svc, clone_code,
       aw.code + 1);
@@ -7164,9 +7209,7 @@ gum_exec_block_write_thumb_svc_in_arm (GumExecBlock * block,
   gum_thumb_writer_skip (cw, gum_arm_writer_offset (&aw));
   gum_arm_writer_clear (&aw);
 
-  gum_arm_writer_init (&asw, cws->code);
-  asw.cpu_features = cws->cpu_features;
-  asw.pc = cws->pc;
+  gum_arm_writer_init_within_thumb (&asw, cws);
 
   gum_exec_block_write_arm_clone_svc (ctx, &asw, svc, done,
       GUM_ADDRESS (gc->instruction->end + 1));
@@ -7808,15 +7851,14 @@ gum_exec_block_write_arm_link_site (GumExecBlock * block,
                                     GumGeneratorContext * gc)
 {
   GumArmWriter * cw = gc->arm_writer;
-  guint32 slow_code = gc->arm_slow_writer->pc;
+  GumAddress slow_code = gc->arm_slow_writer->pc;
   gsize link_offset;
 
   gum_arm_writer_commit_literals (cw);
 
   gum_arm_writer_put_instruction (cw, 0xe51ff004); /* ldr pc, [pc, #-4] */
   link_offset = cw->pc - GUM_ADDRESS (block->code_start);
-  gum_arm_writer_put_bytes (cw, (const guint8 *) &slow_code,
-      sizeof (slow_code));
+  _gum_arm_writer_put_address (cw, slow_code);
 
   return link_offset;
 }
@@ -7826,7 +7868,7 @@ gum_exec_block_write_thumb_link_site (GumExecBlock * block,
                                       GumGeneratorContext * gc)
 {
   GumThumbWriter * cw = gc->thumb_writer;
-  guint32 slow_code = gc->thumb_slow_writer->pc | 1;
+  GumAddress slow_code = gc->thumb_slow_writer->pc | 1;
   gsize link_offset;
 
   gum_thumb_writer_commit_literals (cw);
@@ -7845,8 +7887,7 @@ gum_exec_block_write_thumb_link_site (GumExecBlock * block,
         0xf8df, 0xf000); /* ldr pc, [pc] */
   }
   link_offset = cw->pc - GUM_ADDRESS (block->code_start);
-  gum_thumb_writer_put_bytes (cw, (const guint8 *) &slow_code,
-      sizeof (slow_code));
+  _gum_thumb_writer_put_address (cw, slow_code);
 
   return link_offset;
 }
