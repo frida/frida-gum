@@ -39,6 +39,9 @@ static gboolean gum_x86_relocator_rewrite_conditional_branch (
     GumX86Relocator * self, GumCodeGenCtx * ctx);
 static gboolean gum_x86_relocator_rewrite_if_rip_relative (
     GumX86Relocator * self, GumCodeGenCtx * ctx);
+static void gum_x86_relocator_log_reference (GumX86Writer * cw,
+    GumX86ReferenceKind kind, GumAddress field, GumAddress pc,
+    GumAddress target);
 static void gum_code_gen_ctx_put_spill (GumCodeGenCtx * ctx, GumX86Reg reg);
 static void gum_code_gen_ctx_put_unspill (GumCodeGenCtx * ctx, GumX86Reg reg);
 
@@ -551,6 +554,8 @@ gum_x86_relocator_rewrite_unconditional_branch (GumX86Relocator * self,
       else
       {
         gum_x86_writer_put_push_u32 (cw, ctx->pc);
+        gum_x86_relocator_log_reference (cw, GUM_X86_REFERENCE_ADDRESS,
+            cw->pc - 4, cw->pc, ctx->pc);
       }
 
       return TRUE;
@@ -558,7 +563,7 @@ gum_x86_relocator_rewrite_unconditional_branch (GumX86Relocator * self,
     else if (gum_x86_call_try_parse_get_pc_thunk (insn,
         self->output->target_cpu, &pc_reg))
     {
-      gum_x86_writer_put_mov_reg_u32 (cw, pc_reg, ctx->pc);
+      gum_x86_writer_put_mov_reg_address (cw, pc_reg, ctx->pc);
       return TRUE;
     }
   }
@@ -629,6 +634,7 @@ gum_x86_relocator_rewrite_conditional_branch (GumX86Relocator * self,
           GSIZE_TO_POINTER (target), GUM_NO_HINT);
     }
     else if (is_short_only ||
+        ctx->code_writer->addressing == GUM_X86_ADDRESSING_ABSOLUTE ||
         !gum_x86_writer_put_jcc_near (ctx->code_writer, ctx->insn->id,
           GSIZE_TO_POINTER (target), GUM_NO_HINT))
     {
@@ -693,12 +699,15 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   address = ctx->pc + x86->disp;
   offset = address - (cw->pc + insn->size);
 
-  if (offset >= G_MININT32 && offset <= G_MAXINT32)
+  if (cw->addressing == GUM_X86_ADDRESSING_RELATIVE &&
+      offset >= G_MININT32 && offset <= G_MAXINT32)
   {
     const gint32 raw_offset = GINT32_TO_LE ((gint32) offset);
     gum_memcpy (code, insn->bytes, insn->size);
     gum_memcpy (code + x86->encoding.disp_offset, &raw_offset,
         sizeof (raw_offset));
+    gum_x86_relocator_log_reference (cw, GUM_X86_REFERENCE_PC_RELATIVE,
+        cw->pc + x86->encoding.disp_offset, cw->pc + insn->size, address);
     gum_x86_writer_put_bytes (cw, code, insn->size);
     return TRUE;
   }
@@ -712,6 +721,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
     } i32;
     gint32 distance;
     guint64 * return_address_placeholder = NULL;
+    guint return_address_reference = 0;
 
     gum_memcpy (i32.bytes, insn->bytes + insn->size - sizeof (gint32),
         sizeof (i32.bytes));
@@ -722,6 +732,8 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
       gum_x86_writer_put_push_reg (cw, GUM_X86_RAX);
       gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RAX, 0);
       return_address_placeholder = (guint64 *) (cw->code - sizeof (guint64));
+      if (cw->reference_log != NULL)
+        return_address_reference = cw->reference_log->length - 1;
       gum_x86_writer_put_xchg_reg_reg_ptr (cw, GUM_X86_RAX, GUM_X86_RSP);
     }
 
@@ -734,6 +746,13 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
     if (insn->id == X86_INS_CALL)
     {
       *return_address_placeholder = cw->pc;
+
+      if (cw->reference_log != NULL)
+      {
+        GumX86Reference * reference = gum_metal_array_element_at (
+            cw->reference_log, return_address_reference);
+        reference->target = cw->pc;
+      }
     }
 
     return TRUE;
@@ -822,6 +841,26 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   }
 
   return TRUE;
+}
+
+static void
+gum_x86_relocator_log_reference (GumX86Writer * cw,
+                                 GumX86ReferenceKind kind,
+                                 GumAddress field,
+                                 GumAddress pc,
+                                 GumAddress target)
+{
+  GumX86Reference * reference;
+
+  if (cw->reference_log == NULL)
+    return;
+
+  reference = gum_metal_array_append (cw->reference_log);
+  reference->kind = kind;
+  reference->size = 4;
+  reference->field = field;
+  reference->pc = pc;
+  reference->target = target;
 }
 
 static void

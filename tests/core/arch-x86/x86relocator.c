@@ -47,6 +47,10 @@ TESTLIST_BEGIN (x86relocator)
   TESTENTRY (rip_relative_cmpxchg)
   TESTENTRY (rip_relative_call)
   TESTENTRY (rip_relative_adjust_offset)
+  TESTENTRY (rip_relative_move_should_log_reference)
+  TESTENTRY (rip_relative_move_with_absolute_addressing)
+  TESTENTRY (rip_relative_call_with_absolute_addressing)
+  TESTENTRY (jcc_near_outside_block_with_absolute_addressing)
 #endif
 TESTLIST_END ()
 
@@ -1025,6 +1029,186 @@ TESTCASE (rip_relative_adjust_offset)
   gum_x86_relocator_read_one (&fixture->rl, NULL);
   gum_x86_relocator_write_one (&fixture->rl);
   assert_output_equals (expected_output);
+}
+
+TESTCASE (rip_relative_move_should_log_reference)
+{
+  const guint8 input[] = {
+    0x83, 0x3d, 0x10, 0x00, 0x00, 0x00, /* cmp dword [rip + 0x10], 5 */
+          0x05
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  const GumAddress target = GUM_ADDRESS (input) + sizeof (input) + 0x10;
+  guint8 expected_output[] = {
+    0x83, 0x3d, 0x00, 0x00, 0x00, 0x00, /* cmp dword [rip + x], 5    */
+          0x05
+  };
+  GumMetalArray log;
+
+  *((gint32 *) (gpointer) (expected_output + 2)) =
+      GINT32_TO_LE ((gint32) (target - (output + sizeof (expected_output))));
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  fixture->cw.reference_log = &log;
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmpuint (log.length, ==, 1);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      output + 2, output + 7, target);
+
+  fixture->cw.reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (rip_relative_move_with_absolute_addressing)
+{
+  const guint8 input[] = {
+    0x8b, 0x15, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rip + 1] */
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  guint8 expected_output[] = {
+    0x50,                               /* push rax           */
+    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>     */
+                0xff, 0xff, 0xff, 0xff,
+    0x8b, 0x90, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rax + 1] */
+    0x58                                /* pop rax            */
+  };
+  GumMetalArray log;
+
+  *((gpointer *) (gpointer) (expected_output + 3)) = (gpointer) (input + 6);
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  fixture->cw.reference_log = &log;
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmpuint (log.length, ==, 1);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_ADDRESS, 8,
+      output + 3, output + 11, GUM_ADDRESS (input + 6));
+
+  fixture->cw.reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (rip_relative_call_with_absolute_addressing)
+{
+  const guint8 input[] = {
+    0xff, 0x15,                   /* call [rip + 0x1234] */
+          0x34, 0x12, 0x00, 0x00
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  const GumAddress target_slot = GUM_ADDRESS (input) + sizeof (input) + 0x1234;
+  guint8 expected_output[] = {
+    0x50,                         /* push rax */
+    0x48, 0xb8,                   /* movabs rax, <return_address> */
+          0x00, 0x00, 0x00, 0x00,
+          0x00, 0x00, 0x00, 0x00,
+    0x48, 0x87, 0x04, 0x24,       /* xchg qword [rsp], rax */
+
+    0x50,                         /* push rax */
+    0x48, 0xb8,                   /* movabs rax, <target_slot> */
+          0x00, 0x00, 0x00, 0x00,
+          0x00, 0x00, 0x00, 0x00,
+    0x48, 0x8b, 0x40, 0x00,       /* mov rax, qword [rax] */
+    0x48, 0x87, 0x04, 0x24,       /* xchg qword [rsp], rax */
+    0xc3,                         /* ret */
+    /* return_address: */
+  };
+  const GumAddress return_address = output + sizeof (expected_output);
+  GumMetalArray log;
+
+  *((guint64 *) (gpointer) (expected_output + 3)) =
+      GUINT64_TO_LE (return_address);
+  *((guint64 *) (gpointer) (expected_output + 18)) =
+      GUINT64_TO_LE (target_slot);
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  fixture->cw.reference_log = &log;
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_UNIX);
+  SETUP_RELOCATOR_WITH (input);
+
+  g_assert_cmpuint (gum_x86_relocator_read_one (&fixture->rl, NULL), ==, 6);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmpuint (log.length, ==, 2);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_ADDRESS, 8,
+      output + 3, output + 11, return_address);
+  assert_reference_equals (&log, 1, GUM_X86_REFERENCE_ADDRESS, 8,
+      output + 18, output + 26, target_slot);
+
+  fixture->cw.reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (jcc_near_outside_block_with_absolute_addressing)
+{
+  const guint8 input[] = {
+    0x0f, 0x84, 0xda, 0x00, 0x00, 0x00, /* jz +218 */
+    0xc3                                /* retn    */
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  const GumAddress target = GUM_ADDRESS (input) + 6 + 218;
+  guint8 expected_output[] = {
+    0x74, 0x02,                         /* jz is_true           */
+    0xeb, 0x10,                         /* jmp is_false         */
+  /* is_true: */
+    0xff, 0x25, 0x02, 0x00, 0x00, 0x00, /* jmp qword [rip + 2]  */
+    0x0f, 0x0b,                         /* ud2                  */
+    0x00, 0x00, 0x00, 0x00,             /* <target>             */
+    0x00, 0x00, 0x00, 0x00,
+  /* is_false: */
+    0xc3                                /* retn                 */
+  };
+  GumMetalArray log;
+
+  *((guint64 *) (gpointer) (expected_output + 12)) = GUINT64_TO_LE (target);
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  fixture->cw.reference_log = &log;
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_all (&fixture->rl);
+  gum_x86_writer_flush (&fixture->cw);
+  assert_output_equals (expected_output);
+
+  g_assert_cmpuint (log.length, ==, 1);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_ADDRESS, 8,
+      output + 12, output + 20, target);
+
+  fixture->cw.reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+static void
+assert_reference_equals (GumMetalArray * log,
+                         guint index,
+                         GumX86ReferenceKind kind,
+                         guint size,
+                         GumAddress field,
+                         GumAddress pc,
+                         GumAddress target)
+{
+  const GumX86Reference * reference = gum_metal_array_element_at (log, index);
+
+  g_assert_cmpuint (reference->kind, ==, kind);
+  g_assert_cmpuint (reference->size, ==, size);
+  g_assert_cmphex (reference->field, ==, field);
+  g_assert_cmphex (reference->pc, ==, pc);
+  g_assert_cmphex (reference->target, ==, target);
 }
 
 #endif
