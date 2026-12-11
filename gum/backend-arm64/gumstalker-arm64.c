@@ -4196,6 +4196,16 @@ _gum_stalker_generated_code_is_thread_agnostic (void)
   return _gum_stalker_exec_ctx_slot.has_layout;
 }
 
+#ifdef GUM_HAVE_STALKER_CACHE
+
+gboolean
+_gum_stalker_can_cache_generated_code (GError ** error)
+{
+  return TRUE;
+}
+
+#endif
+
 GumMemoryAccess
 gum_stalker_iterator_get_memory_access (GumStalkerIterator * self)
 {

@@ -181,6 +181,8 @@ G_GNUC_INTERNAL void _gum_stalker_set_cache_obstacle (GumStalker * self,
 G_GNUC_INTERNAL guint _gum_stalker_get_cached_block_loads (GumStalker * self);
 G_GNUC_INTERNAL gboolean _gum_stalker_iterator_find_uncacheable_address (
     GumStalkerIterator * self, GumAddress * address);
+G_GNUC_INTERNAL gboolean _gum_stalker_can_cache_generated_code (
+    GError ** error);
 G_GNUC_INTERNAL guint _gum_stalker_count_summoned_image_blocks (
     GumStalker * self, GumThreadId thread_id, guint * n_blocks);
 G_GNUC_INTERNAL void _gum_stalker_enumerate_current_cache_spans (

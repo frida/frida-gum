@@ -883,6 +883,9 @@ static gboolean
 gum_stalker_identify_own_cache_unit (GumStalker * self,
                                      GError ** error)
 {
+  if (!_gum_stalker_can_cache_generated_code (error))
+    return FALSE;
+
   if (!_gum_stalker_generated_code_is_thread_agnostic () ||
       self->cache_obstacle == GUM_STALKER_CACHE_OBSTACLE_EXEC_CTX_SLOT_LAYOUT)
   {
