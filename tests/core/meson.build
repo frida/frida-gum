@@ -77,6 +77,7 @@ if host_arch in ['x86', 'x86_64']
   core_sources += [
     'arch-x86' / 'x86reader.c',
     'arch-x86' / 'stalker-x86.c',
+    'stalker-cache.c',
   ]
   if host_os == 'macos'
     core_sources += [
@@ -98,6 +99,7 @@ if host_arch == 'arm64'
     'arch-arm64' / 'arm64reader.c',
     'arch-arm64' / 'interceptor-arm64.c',
     'arch-arm64' / 'stalker-arm64.c',
+    'stalker-cache.c',
   ]
   if host_os_family == 'darwin'
     core_sources += [

@@ -263,6 +263,9 @@ main (gint argc, gchar * argv[])
 #if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
     TESTLIST_REGISTER (stalker);
 #endif
+#if defined (HAVE_I386) || defined (HAVE_ARM64)
+    TESTLIST_REGISTER (stalker_cache);
+#endif
 #ifdef HAVE_MACOS
     TESTLIST_REGISTER (stalker_macos);
 #endif
