@@ -6962,6 +6962,7 @@ gum_exec_block_write_thumb_handle_not_taken (GumExecBlock * block,
   GumThumbWriter * cw = gc->thumb_writer;
   gconstpointer cb_not_taken = cw->code + 1;
   gconstpointer taken = cw->code + 2;
+  gconstpointer not_taken = cw->code + 3;
   gsize link_offset;
 
   if (cc_reg != ARM_REG_INVALID)
@@ -6976,6 +6977,13 @@ gum_exec_block_write_thumb_handle_not_taken (GumExecBlock * block,
     gum_thumb_writer_put_b_label_wide (cw, taken);
 
     gum_thumb_writer_put_label (cw, cb_not_taken);
+  }
+  else if (cc != ARM_CC_AL && (cw->cpu_features & GUM_CPU_THUMB2) == 0)
+  {
+    gum_thumb_writer_commit_literals (cw);
+    gum_thumb_writer_put_b_cond_label (cw, ((cc - 1) ^ 1) + 1, not_taken);
+    gum_thumb_writer_put_b_label (cw, taken);
+    gum_thumb_writer_put_label (cw, not_taken);
   }
   else if (cc != ARM_CC_AL)
   {
