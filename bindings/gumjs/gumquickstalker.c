@@ -11,6 +11,7 @@
 
 #include <string.h>
 #include <glib/gprintf.h>
+#include <gum/gumstalker-priv.h>
 
 #define GUM_QUICK_TYPE_TRANSFORMER (gum_quick_transformer_get_type ())
 #define GUM_QUICK_TRANSFORMER_CAST(obj) ((GumQuickTransformer *) (obj))
@@ -36,6 +37,9 @@ struct _GumQuickTransformer
 
   GumThreadId thread_id;
   JSValue callback;
+  gboolean cacheable;
+  GumQuickCallout * callouts;
+  guint n_callouts;
 
   GumQuickStalker * parent;
 };
@@ -48,6 +52,8 @@ struct _GumQuickTransformerClass
 struct _GumQuickIterator
 {
   GumStalkerIterator * handle;
+  GumQuickTransformer * transformer;
+  gboolean marked_uncacheable;
   GumQuickInstructionValue * instruction;
 
   GumQuickStalker * parent;
@@ -106,6 +112,11 @@ GUMJS_DECLARE_FUNCTION (gumjs_stalker_follow)
 static gboolean gum_quick_cache_regions_get (JSContext * ctx, JSValue val,
     GumQuickCore * core, GArray ** regions);
 static void gum_quick_cache_region_clear (GumStalkerCacheRegion * region);
+static gboolean gum_quick_transformer_declare_callouts (
+    GumQuickTransformer * self, JSContext * ctx, JSValue callouts,
+    GumQuickCore * core);
+static void gum_quick_transformer_add_callout_region (
+    GumQuickTransformer * self, GArray * regions);
 static GumQuickFollowAnchor * gum_quick_follow_anchor_new (
     GumQuickStalker * parent, GumQuickArgs * args, gconstpointer transform,
     gconstpointer on_event, gconstpointer restore);
@@ -118,6 +129,8 @@ GUMJS_DECLARE_FUNCTION (gumjs_stalker_add_call_probe)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_remove_call_probe)
 GUMJS_DECLARE_FUNCTION (gumjs_stalker_parse)
 
+static gboolean gum_quick_transformer_check_cacheable (
+    GumQuickTransformer * self, GumStalkerIterator * iterator);
 static void gum_quick_transformer_iface_init (gpointer g_iface,
     gpointer iface_data);
 static void gum_quick_transformer_dispose (GObject * object);
@@ -128,10 +141,14 @@ G_DEFINE_TYPE_EXTENDED (GumQuickTransformer,
                         G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_TRANSFORMER,
                             gum_quick_transformer_iface_init))
 
+static GumQuickCallout * gum_quick_stalker_iterator_find_declared_callout (
+    GumQuickIterator * self, JSContext * ctx, JSValue callback);
+
 static JSValue gum_quick_default_iterator_new (GumQuickStalker * parent,
     GumQuickDefaultIterator ** iterator);
 static void gum_quick_default_iterator_reset (GumQuickDefaultIterator * self,
-    GumStalkerIterator * handle, GumStalkerOutput * output);
+    GumQuickTransformer * transformer, GumStalkerIterator * handle,
+    GumStalkerOutput * output);
 GUMJS_DECLARE_FINALIZER (gumjs_default_iterator_finalize)
 GUMJS_DECLARE_GETTER (gumjs_default_iterator_get_memory_access)
 GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_next)
@@ -141,11 +158,13 @@ GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_put_chaining_jump)
 GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_put_chaining_return)
 GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_get_user_data_reg)
 GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_release_user_data_reg)
+GUMJS_DECLARE_FUNCTION (gumjs_default_iterator_mark_uncacheable)
 
 static JSValue gum_quick_special_iterator_new (GumQuickStalker * parent,
     GumQuickSpecialIterator ** iterator);
 static void gum_quick_special_iterator_reset (GumQuickSpecialIterator * self,
-    GumStalkerIterator * handle, GumStalkerOutput * output);
+    GumQuickTransformer * transformer, GumStalkerIterator * handle,
+    GumStalkerOutput * output);
 GUMJS_DECLARE_FINALIZER (gumjs_special_iterator_finalize)
 GUMJS_DECLARE_GETTER (gumjs_special_iterator_get_memory_access)
 GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_next)
@@ -155,6 +174,7 @@ GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_put_chaining_jump)
 GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_put_chaining_return)
 GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_get_user_data_reg)
 GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_release_user_data_reg)
+GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_mark_uncacheable)
 
 static void gum_quick_callout_free (GumQuickCallout * callout);
 static void gum_quick_callout_on_invoke (GumCpuContext * cpu_context,
@@ -239,6 +259,7 @@ static const JSCFunctionListEntry gumjs_default_iterator_entries[] =
   JS_CFUNC_DEF ("getUserDataReg", 0, gumjs_default_iterator_get_user_data_reg),
   JS_CFUNC_DEF ("releaseUserDataReg", 0,
       gumjs_default_iterator_release_user_data_reg),
+  JS_CFUNC_DEF ("markUncacheable", 0, gumjs_default_iterator_mark_uncacheable),
 };
 
 static const JSClassDef gumjs_special_iterator_def =
@@ -261,6 +282,7 @@ static const JSCFunctionListEntry gumjs_special_iterator_entries[] =
   JS_CFUNC_DEF ("getUserDataReg", 0, gumjs_special_iterator_get_user_data_reg),
   JS_CFUNC_DEF ("releaseUserDataReg", 0,
       gumjs_special_iterator_release_user_data_reg),
+  JS_CFUNC_DEF ("markUncacheable", 0, gumjs_special_iterator_mark_uncacheable),
 };
 
 static const JSClassExoticMethods gumjs_probe_args_exotic_methods =
@@ -613,6 +635,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   JSValue cache_regions_val;
   GumStalkerUserDataUse cache_user_data_use;
   gpointer cache_restore;
+  JSValue cache_callouts;
   GError * error = NULL;
   GumStalkerTransformer * transformer;
   GumEventSink * sink;
@@ -625,11 +648,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   so.queue_capacity = parent->queue_capacity;
   so.queue_drain_interval = parent->queue_drain_interval;
 
-  if (!_gum_quick_args_parse (args, "ZF*?uF?F?ppRs?Oup", &thread_id,
+  if (!_gum_quick_args_parse (args, "ZF*?uF?F?ppRs?OupA", &thread_id,
       &transformer_callback_js, &transformer_callback_c, &so.event_mask,
       &so.on_receive, &so.on_call_summary, &so.on_event, &user_data,
       &exclusions, &cache_key, &cache_regions_val, &cache_user_data_use,
-      &cache_restore))
+      &cache_restore, &cache_callouts))
     return JS_EXCEPTION;
 
   if (cache_key != NULL && !gum_stalker_check_cache_support (stalker, &error))
@@ -668,6 +691,23 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     {
       g_clear_object (&transformer);
       return JS_EXCEPTION;
+    }
+
+    if (!JS_IsNull (transformer_callback_js))
+    {
+      GumQuickTransformer * cbt = GUM_QUICK_TRANSFORMER_CAST (transformer);
+
+      cbt->cacheable = TRUE;
+
+      if (!gum_quick_transformer_declare_callouts (cbt, ctx, cache_callouts,
+          core))
+      {
+        g_array_free (cache_regions, TRUE);
+        g_clear_object (&transformer);
+        return JS_EXCEPTION;
+      }
+
+      gum_quick_transformer_add_callout_region (cbt, cache_regions);
     }
 
     cacheable_transformer = gum_stalker_transformer_make_cacheable (
@@ -790,6 +830,49 @@ static void
 gum_quick_cache_region_clear (GumStalkerCacheRegion * region)
 {
   g_free ((gchar *) region->name);
+}
+
+static gboolean
+gum_quick_transformer_declare_callouts (GumQuickTransformer * self,
+                                        JSContext * ctx,
+                                        JSValue callouts,
+                                        GumQuickCore * core)
+{
+  guint n, i;
+
+  if (!_gum_quick_array_get_length (ctx, callouts, core, &n))
+    return FALSE;
+
+  self->callouts = g_new (GumQuickCallout, n);
+
+  for (i = 0; i != n; i++)
+  {
+    GumQuickCallout * callout = &self->callouts[i];
+
+    callout->callback = JS_GetPropertyUint32 (ctx, callouts, i);
+    if (JS_IsException (callout->callback))
+      return FALSE;
+    callout->parent = self->parent;
+
+    self->n_callouts++;
+  }
+
+  return TRUE;
+}
+
+static void
+gum_quick_transformer_add_callout_region (GumQuickTransformer * self,
+                                          GArray * regions)
+{
+  GumStalkerCacheRegion region;
+
+  if (self->n_callouts == 0)
+    return;
+
+  region.name = g_strdup ("gumjs-callouts");
+  region.range.base_address = GUM_ADDRESS (self->callouts);
+  region.range.size = self->n_callouts * sizeof (GumQuickCallout);
+  g_array_append_val (regions, region);
 }
 
 static GumQuickFollowAnchor *
@@ -1106,7 +1189,7 @@ gum_quick_transformer_transform_block (GumStalkerTransformer * transformer,
   GumQuickDefaultIterator * default_iter = NULL;
   GumQuickSpecialIterator * special_iter = NULL;
   JSValue iter_val;
-  gboolean transform_threw_an_exception;
+  gboolean transform_failed;
 
   saved_system_error = gum_thread_get_system_error ();
 
@@ -1115,36 +1198,63 @@ gum_quick_transformer_transform_block (GumStalkerTransformer * transformer,
   if (output->encoding == GUM_INSTRUCTION_DEFAULT)
   {
     default_iter = gum_quick_stalker_obtain_default_iterator (parent);
-    gum_quick_default_iterator_reset (default_iter, iterator, output);
+    gum_quick_default_iterator_reset (default_iter, self, iterator, output);
     iter_val = default_iter->writer.wrapper;
   }
   else
   {
     special_iter = gum_quick_stalker_obtain_special_iterator (parent);
-    gum_quick_special_iterator_reset (special_iter, iterator, output);
+    gum_quick_special_iterator_reset (special_iter, self, iterator, output);
     iter_val = special_iter->writer.wrapper;
   }
 
-  transform_threw_an_exception = !_gum_quick_scope_call_void (&scope,
+  transform_failed = !_gum_quick_scope_call_void (&scope,
       self->callback, JS_UNDEFINED, 1, &iter_val);
+
+  if (!transform_failed && self->cacheable &&
+      !gum_quick_transformer_check_cacheable (self, iterator))
+  {
+    _gum_quick_scope_catch_and_emit (&scope);
+    transform_failed = TRUE;
+  }
 
   if (default_iter != NULL)
   {
-    gum_quick_default_iterator_reset (default_iter, NULL, NULL);
+    gum_quick_default_iterator_reset (default_iter, NULL, NULL, NULL);
     gum_quick_stalker_release_default_iterator (parent, default_iter);
   }
   else
   {
-    gum_quick_special_iterator_reset (special_iter, NULL, NULL);
+    gum_quick_special_iterator_reset (special_iter, NULL, NULL, NULL);
     gum_quick_stalker_release_special_iterator (parent, special_iter);
   }
 
   _gum_quick_scope_leave (&scope);
 
-  if (transform_threw_an_exception)
+  if (transform_failed)
     gum_stalker_unfollow (parent->stalker, self->thread_id);
 
   gum_thread_set_system_error (saved_system_error);
+}
+
+static gboolean
+gum_quick_transformer_check_cacheable (GumQuickTransformer * self,
+                                       GumStalkerIterator * iterator)
+{
+#ifdef GUM_HAVE_STALKER_CACHE
+  GumAddress address;
+
+  if (!_gum_stalker_iterator_find_uncacheable_address (iterator, &address))
+    return TRUE;
+
+  _gum_quick_throw (self->parent->core->ctx, "reference to 0x%"
+      G_GINT64_MODIFIER "x would make this block uncacheable: declare a "
+      "region covering it in cache.regions, or call "
+      "iterator.markUncacheable() first", address);
+  return FALSE;
+#else
+  return TRUE;
+#endif
 }
 
 static void
@@ -1175,6 +1285,7 @@ gum_quick_transformer_dispose (GObject * object)
   GumQuickTransformer * self = GUM_QUICK_TRANSFORMER_CAST (object);
   GumQuickCore * core = self->parent->core;
   GumQuickScope scope;
+  guint i;
 
   _gum_quick_scope_enter (&scope, core);
 
@@ -1183,6 +1294,11 @@ gum_quick_transformer_dispose (GObject * object)
     JS_FreeValue (core->ctx, self->callback);
     self->callback = JS_NULL;
   }
+
+  for (i = 0; i != self->n_callouts; i++)
+    JS_FreeValue (core->ctx, self->callouts[i].callback);
+  g_clear_pointer (&self->callouts, g_free);
+  self->n_callouts = 0;
 
   _gum_quick_scope_leave (&scope);
 
@@ -1194,6 +1310,8 @@ gum_quick_stalker_iterator_init (GumQuickIterator * iter,
                                  GumQuickStalker * parent)
 {
   iter->handle = NULL;
+  iter->transformer = NULL;
+  iter->marked_uncacheable = FALSE;
   iter->instruction = NULL;
 
   iter->parent = parent;
@@ -1201,9 +1319,12 @@ gum_quick_stalker_iterator_init (GumQuickIterator * iter,
 
 static void
 gum_quick_stalker_iterator_reset (GumQuickIterator * self,
+                                  GumQuickTransformer * transformer,
                                   GumStalkerIterator * handle)
 {
   self->handle = handle;
+  self->transformer = transformer;
+  self->marked_uncacheable = FALSE;
 
   if (self->instruction != NULL)
   {
@@ -1269,6 +1390,22 @@ gum_quick_stalker_iterator_put_callout (GumQuickIterator * self,
   {
     GumQuickCallout * callout;
 
+    callout = gum_quick_stalker_iterator_find_declared_callout (self, ctx,
+        callback_js);
+    if (callout != NULL)
+    {
+      gum_stalker_iterator_put_callout (self->handle,
+          (GumStalkerCallout) gum_quick_callout_on_invoke, callout, NULL);
+      return JS_UNDEFINED;
+    }
+
+    if (self->transformer->cacheable && !self->marked_uncacheable)
+    {
+      return _gum_quick_throw_literal (ctx, "undeclared callout would make "
+          "this block uncacheable: declare it in cache.callouts, or call "
+          "iterator.markUncacheable() first");
+    }
+
     callout = g_slice_new (GumQuickCallout);
     callout->callback = JS_DupValue (ctx, callback_js);
     callout->parent = self->parent;
@@ -1284,6 +1421,25 @@ gum_quick_stalker_iterator_put_callout (GumQuickIterator * self,
   }
 
   return JS_UNDEFINED;
+}
+
+static GumQuickCallout *
+gum_quick_stalker_iterator_find_declared_callout (GumQuickIterator * self,
+                                                  JSContext * ctx,
+                                                  JSValue callback)
+{
+  GumQuickTransformer * transformer = self->transformer;
+  guint i;
+
+  for (i = 0; i != transformer->n_callouts; i++)
+  {
+    GumQuickCallout * callout = &transformer->callouts[i];
+
+    if (JS_StrictEq (ctx, callout->callback, callback))
+      return callout;
+  }
+
+  return NULL;
 }
 
 static JSValue
@@ -1332,6 +1488,16 @@ gum_quick_stalker_iterator_put_chaining_return (GumQuickIterator * self,
 }
 
 static JSValue
+gum_quick_stalker_iterator_mark_uncacheable (GumQuickIterator * self,
+                                             JSContext * ctx)
+{
+  gum_stalker_iterator_mark_uncacheable (self->handle);
+  self->marked_uncacheable = TRUE;
+
+  return JS_UNDEFINED;
+}
+
+static JSValue
 gum_quick_default_iterator_new (GumQuickStalker * parent,
                                 GumQuickDefaultIterator ** iterator)
 {
@@ -1365,12 +1531,13 @@ gum_quick_default_iterator_release (GumQuickDefaultIterator * self)
 
 static void
 gum_quick_default_iterator_reset (GumQuickDefaultIterator * self,
+                                  GumQuickTransformer * transformer,
                                   GumStalkerIterator * handle,
                                   GumStalkerOutput * output)
 {
   _gum_quick_default_writer_reset (&self->writer,
       (output != NULL) ? output->writer.instance : NULL);
-  gum_quick_stalker_iterator_reset (&self->iterator, handle);
+  gum_quick_stalker_iterator_reset (&self->iterator, transformer, handle);
 }
 
 static gboolean
@@ -1492,6 +1659,16 @@ GUMJS_DEFINE_FUNCTION (gumjs_default_iterator_release_user_data_reg)
       ctx);
 }
 
+GUMJS_DEFINE_FUNCTION (gumjs_default_iterator_mark_uncacheable)
+{
+  GumQuickDefaultIterator * self;
+
+  if (!gum_quick_default_iterator_get (ctx, this_val, core, &self))
+    return JS_EXCEPTION;
+
+  return gum_quick_stalker_iterator_mark_uncacheable (&self->iterator, ctx);
+}
+
 static JSValue
 gum_quick_special_iterator_new (GumQuickStalker * parent,
                                 GumQuickSpecialIterator ** iterator)
@@ -1526,12 +1703,13 @@ gum_quick_special_iterator_release (GumQuickSpecialIterator * self)
 
 static void
 gum_quick_special_iterator_reset (GumQuickSpecialIterator * self,
+                                  GumQuickTransformer * transformer,
                                   GumStalkerIterator * handle,
                                   GumStalkerOutput * output)
 {
   _gum_quick_special_writer_reset (&self->writer,
       (output != NULL) ? output->writer.instance : NULL);
-  gum_quick_stalker_iterator_reset (&self->iterator, handle);
+  gum_quick_stalker_iterator_reset (&self->iterator, transformer, handle);
 }
 
 static gboolean
@@ -1651,6 +1829,16 @@ GUMJS_DEFINE_FUNCTION (gumjs_special_iterator_release_user_data_reg)
 
   return gum_quick_stalker_iterator_release_user_data_reg (&self->iterator,
       ctx);
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_special_iterator_mark_uncacheable)
+{
+  GumQuickSpecialIterator * self;
+
+  if (!gum_quick_special_iterator_get (ctx, this_val, core, &self))
+    return JS_EXCEPTION;
+
+  return gum_quick_stalker_iterator_mark_uncacheable (&self->iterator, ctx);
 }
 
 static void
