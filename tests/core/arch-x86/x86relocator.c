@@ -50,6 +50,7 @@ TESTLIST_BEGIN (x86relocator)
   TESTENTRY (rip_relative_move_should_log_reference)
   TESTENTRY (rip_relative_move_with_absolute_addressing)
   TESTENTRY (rip_relative_call_with_absolute_addressing)
+  TESTENTRY (rip_relative_with_rex_b_and_absolute_addressing)
   TESTENTRY (jcc_near_outside_block_with_absolute_addressing)
 #endif
 TESTLIST_END ()
@@ -1097,6 +1098,32 @@ TESTCASE (rip_relative_move_with_absolute_addressing)
 
   fixture->cw.reference_log = NULL;
   gum_metal_array_free (&log);
+}
+
+TESTCASE (rip_relative_with_rex_b_and_absolute_addressing)
+{
+  const guint8 input[] = {
+    0x41, 0x8b, 0x15, 0x01, 0x00, 0x00, /* mov edx, [rip + 1] (REX.B) */
+          0x00,
+  };
+  guint8 expected_output[] = {
+    0x50,                               /* push rax                   */
+    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>             */
+                0xff, 0xff, 0xff, 0xff,
+    0x40, 0x8b, 0x90, 0x01, 0x00, 0x00, /* mov edx, [rax + 1]         */
+          0x00,
+    0x58                                /* pop rax                    */
+  };
+
+  *((gpointer *) (gpointer) (expected_output + 3)) = (gpointer) (input + 7);
+
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
 }
 
 TESTCASE (rip_relative_call_with_absolute_addressing)
