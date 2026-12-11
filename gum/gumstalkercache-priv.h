@@ -47,6 +47,8 @@ struct _GumStalkerCacheModule
   const guint8 * id;
   GumAddress base;
   gsize size;
+  const GumStalkerCacheSegment * segments;
+  guint n_segments;
 };
 
 struct _GumStalkerCacheTarget
@@ -114,6 +116,9 @@ G_GNUC_INTERNAL gboolean _gum_stalker_cache_module_tracker_identify_module (
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_identify_mapping (
     const gchar * line, guint8 * id);
 #endif
+
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_describe_own_module (
+    GumFoundStalkerCacheModuleFunc func, gpointer user_data);
 
 G_GNUC_INTERNAL void _gum_stalker_cache_query_target (
     GumStalkerCacheTarget * target);

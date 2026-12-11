@@ -706,6 +706,12 @@ gum_block_recorder_serialize (GumBlockRecorder * self,
   guint8 * parts[GUM_N_CODE_PARTS];
   GumAddress part_starts[GUM_N_CODE_PARTS];
 
+  if (!_gum_stalker_cache_unit_covers (self->unit,
+      GUM_ADDRESS (block->real_start) - self->unit->base, block->real_size))
+  {
+    return;
+  }
+
   if ((self->flags & GUM_CACHED_BLOCK_CALL_CHECKED) != 0)
   {
     const GumStalkerCacheUnit * unit;

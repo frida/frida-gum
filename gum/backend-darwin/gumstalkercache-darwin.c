@@ -28,7 +28,7 @@ static void gum_stalker_cache_module_tracker_add_image (
     GumStalkerCacheModuleTracker * self, const struct mach_header_64 * header,
     GumFoundStalkerCacheModuleFunc func, gpointer user_data);
 static gboolean gum_describe_image (const struct mach_header_64 * header,
-    GumStalkerCacheModule * module);
+    GumStalkerCacheSegment * whole, GumStalkerCacheModule * module);
 
 extern const struct mach_header_64 __dso_handle;
 
@@ -97,10 +97,15 @@ _gum_stalker_cache_module_tracker_enumerate_modules (
   if (self->shared_cache_base != 0)
   {
     GumStalkerCacheModule shared_cache;
+    GumStalkerCacheSegment whole;
 
     shared_cache.id = self->shared_cache_id;
     shared_cache.base = self->shared_cache_base;
     shared_cache.size = self->shared_cache_size;
+    whole.offset = 0;
+    whole.size = shared_cache.size;
+    shared_cache.segments = &whole;
+    shared_cache.n_segments = 1;
 
     func (&shared_cache, user_data);
   }
@@ -118,8 +123,9 @@ gum_stalker_cache_module_tracker_add_image (
     gpointer user_data)
 {
   GumStalkerCacheModule module;
+  GumStalkerCacheSegment whole;
 
-  if (!gum_describe_image (header, &module))
+  if (!gum_describe_image (header, &whole, &module))
     return;
 
   if ((header->flags & MH_DYLIB_IN_CACHE) != 0)
@@ -138,6 +144,7 @@ gum_stalker_cache_module_tracker_add_image (
 
 static gboolean
 gum_describe_image (const struct mach_header_64 * header,
+                    GumStalkerCacheSegment * whole,
                     GumStalkerCacheModule * module)
 {
   const guint8 * command;
@@ -182,6 +189,10 @@ gum_describe_image (const struct mach_header_64 * header,
   module->id = id;
   module->base = GUM_ADDRESS (header);
   module->size = end_vmaddr - text_vmaddr;
+  whole->offset = 0;
+  whole->size = module->size;
+  module->segments = whole;
+  module->n_segments = 1;
 
   return TRUE;
 }
@@ -196,17 +207,17 @@ _gum_stalker_cache_module_tracker_identify_module (
 }
 
 gboolean
-_gum_stalker_cache_identify_own_unit (GumStalkerCacheUnit * unit)
+_gum_stalker_cache_describe_own_module (GumFoundStalkerCacheModuleFunc func,
+                                        gpointer user_data)
 {
   GumStalkerCacheModule module;
+  GumStalkerCacheSegment whole;
 
-  gum_describe_image (&__dso_handle, &module);
+  gum_describe_image (&__dso_handle, &whole, &module);
   if (module.id == NULL)
     return FALSE;
 
-  memcpy (unit->id, module.id, sizeof (unit->id));
-  unit->base = module.base;
-  unit->size = module.size;
+  func (&module, user_data);
 
   return TRUE;
 }

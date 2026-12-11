@@ -89,7 +89,7 @@ static void gum_do_run_on_thread_sync (const GumCpuContext * cpu_context,
 
 #ifdef GUM_HAVE_STALKER_CACHE
 static gboolean gum_stalker_identify_own_cache_unit (GumStalker * self,
-    GumStalkerCacheUnit * unit, GError ** error);
+    GError ** error);
 #endif
 
 static void gum_default_stalker_transformer_iface_init (gpointer g_iface,
@@ -842,12 +842,10 @@ gum_stalker_set_cache_dir (GumStalker * self,
 
   if (path != NULL)
   {
-    GumStalkerCacheUnit own_unit;
-
-    if (!gum_stalker_identify_own_cache_unit (self, &own_unit, error))
+    if (!gum_stalker_identify_own_cache_unit (self, error))
       return FALSE;
 
-    cache = _gum_stalker_cache_new (path, &own_unit, error);
+    cache = _gum_stalker_cache_new (path, error);
     if (cache == NULL)
       return FALSE;
   }
@@ -878,14 +876,11 @@ gboolean
 gum_stalker_check_cache_support (GumStalker * self,
                                  GError ** error)
 {
-  GumStalkerCacheUnit own_unit;
-
-  return gum_stalker_identify_own_cache_unit (self, &own_unit, error);
+  return gum_stalker_identify_own_cache_unit (self, error);
 }
 
 static gboolean
 gum_stalker_identify_own_cache_unit (GumStalker * self,
-                                     GumStalkerCacheUnit * unit,
                                      GError ** error)
 {
   if (!_gum_stalker_generated_code_is_thread_agnostic () ||
@@ -897,7 +892,7 @@ gum_stalker_identify_own_cache_unit (GumStalker * self,
     return FALSE;
   }
 
-  if (!_gum_stalker_cache_identify_own_unit (unit) ||
+  if (!_gum_stalker_cache_can_identify_own_unit () ||
       self->cache_obstacle == GUM_STALKER_CACHE_OBSTACLE_OWN_UNIT)
   {
     g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
