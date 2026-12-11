@@ -204,7 +204,7 @@ _gum_cached_block_is_well_formed (const GumCachedBlock * self)
   }
 
   if (header->last_callout_offset != GUM_CACHED_BLOCK_NO_CALLOUT &&
-      (header->last_callout_offset % 8 != 0 ||
+      (header->last_callout_offset % GUM_STALKER_SLOT_ALIGNMENT != 0 ||
        header->last_callout_offset > header->pool_size ||
        header->pool_size - header->last_callout_offset <
           sizeof (GumCalloutEntry)))
@@ -239,7 +239,7 @@ _gum_cached_block_is_well_formed (const GumCachedBlock * self)
   {
     const GumCachedLink * link = &self->links[i];
 
-    if (link->code_offset % sizeof (guint32) != 0 ||
+    if (link->code_offset % GUM_STALKER_FIELD_ALIGNMENT != 0 ||
         link->code_offset >= header->code_size ||
         link->target_unit >= header->n_units)
     {

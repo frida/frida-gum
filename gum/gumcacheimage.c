@@ -350,7 +350,8 @@ gum_cache_image_links_are_valid (const GumCacheImageHeader * header)
   {
     const GumCacheImageLink * link = &links[i];
 
-    if (link->field % sizeof (guint32) != 0 || link->field >= code_size ||
+    if (link->field % GUM_STALKER_FIELD_ALIGNMENT != 0 ||
+        link->field >= code_size ||
         link->source >= n_blocks || link->target >= n_blocks ||
         (i != 0 && link->source < links[i - 1].source))
     {
@@ -380,7 +381,8 @@ gum_cache_image_late_links_are_valid (const GumCacheImageHeader * header)
   {
     const GumCacheImageLateLink * link = &links[i];
 
-    if (link->field % sizeof (guint32) != 0 || link->field >= code_size ||
+    if (link->field % GUM_STALKER_FIELD_ALIGNMENT != 0 ||
+        link->field >= code_size ||
         link->cell % GUM_STALKER_SLOT_ALIGNMENT != 0 ||
         link->cell >= code_size ||
         link->source >= n_blocks ||
