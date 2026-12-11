@@ -33,6 +33,8 @@
 #define GUM_SCRATCH_SLAB_SIZE       16384
 #define GUM_PRIVATE_CODE_RANGE_SIZE (384 * 1024)
 #define GUM_EXEC_BLOCK_MIN_CAPACITY 1024
+#define GUM_EXEC_BLOCK_MIN_SLOW_CAPACITY 2048
+#define GUM_CLONE_SVC_STANZA_COUNT  32
 
 #if __ARM_ARCH >= 7
 # define GUM_ARM_ENTRY_NOP 0xe320f000
@@ -183,7 +185,7 @@ struct _GumExecCtxFrame
   gpointer app_stack;
   gpointer resume_at;
   gpointer spill_lr;
-  guint32 spill_r1;
+  guint32 svc_cpsr;
   gpointer kuh_target;
   gpointer user_data;
   GumExecCtx * ctx;
@@ -500,9 +502,9 @@ static void gum_exec_ctx_write_thumb_sync_shadow_from_live_regs (
 static void gum_exec_ctx_write_thumb_arm_sync_shadow (GumExecCtx * ctx,
     GumThumbWriter * cw, GumAddress return_address);
 #ifdef HAVE_LINUX
-# if __ARM_ARCH >= 7
 static void gum_exec_ctx_write_arm_restore_svc_state (GumExecCtx * ctx,
     GumArmWriter * cw);
+# if __ARM_ARCH >= 7
 static void gum_exec_ctx_write_arm_leave_if_cloned_child (GumArmWriter * cw,
     gconstpointer child_resume_at);
 # endif
@@ -554,6 +556,10 @@ static void gum_exec_block_virtualize_thumb_ret_insn (GumExecBlock * block,
     GumGeneratorContext * gc);
 static void gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
     GumGeneratorContext * gc);
+#if defined (HAVE_LINUX) && __ARM_ARCH < 7
+static void gum_exec_block_write_arm_clone_svc (GumExecBlock * block,
+    GumGeneratorContext * gc, guint32 svc, GumAddress done);
+#endif
 static void gum_exec_block_virtualize_thumb_svc_insn (GumExecBlock * block,
     GumGeneratorContext * gc);
 
@@ -3636,7 +3642,16 @@ gum_stalker_iterator_is_out_of_space (GumStalkerIterator * self)
   GumGeneratorContext * gc = self->generator_context;
   GumSlab * slab = &block->code_slab->slab;
   guint8 * cursor;
-  gsize capacity, snapshot_size, pending_literals_size;
+  gsize capacity, snapshot_size, pending_literals_size, slow_size;
+
+  slow_size = gc->is_thumb
+      ? gum_thumb_writer_offset (gc->thumb_slow_writer)
+      : gum_arm_writer_offset (gc->arm_slow_writer);
+  if (slow_size > GUM_STALKER_BLOCK_WORST_CASE_CAPACITY -
+      GUM_EXEC_BLOCK_MIN_SLOW_CAPACITY)
+  {
+    return TRUE;
+  }
 
   cursor = gc->is_thumb
       ? gum_thumb_writer_cur (gc->thumb_writer)
@@ -5073,8 +5088,6 @@ gum_exec_ctx_write_thumb_arm_sync_shadow (GumExecCtx * ctx,
 
 #ifdef HAVE_LINUX
 
-# if __ARM_ARCH >= 7
-
 static void
 gum_exec_ctx_write_arm_restore_svc_state (GumExecCtx * ctx,
                                           GumArmWriter * cw)
@@ -5086,6 +5099,8 @@ gum_exec_ctx_write_arm_restore_svc_state (GumExecCtx * ctx,
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
       gum_scratch_shadow_offset (ARM_REG_R3));
 }
+
+# if __ARM_ARCH >= 7
 
 static void
 gum_exec_ctx_write_arm_leave_if_cloned_child (GumArmWriter * cw,
@@ -6075,14 +6090,21 @@ static void
 gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
                                         GumGeneratorContext * gc)
 {
-#if defined (HAVE_LINUX) && __ARM_ARCH >= 7
+#ifdef HAVE_LINUX
   GumExecCtx * ctx = gc->ctx;
   GumArmWriter * cw = gc->arm_writer;
   const cs_insn * insn = gc->instruction->ci;
   arm_cc cc = insn->detail->arm.cc;
   gconstpointer check_number = cw->code + 1;
-  gconstpointer clone = cw->code + 2;
-  gconstpointer done = cw->code + 3;
+  gconstpointer done = cw->code + 2;
+# if __ARM_ARCH >= 7
+  gconstpointer clone = cw->code + 3;
+# else
+  gconstpointer not_clone = cw->code + 3;
+  GumArmWriter * cws = gc->arm_slow_writer;
+  GumAddress clone_code;
+  guint32 svc;
+# endif
 
   if ((ctx->sink_mask & GUM_EXEC) != 0)
   {
@@ -6091,6 +6113,8 @@ gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
     gum_exec_block_arm_close_prolog (block, gc);
   }
 
+  gum_generator_context_release_borrowed_regs (block, gc);
+
   if (cc != ARM_CC_AL)
   {
     gum_arm_writer_put_b_cond_label (cw, cc, check_number);
@@ -6098,6 +6122,7 @@ gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
     gum_arm_writer_put_label (cw, check_number);
   }
 
+# if __ARM_ARCH >= 7
   gum_arm_writer_put_mov_reg_cpsr (cw, ARM_REG_R6);
   gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R7, __NR_clone);
   gum_arm_writer_put_b_cond_label (cw, ARM_CC_EQ, clone);
@@ -6116,64 +6141,90 @@ gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
   gum_exec_ctx_write_arm_leave_if_cloned_child (cw, gc->instruction->end);
 
   gum_arm_writer_put_label (cw, done);
+# else
+  gum_arm_writer_commit_literals (cws);
+  clone_code = cws->pc;
+
+  gum_arm_writer_put_mov_reg_cpsr (cw, ARM_REG_R6);
+  gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R7, __NR_clone);
+  gum_arm_writer_put_instruction (cw, 0x12473e1b); /* subne r3, r7, #0x1b0 */
+  gum_arm_writer_put_instruction (cw, 0x13530003); /* cmpne r3, #3 */
+  gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, not_clone);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_PC, clone_code);
+
+  gum_arm_writer_put_label (cw, not_clone);
+  gum_exec_ctx_write_arm_restore_svc_state (ctx, cw);
+  svc = (GUINT32_FROM_LE (*(const guint32 *) insn->bytes) & 0x0fffffff) |
+      0xe0000000;
+  gum_arm_writer_put_instruction (cw, svc);
+
+  gum_arm_writer_put_label (cw, done);
+
+  gum_exec_block_write_arm_clone_svc (block, gc, svc, cw->pc);
+# endif
 
   gum_arm_relocator_skip_one (gc->arm_relocator);
 #else
   gum_exec_block_dont_virtualize_arm_insn (block, gc);
-
-# ifdef HAVE_LINUX
-  {
-    GumArmWriter * cw = gc->arm_writer;
-    GumExecCtx * ctx = gc->ctx;
-    gconstpointer not_cloned_child = cw->code + 1;
-    gconstpointer check_tid = cw->code + 2;
-
-    gum_generator_context_release_borrowed_regs (block, gc);
-
-    /* Save the flags */
-    gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R3);
-    gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R3,
-        G_STRUCT_OFFSET (GumExecCtxFrame, spill_r1));
-    gum_arm_writer_put_mov_reg_cpsr (cw, ARM_REG_R1);
-
-    /* Check the SVC number */
-    gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R7, __NR_clone);
-    gum_arm_writer_put_b_cond_label (cw, ARM_CC_EQ, check_tid);
-    gum_arm_writer_put_ldr_reg_u32 (cw, ARM_REG_R3, __NR_clone3);
-    gum_arm_writer_put_sub_reg_reg_reg (cw, ARM_REG_R3, ARM_REG_R7, ARM_REG_R3);
-    gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R3, 0);
-    gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, not_cloned_child);
-
-    /* Check the returned TID */
-    gum_arm_writer_put_label (cw, check_tid);
-    gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R0, 0);
-    gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, not_cloned_child);
-
-    /* Restore the flags */
-    gum_arm_writer_put_mov_cpsr_reg (cw, ARM_REG_R1);
-    gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R3);
-    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R3,
-        G_STRUCT_OFFSET (GumExecCtxFrame, spill_r1));
-    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
-        gum_scratch_shadow_offset (ARM_REG_R3));
-
-    /* Vector to the original next instruction */
-    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_PC,
-        GUM_ADDRESS (gc->instruction->end));
-
-    gum_arm_writer_put_label (cw, not_cloned_child);
-
-    /* Restore the flags */
-    gum_arm_writer_put_mov_cpsr_reg (cw, ARM_REG_R1);
-    gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R3);
-    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R3,
-        G_STRUCT_OFFSET (GumExecCtxFrame, spill_r1));
-    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
-        gum_scratch_shadow_offset (ARM_REG_R3));
-  }
-# endif
 #endif
 }
+
+#if defined (HAVE_LINUX) && __ARM_ARCH < 7
+
+static void
+gum_exec_block_write_arm_clone_svc (GumExecBlock * block,
+                                    GumGeneratorContext * gc,
+                                    guint32 svc,
+                                    GumAddress done)
+{
+  GumArmWriter * cw = gc->arm_slow_writer;
+  GumExecCtx * ctx = gc->ctx;
+  gconstpointer parent = cw->code + 1;
+  gconstpointer child_exit = cw->code + 2;
+  guint i;
+
+  gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R3);
+  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R6, ARM_REG_R3,
+      G_STRUCT_OFFSET (GumExecCtxFrame, svc_cpsr));
+  gum_arm_writer_put_mov_reg_reg_shift (cw, ARM_REG_R6, ARM_REG_R6,
+      ARM_SFT_LSR, 27);
+  gum_arm_writer_commit_literals (cw);
+
+  gum_arm_writer_put_instruction (cw, 0xe08ff286); /* add pc, pc, r6, lsl #5 */
+  gum_arm_writer_put_nop (cw);
+
+  for (i = 0; i != GUM_CLONE_SVC_STANZA_COUNT; i++)
+  {
+    guint32 restore_flags = 0xe328f400 | (i << 3); /* msr cpsr_f, #i << 27 */
+
+    gum_arm_writer_put_instruction (cw, restore_flags);
+    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R6, ARM_REG_R3,
+        gum_scratch_shadow_offset (ARM_REG_R6));
+    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
+        gum_scratch_shadow_offset (ARM_REG_R3));
+    gum_arm_writer_put_instruction (cw, svc);
+    gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R0, 0);
+    gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, parent);
+    gum_arm_writer_put_instruction (cw, restore_flags);
+    gum_arm_writer_put_b_label (cw, child_exit);
+  }
+
+  gum_arm_writer_put_label (cw, parent);
+  gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R3);
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
+      G_STRUCT_OFFSET (GumExecCtxFrame, svc_cpsr));
+  gum_arm_writer_put_mov_cpsr_reg (cw, ARM_REG_R3);
+  gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R3);
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
+      gum_scratch_shadow_offset (ARM_REG_R3));
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_PC, done);
+
+  gum_arm_writer_put_label (cw, child_exit);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_PC,
+      GUM_ADDRESS (gc->instruction->end));
+}
+
+#endif
 
 static void
 gum_exec_block_virtualize_thumb_svc_insn (GumExecBlock * block,
@@ -6192,6 +6243,8 @@ gum_exec_block_virtualize_thumb_svc_insn (GumExecBlock * block,
     gum_exec_block_write_thumb_exec_event_code (block, gc);
     gum_exec_block_thumb_close_prolog (block, gc);
   }
+
+  gum_generator_context_release_borrowed_regs (block, gc);
 
   gum_thumb_writer_put_mov_reg_cpsr (cw, ARM_REG_R6);
   gum_thumb_writer_put_cmp_reg_imm (cw, ARM_REG_R7, __NR_clone);
