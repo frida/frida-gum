@@ -283,7 +283,7 @@ struct _WorkloadThread
 };
 
 typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
-    guint32 preset, guint32 * checksum);
+    guint32 preset, gconstpointer allocator, guint32 * checksum);
 typedef guint (* ReturnSiteFunc) (guint n);
 typedef enum _TestWaitKind TestWaitKind;
 typedef struct _WaitLoop WaitLoop;

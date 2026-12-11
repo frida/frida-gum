@@ -4414,7 +4414,7 @@ compress_with_preset (const GumMemoryRange * input,
 
   compress = get_workload_compress_func ();
   ret = compress (GSIZE_TO_POINTER (input->base_address), input->size, preset,
-      &checksum);
+      test_util_get_workload_allocator (), &checksum);
   g_assert_cmpint (ret, ==, LZMA_STREAM_END);
 
   return checksum;

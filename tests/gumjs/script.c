@@ -630,7 +630,7 @@ typedef struct _TestCacheWorkload TestCacheWorkload;
 typedef struct _TestJsCacheRun TestJsCacheRun;
 typedef struct _TestCacheWorker TestCacheWorker;
 typedef gint (* TestCacheWorkloadFunc) (const guint8 * input, gsize size,
-    guint32 preset, guint32 * checksum);
+    guint32 preset, gconstpointer allocator, guint32 * checksum);
 
 struct _GumInvokeTargetContext
 {
@@ -7118,7 +7118,8 @@ cache_workload_init (TestCacheWorkload * self)
 
   compress = GUM_POINTER_TO_FUNCPTR (TestCacheWorkloadFunc,
       gum_sign_code_pointer (self->compress));
-  ret = compress (self->input, self->input_size, 1, &self->expected_checksum);
+  ret = compress (self->input, self->input_size, 1,
+      test_util_get_workload_allocator (), &self->expected_checksum);
   g_assert_cmpint (ret, ==, CACHE_WORKLOAD_STREAM_END);
 }
 
@@ -7251,7 +7252,7 @@ run_cache_workload_in_worker (gpointer data)
   compress = GUM_POINTER_TO_FUNCPTR (TestCacheWorkloadFunc,
       gum_sign_code_pointer (workload->compress));
   ret = compress (workload->input, workload->input_size, 1,
-      &worker->checksum);
+      test_util_get_workload_allocator (), &worker->checksum);
   g_assert_cmpint (ret, ==, CACHE_WORKLOAD_STREAM_END);
 
   sdc_put_run_confirmation (&worker->channel);
@@ -7273,11 +7274,13 @@ run_cache_workload (TestScriptFixture * fixture,
       "Stalker.cacheDir = '%s';"
       EXCLUDE_TEST_RUNNER_CODE
       "const compress = new NativeFunction(" GUM_PTR_CONST ", 'int',"
-          "['pointer', 'size_t', 'uint', 'pointer'], { traps: 'all' });"
+          "['pointer', 'size_t', 'uint', 'pointer', 'pointer'],"
+          "{ traps: 'all' });"
       "const checksum = Memory.alloc(4);"
       "%s"
       "Stalker.follow({ %s });"
-      "compress(" GUM_PTR_CONST ", %" G_GSIZE_FORMAT ", 1, checksum);"
+      "compress(" GUM_PTR_CONST ", %" G_GSIZE_FORMAT ", 1, " GUM_PTR_CONST ","
+          "checksum);"
       "Stalker.unfollow();"
       "Stalker.flush();"
       "send(checksum.readU32());",
@@ -7286,7 +7289,8 @@ run_cache_workload (TestScriptFixture * fixture,
       setup_code,
       follow_options,
       workload->input,
-      workload->input_size);
+      workload->input_size,
+      test_util_get_workload_allocator ());
   EXPECT_SEND_MESSAGE_WITH ("%u", workload->expected_checksum);
   EXPECT_NO_MESSAGES ();
 

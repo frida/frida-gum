@@ -373,7 +373,7 @@ typedef struct _PltSearch PltSearch;
 typedef enum _TestWaitKind TestWaitKind;
 typedef struct _WaitLoop WaitLoop;
 typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
-    guint32 preset, guint32 * checksum);
+    guint32 preset, gconstpointer allocator, guint32 * checksum);
 
 enum _TestStubKind
 {
@@ -5461,7 +5461,8 @@ pretend_workload (const GumMemoryRange * runner_range)
 
   compress = get_workload_compress_func ();
   ret = compress (GSIZE_TO_POINTER (runner_range->base_address),
-      MIN (runner_range->size, 65536), 9 | LZMA_PRESET_EXTREME, &checksum);
+      MIN (runner_range->size, 65536), 9 | LZMA_PRESET_EXTREME,
+      test_util_get_workload_allocator (), &checksum);
   g_assert_cmpint (ret, ==, LZMA_STREAM_END);
 }
 
