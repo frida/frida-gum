@@ -44,8 +44,6 @@ struct _GumMappedFile
   GumAddress start;
   GumAddress end;
   guint64 offset;
-  guint major;
-  guint minor;
   guint64 inode;
   const gchar * path;
 };
@@ -496,6 +494,17 @@ _gum_stalker_cache_module_tracker_identify_module (
   return gum_identify_mapped_module (base, id);
 }
 
+gboolean
+_gum_stalker_cache_identify_mapping (const gchar * line,
+                                     guint8 * id)
+{
+  GumMappedFile file;
+
+  gum_parse_mapped_file (line, &file);
+
+  return gum_identify_mapped_file (&file, id);
+}
+
 static gboolean
 gum_identify_mapped_module (GumAddress base,
                             guint8 * id)
@@ -536,8 +545,7 @@ gum_parse_mapped_file (const gchar * line,
   file->end = strtoull (cursor + 1, &cursor, 16);
   cursor = strchr (cursor + 1, ' ');
   file->offset = strtoull (cursor, &cursor, 16);
-  file->major = strtoul (cursor, &cursor, 16);
-  file->minor = strtoul (cursor + 1, &cursor, 16);
+  cursor = strchr (cursor + 1, ' ');
   file->inode = strtoull (cursor, &cursor, 10);
   file->path = cursor + strspn (cursor, " ");
 }
@@ -549,18 +557,13 @@ gum_identify_mapped_file (const GumMappedFile * file,
   struct stat st;
   GumFileIdentity identity;
 
-  if (stat (file->path, &st) != 0 ||
-      major (st.st_dev) != file->major ||
-      minor (st.st_dev) != file->minor ||
-      st.st_ino != file->inode)
-  {
+  if (stat (file->path, &st) != 0 || st.st_ino != file->inode)
     return FALSE;
-  }
 
   identity.tag = GUM_FILE_IDENTITY_TAG;
-  identity.major = file->major;
-  identity.minor = file->minor;
-  identity.inode = file->inode;
+  identity.major = major (st.st_dev);
+  identity.minor = minor (st.st_dev);
+  identity.inode = st.st_ino;
   identity.size = st.st_size;
   identity.mtime_sec = st.st_mtim.tv_sec;
   identity.mtime_nsec = st.st_mtim.tv_nsec;

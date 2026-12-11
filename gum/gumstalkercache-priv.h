@@ -110,6 +110,10 @@ G_GNUC_INTERNAL gboolean _gum_stalker_cache_module_tracker_enumerate_modules (
     gpointer user_data);
 G_GNUC_INTERNAL gboolean _gum_stalker_cache_module_tracker_identify_module (
     GumStalkerCacheModuleTracker * self, GumAddress base, guint8 * id);
+#ifdef HAVE_LINUX
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_identify_mapping (
+    const gchar * line, guint8 * id);
+#endif
 
 G_GNUC_INTERNAL void _gum_stalker_cache_query_target (
     GumStalkerCacheTarget * target);
