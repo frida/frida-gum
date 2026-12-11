@@ -223,6 +223,7 @@ gum_code_store_new (GumStalker * stalker,
   _gum_code_slab_init_scratch (store->scratch_slab, stalker->scratch_slab_size);
 
   gum_address_map_init (&store->mappings, store);
+  gum_address_map_init (&store->detached_blocks, store);
   store->branch_targets = gum_memory_allocate (NULL,
       _gum_code_store_compute_branch_targets_size (
         store->branch_target_index_bits),
@@ -1270,6 +1271,42 @@ _gum_code_store_awaits_activation_at (GumCodeStore * store,
   }
 
   return FALSE;
+}
+
+GumExecBlock *
+_gum_code_store_lookup_detached_block (GumCodeStore * store,
+                                       gconstpointer address)
+{
+  const gint trust_threshold = store->stalker->trust_threshold;
+  GumExecBlock * block;
+  gboolean still_up_to_date;
+
+  block = _gum_address_map_lookup (&store->detached_blocks, address);
+  if (block == NULL)
+    return NULL;
+
+  still_up_to_date =
+      (trust_threshold >= 0 && block->recycle_count >= trust_threshold) ||
+      _gum_exec_block_matches_real_code (block);
+  if (!still_up_to_date)
+    return NULL;
+
+  return block;
+}
+
+void
+_gum_code_store_add_detached_block (GumCodeStore * store,
+                                    GumExecBlock * block)
+{
+  _gum_address_map_insert (&store->detached_blocks, block->real_start, block);
+}
+
+void
+_gum_code_store_forget_detached_block (GumCodeStore * store,
+                                       gconstpointer address)
+{
+  if (_gum_address_map_lookup (&store->detached_blocks, address) != NULL)
+    _gum_address_map_insert (&store->detached_blocks, address, NULL);
 }
 
 gboolean

@@ -132,6 +132,7 @@ struct _GumCodeStore
   GumDataSlab * data_slab;
   GumCodeSlab * scratch_slab;
   GumAddressMap mappings;
+  GumAddressMap detached_blocks;
   guint branch_target_index_bits;
   GumIcEntry ** branch_targets;
   GumAddressMap excluded_call_targets;
@@ -450,6 +451,12 @@ G_GNUC_INTERNAL void _gum_code_store_await_activation (GumCodeStore * store,
 G_GNUC_INTERNAL void _gum_code_store_forget_activation (GumCodeStore * store,
     GumExecCtx * ctx);
 G_GNUC_INTERNAL gboolean _gum_code_store_awaits_activation_at (
+    GumCodeStore * store, gconstpointer address);
+G_GNUC_INTERNAL GumExecBlock * _gum_code_store_lookup_detached_block (
+    GumCodeStore * store, gconstpointer address);
+G_GNUC_INTERNAL void _gum_code_store_add_detached_block (GumCodeStore * store,
+    GumExecBlock * block);
+G_GNUC_INTERNAL void _gum_code_store_forget_detached_block (
     GumCodeStore * store, gconstpointer address);
 G_GNUC_INTERNAL GumIcEntry ** _gum_code_store_new_ic_table (
     GumCodeStore * store);
