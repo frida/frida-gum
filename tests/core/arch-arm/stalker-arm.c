@@ -1306,7 +1306,7 @@ struct _ExecCtxReferenceScan
   csh capstone;
   cs_insn * insn;
   gsize callout_address;
-  gsize callout_data;
+  gsize callout_entry_data;
   guint n_literal_loads;
   guint n_callout_entry_loads;
   guint n_inline_callout_entry_loads;
@@ -1345,7 +1345,7 @@ TESTCASE (generated_code_should_not_reference_exec_ctx)
   scan.n_references = 0;
   scan.callout_address = GPOINTER_TO_SIZE (
       GUM_FUNCPTR_TO_POINTER (count_callout));
-  scan.callout_data = GPOINTER_TO_SIZE (&stats);
+  scan.callout_entry_data = 0;
   scan.n_literal_loads = 0;
   scan.n_callout_entry_loads = 0;
   scan.n_inline_callout_entry_loads = 0;
@@ -1567,7 +1567,7 @@ check_literal_load (ExecCtxReferenceScan * scan,
   if (value % sizeof (gsize) != 0 ||
       !gum_memory_is_readable (entry, 2 * sizeof (gsize)) ||
       entry[0] != scan->callout_address ||
-      entry[1] != scan->callout_data)
+      entry[1] != scan->callout_entry_data)
   {
     return;
   }
