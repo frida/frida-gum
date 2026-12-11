@@ -404,6 +404,74 @@ if ('Stalker' in globalThis) {
     indirect: 1,
   };
 
+  function encodeCalloutData(value) {
+    const pointers = [];
+    const text = JSON.stringify(pack(value));
+    return [text, pointers];
+
+    function pack(value) {
+      switch (typeof value) {
+        case 'boolean':
+        case 'string':
+          return value;
+        case 'number':
+          if (Number.isFinite(value))
+            return value;
+          break;
+        case 'object':
+          if (value === null)
+            return value;
+          if (value instanceof NativePointer) {
+            pointers.push(value);
+            return ['p', pointers.length - 1];
+          }
+          if (Array.isArray(value))
+            return ['a', value.map(pack)];
+          if (isPlainObject(value))
+            return ['o', Object.entries(value).map(([k, v]) => [k, pack(v)])];
+          break;
+      }
+
+      throw new Error(`callout data cannot be cached: ${describe(value)} is not a JSON value or NativePointer; ` +
+          'call iterator.markUncacheable() first to pass it as is');
+    }
+  }
+
+  function decodeCalloutData(text, pointers) {
+    return unpack(JSON.parse(text));
+
+    function unpack(value) {
+      if (!Array.isArray(value))
+        return value;
+
+      const [kind, details] = value;
+      switch (kind) {
+        case 'p':
+          return pointers[details];
+        case 'a':
+          return details.map(unpack);
+        default:
+          return Object.fromEntries(details.map(([k, v]) => [k, unpack(v)]));
+      }
+    }
+  }
+
+  function isPlainObject(value) {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  }
+
+  function describe(value) {
+    switch (typeof value) {
+      case 'function':
+        return 'a function';
+      case 'object':
+        return value.constructor?.name ?? 'an object';
+      default:
+        return String(value);
+    }
+  }
+
   Object.defineProperties(Stalker, {
     exclude: {
       enumerable: true,
@@ -505,7 +573,7 @@ if ('Stalker' in globalThis) {
         }, 0);
 
         Stalker._follow(threadId, transform, eventMask, onReceive, onCallSummary, onEvent, data, exclude, cacheKey,
-            cacheRegions, cacheUserDataUse, cacheRestore, cacheCallouts);
+            cacheRegions, cacheUserDataUse, cacheRestore, cacheCallouts, encodeCalloutData, decodeCalloutData);
       }
     },
     parse: {

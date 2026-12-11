@@ -33,8 +33,18 @@ struct GumV8FollowAnchor
 struct GumV8Callout
 {
   Global<Function> * callback;
+  Global<Value> * data;
 
   GumV8Stalker * module;
+};
+
+struct GumV8CalloutSite
+{
+  Global<Value> * data;
+  guint32 callout_index;
+  guint32 n_pointers;
+  guint32 text_size;
+  gconstpointer pointers[];
 };
 
 struct GumV8CallbackTransformer
@@ -45,6 +55,9 @@ struct GumV8CallbackTransformer
   gboolean cacheable;
   GumV8Callout * callouts;
   guint n_callouts;
+  Global<Function> * encode_data;
+  Global<Function> * decode_data;
+  GPtrArray * callout_data;
 
   GumV8Stalker * module;
 };
@@ -123,6 +136,7 @@ static gboolean gum_v8_callback_transformer_check_cacheable (
 static void gum_v8_callback_transformer_iface_init (gpointer g_iface,
     gpointer iface_data);
 static void gum_v8_callback_transformer_dispose (GObject * object);
+static void gum_v8_callout_data_free (Global<Value> * data);
 G_DEFINE_TYPE_EXTENDED (GumV8CallbackTransformer,
                         gum_v8_callback_transformer,
                         G_TYPE_OBJECT,
@@ -133,6 +147,10 @@ G_DEFINE_TYPE_EXTENDED (GumV8CallbackTransformer,
 static gboolean gum_v8_stalker_iterator_find_declared_callout (
     GumV8StalkerIterator * self, Local<Function> callback, Isolate * isolate,
     guint * index);
+static void gum_v8_stalker_iterator_put_callout_site (
+    GumV8StalkerIterator * self, guint index, Local<Value> data,
+    Isolate * isolate);
+static gsize gum_v8_callout_site_measure (guint n_pointers, gsize text_size);
 
 static GumV8StalkerDefaultIterator *
     gum_v8_stalker_default_iterator_new_persistent (GumV8Stalker * parent);
@@ -179,8 +197,16 @@ GUMJS_DECLARE_FUNCTION (gumjs_stalker_special_iterator_mark_uncacheable)
 static void gum_v8_callout_free (GumV8Callout * callout);
 static void gum_v8_declared_callout_on_invoke (GumCpuContext * cpu_context,
     gpointer index);
+static void gum_v8_callout_site_on_invoke (GumCpuContext * cpu_context,
+    GumV8CalloutSite * site);
 static void gum_v8_callout_on_invoke (GumCpuContext * cpu_context,
     GumV8Callout * self);
+static void gum_v8_callout_invoke (GumV8Callout * self,
+    GumCpuContext * cpu_context, GumV8CallbackTransformer * transformer,
+    GumV8CalloutSite * site);
+static Local<Value> gum_v8_callout_site_get_data (GumV8CalloutSite * self,
+    GumV8CallbackTransformer * transformer, ScriptScope & scope);
+static GumV8CallbackTransformer * gum_v8_callback_transformer_get_current ();
 
 static void gum_v8_call_probe_free (GumV8CallProbe * probe);
 static void gum_v8_call_probe_on_fire (GumCallDetails * details,
@@ -660,13 +686,14 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   GumStalkerUserDataUse cache_user_data_use;
   gpointer cache_restore;
   Local<Array> cache_callouts;
+  Local<Function> encode_callout_data, decode_callout_data;
 
-  if (!_gum_v8_args_parse (args, "ZF*?uF?F?ppRs?OupA", &thread_id,
+  if (!_gum_v8_args_parse (args, "ZF*?uF?F?ppRs?OupAFF", &thread_id,
       &transformer_callback_js, &transformer_callback_c,
       &so.event_mask, &so.on_receive, &so.on_call_summary,
       &so.on_event, &user_data, &exclusions, &cache_key,
       &cache_regions_value, &cache_user_data_use, &cache_restore,
-      &cache_callouts))
+      &cache_callouts, &encode_callout_data, &decode_callout_data))
     return;
 
   GError * error = NULL;
@@ -687,6 +714,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
     cbt = (GumV8CallbackTransformer *)
         g_object_new (GUM_V8_TYPE_CALLBACK_TRANSFORMER, NULL);
     cbt->callback = new Global<Function> (isolate, transformer_callback_js);
+    cbt->encode_data = new Global<Function> (isolate, encode_callout_data);
+    cbt->decode_data = new Global<Function> (isolate, decode_callout_data);
     cbt->module = module;
 
     transformer = GUM_STALKER_TRANSFORMER (cbt);
@@ -850,6 +879,7 @@ gum_v8_callback_transformer_declare_callouts (GumV8CallbackTransformer * self,
     auto callout = &self->callouts[i];
     callout->callback =
         new Global<Function> (isolate, callback.As<Function> ());
+    callout->data = nullptr;
     callout->module = self->module;
 
     self->n_callouts++;
@@ -1269,6 +1299,7 @@ gum_v8_callback_transformer_iface_init (gpointer g_iface,
 static void
 gum_v8_callback_transformer_init (GumV8CallbackTransformer * self)
 {
+  self->callout_data = g_ptr_array_new ();
 }
 
 static void
@@ -1286,7 +1317,25 @@ gum_v8_callback_transformer_dispose (GObject * object)
   g_clear_pointer (&self->callouts, g_free);
   self->n_callouts = 0;
 
+  delete self->encode_data;
+  self->encode_data = nullptr;
+  delete self->decode_data;
+  self->decode_data = nullptr;
+
+  if (self->callout_data != NULL)
+  {
+    g_ptr_array_foreach (self->callout_data,
+        (GFunc) gum_v8_callout_data_free, NULL);
+    g_clear_pointer (&self->callout_data, g_ptr_array_unref);
+  }
+
   G_OBJECT_CLASS (gum_v8_callback_transformer_parent_class)->dispose (object);
+}
+
+static void
+gum_v8_callout_data_free (Global<Value> * data)
+{
+  delete data;
 }
 
 static void
@@ -1396,16 +1445,23 @@ gum_v8_stalker_iterator_put_callout (GumV8StalkerIterator * self,
 
   Local<Function> callback_js;
   GumStalkerCallout callback_c;
-  gpointer user_data = NULL;
-  if (!_gum_v8_args_parse (args, "F*|p", &callback_js, &callback_c, &user_data))
+  Local<Value> data = Undefined (isolate);
+  if (!_gum_v8_args_parse (args, "F*|V", &callback_js, &callback_c, &data))
     return;
 
   if (!callback_js.IsEmpty ())
   {
     guint index;
-    if (gum_v8_stalker_iterator_find_declared_callout (self, callback_js,
-        isolate, &index))
+    if (!self->marked_uncacheable &&
+        gum_v8_stalker_iterator_find_declared_callout (self, callback_js,
+            isolate, &index))
     {
+      if (!data->IsUndefined ())
+      {
+        gum_v8_stalker_iterator_put_callout_site (self, index, data, isolate);
+        return;
+      }
+
       gum_stalker_iterator_put_callout (self->handle,
           gum_v8_declared_callout_on_invoke, GSIZE_TO_POINTER (index), NULL);
       return;
@@ -1421,6 +1477,7 @@ gum_v8_stalker_iterator_put_callout (GumV8StalkerIterator * self,
 
     auto callout = g_slice_new (GumV8Callout);
     callout->callback = new Global<Function> (isolate, callback_js);
+    callout->data = new Global<Value> (isolate, data);
     callout->module = self->module;
 
     gum_stalker_iterator_put_callout (self->handle,
@@ -1429,6 +1486,11 @@ gum_v8_stalker_iterator_put_callout (GumV8StalkerIterator * self,
   }
   else
   {
+    gpointer user_data = NULL;
+    if (!data->IsUndefined () &&
+        !_gum_v8_native_pointer_get (data, &user_data, self->module->core))
+      return;
+
     gum_stalker_iterator_put_callout (self->handle, callback_c, user_data,
         NULL);
   }
@@ -1455,6 +1517,74 @@ gum_v8_stalker_iterator_find_declared_callout (GumV8StalkerIterator * self,
   }
 
   return FALSE;
+}
+
+static void
+gum_v8_stalker_iterator_put_callout_site (GumV8StalkerIterator * self,
+                                          guint index,
+                                          Local<Value> data,
+                                          Isolate * isolate)
+{
+  auto core = self->module->core;
+  auto context = isolate->GetCurrentContext ();
+
+  auto encode = Local<Function>::New (isolate, *self->transformer->encode_data);
+  Local<Value> encoded_value;
+  if (!encode->Call (context, Undefined (isolate), 1, &data)
+      .ToLocal (&encoded_value))
+    return;
+  auto encoded = encoded_value.As<Array> ();
+  String::Utf8Value text (isolate,
+      encoded->Get (context, 0).ToLocalChecked ());
+  auto pointers =
+      encoded->Get (context, 1).ToLocalChecked ().As<Array> ();
+  guint32 n_pointers = pointers->Length ();
+  guint32 text_size = text.length ();
+
+  auto size = gum_v8_callout_site_measure (n_pointers, text_size);
+  auto site = (GumV8CalloutSite *) _gum_stalker_iterator_reserve_data (
+      self->handle, size);
+  if (site == NULL)
+  {
+    _gum_v8_throw_ascii (isolate, "callout data takes %" G_GSIZE_FORMAT
+        " bytes, but the callouts of one instruction can carry at most %u "
+        "bytes in total", size, GUM_STALKER_INSTRUCTION_DATA_CAPACITY);
+    return;
+  }
+
+  site->callout_index = index;
+  site->n_pointers = n_pointers;
+  site->text_size = text_size;
+  memcpy (site->pointers + n_pointers, *text, text_size);
+
+  for (guint32 i = 0; i != n_pointers; i++)
+  {
+    if (!_gum_v8_native_pointer_get (
+        pointers->Get (context, i).ToLocalChecked (),
+        (gpointer *) &site->pointers[i], core))
+      return;
+
+    if (!_gum_stalker_iterator_note_address (self->handle,
+        &site->pointers[i]))
+    {
+      _gum_v8_throw_ascii (isolate, "pointer 0x%" G_GINT64_MODIFIER "x in "
+          "callout data would make this block uncacheable: declare a region "
+          "covering it in cache.regions, or call iterator.markUncacheable() "
+          "first", GUM_ADDRESS (site->pointers[i]));
+      return;
+    }
+  }
+
+  gum_stalker_iterator_put_callout (self->handle,
+      (GumStalkerCallout) gum_v8_callout_site_on_invoke, site, NULL);
+}
+
+static gsize
+gum_v8_callout_site_measure (guint n_pointers,
+                             gsize text_size)
+{
+  return GUM_ALIGN_SIZE (G_STRUCT_OFFSET (GumV8CalloutSite, pointers) +
+      (n_pointers * sizeof (gpointer)) + text_size, 8);
 }
 
 static void
@@ -1778,6 +1908,7 @@ gum_v8_callout_free (GumV8Callout * callout)
   ScriptScope scope (callout->module->core->script);
 
   delete callout->callback;
+  delete callout->data;
 
   g_slice_free (GumV8Callout, callout);
 }
@@ -1786,16 +1917,34 @@ static void
 gum_v8_declared_callout_on_invoke (GumCpuContext * cpu_context,
                                    gpointer index)
 {
-  auto transformer = (GumV8CallbackTransformer *) g_object_get_data (
-      G_OBJECT (_gum_stalker_get_current_transformer ()), "gumjs-transformer");
+  auto transformer = gum_v8_callback_transformer_get_current ();
 
-  gum_v8_callout_on_invoke (cpu_context,
-      &transformer->callouts[GPOINTER_TO_SIZE (index)]);
+  gum_v8_callout_invoke (&transformer->callouts[GPOINTER_TO_SIZE (index)],
+      cpu_context, transformer, NULL);
+}
+
+static void
+gum_v8_callout_site_on_invoke (GumCpuContext * cpu_context,
+                               GumV8CalloutSite * site)
+{
+  auto transformer = gum_v8_callback_transformer_get_current ();
+
+  gum_v8_callout_invoke (&transformer->callouts[site->callout_index],
+      cpu_context, transformer, site);
 }
 
 static void
 gum_v8_callout_on_invoke (GumCpuContext * cpu_context,
                           GumV8Callout * self)
+{
+  gum_v8_callout_invoke (self, cpu_context, NULL, NULL);
+}
+
+static void
+gum_v8_callout_invoke (GumV8Callout * self,
+                       GumCpuContext * cpu_context,
+                       GumV8CallbackTransformer * transformer,
+                       GumV8CalloutSite * site)
 {
   GumV8SystemErrorPreservationScope error_scope;
 
@@ -1807,15 +1956,73 @@ gum_v8_callout_on_invoke (GumCpuContext * cpu_context,
 
   auto cpu_context_value = _gum_v8_cpu_context_new_mutable (cpu_context, core);
 
+  Local<Value> data;
+  if (site != NULL)
+    data = gum_v8_callout_site_get_data (site, transformer, scope);
+  else if (self->data != nullptr)
+    data = Local<Value>::New (isolate, *self->data);
+  else
+    data = Undefined (isolate);
+
   auto callback (Local<Function>::New (isolate, *self->callback));
   auto recv = Undefined (isolate);
-  Local<Value> argv[] = { cpu_context_value };
+  Local<Value> argv[] = { cpu_context_value, data };
   auto result = callback->Call (context, recv, G_N_ELEMENTS (argv), argv);
   if (result.IsEmpty ())
     scope.ProcessAnyPendingException ();
 
   _gum_v8_cpu_context_free_later (
       new Global<Object> (isolate, cpu_context_value), core);
+}
+
+static Local<Value>
+gum_v8_callout_site_get_data (GumV8CalloutSite * self,
+                              GumV8CallbackTransformer * transformer,
+                              ScriptScope & scope)
+{
+  auto module = transformer->module;
+  auto core = module->core;
+  auto isolate = core->isolate;
+  auto context = isolate->GetCurrentContext ();
+
+  if (self->data != nullptr)
+    return Local<Value>::New (isolate, *self->data);
+
+  auto text = String::NewFromUtf8 (isolate,
+      (const char *) (self->pointers + self->n_pointers),
+      NewStringType::kNormal, self->text_size).ToLocalChecked ();
+  auto pointers = Array::New (isolate, self->n_pointers);
+  for (guint32 i = 0; i != self->n_pointers; i++)
+  {
+    pointers->Set (context, i,
+        _gum_v8_native_pointer_new ((gpointer) self->pointers[i], core))
+        .Check ();
+  }
+
+  auto decode = Local<Function>::New (isolate, *transformer->decode_data);
+  Local<Value> argv[] = { text, pointers };
+  Local<Value> data;
+  if (!decode->Call (context, Undefined (isolate), G_N_ELEMENTS (argv), argv)
+      .ToLocal (&data))
+  {
+    scope.ProcessAnyPendingException ();
+    return Undefined (isolate);
+  }
+
+  auto owner = (GumV8CallbackTransformer *) g_object_get_data (
+      G_OBJECT (_gum_stalker_get_current_store_transformer ()),
+      "gumjs-transformer");
+  self->data = new Global<Value> (isolate, data);
+  g_ptr_array_add (owner->callout_data, self->data);
+
+  return data;
+}
+
+static GumV8CallbackTransformer *
+gum_v8_callback_transformer_get_current ()
+{
+  return (GumV8CallbackTransformer *) g_object_get_data (
+      G_OBJECT (_gum_stalker_get_current_transformer ()), "gumjs-transformer");
 }
 
 static void

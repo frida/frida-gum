@@ -21,6 +21,7 @@ typedef struct _GumQuickTransformer GumQuickTransformer;
 typedef struct _GumQuickTransformerClass GumQuickTransformerClass;
 typedef struct _GumQuickIterator GumQuickIterator;
 typedef struct _GumQuickCallout GumQuickCallout;
+typedef struct _GumQuickCalloutSite GumQuickCalloutSite;
 typedef struct _GumQuickCallProbe GumQuickCallProbe;
 
 struct _GumQuickFollowAnchor
@@ -39,6 +40,9 @@ struct _GumQuickTransformer
   gboolean cacheable;
   GumQuickCallout * callouts;
   guint n_callouts;
+  JSValue encode_data;
+  JSValue decode_data;
+  GPtrArray * callout_data;
 
   GumQuickStalker * parent;
 };
@@ -73,8 +77,18 @@ struct _GumQuickSpecialIterator
 struct _GumQuickCallout
 {
   JSValue callback;
+  JSValue data;
 
   GumQuickStalker * parent;
+};
+
+struct _GumQuickCalloutSite
+{
+  JSValue * data;
+  guint32 callout_index;
+  guint32 n_pointers;
+  guint32 text_size;
+  gconstpointer pointers[];
 };
 
 struct _GumQuickCallProbe
@@ -131,6 +145,7 @@ static gboolean gum_quick_transformer_check_cacheable (
 static void gum_quick_transformer_iface_init (gpointer g_iface,
     gpointer iface_data);
 static void gum_quick_transformer_dispose (GObject * object);
+static void gum_quick_callout_data_free (JSValue * data, JSContext * ctx);
 G_DEFINE_TYPE_EXTENDED (GumQuickTransformer,
                         gum_quick_transformer,
                         G_TYPE_OBJECT,
@@ -141,6 +156,10 @@ G_DEFINE_TYPE_EXTENDED (GumQuickTransformer,
 static gboolean gum_quick_stalker_iterator_find_declared_callout (
     GumQuickIterator * self, JSContext * ctx, JSValue callback,
     guint * index);
+static JSValue gum_quick_stalker_iterator_put_callout_site (
+    GumQuickIterator * self, JSContext * ctx, guint index, JSValue data);
+static gsize gum_quick_callout_site_measure (guint n_pointers,
+    gsize text_size);
 
 static JSValue gum_quick_default_iterator_new (GumQuickStalker * parent,
     GumQuickDefaultIterator ** iterator);
@@ -177,8 +196,16 @@ GUMJS_DECLARE_FUNCTION (gumjs_special_iterator_mark_uncacheable)
 static void gum_quick_callout_free (GumQuickCallout * callout);
 static void gum_quick_declared_callout_on_invoke (GumCpuContext * cpu_context,
     gpointer index);
+static void gum_quick_callout_site_on_invoke (GumCpuContext * cpu_context,
+    GumQuickCalloutSite * site);
 static void gum_quick_callout_on_invoke (GumCpuContext * cpu_context,
     GumQuickCallout * self);
+static void gum_quick_callout_invoke (GumQuickCallout * self,
+    GumCpuContext * cpu_context, GumQuickTransformer * transformer,
+    GumQuickCalloutSite * site);
+static JSValue gum_quick_callout_site_get_data (GumQuickCalloutSite * self,
+    GumQuickTransformer * transformer, GumQuickScope * scope);
+static GumQuickTransformer * gum_quick_transformer_get_current (void);
 
 static void gum_quick_call_probe_free (GumQuickCallProbe * probe);
 static void gum_quick_call_probe_on_fire (GumCallDetails * details,
@@ -635,7 +662,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   JSValue cache_regions_val;
   GumStalkerUserDataUse cache_user_data_use;
   gpointer cache_restore;
-  JSValue cache_callouts;
+  JSValue cache_callouts, encode_callout_data, decode_callout_data;
   GError * error = NULL;
   GumQuickTransformer * cbt;
   GumStalkerTransformer * transformer;
@@ -649,11 +676,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   so.queue_capacity = parent->queue_capacity;
   so.queue_drain_interval = parent->queue_drain_interval;
 
-  if (!_gum_quick_args_parse (args, "ZF*?uF?F?ppRs?OupA", &thread_id,
+  if (!_gum_quick_args_parse (args, "ZF*?uF?F?ppRs?OupAFF", &thread_id,
       &transformer_callback_js, &transformer_callback_c, &so.event_mask,
       &so.on_receive, &so.on_call_summary, &so.on_event, &user_data,
       &exclusions, &cache_key, &cache_regions_val, &cache_user_data_use,
-      &cache_restore, &cache_callouts))
+      &cache_restore, &cache_callouts, &encode_callout_data,
+      &decode_callout_data))
     return JS_EXCEPTION;
 
   if (cache_key != NULL && !gum_stalker_check_cache_support (stalker, &error))
@@ -666,6 +694,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_stalker_follow)
   {
     cbt = g_object_new (GUM_QUICK_TYPE_TRANSFORMER, NULL);
     cbt->callback = JS_DupValue (ctx, transformer_callback_js);
+    cbt->encode_data = JS_DupValue (ctx, encode_callout_data);
+    cbt->decode_data = JS_DupValue (ctx, decode_callout_data);
     cbt->parent = parent;
 
     transformer = GUM_STALKER_TRANSFORMER (cbt);
@@ -850,6 +880,7 @@ gum_quick_transformer_declare_callouts (GumQuickTransformer * self,
     callout->callback = JS_GetPropertyUint32 (ctx, callouts, i);
     if (JS_IsException (callout->callback))
       return FALSE;
+    callout->data = JS_UNDEFINED;
     callout->parent = self->parent;
 
     self->n_callouts++;
@@ -1261,6 +1292,7 @@ gum_quick_transformer_iface_init (gpointer g_iface,
 static void
 gum_quick_transformer_init (GumQuickTransformer * self)
 {
+  self->callout_data = g_ptr_array_new ();
 }
 
 static void
@@ -1284,9 +1316,29 @@ gum_quick_transformer_dispose (GObject * object)
   g_clear_pointer (&self->callouts, g_free);
   self->n_callouts = 0;
 
+  JS_FreeValue (core->ctx, self->encode_data);
+  self->encode_data = JS_UNDEFINED;
+  JS_FreeValue (core->ctx, self->decode_data);
+  self->decode_data = JS_UNDEFINED;
+
+  if (self->callout_data != NULL)
+  {
+    g_ptr_array_foreach (self->callout_data,
+        (GFunc) gum_quick_callout_data_free, core->ctx);
+    g_clear_pointer (&self->callout_data, g_ptr_array_unref);
+  }
+
   _gum_quick_scope_leave (&scope);
 
   G_OBJECT_CLASS (gum_quick_transformer_parent_class)->dispose (object);
+}
+
+static void
+gum_quick_callout_data_free (JSValue * data,
+                             JSContext * ctx)
+{
+  JS_FreeValue (ctx, *data);
+  g_slice_free (JSValue, data);
 }
 
 static void
@@ -1363,11 +1415,11 @@ gum_quick_stalker_iterator_put_callout (GumQuickIterator * self,
 {
   JSValue callback_js;
   GumStalkerCallout callback_c;
+  JSValue data;
   gpointer user_data;
 
-  user_data = NULL;
-  if (!_gum_quick_args_parse (args, "F*|p", &callback_js, &callback_c,
-      &user_data))
+  data = JS_UNDEFINED;
+  if (!_gum_quick_args_parse (args, "F*|V", &callback_js, &callback_c, &data))
     return JS_EXCEPTION;
 
   if (!JS_IsNull (callback_js))
@@ -1375,9 +1427,16 @@ gum_quick_stalker_iterator_put_callout (GumQuickIterator * self,
     GumQuickCallout * callout;
     guint index;
 
-    if (gum_quick_stalker_iterator_find_declared_callout (self, ctx,
-        callback_js, &index))
+    if (!self->marked_uncacheable &&
+        gum_quick_stalker_iterator_find_declared_callout (self, ctx,
+            callback_js, &index))
     {
+      if (!JS_IsUndefined (data))
+      {
+        return gum_quick_stalker_iterator_put_callout_site (self, ctx, index,
+            data);
+      }
+
       gum_stalker_iterator_put_callout (self->handle,
           gum_quick_declared_callout_on_invoke, GSIZE_TO_POINTER (index),
           NULL);
@@ -1393,6 +1452,7 @@ gum_quick_stalker_iterator_put_callout (GumQuickIterator * self,
 
     callout = g_slice_new (GumQuickCallout);
     callout->callback = JS_DupValue (ctx, callback_js);
+    callout->data = JS_DupValue (ctx, data);
     callout->parent = self->parent;
 
     gum_stalker_iterator_put_callout (self->handle,
@@ -1401,6 +1461,12 @@ gum_quick_stalker_iterator_put_callout (GumQuickIterator * self,
   }
   else
   {
+    user_data = NULL;
+    if (!JS_IsUndefined (data) &&
+        !_gum_quick_native_pointer_get (ctx, data, self->parent->core,
+            &user_data))
+      return JS_EXCEPTION;
+
     gum_stalker_iterator_put_callout (self->handle, callback_c, user_data,
         NULL);
   }
@@ -1427,6 +1493,94 @@ gum_quick_stalker_iterator_find_declared_callout (GumQuickIterator * self,
   }
 
   return FALSE;
+}
+
+static JSValue
+gum_quick_stalker_iterator_put_callout_site (GumQuickIterator * self,
+                                             JSContext * ctx,
+                                             guint index,
+                                             JSValue data)
+{
+  GumQuickCore * core = self->parent->core;
+  JSValue encoded, text_value, pointers;
+  const char * text;
+  size_t text_size;
+  guint n_pointers, i;
+  GumQuickCalloutSite * site;
+
+  encoded = JS_Call (ctx, self->transformer->encode_data, JS_UNDEFINED, 1,
+      &data);
+  if (JS_IsException (encoded))
+    return JS_EXCEPTION;
+  text_value = JS_GetPropertyUint32 (ctx, encoded, 0);
+  pointers = JS_GetPropertyUint32 (ctx, encoded, 1);
+  JS_FreeValue (ctx, encoded);
+
+  text = JS_ToCStringLen (ctx, &text_size, text_value);
+  JS_FreeValue (ctx, text_value);
+  _gum_quick_array_get_length (ctx, pointers, core, &n_pointers);
+
+  site = _gum_stalker_iterator_reserve_data (self->handle,
+      gum_quick_callout_site_measure (n_pointers, text_size));
+  if (site == NULL)
+  {
+    JS_FreeCString (ctx, text);
+    JS_FreeValue (ctx, pointers);
+    return _gum_quick_throw (ctx, "callout data takes %" G_GSIZE_FORMAT
+        " bytes, but the callouts of one instruction can carry at most %u "
+        "bytes in total", gum_quick_callout_site_measure (n_pointers,
+          text_size), GUM_STALKER_INSTRUCTION_DATA_CAPACITY);
+  }
+
+  site->callout_index = index;
+  site->n_pointers = n_pointers;
+  site->text_size = text_size;
+  memcpy (site->pointers + n_pointers, text, text_size);
+  JS_FreeCString (ctx, text);
+
+  for (i = 0; i != n_pointers; i++)
+  {
+    JSValue element;
+    gboolean valid;
+
+    element = JS_GetPropertyUint32 (ctx, pointers, i);
+    valid = _gum_quick_native_pointer_get (ctx, element, core,
+        (gpointer *) &site->pointers[i]);
+    JS_FreeValue (ctx, element);
+    if (!valid)
+      goto propagate_exception;
+
+    if (!_gum_stalker_iterator_note_address (self->handle,
+        &site->pointers[i]))
+    {
+      _gum_quick_throw (ctx, "pointer 0x%" G_GINT64_MODIFIER "x in callout "
+          "data would make this block uncacheable: declare a region covering "
+          "it in cache.regions, or call iterator.markUncacheable() first",
+          GUM_ADDRESS (site->pointers[i]));
+      goto propagate_exception;
+    }
+  }
+
+  JS_FreeValue (ctx, pointers);
+
+  gum_stalker_iterator_put_callout (self->handle,
+      (GumStalkerCallout) gum_quick_callout_site_on_invoke, site, NULL);
+
+  return JS_UNDEFINED;
+
+propagate_exception:
+  {
+    JS_FreeValue (ctx, pointers);
+    return JS_EXCEPTION;
+  }
+}
+
+static gsize
+gum_quick_callout_site_measure (guint n_pointers,
+                                gsize text_size)
+{
+  return GUM_ALIGN_SIZE (G_STRUCT_OFFSET (GumQuickCalloutSite, pointers) +
+      (n_pointers * sizeof (gpointer)) + text_size, 8);
 }
 
 static JSValue
@@ -1837,6 +1991,7 @@ gum_quick_callout_free (GumQuickCallout * callout)
   _gum_quick_scope_enter (&scope, core);
 
   JS_FreeValue (core->ctx, callout->callback);
+  JS_FreeValue (core->ctx, callout->data);
 
   _gum_quick_scope_leave (&scope);
 
@@ -1847,23 +2002,40 @@ static void
 gum_quick_declared_callout_on_invoke (GumCpuContext * cpu_context,
                                       gpointer index)
 {
-  GumQuickTransformer * transformer;
+  GumQuickTransformer * transformer = gum_quick_transformer_get_current ();
 
-  transformer = g_object_get_data (
-      G_OBJECT (_gum_stalker_get_current_transformer ()), "gumjs-transformer");
+  gum_quick_callout_invoke (&transformer->callouts[GPOINTER_TO_SIZE (index)],
+      cpu_context, transformer, NULL);
+}
 
-  gum_quick_callout_on_invoke (cpu_context,
-      &transformer->callouts[GPOINTER_TO_SIZE (index)]);
+static void
+gum_quick_callout_site_on_invoke (GumCpuContext * cpu_context,
+                                  GumQuickCalloutSite * site)
+{
+  GumQuickTransformer * transformer = gum_quick_transformer_get_current ();
+
+  gum_quick_callout_invoke (&transformer->callouts[site->callout_index],
+      cpu_context, transformer, site);
 }
 
 static void
 gum_quick_callout_on_invoke (GumCpuContext * cpu_context,
                              GumQuickCallout * self)
 {
+  gum_quick_callout_invoke (self, cpu_context, NULL, NULL);
+}
+
+static void
+gum_quick_callout_invoke (GumQuickCallout * self,
+                          GumCpuContext * cpu_context,
+                          GumQuickTransformer * transformer,
+                          GumQuickCalloutSite * site)
+{
   GumQuickStalker * parent = self->parent;
   gint saved_system_error;
   GumQuickScope scope;
   GumQuickCpuContext * cpu_context_value;
+  JSValue argv[2];
 
   saved_system_error = gum_thread_get_system_error ();
 
@@ -1873,8 +2045,13 @@ gum_quick_callout_on_invoke (GumCpuContext * cpu_context,
   _gum_quick_cpu_context_reset (cpu_context_value, cpu_context,
       GUM_CPU_CONTEXT_READWRITE);
 
+  argv[0] = cpu_context_value->wrapper;
+  argv[1] = (site != NULL)
+      ? gum_quick_callout_site_get_data (site, transformer, &scope)
+      : self->data;
+
   _gum_quick_scope_call_void (&scope, self->callback, JS_UNDEFINED,
-      1, &cpu_context_value->wrapper);
+      G_N_ELEMENTS (argv), argv);
 
   _gum_quick_cpu_context_reset (cpu_context_value, NULL,
       GUM_CPU_CONTEXT_READWRITE);
@@ -1883,6 +2060,52 @@ gum_quick_callout_on_invoke (GumCpuContext * cpu_context,
   _gum_quick_scope_leave (&scope);
 
   gum_thread_set_system_error (saved_system_error);
+}
+
+static JSValue
+gum_quick_callout_site_get_data (GumQuickCalloutSite * self,
+                                 GumQuickTransformer * transformer,
+                                 GumQuickScope * scope)
+{
+  GumQuickCore * core = transformer->parent->core;
+  JSContext * ctx = core->ctx;
+  GumQuickTransformer * owner;
+  JSValue argv[2];
+  guint i;
+
+  if (self->data != NULL)
+    return *self->data;
+
+  argv[0] = JS_NewStringLen (ctx,
+      (const char *) (self->pointers + self->n_pointers), self->text_size);
+  argv[1] = JS_NewArray (ctx);
+  for (i = 0; i != self->n_pointers; i++)
+  {
+    JS_DefinePropertyValueUint32 (ctx, argv[1], i,
+        _gum_quick_native_pointer_new (ctx, (gpointer) self->pointers[i],
+            core),
+        JS_PROP_C_W_E);
+  }
+
+  self->data = g_slice_new (JSValue);
+  *self->data = _gum_quick_scope_call (scope, transformer->decode_data,
+      JS_UNDEFINED, G_N_ELEMENTS (argv), argv);
+  owner = g_object_get_data (
+      G_OBJECT (_gum_stalker_get_current_store_transformer ()),
+      "gumjs-transformer");
+  g_ptr_array_add (owner->callout_data, self->data);
+
+  JS_FreeValue (ctx, argv[1]);
+  JS_FreeValue (ctx, argv[0]);
+
+  return *self->data;
+}
+
+static GumQuickTransformer *
+gum_quick_transformer_get_current (void)
+{
+  return g_object_get_data (G_OBJECT (_gum_stalker_get_current_transformer ()),
+      "gumjs-transformer");
 }
 
 static void
