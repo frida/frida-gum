@@ -41,6 +41,7 @@
 #  include <dlfcn.h>
 # endif
 #endif
+#include <lzma.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -60,6 +61,8 @@ TESTLIST_END ()
 static gchar * find_data_dir_from_executable_path (const gchar * path);
 static gboolean exclude_runner_code_section (const GumSectionDetails * details,
     gpointer user_data);
+static void * workload_alloc (void * opaque, size_t nmemb, size_t size);
+static void workload_free (void * opaque, void * ptr);
 
 static gchar * byte_array_to_hex_string (const guint8 * bytes, guint length);
 static gchar * byte_array_to_bin_string (const guint8 * bytes, guint length);
@@ -459,6 +462,33 @@ exclude_runner_code_section (const GumSectionDetails * details,
   gum_stalker_exclude (stalker, &range);
 
   return FALSE;
+}
+
+gconstpointer
+test_util_get_workload_allocator (void)
+{
+  static const lzma_allocator allocator = {
+    workload_alloc,
+    workload_free,
+    NULL
+  };
+
+  return &allocator;
+}
+
+static void *
+workload_alloc (void * opaque,
+                size_t nmemb,
+                size_t size)
+{
+  return g_malloc_n (nmemb, size);
+}
+
+static void
+workload_free (void * opaque,
+               void * ptr)
+{
+  g_free (ptr);
 }
 
 gboolean
