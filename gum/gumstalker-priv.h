@@ -45,6 +45,10 @@
 # if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_GLIBC)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
+# if GLIB_SIZEOF_VOID_P == 8 && (defined (HAVE_WINDOWS) || \
+    defined (HAVE_DARWIN) || defined (HAVE_GLIBC))
+#  define GUM_HAVE_STALKER_CACHE 1
+# endif
 # define GUM_HAVE_SHARED_CODE_STORES 1
 #endif
 
@@ -140,11 +144,15 @@ G_GNUC_INTERNAL void _gum_stalker_route_entry (GumStalker * self,
 G_GNUC_INTERNAL void _gum_stalker_set_code_range_size (GumStalker * self,
     gsize size);
 G_GNUC_INTERNAL void _gum_stalker_set_jump_reach (gsize reach);
+G_GNUC_INTERNAL void _gum_stalker_set_entry_reach (GumStalker * self,
+    gsize reach);
 G_GNUC_INTERNAL void _gum_stalker_force_embedded_cells (GumStalker * self);
 G_GNUC_INTERNAL void _gum_stalker_force_slotted_code (GumStalker * self);
 G_GNUC_INTERNAL guint _gum_stalker_count_code_ranges (GumStalker * self,
     GumThreadId thread_id);
+G_GNUC_INTERNAL guint _gum_stalker_get_entry_gate_visits (GumStalker * self);
 G_GNUC_INTERNAL guint _gum_stalker_get_current_entry_gate_visits (void);
+G_GNUC_INTERNAL guint _gum_stalker_get_current_branch_target_index_bits (void);
 G_GNUC_INTERNAL gboolean _gum_stalker_is_holding_departures (
     GumStalker * self);
 G_GNUC_INTERNAL guint _gum_stalker_get_pending_calls (GumStalker * self,
