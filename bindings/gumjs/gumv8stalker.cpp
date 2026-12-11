@@ -1107,9 +1107,9 @@ gum_v8_callback_transformer_transform_block (
   gboolean transform_threw_an_exception;
   {
     ScriptScope scope (core->script);
+    scope.UseStalkerStack (_gum_v8_stalker_get (module));
     auto isolate = core->isolate;
     auto context = isolate->GetCurrentContext ();
-    GumV8StalkerStackScope stack_scope (isolate, _gum_v8_stalker_get (module));
 
     auto callback = Local<Function>::New (isolate, *self->callback);
 
@@ -1618,9 +1618,8 @@ gum_v8_callout_on_invoke (GumCpuContext * cpu_context,
 
   auto core = self->module->core;
   ScriptScope scope (core->script);
+  scope.UseStalkerStack (_gum_v8_stalker_get (self->module));
   auto isolate = core->isolate;
-  GumV8StalkerStackScope stack_scope (isolate,
-      _gum_v8_stalker_get (self->module));
   auto context = isolate->GetCurrentContext ();
 
   auto cpu_context_value = _gum_v8_cpu_context_new_mutable (cpu_context, core);
@@ -1654,9 +1653,8 @@ gum_v8_call_probe_on_fire (GumCallDetails * details,
 
   auto core = self->module->core;
   ScriptScope scope (core->script);
+  scope.UseStalkerStack (_gum_v8_stalker_get (self->module));
   auto isolate = core->isolate;
-  GumV8StalkerStackScope stack_scope (isolate,
-      _gum_v8_stalker_get (self->module));
   auto context = isolate->GetCurrentContext ();
 
   auto probe_args =

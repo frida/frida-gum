@@ -747,10 +747,8 @@ gum_do_call_on_thread (const GumCpuContext * cpu_context,
   auto core = rc->core;
 
   ScriptScope scope (core->script);
+  scope.UseStalkerStack (rc->stalker);
   auto isolate = core->isolate;
-
-  GumV8StalkerStackScope stack_scope (isolate,
-      rc->stalker);
 
   auto user_func = Local<Function>::New (isolate, *rc->user_func);
   auto result = user_func->Call (isolate->GetCurrentContext (),
