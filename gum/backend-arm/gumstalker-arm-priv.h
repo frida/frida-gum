@@ -95,6 +95,7 @@ struct _GumStalker
   gsize page_size;
   GumCpuFeatures cpu_features;
   GumCodeWriteMode code_write_mode;
+  gboolean forces_absolute_addressing;
 
   GMutex mutex;
   GSList * contexts;
@@ -160,6 +161,8 @@ struct _GumCodeStoreWriters
   GumThumbWriter thumb_writer;
   GumThumbWriter thumb_slow_writer;
   GumThumbRelocator thumb_relocator;
+
+  GumArmAddressing call_addressing;
 };
 
 enum
