@@ -18,6 +18,9 @@
 G_BEGIN_DECLS
 
 typedef struct _GumX86Writer GumX86Writer;
+typedef guint GumX86Addressing;
+typedef struct _GumX86Reference GumX86Reference;
+typedef guint GumX86ReferenceKind;
 typedef guint GumX86PtrTarget;
 
 struct _GumX86Writer
@@ -35,6 +38,30 @@ struct _GumX86Writer
 
   GumMetalHashTable * label_defs;
   GumMetalArray label_refs;
+
+  GumMetalArray * reference_log;
+  GumX86Addressing addressing;
+};
+
+enum _GumX86Addressing
+{
+  GUM_X86_ADDRESSING_RELATIVE,
+  GUM_X86_ADDRESSING_ABSOLUTE,
+};
+
+struct _GumX86Reference
+{
+  GumX86ReferenceKind kind;
+  guint size;
+  GumAddress field;
+  GumAddress pc;
+  GumAddress target;
+};
+
+enum _GumX86ReferenceKind
+{
+  GUM_X86_REFERENCE_ADDRESS,
+  GUM_X86_REFERENCE_PC_RELATIVE,
 };
 
 enum _GumX86Reg

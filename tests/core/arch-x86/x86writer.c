@@ -119,6 +119,12 @@ TESTLIST_BEGIN (x86writer)
 
   TESTENTRY (endbr_for_ia32)
   TESTENTRY (endbr_for_amd64)
+
+  TESTENTRY (reference_log_for_amd64)
+  TESTENTRY (reference_log_for_ia32)
+  TESTENTRY (reference_log_should_leave_out_labels)
+  TESTENTRY (absolute_addressing_for_amd64)
+  TESTENTRY (absolute_addressing_for_ia32)
 TESTLIST_END ()
 
 TESTCASE (jump_label)
@@ -1269,6 +1275,172 @@ TESTCASE (endbr_for_amd64)
   gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_AMD64);
   gum_x86_writer_put_endbr (&fixture->cw);
   assert_output_equals (expected_code);
+}
+
+TESTCASE (reference_log_for_amd64)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress base = GUM_ADDRESS (fixture->output);
+  GumMetalArray log;
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  cw->reference_log = &log;
+
+  gum_x86_writer_put_call_address (cw, base + 0x1000);
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RCX,
+      G_GUINT64_CONSTANT (0x1122334455667788));
+  gum_x86_writer_put_jmp_near_ptr (cw, base + 0x2000);
+  gum_x86_writer_put_jcc_short (cw, X86_INS_JE, GSIZE_TO_POINTER (base + 0x40),
+      GUM_NO_HINT);
+  gum_x86_writer_flush (cw);
+
+  g_assert_cmpuint (log.length, ==, 4);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 1, base + 5, base + 0x1000);
+  assert_reference_equals (&log, 1, GUM_X86_REFERENCE_ADDRESS, 8,
+      base + 7, base + 15, G_GUINT64_CONSTANT (0x1122334455667788));
+  assert_reference_equals (&log, 2, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 17, base + 21, base + 0x2000);
+  assert_reference_equals (&log, 3, GUM_X86_REFERENCE_PC_RELATIVE, 1,
+      base + 24, base + 25, base + 0x40);
+
+  cw->reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (reference_log_for_ia32)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress base = GUM_ADDRESS (fixture->output);
+  const gchar * table_lbl = "table";
+  GumAddress mov_end, call_end;
+  GumMetalArray log;
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  cw->reference_log = &log;
+
+  gum_x86_writer_set_target_cpu (cw, GUM_CPU_IA32);
+  gum_x86_writer_put_call_address_with_arguments (cw, GUM_CALL_CAPI,
+      base + 0x1000, 1,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (0x12345678));
+  gum_x86_writer_put_mov_reg_near_ptr (cw, GUM_X86_EAX, 0x11223344);
+  mov_end = cw->pc;
+  gum_x86_writer_put_call_indirect_label (cw, table_lbl);
+  call_end = cw->pc;
+  gum_x86_writer_put_label (cw, table_lbl);
+  gum_x86_writer_flush (cw);
+
+  g_assert_cmpuint (log.length, ==, 4);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_ADDRESS, 4,
+      base + 1, base + 5, 0x12345678);
+  assert_reference_equals (&log, 1, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      base + 6, base + 10, base + 0x1000);
+  assert_reference_equals (&log, 2, GUM_X86_REFERENCE_ADDRESS, 4,
+      mov_end - 4, mov_end, 0x11223344);
+  assert_reference_equals (&log, 3, GUM_X86_REFERENCE_ADDRESS, 4,
+      call_end - 4, call_end, call_end);
+
+  cw->reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (reference_log_should_leave_out_labels)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const gchar * next_lbl = "next";
+  const gchar * table_lbl = "table";
+  GumMetalArray log;
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  cw->reference_log = &log;
+
+  gum_x86_writer_put_jmp_short_label (cw, next_lbl);
+  gum_x86_writer_put_jmp_near_label (cw, next_lbl);
+  gum_x86_writer_put_jcc_short_label (cw, X86_INS_JE, next_lbl, GUM_NO_HINT);
+  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JE, next_lbl, GUM_NO_HINT);
+  gum_x86_writer_put_call_near_label (cw, next_lbl);
+  gum_x86_writer_put_call_indirect_label (cw, table_lbl);
+  gum_x86_writer_put_label (cw, next_lbl);
+  gum_x86_writer_put_label (cw, table_lbl);
+  g_assert_true (gum_x86_writer_flush (cw));
+
+  g_assert_cmpuint (log.length, ==, 0);
+
+  cw->reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (absolute_addressing_for_amd64)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress base = GUM_ADDRESS (fixture->output);
+  const GumAddress target = base + 0x40;
+  guint8 expected_code[] = {
+    0xff, 0x15, 0x02, 0x00, 0x00, 0x00, /* call qword [rip + 2] */
+    0xeb, 0x08,                         /* jmp +8               */
+    0x00, 0x00, 0x00, 0x00,             /* <target>             */
+    0x00, 0x00, 0x00, 0x00,
+    0xff, 0x25, 0x02, 0x00, 0x00, 0x00, /* jmp qword [rip + 2]  */
+    0x0f, 0x0b,                         /* ud2                  */
+    0x00, 0x00, 0x00, 0x00,             /* <target>             */
+    0x00, 0x00, 0x00, 0x00,
+  };
+  GumMetalArray log;
+
+  *((guint64 *) (gpointer) (expected_code + 8)) = GUINT64_TO_LE (target);
+  *((guint64 *) (gpointer) (expected_code + 24)) = GUINT64_TO_LE (target);
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  cw->reference_log = &log;
+  cw->addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+
+  g_assert_true (gum_x86_writer_put_call_address (cw, target));
+  g_assert_true (gum_x86_writer_put_jmp_address (cw, target));
+  assert_output_equals (expected_code);
+
+  g_assert_cmpuint (log.length, ==, 2);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_ADDRESS, 8,
+      base + 8, base + 16, target);
+  assert_reference_equals (&log, 1, GUM_X86_REFERENCE_ADDRESS, 8,
+      base + 24, base + 32, target);
+
+  cw->reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (absolute_addressing_for_ia32)
+{
+  GumX86Writer * cw = &fixture->cw;
+  const GumAddress target = GUM_ADDRESS (fixture->output) + 0x10;
+  const guint8 expected_code[] = {
+    0xe8, 0x0b, 0x00, 0x00, 0x00, /* call <target> */
+    0xe9, 0x06, 0x00, 0x00, 0x00, /* jmp <target>  */
+  };
+
+  gum_x86_writer_set_target_cpu (cw, GUM_CPU_IA32);
+  cw->addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+
+  g_assert_true (gum_x86_writer_put_call_address (cw, target));
+  g_assert_true (gum_x86_writer_put_jmp_address (cw, target));
+  assert_output_equals (expected_code);
+}
+
+static void
+assert_reference_equals (GumMetalArray * log,
+                         guint index,
+                         GumX86ReferenceKind kind,
+                         guint size,
+                         GumAddress field,
+                         GumAddress pc,
+                         GumAddress target)
+{
+  const GumX86Reference * reference = gum_metal_array_element_at (log, index);
+
+  g_assert_cmpuint (reference->kind, ==, kind);
+  g_assert_cmpuint (reference->size, ==, size);
+  g_assert_cmphex (reference->field, ==, field);
+  g_assert_cmphex (reference->pc, ==, pc);
+  g_assert_cmphex (reference->target, ==, target);
 }
 
 #ifdef HAVE_I386

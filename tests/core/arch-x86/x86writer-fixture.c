@@ -84,6 +84,10 @@ test_code_writer_fixture_assert_output_equals (TestCodeWriterFixture * fixture,
   g_assert_true (same_content);
 }
 
+static void assert_reference_equals (GumMetalArray * log, guint index,
+    GumX86ReferenceKind kind, guint size, GumAddress field, GumAddress pc,
+    GumAddress target);
+
 #ifdef HAVE_I386
 static void gum_test_native_function (const gchar * arg1, const gchar * arg2,
     const gchar * arg3, const gchar * arg4);
