@@ -624,6 +624,8 @@ G_GNUC_INTERNAL void _gum_block_recorder_set_cache_data (
     GumBlockRecorder * self, gconstpointer data, gsize size);
 G_GNUC_INTERNAL void _gum_block_recorder_mark_uncacheable (
     GumBlockRecorder * self);
+G_GNUC_INTERNAL gboolean _gum_block_recorder_find_uncacheable_address (
+    GumBlockRecorder * self, GumAddress * address);
 G_GNUC_INTERNAL void _gum_block_recorder_finish (GumBlockRecorder * self,
     GumExecBlock * block);
 G_GNUC_INTERNAL void _gum_block_recorder_maybe_store (GumBlockRecorder * self,

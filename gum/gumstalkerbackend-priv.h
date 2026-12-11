@@ -176,6 +176,8 @@ G_GNUC_INTERNAL void _gum_code_store_start_logging_references (
     GumCodeStore * self);
 G_GNUC_INTERNAL void _gum_code_store_stop_logging_references (
     GumCodeStore * self, GumMetalArray * references);
+G_GNUC_INTERNAL void _gum_code_store_peek_references (GumCodeStore * self,
+    GumMetalArray * references);
 G_GNUC_INTERNAL void _gum_code_store_log_address (GumCodeStore * self,
     GumAddress field, GumAddress target);
 #endif

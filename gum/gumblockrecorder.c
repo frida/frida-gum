@@ -12,6 +12,10 @@
 
 #define GUM_CACHE_CONSTANT_LIMIT (1024 * 1024)
 
+static gboolean gum_block_recorder_can_resolve_reference (
+    GumBlockRecorder * self, const GumCodeReference * reference);
+static gboolean gum_block_recorder_owns_address (GumBlockRecorder * self,
+    GumAddress address);
 static gboolean gum_block_recorder_classify_references (GumBlockRecorder * self,
     GumExecBlock * block);
 static gboolean gum_block_recorder_classify_address (GumBlockRecorder * self,
@@ -20,6 +24,8 @@ static gboolean gum_block_recorder_find_ic_table (GumBlockRecorder * self,
     GumAddress address, guint * index, gsize * offset);
 static gboolean gum_block_recorder_find_cache_region (GumBlockRecorder * self,
     GumAddress address, guint * index, gsize * offset);
+static gboolean gum_block_recorder_lookup_cache_region (GumBlockRecorder * self,
+    GumAddress address, guint * key_index, gsize * offset);
 static gboolean gum_block_recorder_index_cache_unit (GumBlockRecorder * self,
     const GumStalkerCacheUnit * unit, guint * index);
 static gboolean gum_block_recorder_classify_branch_target (
@@ -157,6 +163,94 @@ void
 _gum_block_recorder_mark_uncacheable (GumBlockRecorder * self)
 {
   self->cacheable = FALSE;
+}
+
+gboolean
+_gum_block_recorder_find_uncacheable_address (GumBlockRecorder * self,
+                                              GumAddress * address)
+{
+  GumMetalArray * references = &self->references;
+  guint i;
+
+  if (!self->active || !self->cacheable)
+    return FALSE;
+
+  _gum_code_store_peek_references (self->store, references);
+
+  for (i = 0; i != references->length; i++)
+  {
+    const GumCodeReference * reference =
+        gum_metal_array_element_at (references, i);
+
+    if (!gum_block_recorder_can_resolve_reference (self, reference))
+    {
+      *address = reference->target;
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+static gboolean
+gum_block_recorder_can_resolve_reference (GumBlockRecorder * self,
+                                          const GumCodeReference * reference)
+{
+  const GumAddress value = reference->target;
+  const GumAddress address = gum_strip_code_address (value);
+  GumCodeStore * store = self->store;
+  guint key_index;
+  gsize offset;
+  GumPageProtection prot;
+
+  if (reference->kind == GUM_CODE_REFERENCE_INTEGER)
+    return TRUE;
+
+  if (gum_block_recorder_owns_address (self, address) ||
+      gum_block_recorder_lookup_cache_region (self, address, &key_index,
+          &offset) ||
+      _gum_stalker_cache_find_unit (store->cache, address) != NULL)
+  {
+    return TRUE;
+  }
+
+  if (reference->kind == GUM_CODE_REFERENCE_PC_RELATIVE)
+    return FALSE;
+
+  if (store->key.user_data_use == GUM_STALKER_USER_DATA_EMBEDDED &&
+      store->key.user_data != NULL &&
+      value == GUM_ADDRESS (store->key.user_data))
+  {
+    return TRUE;
+  }
+
+  if (address < GUM_CACHE_CONSTANT_LIMIT)
+    return TRUE;
+
+  return address == value &&
+      !gum_memory_query_protection (GSIZE_TO_POINTER (address), &prot);
+}
+
+static gboolean
+gum_block_recorder_owns_address (GumBlockRecorder * self,
+                                 GumAddress address)
+{
+  GumStoreRange * range;
+
+  for (range = g_atomic_pointer_get (&self->store->range);
+      range != NULL;
+      range = range->next)
+  {
+    const GumAddress base = GUM_ADDRESS (range->base);
+
+    if (address >= base &&
+        address - base < range->code_size + range->data_size)
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
 }
 
 void
@@ -371,37 +465,52 @@ gum_block_recorder_find_cache_region (GumBlockRecorder * self,
                                       guint * index,
                                       gsize * offset)
 {
-  GumCodeStore * store = self->store;
   GumMetalArray * regions = &self->regions;
-  guint i, j;
+  guint key_index, i;
+
+  if (!gum_block_recorder_lookup_cache_region (self, address, &key_index,
+      offset))
+  {
+    return FALSE;
+  }
+
+  for (i = 0; i != regions->length; i++)
+  {
+    if (*((guint *) gum_metal_array_element_at (regions, i)) == key_index)
+    {
+      *index = i;
+      return TRUE;
+    }
+  }
+
+  if (regions->length == GUM_CACHED_BLOCK_MAX_REGIONS)
+    return FALSE;
+
+  *index = regions->length;
+  *((guint *) gum_metal_array_append (regions)) = key_index;
+  return TRUE;
+}
+
+static gboolean
+gum_block_recorder_lookup_cache_region (GumBlockRecorder * self,
+                                        GumAddress address,
+                                        guint * key_index,
+                                        gsize * offset)
+{
+  GumCodeStore * store = self->store;
+  guint i;
 
   for (i = 0; i != store->key.n_cache_regions; i++)
   {
     const GumMemoryRange * range = &store->key.cache_regions[i].range;
 
-    if (address < range->base_address ||
-        address - range->base_address > range->size)
+    if (address >= range->base_address &&
+        address - range->base_address <= range->size)
     {
-      continue;
+      *key_index = i;
+      *offset = address - range->base_address;
+      return TRUE;
     }
-
-    *offset = address - range->base_address;
-
-    for (j = 0; j != regions->length; j++)
-    {
-      if (*((guint *) gum_metal_array_element_at (regions, j)) == i)
-      {
-        *index = j;
-        return TRUE;
-      }
-    }
-
-    if (regions->length == GUM_CACHED_BLOCK_MAX_REGIONS)
-      return FALSE;
-
-    *index = regions->length;
-    *((guint *) gum_metal_array_append (regions)) = i;
-    return TRUE;
   }
 
   return FALSE;

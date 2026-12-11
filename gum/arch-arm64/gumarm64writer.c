@@ -11,6 +11,7 @@
 
 #include "gumarm64writer.h"
 
+#include "gumarm64writer-priv.h"
 #include "gumlibc.h"
 #include "gummemory.h"
 #include "gumprocess.h"
@@ -336,6 +337,31 @@ error:
     gum_arm64_writer_reset_refs (self);
 
     return FALSE;
+  }
+}
+
+void
+_gum_arm64_writer_log_pending_literals (GumArm64Writer * self,
+                                        GumMetalArray * log)
+{
+  guint i;
+
+  if (!gum_arm64_writer_has_literal_refs (self))
+    return;
+
+  for (i = 0; i != self->literal_refs.length; i++)
+  {
+    const GumArm64LiteralRef * r =
+        gum_metal_array_element_at (&self->literal_refs, i);
+    GumArm64Reference * reference;
+
+    if (r->width != GUM_LITERAL_64BIT)
+      continue;
+
+    reference = gum_metal_array_append (log);
+    reference->kind = r->kind;
+    reference->pc = self->pc - ((guint8 *) self->code - (guint8 *) r->insn);
+    reference->target = r->val;
   }
 }
 
