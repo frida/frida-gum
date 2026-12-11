@@ -6,13 +6,13 @@
 
 #include "gumstalker-priv.h"
 
-#if defined (HAVE_I386) && defined (GUM_HAVE_STALKER_CACHE)
+#if defined (HAVE_I386)
 # include "arch-x86/stalker-x86-fixture.c"
 #elif defined (HAVE_ARM64)
 # include "arch-arm64/stalker-arm64-fixture.c"
 #endif
 
-#if defined (HAVE_I386) && defined (GUM_HAVE_STALKER_CACHE)
+#if defined (HAVE_I386)
 # define CACHE_TEST_FUNC(NAME) test_stalker_ ## NAME
 typedef TestStalkerFixture TestCacheFixture;
 #elif defined (HAVE_ARM64)

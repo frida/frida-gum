@@ -26,8 +26,7 @@
     defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
-# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
+# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_LINUX)
 #  define GUM_HAVE_STALKER_CACHE 1
 # endif
 # define GUM_HAVE_SHARED_CODE_STORES 1
@@ -45,8 +44,7 @@
 # if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_GLIBC)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
-# if GLIB_SIZEOF_VOID_P == 8 && (defined (HAVE_WINDOWS) || \
-    defined (HAVE_DARWIN) || defined (HAVE_GLIBC))
+# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_LINUX)
 #  define GUM_HAVE_STALKER_CACHE 1
 # endif
 # define GUM_HAVE_SHARED_CODE_STORES 1
