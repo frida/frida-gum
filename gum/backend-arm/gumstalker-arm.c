@@ -576,7 +576,7 @@ static void gum_exec_ctx_write_thumb_restore_svc_state (GumExecCtx * ctx,
 
 static void gum_exec_ctx_write_thumb_prolog_helper (GumExecCtx * ctx,
     GumArmWriter * cw);
-static gsize gum_exec_ctx_arm_frame_literal_size (void);
+static gsize gum_exec_ctx_arm_frame_literal_size (GumExecCtx * ctx);
 static void gum_exec_ctx_write_thumb_epilog_helper (GumExecCtx * ctx,
     GumArmWriter * cw);
 static void gum_exec_ctx_write_thumb_epilog_and_resume_helper (
@@ -5496,7 +5496,7 @@ gum_exec_ctx_write_arm_load_frame (GumExecCtx * ctx,
                                    arm_reg reg)
 {
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-  const GumExecCtxSlot * slot = &_gum_stalker_exec_ctx_slot;
+  const GumExecCtxSlot * slot = ctx->store->ctx_slot;
 
   if (slot->has_layout)
   {
@@ -5515,7 +5515,7 @@ gum_exec_ctx_write_thumb_load_frame (GumExecCtx * ctx,
                                      arm_reg reg)
 {
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-  const GumExecCtxSlot * slot = &_gum_stalker_exec_ctx_slot;
+  const GumExecCtxSlot * slot = ctx->store->ctx_slot;
 
   if (slot->has_layout)
   {
@@ -5782,7 +5782,7 @@ gum_exec_ctx_write_thumb_prolog_helper (GumExecCtx * ctx,
   gum_exec_ctx_write_arm_prolog (ctx, cw, GUM_ARM_PROLOG_ATTACHED);
 
   gum_arm_writer_put_add_reg_reg_imm (cw, ARM_REG_R0, ARM_REG_LR,
-      gum_exec_ctx_arm_frame_literal_size () | 1);
+      gum_exec_ctx_arm_frame_literal_size (ctx) | 1);
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_LR, ARM_REG_R10,
       GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
       G_STRUCT_OFFSET (GumExecCtxFrame, prolog_lr));
@@ -5792,10 +5792,10 @@ gum_exec_ctx_write_thumb_prolog_helper (GumExecCtx * ctx,
 }
 
 static gsize
-gum_exec_ctx_arm_frame_literal_size (void)
+gum_exec_ctx_arm_frame_literal_size (GumExecCtx * ctx)
 {
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-  if (_gum_stalker_exec_ctx_slot.has_layout)
+  if (ctx->store->ctx_slot->has_layout)
     return 0;
 #endif
 
@@ -6372,7 +6372,7 @@ gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
 {
   GumExecCtxFrame * frame = block->store->owner->frame;
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-  const GumExecCtxSlot * slot = &_gum_stalker_exec_ctx_slot;
+  const GumExecCtxSlot * slot = block->store->ctx_slot;
 
   if (slot->has_layout)
   {
@@ -6443,7 +6443,7 @@ gum_exec_block_write_arm_invalidate_stub (GumExecBlock * block,
   gpointer invalidator =
       block->code_slab->invalidators[GUM_INVALIDATOR_ARM];
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-  const GumExecCtxSlot * slot = &_gum_stalker_exec_ctx_slot;
+  const GumExecCtxSlot * slot = block->store->ctx_slot;
 
   if (slot->has_layout)
   {
