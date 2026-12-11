@@ -6609,7 +6609,15 @@ gum_exec_block_write_thumb_handle_kuser_helper (GumExecBlock * block,
     gum_thumb_writer_put_call_address_with_arguments (cw,
         GUM_ADDRESS (gum_is_kuser_helper), 1,
         GUM_ARG_REGISTER, ARM_REG_R0);
-    gum_thumb_writer_put_cbnz_reg_label (cw, ARM_REG_R0, kuh);
+    if ((cw->cpu_features & GUM_CPU_THUMB2) == 0)
+    {
+      gum_thumb_writer_put_cmp_reg_imm (cw, ARM_REG_R0, 0);
+      gum_thumb_writer_put_b_cond_label (cw, ARM_CC_NE, kuh);
+    }
+    else
+    {
+      gum_thumb_writer_put_cbnz_reg_label (cw, ARM_REG_R0, kuh);
+    }
     gum_thumb_writer_put_b_label (cw, not_kuh);
     gum_thumb_writer_put_label (cw, kuh);
   }
@@ -6852,7 +6860,15 @@ gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
         GUM_ADDRESS (check), 2,
         GUM_ARG_REGISTER, ARM_REG_R0,
         GUM_ARG_REGISTER, ARM_REG_R1);
-    gum_thumb_writer_put_cbnz_reg_label (cw, ARM_REG_R0, is_excluded);
+    if ((cw->cpu_features & GUM_CPU_THUMB2) == 0)
+    {
+      gum_thumb_writer_put_cmp_reg_imm (cw, ARM_REG_R0, 0);
+      gum_thumb_writer_put_b_cond_label (cw, ARM_CC_NE, is_excluded);
+    }
+    else
+    {
+      gum_thumb_writer_put_cbnz_reg_label (cw, ARM_REG_R0, is_excluded);
+    }
     gum_thumb_writer_put_b_label (cw, not_excluded);
     gum_thumb_writer_put_label (cw, is_excluded);
   }
