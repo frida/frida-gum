@@ -12,6 +12,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (ldr_into_sp_should_use_lent_scratch_reg)
   TESTENTRY (str_pc_relative_should_use_lent_scratch_regs)
   TESTENTRY (stm_with_pc_should_use_lent_scratch_reg)
+  TESTENTRY (stm_of_every_reg_to_sp_with_writeback_should_stay_above_sp)
   TESTENTRY (pc_relative_ldr_positive_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_negative_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_reg_should_be_rewritten)
@@ -120,6 +121,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (relocated_ldrd_literal_should_match_native)
   TESTENTRY (relocated_str_of_pc_relative_to_sp_should_match_native)
   TESTENTRY (relocated_eor_into_pc_should_match_native)
+  TESTENTRY (relocated_stm_of_every_reg_should_match_native)
   TESTENTRY (relocated_push_of_pc_via_str_should_match_native)
 #endif
 TESTLIST_END ()
@@ -246,6 +248,32 @@ TESTCASE (stm_with_pc_should_use_lent_scratch_reg)
   g_assert_cmphex (GUINT32_FROM_LE (output[0]), ==, 0xe8828002);
   g_assert_cmphex (GUINT32_FROM_LE (output[1]) & 0xfffff000, ==, 0xe59f3000);
   g_assert_cmphex (GUINT32_FROM_LE (output[2]), ==, 0xe5823004);
+  g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
+      1 << 3);
+}
+
+TESTCASE (stm_of_every_reg_to_sp_with_writeback_should_stay_above_sp)
+{
+  const guint32 input[] = {
+    GUINT32_TO_LE (0xe8addfff), /* stm sp!, {r0-r12, lr, pc} */
+  };
+  const arm_reg lent[] = { ARM_REG_R3, ARM_REG_R6, ARM_REG_R9, ARM_REG_R11 };
+  const guint32 * output = (const guint32 *) fixture->output;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_arm_relocator_set_scratch_regs (&fixture->rl, lent,
+      G_N_ELEMENTS (lent));
+
+  gum_arm_relocator_read_one (&fixture->rl, NULL);
+  g_assert_true (gum_arm_relocator_write_one (&fixture->rl));
+  gum_arm_writer_flush (&fixture->aw);
+
+  g_assert_cmphex (GUINT32_FROM_LE (output[0]), ==, 0xe8addfff);
+  g_assert_cmphex (GUINT32_FROM_LE (output[1]), ==, 0xe24dd004);
+  g_assert_cmphex (GUINT32_FROM_LE (output[2]) & 0xfffff000, ==, 0xe59f3000);
+  g_assert_cmphex (GUINT32_FROM_LE (output[3]), ==, 0xe58d3000);
+  g_assert_cmphex (GUINT32_FROM_LE (output[4]), ==, 0xe28dd004);
   g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
       1 << 3);
 }
@@ -1969,6 +1997,60 @@ TESTCASE (relocated_stmdb_sp_with_pc_should_match_native)
       0);
   g_assert_cmphex (arm_proof_run (&proof, 0), ==, proof.pc);
   arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_stm_of_every_reg_should_match_native)
+{
+  const guint32 code[] = {
+    0xe92d4ff0, /* push {r4-r11, lr}          */
+    0xe1a0400d, /* mov r4, sp                 */
+    0xe1a0d000, /* mov sp, r0                 */
+    0xe88ddfff, /* stm sp, {r0-r12, lr, pc}   */
+    0xe59d0038, /* ldr r0, [sp, #56]          */
+    0xe1a0d004, /* mov sp, r4                 */
+    0xe8bd8ff0, /* pop {r4-r11, pc}           */
+  };
+  const arm_reg lent[] = { ARM_REG_R3, ARM_REG_R6, ARM_REG_R9, ARM_REG_R11 };
+  gsize page_size, i;
+  guint32 * native, * relocated;
+  guint8 * stack, * sp;
+  guint32 (* run) (gpointer sp);
+  guint32 native_result;
+
+  page_size = gum_query_page_size ();
+
+  native = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  memcpy (native, code, sizeof (code));
+  gum_memory_mark_code (native, sizeof (code));
+
+  relocated = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  gum_arm_writer_reset (&fixture->aw, relocated);
+  gum_arm_relocator_init (&fixture->rl, native, &fixture->aw);
+  gum_arm_relocator_set_scratch_regs (&fixture->rl, lent, G_N_ELEMENTS (lent));
+  for (i = 0; i != G_N_ELEMENTS (code); i++)
+    g_assert_cmpuint (gum_arm_relocator_read_one (&fixture->rl, NULL), !=, 0);
+  gum_arm_relocator_write_all (&fixture->rl);
+  gum_arm_writer_flush (&fixture->aw);
+  gum_memory_mark_code (relocated, gum_arm_writer_offset (&fixture->aw));
+  g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
+      1 << 3);
+
+  stack = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  sp = stack + (page_size / 2);
+
+  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (gpointer), native);
+  native_result = run (sp);
+  g_assert_cmphex (native_result, ==, GPOINTER_TO_SIZE (native) + (4 * 3) + 8);
+
+  memset (stack, 0xa5, page_size);
+  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (gpointer), relocated);
+  g_assert_cmphex (run (sp), ==, native_result);
+  for (i = 0; i != page_size / 2; i++)
+    g_assert_cmphex (stack[i], ==, 0xa5);
+
+  gum_memory_free (stack, page_size);
+  gum_memory_free (relocated, page_size);
+  gum_memory_free (native, page_size);
 }
 
 TESTCASE (relocated_bx_pc_should_match_native)
