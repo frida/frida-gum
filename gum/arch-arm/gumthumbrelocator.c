@@ -6,6 +6,7 @@
 
 #include "gumthumbrelocator.h"
 
+#include "gumarmreg.h"
 #include "gummemory.h"
 
 #include <string.h>
@@ -47,6 +48,10 @@ static gboolean gum_thumb_relocator_rewrite_ldr (GumThumbRelocator * self,
 static gboolean gum_thumb_relocator_rewrite_ldrd (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_vldr (GumThumbRelocator * self,
+    GumCodeGenCtx * ctx);
+static gboolean gum_thumb_relocator_rewrite_ldc (GumThumbRelocator * self,
+    GumCodeGenCtx * ctx);
+static gboolean gum_thumb_relocator_rewrite_pld (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
 static gboolean gum_thumb_relocator_rewrite_adr (GumThumbRelocator * self,
     GumCodeGenCtx * ctx);
@@ -468,6 +473,17 @@ gum_thumb_relocator_write_instruction (GumThumbRelocator * self,
       break;
     case ARM_INS_VLDR:
       rewritten = gum_thumb_relocator_rewrite_vldr (self, &ctx);
+      break;
+    case ARM_INS_LDC:
+    case ARM_INS_LDC2:
+    case ARM_INS_LDCL:
+    case ARM_INS_LDC2L:
+      rewritten = gum_thumb_relocator_rewrite_ldc (self, &ctx);
+      break;
+    case ARM_INS_PLD:
+    case ARM_INS_PLDW:
+    case ARM_INS_PLI:
+      rewritten = gum_thumb_relocator_rewrite_pld (self, &ctx);
       break;
     case ARM_INS_ADR:
       rewritten = gum_thumb_relocator_rewrite_adr (self, &ctx);
@@ -1000,6 +1016,53 @@ gum_thumb_relocator_rewrite_vldr (GumThumbRelocator * self,
   gum_thumb_writer_put_pop_regs (ctx->output, 1, ARM_REG_R0);
 
   return TRUE;
+}
+
+static gboolean
+gum_thumb_relocator_rewrite_ldc (GumThumbRelocator * self,
+                                 GumCodeGenCtx * ctx)
+{
+  const cs_arm_op * src = &ctx->detail->operands[ctx->detail->op_count - 1];
+  guint16 first_half, second_half;
+  arm_reg address_reg;
+  GumArmRegInfo ri;
+  gboolean borrowed;
+
+  if (src->type != ARM_OP_MEM || src->mem.base != ARM_REG_PC)
+    return FALSE;
+
+  address_reg = gum_thumb_relocator_borrow_scratch_reg (self, ctx);
+  borrowed = address_reg != ARM_REG_INVALID;
+  if (!borrowed)
+  {
+    address_reg = ARM_REG_R0;
+    gum_thumb_writer_put_push_regs (ctx->output, 1, address_reg);
+  }
+
+  gum_thumb_writer_put_ldr_reg_address (ctx->output, address_reg,
+      ctx->pc & ~((GumAddress) (4 - 1)));
+
+  gum_arm_reg_describe (address_reg, &ri);
+  memcpy (&first_half, ctx->insn->bytes, sizeof (first_half));
+  memcpy (&second_half, ctx->insn->bytes + 2, sizeof (second_half));
+  gum_thumb_writer_put_instruction_wide (ctx->output,
+      (GUINT16_FROM_LE (first_half) & ~0xf) | ri.index,
+      GUINT16_FROM_LE (second_half));
+
+  if (!borrowed)
+    gum_thumb_writer_put_pop_regs (ctx->output, 1, address_reg);
+
+  return TRUE;
+}
+
+static gboolean
+gum_thumb_relocator_rewrite_pld (GumThumbRelocator * self,
+                                 GumCodeGenCtx * ctx)
+{
+  const cs_arm_op * src = &ctx->detail->operands[0];
+
+  return src->type == ARM_OP_MEM && src->mem.base == ARM_REG_PC &&
+      !self->it_block.active;
 }
 
 static gboolean

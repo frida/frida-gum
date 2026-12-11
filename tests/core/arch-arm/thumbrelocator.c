@@ -10,6 +10,8 @@ TESTLIST_BEGIN (thumbrelocator)
   TESTENTRY (one_to_one)
   TESTENTRY (copied_instruction_should_clobber_no_lent_regs)
   TESTENTRY (add_pc_should_use_lent_scratch_reg)
+  TESTENTRY (ldc_literal_should_use_lent_scratch_reg)
+  TESTENTRY (pld_literal_should_be_dropped)
   TESTENTRY (add_pc_should_use_lent_low_reg_without_thumb2)
   TESTENTRY (add_into_pc_should_use_lent_scratch_reg)
   TESTENTRY (add_into_pc_should_use_lent_low_reg_without_thumb2)
@@ -154,6 +156,51 @@ TESTCASE (copied_instruction_should_clobber_no_lent_regs)
   g_assert_cmpint (memcmp (fixture->output, input, 2), ==, 0);
   g_assert_cmphex (gum_thumb_relocator_get_clobbered_regs (&fixture->rl), ==,
       0);
+}
+
+TESTCASE (ldc_literal_should_use_lent_scratch_reg)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0xed9f), GUINT16_TO_LE (0x5e08), /* ldc p14, c5, [pc, #32] */
+  };
+  const arm_reg lent[] = { ARM_REG_R3 };
+  const guint16 * output = (const guint16 *) fixture->output;
+  const cs_insn * insn = NULL;
+  guint32 literal;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_thumb_relocator_set_scratch_regs (&fixture->rl, lent,
+      G_N_ELEMENTS (lent));
+
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==,
+      4);
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  gum_thumb_writer_flush (&fixture->tw);
+
+  g_assert_cmphex (GUINT16_FROM_LE (output[0]), ==, 0x4b01);
+  g_assert_cmphex (GUINT16_FROM_LE (output[1]), ==, 0xed93);
+  g_assert_cmphex (GUINT16_FROM_LE (output[2]), ==, 0x5e08);
+  memcpy (&literal, output + 4, sizeof (literal));
+  g_assert_cmphex (GUINT32_FROM_LE (literal), ==,
+      (insn->address + 4) & ~(4 - 1));
+  g_assert_cmphex (gum_thumb_relocator_get_clobbered_regs (&fixture->rl), ==,
+      1 << 3);
+}
+
+TESTCASE (pld_literal_should_be_dropped)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0xf89f), GUINT16_TO_LE (0xf278), /* pld [pc, #0x278] */
+  };
+
+  SETUP_RELOCATOR_WITH (input);
+
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, NULL), ==,
+      4);
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  gum_thumb_writer_flush (&fixture->tw);
+  g_assert_cmpuint (gum_thumb_writer_offset (&fixture->tw), ==, 0);
 }
 
 TESTCASE (add_pc_should_use_lent_scratch_reg)
