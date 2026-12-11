@@ -1163,8 +1163,11 @@ gum_stalker_cache_map_image_file (const gchar * path,
     return NULL;
 
   data = NULL;
-  if (_gum_stalker_cache_fs_query_size (handle, &size) && size != 0)
+  if (_gum_stalker_cache_fs_query_size (handle, &size) &&
+      size != 0 && size <= G_MAXSIZE)
+  {
     data = _gum_stalker_cache_fs_map (handle, size);
+  }
 
   if (data == NULL)
   {
@@ -1475,6 +1478,7 @@ gum_stalker_cache_file_read_journal (GumStalkerCacheFile * self,
       header->residue_size >= sizeof (*header) &&
       header->committed_size >= header->residue_size &&
       header->committed_size <= size &&
+      header->committed_size <= G_MAXSIZE &&
       header->last_index < header->committed_size;
 }
 
@@ -2262,7 +2266,7 @@ gum_stalker_cache_file_read_index (GumStalkerCacheFile * self,
     const gsize size = self->mapping->size;
     const GumStalkerCacheIndexHeader * header;
     const GumStalkerCacheIndexEntry * chunk_entries;
-    gsize entries_size;
+    guint64 entries_size;
     guint i;
 
     if (position % 8 != 0 || size - position < sizeof (*header))
@@ -2275,7 +2279,7 @@ gum_stalker_cache_file_read_index (GumStalkerCacheFile * self,
       break;
     }
 
-    entries_size = (gsize) header->n_entries * sizeof (*chunk_entries);
+    entries_size = (guint64) header->n_entries * sizeof (*chunk_entries);
     if (size - position - sizeof (*header) < entries_size)
       break;
 

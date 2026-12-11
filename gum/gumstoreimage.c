@@ -22,7 +22,7 @@ struct _GumStoreImageDataGroup
 
 static gboolean gum_store_image_can_place (GumCodeStore * store,
     const GumCacheImageHeader * header);
-static gsize gum_store_image_measure_data_group (GumCodeStore * store,
+static guint64 gum_store_image_measure_data_group (GumCodeStore * store,
     const GumCacheImageDataGroup * entry);
 static void gum_store_image_resolve_units (GumStoreImage * self,
     GumStalkerCache * cache, const GumCacheImageHeader * header);
@@ -247,13 +247,14 @@ gum_store_image_can_place (GumCodeStore * store,
   return TRUE;
 }
 
-static gsize
+static guint64
 gum_store_image_measure_data_group (GumCodeStore * store,
                                     const GumCacheImageDataGroup * entry)
 {
   GumStalker * stalker = store->stalker;
 
-  return GUM_ALIGN_SIZE (((guint64) entry->n_blocks * sizeof (GumExecBlock)) +
+  return GUM_ALIGN_UINT64 (
+      ((guint64) entry->n_blocks * sizeof (GumExecBlock)) +
       ((guint64) entry->n_ic_tables * _gum_stalker_get_ic_entry_size (stalker)),
       stalker->page_size);
 }
@@ -336,7 +337,7 @@ gum_store_image_place_data_group (GumCodeStore * store,
   gsize size;
   guint8 * data;
 
-  size = gum_store_image_measure_data_group (store, entry);
+  size = (gsize) gum_store_image_measure_data_group (store, entry);
   data = _gum_store_range_take_data (
       gum_store_image_find_range (store, 0, size), size);
   memset (data, 0, size);

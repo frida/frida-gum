@@ -483,7 +483,7 @@ gum_elf_notes_find_cache_header (const guint8 * notes,
 
     name_offset = offset + sizeof (GumElfNoteHeader);
     description_offset = name_offset +
-        GUM_ALIGN_SIZE ((guint64) note.name_size, GUM_ELF_NOTE_ALIGNMENT);
+        GUM_ALIGN_UINT64 (note.name_size, GUM_ELF_NOTE_ALIGNMENT);
     description_end = description_offset + note.desc_size;
     if (description_end > size)
       return FALSE;

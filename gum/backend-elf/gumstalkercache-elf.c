@@ -506,7 +506,7 @@ gum_find_build_id_note (const guint8 * notes,
     guint64 name_offset, desc_offset, desc_end;
 
     name_offset = offset + sizeof (ElfW(Nhdr));
-    desc_offset = name_offset + GUM_ALIGN_SIZE (note->n_namesz, alignment);
+    desc_offset = name_offset + GUM_ALIGN_UINT64 (note->n_namesz, alignment);
     desc_end = desc_offset + note->n_descsz;
     if (desc_end > size)
       return FALSE;
