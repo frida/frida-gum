@@ -114,6 +114,7 @@ struct _GumStalker
 struct _GumExecCtx
 {
   volatile gint state;
+  GumExecCtx * successor;
   GumExecBlock * current_block;
   GumExecCtxFrame * frame;
   gpointer stack_base;
