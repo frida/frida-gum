@@ -41,6 +41,8 @@ static gboolean gum_x86_relocator_rewrite_if_rip_relative (
     GumX86Relocator * self, GumCodeGenCtx * ctx);
 static gboolean gum_x86_relocator_rewrite_with_destination_as_base (
     GumCodeGenCtx * ctx, GumAddress address);
+static void gum_x86_relocator_put_memory_prefixes (GumX86Writer * cw,
+    const cs_x86 * x86);
 static void gum_x86_clear_base_extension (const cs_insn * insn, guint8 * code);
 static gint gum_x86_find_rex_offset (const cs_insn * insn);
 static guint gum_x86_skip_legacy_prefixes (const cs_insn * insn);
@@ -758,6 +760,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
 
     gum_x86_writer_put_push_reg (cw, GUM_X86_RAX);
     gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RAX, ctx->pc + distance);
+    gum_x86_relocator_put_memory_prefixes (cw, x86);
     gum_x86_writer_put_mov_reg_reg_ptr (cw, GUM_X86_RAX, GUM_X86_RAX);
     gum_x86_writer_put_xchg_reg_reg_ptr (cw, GUM_X86_RAX, GUM_X86_RSP);
     gum_x86_writer_put_ret (cw);
@@ -835,6 +838,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
 
     if (insn->id == X86_INS_PUSH)
     {
+      gum_x86_relocator_put_memory_prefixes (cw, x86);
       gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, rip_reg, rip_reg,
           rip_reg_disp);
       gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_RSP, 0, rip_reg);
@@ -871,6 +875,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
 
   if (insn->id == X86_INS_PUSH)
   {
+    gum_x86_relocator_put_memory_prefixes (cw, x86);
     gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, rip_reg, rip_reg, x86->disp);
     gum_x86_writer_put_mov_reg_offset_ptr_reg (cw,
         GUM_X86_RSP,
@@ -984,6 +989,16 @@ gum_x86_relocator_rewrite_with_destination_as_base (GumCodeGenCtx * ctx,
   gum_x86_writer_put_bytes (cw, code, n);
 
   return TRUE;
+}
+
+static void
+gum_x86_relocator_put_memory_prefixes (GumX86Writer * cw,
+                                       const cs_x86 * x86)
+{
+  if (x86->prefix[1] != 0)
+    gum_x86_writer_put_u8 (cw, x86->prefix[1]);
+  if (x86->prefix[3] != 0)
+    gum_x86_writer_put_u8 (cw, x86->prefix[3]);
 }
 
 static void
