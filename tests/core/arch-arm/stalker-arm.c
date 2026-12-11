@@ -2591,6 +2591,8 @@ TESTCASE (arm_ldm_pc_ret_events_generated)
   GUM_ASSERT_EVENT_ADDR (ret, 1, depth, 0);
 }
 
+static gboolean check_thumb2_support (void);
+
 TESTCODE (thumb_ldm_pc,
   0xf0, 0xb5,             /* push {r4-r7, lr}        */
   0x00, 0x1a,             /* subs r0, r0, r0         */
@@ -2608,6 +2610,9 @@ TESTCODE (thumb_ldm_pc,
 TESTCASE (thumb_ldm_pc_ret_events_generated)
 {
   GumAddress func;
+
+  if (!check_thumb2_support ())
+    return;
 
   func = INVOKE_THUMB_EXPECTING (GUM_RET, thumb_ldm_pc, 2);
 
@@ -2720,8 +2725,6 @@ TESTCASE (thumb_branch_cc_block_events_generated)
   GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 3, start, func + 24 + 1);
   GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 3, end, func + 28 + 1);
 }
-
-static gboolean check_thumb2_support (void);
 
 TESTCODE (thumb_cbz_cbnz,
   0x00, 0xb5, /* push {lr}        */
@@ -7131,6 +7134,9 @@ TESTCASE (thumb_exclusive_load_store_should_not_be_disturbed)
   guint32 code[CODE_SIZE (thumb_ldrex_strex) / sizeof (guint32)], val;
   gint num_cmp_callouts;
 
+  if (!check_thumb2_support ())
+    return;
+
   memcpy (code, thumb_ldrex_strex, CODE_SIZE (thumb_ldrex_strex));
   code[G_N_ELEMENTS (code) - 1] = GPOINTER_TO_SIZE (&val);
 
@@ -9579,6 +9585,9 @@ run_thumb_ldm_of_all_shadowed_regs (TestArmStalkerFixture * fixture,
 
 TESTCASE (thumb_ldm_of_all_shadowed_regs_should_update_shadows)
 {
+  if (!check_thumb2_support ())
+    return;
+
   g_assert_cmphex (run_thumb_ldm_of_all_shadowed_regs (fixture, 0x4668,
       0xe890, 0x0a48), ==, 0x0a);
   g_assert_cmphex (run_thumb_ldm_of_all_shadowed_regs (fixture, 0x466b,
