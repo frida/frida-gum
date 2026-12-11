@@ -50,6 +50,13 @@
 #  ifndef __NR_memfd_create
 #   define __NR_memfd_create 319
 #  endif
+# elif defined (HAVE_I386)
+#  ifndef __NR_utimensat
+#   define __NR_utimensat 320
+#  endif
+#  ifndef __NR_memfd_create
+#   define __NR_memfd_create 356
+#  endif
 # endif
 #endif
 
@@ -6902,7 +6909,7 @@ exclusive_increment (guint64 * value,
   increment (value, abort);
 }
 
-#elif defined (HAVE_I386)
+#elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
 
 STALKED_CODE static void
 exclusive_increment (guint64 * value,
@@ -6925,6 +6932,34 @@ exclusive_increment (guint64 * value,
       :
       : "D" (value), "S" (abort)
       : "rax", "cc", "memory");
+}
+
+#elif defined (HAVE_I386)
+
+STALKED_CODE static void
+exclusive_increment (guint64 * value,
+                     guint32 abort)
+{
+  asm volatile (
+      "movl (%%edi), %%eax\n\t"
+      "movl 4(%%edi), %%edx\n\t"
+      "jmp 1f\n\t"
+      "1:\n\t"
+      "addl $1, %%eax\n\t"
+      "adcl $0, %%edx\n\t"
+      "jmp 2f\n\t"
+      "2:\n\t"
+      "testl %%esi, %%esi\n\t"
+      "jnz 3f\n\t"
+      "movl %%eax, (%%edi)\n\t"
+      "movl %%edx, 4(%%edi)\n\t"
+      "jmp 4f\n\t"
+      "3:\n\t"
+      "nop\n\t"
+      "4:\n\t"
+      :
+      : "D" (value), "S" (abort)
+      : "eax", "edx", "cc", "memory");
 }
 
 #elif defined (_MSC_VER)
@@ -8547,7 +8582,11 @@ find_exclusive_add_block (void)
 #if defined (HAVE_I386) && defined (_MSC_VER)
   return (gpointer) (exclusive_increment_code + 5);
 #elif defined (HAVE_I386)
+# if GLIB_SIZEOF_VOID_P == 8
   const guint8 load[] = { 0x48, 0x8b, 0x07, 0xeb, 0x00 };
+# else
+  const guint8 load[] = { 0x8b, 0x07, 0x8b, 0x57, 0x04, 0xeb, 0x00 };
+# endif
   const guint8 * code;
   guint i;
 
