@@ -255,6 +255,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_clone_child_should_start_unfollowed)
   TESTENTRY (arm_clone3_child_should_start_unfollowed)
   TESTENTRY (thumb_clone3_child_should_start_unfollowed)
+  TESTENTRY (arm_clone_child_should_keep_registers_and_flags)
+  TESTENTRY (thumb_clone_child_should_keep_registers_and_flags)
+  TESTENTRY (arm_clone3_child_should_keep_registers_and_flags)
+  TESTENTRY (thumb_clone3_child_should_keep_registers_and_flags)
 #endif
   TESTENTRY (heap_api)
 
@@ -7376,10 +7380,33 @@ struct _Clone3Args
   guint64 tls;
 };
 
+typedef struct _CloneProbe CloneProbe;
+typedef void (* CloneProbeSpawnFunc) (CloneProbe * probes, guint n);
+
+struct _CloneProbe
+{
+  volatile gint tid;
+  guint32 arg0;
+  guint32 arg1;
+  guint32 nr;
+  guint32 regs[4];
+  guint32 cpsr;
+  guint32 child_regs[4];
+  guint32 child_cpsr;
+  guint32 parent_cpsr;
+  Clone3Args args;
+};
+
+#define CLONE_PROBE_COUNT 4
+#define CLONE_THREAD_FLAGS 0x350f00
+#define CPSR_NZCVQ_MASK 0xf8000000
+
 static void test_clone_child (TestArmStalkerFixture * fixture,
     GumAddress spawner);
 static void test_clone3_child (TestArmStalkerFixture * fixture,
     GumAddress spawner);
+static void test_clone_child_keeps_registers_and_flags (
+    TestArmStalkerFixture * fixture, GumAddress spawner, guint32 nr);
 static gboolean clone3_is_supported (void);
 
 TESTCODE (arm_clone_spawner,
@@ -7449,6 +7476,103 @@ TESTCODE (thumb_clone3_spawner,
   0x80, 0xbd,             /* parent: pop {r7, pc} */
 );
 
+TESTCODE (arm_clone_probe_spawner,
+  0xf0, 0x4f, 0x2d, 0xe9, /* push {r4-r11, lr} */
+  0x00, 0x80, 0xa0, 0xe1, /* mov r8, r0        */
+  0x01, 0xa0, 0xa0, 0xe1, /* mov r10, r1       */
+                          /* loop:             */
+  0x08, 0x20, 0xa0, 0xe1, /* mov r2, r8        */
+  0x08, 0x40, 0xa0, 0xe1, /* mov r4, r8        */
+  0x04, 0x00, 0x98, 0xe5, /* ldr r0, [r8, #4]  */
+  0x08, 0x10, 0x98, 0xe5, /* ldr r1, [r8, #8]  */
+  0x0c, 0x70, 0x98, 0xe5, /* ldr r7, [r8, #12] */
+  0x10, 0x30, 0x98, 0xe5, /* ldr r3, [r8, #16] */
+  0x14, 0x60, 0x98, 0xe5, /* ldr r6, [r8, #20] */
+  0x18, 0x90, 0x98, 0xe5, /* ldr r9, [r8, #24] */
+  0x1c, 0xb0, 0x98, 0xe5, /* ldr r11, [r8, #28] */
+  0x20, 0x50, 0x98, 0xe5, /* ldr r5, [r8, #32] */
+  0x05, 0xf0, 0x28, 0xe1, /* msr apsr_nzcvq, r5 */
+  0x00, 0x00, 0x00, 0xef, /* svc 0             */
+  0x00, 0x50, 0x0f, 0xe1, /* mrs r5, apsr      */
+  0x00, 0x00, 0x50, 0xe3, /* cmp r0, 0         */
+  0x04, 0x00, 0x00, 0x0a, /* beq child         */
+  0x38, 0x50, 0x88, 0xe5, /* str r5, [r8, #56] */
+  0x80, 0x80, 0x88, 0xe2, /* add r8, r8, #128  */
+  0x01, 0xa0, 0x5a, 0xe2, /* subs r10, r10, #1 */
+  0xec, 0xff, 0xff, 0x1a, /* bne loop          */
+  0xf0, 0x8f, 0xbd, 0xe8, /* pop {r4-r11, pc}  */
+                          /* child:            */
+  0x24, 0x30, 0x82, 0xe5, /* str r3, [r2, #36] */
+  0x28, 0x60, 0x82, 0xe5, /* str r6, [r2, #40] */
+  0x2c, 0x90, 0x82, 0xe5, /* str r9, [r2, #44] */
+  0x30, 0xb0, 0x82, 0xe5, /* str r11, [r2, #48] */
+  0x34, 0x50, 0x82, 0xe5, /* str r5, [r2, #52] */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0        */
+  0x01, 0x70, 0xa0, 0xe3, /* mov r7, #1        */
+  0x00, 0x00, 0x00, 0xef, /* svc 0             */
+);
+
+TESTCODE (thumb_clone_probe_spawner,
+  0xf0, 0xb5,             /* push {r4-r7, lr}  */
+  0x44, 0x46,             /* mov r4, r8        */
+  0x4d, 0x46,             /* mov r5, r9        */
+  0x56, 0x46,             /* mov r6, r10       */
+  0x5f, 0x46,             /* mov r7, r11       */
+  0xf0, 0xb4,             /* push {r4-r7}      */
+  0x80, 0x46,             /* mov r8, r0        */
+  0x8a, 0x46,             /* mov r10, r1       */
+                          /* loop:             */
+  0x42, 0x46,             /* mov r2, r8        */
+  0x44, 0x46,             /* mov r4, r8        */
+  0x45, 0x46,             /* mov r5, r8        */
+  0x68, 0x68,             /* ldr r0, [r5, #4]  */
+  0xa9, 0x68,             /* ldr r1, [r5, #8]  */
+  0xef, 0x68,             /* ldr r7, [r5, #12] */
+  0x2b, 0x69,             /* ldr r3, [r5, #16] */
+  0xae, 0x69,             /* ldr r6, [r5, #24] */
+  0xb1, 0x46,             /* mov r9, r6        */
+  0xee, 0x69,             /* ldr r6, [r5, #28] */
+  0xb3, 0x46,             /* mov r11, r6       */
+  0x6e, 0x69,             /* ldr r6, [r5, #20] */
+  0x2d, 0x6a,             /* ldr r5, [r5, #32] */
+  0x00, 0xf0, 0x1e, 0xe8, /* blx set_flags     */
+  0x00, 0xdf,             /* svc 0             */
+  0x00, 0xf0, 0x1e, 0xe8, /* blx get_flags     */
+  0x00, 0x28,             /* cmp r0, #0        */
+  0x0d, 0xd0,             /* beq child         */
+  0x40, 0x46,             /* mov r0, r8        */
+  0x85, 0x63,             /* str r5, [r0, #56] */
+  0x80, 0x30,             /* adds r0, #128     */
+  0x80, 0x46,             /* mov r8, r0        */
+  0x50, 0x46,             /* mov r0, r10       */
+  0x01, 0x38,             /* subs r0, #1       */
+  0x82, 0x46,             /* mov r10, r0       */
+  0xe3, 0xd1,             /* bne loop          */
+  0xf0, 0xbc,             /* pop {r4-r7}       */
+  0xa0, 0x46,             /* mov r8, r4        */
+  0xa9, 0x46,             /* mov r9, r5        */
+  0xb2, 0x46,             /* mov r10, r6       */
+  0xbb, 0x46,             /* mov r11, r7       */
+  0xf0, 0xbd,             /* pop {r4-r7, pc}   */
+                          /* child:            */
+  0x53, 0x62,             /* str r3, [r2, #36] */
+  0x96, 0x62,             /* str r6, [r2, #40] */
+  0x48, 0x46,             /* mov r0, r9        */
+  0xd0, 0x62,             /* str r0, [r2, #44] */
+  0x58, 0x46,             /* mov r0, r11       */
+  0x10, 0x63,             /* str r0, [r2, #48] */
+  0x55, 0x63,             /* str r5, [r2, #52] */
+  0x00, 0x20,             /* movs r0, #0       */
+  0x01, 0x27,             /* movs r7, #1       */
+  0x00, 0xdf,             /* svc 0             */
+                          /* set_flags:        */
+  0x05, 0xf0, 0x28, 0xe1, /* msr apsr_nzcvq, r5 */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr             */
+                          /* get_flags:        */
+  0x00, 0x50, 0x0f, 0xe1, /* mrs r5, apsr      */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr             */
+);
+
 TESTCASE (arm_clone_child_should_start_unfollowed)
 {
   test_clone_child (fixture, DUP_TESTCODE (arm_clone_spawner));
@@ -7467,6 +7591,30 @@ TESTCASE (arm_clone3_child_should_start_unfollowed)
 TESTCASE (thumb_clone3_child_should_start_unfollowed)
 {
   test_clone3_child (fixture, DUP_TESTCODE (thumb_clone3_spawner) + 1);
+}
+
+TESTCASE (arm_clone_child_should_keep_registers_and_flags)
+{
+  test_clone_child_keeps_registers_and_flags (fixture,
+      DUP_TESTCODE (arm_clone_probe_spawner), __NR_clone);
+}
+
+TESTCASE (thumb_clone_child_should_keep_registers_and_flags)
+{
+  test_clone_child_keeps_registers_and_flags (fixture,
+      DUP_TESTCODE (thumb_clone_probe_spawner) + 1, __NR_clone);
+}
+
+TESTCASE (arm_clone3_child_should_keep_registers_and_flags)
+{
+  test_clone_child_keeps_registers_and_flags (fixture,
+      DUP_TESTCODE (arm_clone_probe_spawner), __NR_clone3);
+}
+
+TESTCASE (thumb_clone3_child_should_keep_registers_and_flags)
+{
+  test_clone_child_keeps_registers_and_flags (fixture,
+      DUP_TESTCODE (thumb_clone_probe_spawner) + 1, __NR_clone3);
 }
 
 static void
@@ -7536,6 +7684,91 @@ test_clone3_child (TestArmStalkerFixture * fixture,
   g_assert_cmpuint (child_ran, ==, 1);
 
   g_free (stack);
+}
+
+static void
+test_clone_child_keeps_registers_and_flags (TestArmStalkerFixture * fixture,
+                                            GumAddress spawner,
+                                            guint32 nr)
+{
+  static const guint32 flags[CLONE_PROBE_COUNT] = {
+    0x00000000, 0xf8000000, 0xa8000000, 0x50000000
+  };
+  const gsize stack_size = 16384;
+  CloneProbeSpawnFunc spawn;
+  CloneProbe * probes;
+  guint8 * stacks;
+  cpu_set_t original_cpus, one_cpu;
+  gint cpu;
+  guint i, j;
+  gint tid;
+
+  if (nr == __NR_clone3 && !clone3_is_supported ())
+  {
+    g_print ("<skipping, clone3 not supported by kernel> ");
+    return;
+  }
+
+  spawn = GUM_POINTER_TO_FUNCPTR (CloneProbeSpawnFunc, spawner);
+  probes = g_new0 (CloneProbe, CLONE_PROBE_COUNT);
+  stacks = g_malloc (CLONE_PROBE_COUNT * stack_size);
+
+  for (i = 0; i != CLONE_PROBE_COUNT; i++)
+  {
+    CloneProbe * p = &probes[i];
+    guint8 * stack = stacks + (i * stack_size);
+
+    p->nr = nr;
+    if (nr == __NR_clone)
+    {
+      p->arg0 = CLONE_THREAD_FLAGS;
+      p->arg1 = GPOINTER_TO_SIZE (stack + stack_size);
+    }
+    else
+    {
+      p->arg0 = GPOINTER_TO_SIZE (&p->args);
+      p->arg1 = sizeof (Clone3Args);
+      p->args.flags = CLONE_THREAD_FLAGS;
+      p->args.child_tid = GPOINTER_TO_SIZE (&p->tid);
+      p->args.parent_tid = GPOINTER_TO_SIZE (&p->tid);
+      p->args.stack = GPOINTER_TO_SIZE (stack);
+      p->args.stack_size = stack_size;
+    }
+    for (j = 0; j != G_N_ELEMENTS (p->regs); j++)
+      p->regs[j] = 0x1000 * (i + 1) + j;
+    p->cpsr = flags[i];
+  }
+
+  g_assert_cmpint (sched_getaffinity (0, sizeof (original_cpus),
+      &original_cpus), ==, 0);
+  for (cpu = 0; !CPU_ISSET (cpu, &original_cpus); cpu++)
+    ;
+  CPU_ZERO (&one_cpu);
+  CPU_SET (cpu, &one_cpu);
+  g_assert_cmpint (sched_setaffinity (0, sizeof (one_cpu), &one_cpu), ==, 0);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  spawn (probes, CLONE_PROBE_COUNT);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (sched_setaffinity (0, sizeof (original_cpus),
+      &original_cpus), ==, 0);
+
+  for (i = 0; i != CLONE_PROBE_COUNT; i++)
+  {
+    CloneProbe * p = &probes[i];
+
+    while ((tid = p->tid) != 0)
+      syscall (SYS_futex, &p->tid, FUTEX_WAIT, tid, NULL);
+
+    for (j = 0; j != G_N_ELEMENTS (p->regs); j++)
+      g_assert_cmphex (p->child_regs[j], ==, p->regs[j]);
+    g_assert_cmphex (p->child_cpsr & CPSR_NZCVQ_MASK, ==, flags[i]);
+    g_assert_cmphex (p->parent_cpsr & CPSR_NZCVQ_MASK, ==, flags[i]);
+  }
+
+  g_free (stacks);
+  g_free (probes);
 }
 
 static gboolean
