@@ -27,11 +27,15 @@ TESTLIST_BEGIN (thumbrelocator)
   TESTENTRY (adr_unaligned_should_be_rewritten)
   TESTENTRY (addh_should_be_rewritten_if_pc_relative)
   TESTENTRY (addh_into_sp_should_see_original_sp)
+  TESTENTRY (mov_pc_should_be_rewritten)
+  TESTENTRY (mov_pc_into_sp_should_be_rewritten)
   TESTENTRY (addw_pc_should_be_rewritten)
   TESTENTRY (subw_pc_should_be_rewritten)
   TESTENTRY (bl_sequence_should_be_rewritten)
   TESTENTRY (b_imm_t2_positive_should_be_rewritten)
   TESTENTRY (b_imm_t2_negative_should_be_rewritten)
+  TESTENTRY (mov_pc_into_pc_should_be_rewritten)
+  TESTENTRY (mov_pc_into_pc_should_be_rewritten_without_thumb2)
   TESTENTRY (b_imm_t4_positive_should_be_rewritten)
   TESTENTRY (b_imm_t4_negative_should_be_rewritten)
   TESTENTRY (b_imm_near_should_be_rewritten)
@@ -79,6 +83,8 @@ TESTLIST_BEGIN (thumbrelocator)
   TESTENTRY (relocated_ldrsh_literal_should_match_native)
   TESTENTRY (relocated_ldrd_literal_should_match_native)
   TESTENTRY (relocated_ldrd_negative_literal_should_match_native)
+  TESTENTRY (relocated_mov_pc_should_match_native)
+  TESTENTRY (relocated_mov_pc_into_sp_should_match_native)
 #endif
 TESTLIST_END ()
 
@@ -671,6 +677,66 @@ TESTCASE (addh_into_sp_should_see_original_sp)
       (guint16 *) expected_output, sizeof (expected_output));
 }
 
+TESTCASE (mov_pc_should_be_rewritten)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0x46fb) /* mov r11, pc */
+  };
+  const guint16 expected_output_instructions[] = {
+    GUINT16_TO_LE (0xf8df), GUINT16_TO_LE (0xb000), /* ldr.w r11, [pc, #0] */
+    GUINT16_TO_LE (0xffff),                         /* <calculated PC      */
+    GUINT16_TO_LE (0xffff),                         /*  goes here>         */
+  };
+  gchar expected_output[4 * sizeof (guint16)];
+
+  guint32 calculated_pc;
+  const cs_insn * insn = NULL;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  memcpy (expected_output, expected_output_instructions,
+      sizeof (expected_output_instructions));
+  calculated_pc = fixture->rl.input_pc + 4;
+  *((guint32 *) (expected_output + 4)) = calculated_pc;
+
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
+  g_assert_cmpint (insn->id, ==, ARM_INS_MOV);
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  gum_thumb_writer_flush (&fixture->tw);
+  check_output (input, sizeof (input), fixture->output,
+      (guint16 *) expected_output, sizeof (expected_output));
+}
+
+TESTCASE (mov_pc_into_sp_should_be_rewritten)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0x46fd) /* mov sp, pc */
+  };
+  const guint16 expected_output_instructions[] = {
+    GUINT16_TO_LE (0xf8df), GUINT16_TO_LE (0xd000), /* ldr.w sp, [pc, #0] */
+    GUINT16_TO_LE (0xffff),                         /* <calculated PC     */
+    GUINT16_TO_LE (0xffff),                         /*  goes here>        */
+  };
+  gchar expected_output[4 * sizeof (guint16)];
+
+  guint32 calculated_pc;
+  const cs_insn * insn = NULL;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  memcpy (expected_output, expected_output_instructions,
+      sizeof (expected_output_instructions));
+  calculated_pc = fixture->rl.input_pc + 4;
+  *((guint32 *) (expected_output + 4)) = calculated_pc;
+
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
+  g_assert_cmpint (insn->id, ==, ARM_INS_MOV);
+  g_assert_true (gum_thumb_relocator_write_one (&fixture->rl));
+  gum_thumb_writer_flush (&fixture->tw);
+  check_output (input, sizeof (input), fixture->output,
+      (guint16 *) expected_output, sizeof (expected_output));
+}
+
 TESTCASE (addw_pc_should_be_rewritten)
 {
   const guint16 input[] = {
@@ -820,6 +886,42 @@ TESTCASE (b_imm_t2_negative_should_be_rewritten)
       0xffff                    /*  goes here>           */
     }, 4,
     2, -7,
+    -1, 0
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (mov_pc_into_pc_should_be_rewritten)
+{
+  BranchScenario bs = {
+    GUM_CPU_THUMB2, FAR_INPUT_PC, 1024,
+    ARM_INS_MOV,
+    { 0x46ff }, 1, 2,           /* mov pc, pc            */
+    {
+      0xf8df, 0xf000,           /* ldr.w pc, [pc]        */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
+    }, 4,
+    2, 1,
+    -1, 0
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (mov_pc_into_pc_should_be_rewritten_without_thumb2)
+{
+  BranchScenario bs = {
+    0, FAR_INPUT_PC, 1024,
+    ARM_INS_MOV,
+    { 0x46ff }, 1, 2,           /* mov pc, pc            */
+    {
+      0x4778,                   /* bx pc                 */
+      0x46c0,                   /* mov r8, r8            */
+      0xf004, 0xe51f,           /* ldr pc, [pc, #-4]     */
+      0xffff,                   /* <calculated PC        */
+      0xffff                    /*  goes here>           */
+    }, 6,
+    4, 1,
     -1, 0
   };
   branch_scenario_execute (&bs, fixture);
@@ -1907,6 +2009,16 @@ TESTCASE (relocated_ldrd_negative_literal_should_match_native)
 
   g_assert_cmphex (run_relocated_and_native (fixture, 0xe95f2302,
       THUMB_PROOF_RESULT_R3, 0), ==, 0xe95f4685);
+}
+
+TESTCASE (relocated_mov_pc_should_match_native)
+{
+  run_relocated_and_native (fixture, 0x467bbf00, THUMB_PROOF_RESULT_R3, 0);
+}
+
+TESTCASE (relocated_mov_pc_into_sp_should_match_native)
+{
+  run_relocated_and_native (fixture, 0x46fdbf00, THUMB_PROOF_RESULT_SP, 0);
 }
 
 static guint32
