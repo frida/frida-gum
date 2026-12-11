@@ -265,6 +265,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (prefetched_jump_targets_should_bypass_slow_path)
     TESTENTRY (prefetched_call_targets_should_bypass_slow_path)
     TESTENTRY (prefetched_excluded_call_targets_should_bypass_slow_path)
+    TESTENTRY (prefetched_excluded_calls_should_compile_nothing_there)
     TESTENTRY (switch_callback_should_see_every_jump_edge)
     TESTENTRY (switch_callback_should_see_every_call_edge)
     TESTENTRY (switch_callback_should_see_every_return_edge)
@@ -9367,6 +9368,8 @@ static void count_slow_paths_per_round (SlowPathMeterFunc meter,
     const volatile guint64 * counter, guint64 * n_slow_paths, guint * result);
 static void prefetch_recorded_backpatches (GumStalker * stalker,
     const guint8 * backpatches, gsize size);
+static guint count_compiles_within (GumFakeEventSink * sink,
+    const GumMemoryRange * range);
 static void assert_calls_from_site (GumMetalArray * events,
     const IndirectSiteCode * code, guint n_each);
 static void test_excluded_indirect_site_targets (TestStalkerFixture * fixture,
@@ -9918,6 +9921,55 @@ test_prefetched_indirect_site (TestStalkerFixture * fixture,
   indirect_site_code_clear (&code);
 }
 
+TESTCASE (prefetched_excluded_calls_should_compile_nothing_there)
+{
+  IndirectSiteCode code;
+  GumMemoryRange excluded;
+  TestSlowPathObserver * recorder;
+  guint result;
+  GumStalker * stalker;
+
+  indirect_site_code_init (&code, INDIRECT_SITE_CALLS);
+  excluded.base_address = GUM_ADDRESS (code.spare_target);
+  excluded.size = GUM_ADDRESS (code.targets[INDIRECT_SITE_EXCLUDED_COUNT]) -
+      excluded.base_address;
+  recorder = g_object_new (TEST_TYPE_SLOW_PATH_OBSERVER, NULL);
+  recorder->recorded_backpatches = g_malloc (RECORDED_BACKPATCHES_CAPACITY);
+
+  gum_stalker_exclude (fixture->stalker, &excluded);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (recorder));
+  result = code.run (INDIRECT_SITE_ITERATIONS);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
+  gum_stalker_exclude (stalker, &excluded);
+  gum_stalker_set_trust_threshold (stalker, 0);
+  fixture->sink->mask = GUM_COMPILE;
+  gum_stalker_follow_me (stalker, NULL, GUM_EVENT_SINK (fixture->sink));
+  gum_stalker_deactivate (stalker);
+  prefetch_recorded_backpatches (stalker, recorder->recorded_backpatches,
+      recorder->recorded_size);
+  gum_stalker_activate (stalker, code.activate);
+  code.activate (0);
+  result = code.run (INDIRECT_SITE_ITERATIONS);
+  gum_stalker_unfollow_me (stalker);
+
+  g_assert_cmpuint (result, ==,
+      INDIRECT_SITE_ITERATIONS * INDIRECT_SITE_ROUND_SUM);
+  g_assert_cmpuint (count_compiles_within (fixture->sink, &excluded), ==, 0);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+  g_free (recorder->recorded_backpatches);
+  g_object_unref (recorder);
+  indirect_site_code_clear (&code);
+}
+
 TESTCASE (switch_callback_should_see_every_jump_edge)
 {
   test_switch_callback_edges (fixture, EDGE_SITE_JUMPS);
@@ -10205,6 +10257,27 @@ prefetch_recorded_backpatches (GumStalker * stalker,
     gum_stalker_prefetch_backpatch (stalker,
         (const GumBackpatch *) (backpatches + offset + sizeof (gsize)));
   }
+}
+
+static guint
+count_compiles_within (GumFakeEventSink * sink,
+                       const GumMemoryRange * range)
+{
+  guint n, i;
+
+  n = 0;
+  for (i = 0; i != sink->events->length; i++)
+  {
+    const GumEvent * ev = gum_metal_array_element_at (sink->events, i);
+
+    if (ev->type == GUM_COMPILE &&
+        GUM_MEMORY_RANGE_INCLUDES (range, GUM_ADDRESS (ev->compile.start)))
+    {
+      n++;
+    }
+  }
+
+  return n;
 }
 
 static void
