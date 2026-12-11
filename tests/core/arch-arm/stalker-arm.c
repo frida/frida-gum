@@ -472,6 +472,8 @@ static void gum_test_stalker_observer_switch_callback (
     gpointer start_address, gpointer from_insn, gpointer * target);
 
 static guint32 pretend_workload (const GumMemoryRange * runner_range);
+static guint32 run_workload (const GumMemoryRange * runner_range,
+    gconstpointer allocator);
 static WorkloadCompressFunc get_workload_compress_func (void);
 static gboolean test_log_fatal_func (const gchar * log_domain,
     GLogLevelFlags log_level, const gchar * message, gpointer user_data);
@@ -651,13 +653,32 @@ static void patch_code_pointer (GumAddress code, guint offset,
 static void patch_code_pointer_slot (gpointer mem, gpointer user_data);
 
 #ifdef HAVE_LINUX
+typedef struct _PrefetchArena PrefetchArena;
+
+struct _PrefetchArena
+{
+  lzma_allocator allocator;
+  guint8 * base;
+  gsize size;
+  gsize used;
+};
+
+#define PREFETCH_ARENA_SIZE (128 * 1024 * 1024)
+#define PREFETCH_ARENA_ALIGNMENT 64
+
 static void prefetch_on_event (const GumEvent * event,
     GumCpuContext * cpu_context, gpointer user_data);
 static void prefetch_run_child (GumStalker * stalker,
-    const GumMemoryRange * runner_range, int compile_fd, int execute_fd);
+    const GumMemoryRange * runner_range, PrefetchArena * arena,
+    int compile_fd, int execute_fd);
 static void prefetch_activation_target (void);
 static void prefetch_write_blocks (int fd, GHashTable * table);
 static void prefetch_read_blocks (int fd, GHashTable * table);
+static void prefetch_arena_init (PrefetchArena * self);
+static void prefetch_arena_clear (PrefetchArena * self);
+static void prefetch_arena_reset (PrefetchArena * self);
+static void * prefetch_arena_alloc (void * opaque, size_t nmemb, size_t size);
+static void prefetch_arena_free (void * opaque, void * ptr);
 
 static GHashTable * prefetch_compiled = NULL;
 static GHashTable * prefetch_executed = NULL;
@@ -4237,14 +4258,21 @@ TESTCASE (performance)
 STALKED_CODE static guint32
 pretend_workload (const GumMemoryRange * runner_range)
 {
+  return run_workload (runner_range, test_util_get_workload_allocator ());
+}
+
+STALKED_CODE static guint32
+run_workload (const GumMemoryRange * runner_range,
+              gconstpointer allocator)
+{
   WorkloadCompressFunc compress;
   guint32 checksum;
   gint ret;
 
   compress = get_workload_compress_func ();
   ret = compress (GSIZE_TO_POINTER (runner_range->base_address),
-      MIN (runner_range->size, 65536), LZMA_PRESET_DEFAULT,
-      test_util_get_workload_allocator (), &checksum);
+      MIN (runner_range->size, 65536), LZMA_PRESET_DEFAULT, allocator,
+      &checksum);
   g_assert_cmpint (ret, ==, LZMA_STREAM_END);
 
   return checksum;
@@ -9026,6 +9054,7 @@ TESTCASE (prefetch)
   GHashTable * executed_run2;
   guint compiled_size_run2;
   guint executed_size_run2;
+  PrefetchArena arena;
 
   if (!g_test_slow ())
   {
@@ -9066,8 +9095,10 @@ TESTCASE (prefetch)
   gum_stalker_follow_me (fixture->stalker, NULL, sink);
   gum_stalker_deactivate (fixture->stalker);
 
+  prefetch_arena_init (&arena);
+
   /* Run the child */
-  prefetch_run_child (fixture->stalker, fixture->runner_range,
+  prefetch_run_child (fixture->stalker, fixture->runner_range, &arena,
       compile_pipes[STDOUT_FILENO], execute_pipes[STDOUT_FILENO]);
 
   /* Read the results */
@@ -9096,7 +9127,7 @@ TESTCASE (prefetch)
   }
 
   /* Run the child again */
-  prefetch_run_child (fixture->stalker, fixture->runner_range,
+  prefetch_run_child (fixture->stalker, fixture->runner_range, &arena,
       compile_pipes[STDOUT_FILENO], execute_pipes[STDOUT_FILENO]);
 
   /* Read the results */
@@ -9118,6 +9149,7 @@ TESTCASE (prefetch)
   g_assert_cmpuint (executed_size_run2, ==, executed_size_run1);
 
   /* Free resources */
+  prefetch_arena_clear (&arena);
   g_hash_table_unref (compiled_run2);
   g_hash_table_unref (executed_run2);
   g_hash_table_unref (compiled_run1);
@@ -9165,6 +9197,7 @@ prefetch_on_event (const GumEvent * event,
 static void
 prefetch_run_child (GumStalker * stalker,
                     const GumMemoryRange * runner_range,
+                    PrefetchArena * arena,
                     int compile_fd,
                     int execute_fd)
 {
@@ -9182,9 +9215,11 @@ prefetch_run_child (GumStalker * stalker,
     prefetch_compiled = g_hash_table_new (NULL, NULL);
     prefetch_executed = g_hash_table_new (NULL, NULL);
 
+    prefetch_arena_reset (arena);
+
     gum_stalker_activate (stalker, prefetch_activation_target);
     prefetch_activation_target ();
-    pretend_workload (runner_range);
+    run_workload (runner_range, &arena->allocator);
     gum_stalker_unfollow_me (stalker);
 
     prefetch_write_blocks (compile_fd, prefetch_compiled);
@@ -9232,6 +9267,51 @@ prefetch_read_blocks (int fd,
   {
     g_hash_table_add (table, block_address);
   }
+}
+
+static void
+prefetch_arena_init (PrefetchArena * self)
+{
+  self->allocator.alloc = prefetch_arena_alloc;
+  self->allocator.free = prefetch_arena_free;
+  self->allocator.opaque = self;
+  self->base = gum_memory_allocate (NULL, PREFETCH_ARENA_SIZE,
+      gum_query_page_size (), GUM_PAGE_RW);
+  self->size = PREFETCH_ARENA_SIZE;
+  self->used = 0;
+}
+
+static void
+prefetch_arena_clear (PrefetchArena * self)
+{
+  gum_memory_free (self->base, self->size);
+}
+
+static void
+prefetch_arena_reset (PrefetchArena * self)
+{
+  self->used = 0;
+}
+
+static void *
+prefetch_arena_alloc (void * opaque,
+                      size_t nmemb,
+                      size_t size)
+{
+  PrefetchArena * self = opaque;
+  gsize offset;
+
+  offset = GUM_ALIGN_SIZE (self->used, PREFETCH_ARENA_ALIGNMENT);
+  g_assert_cmpuint (offset + (nmemb * size), <=, self->size);
+  self->used = offset + (nmemb * size);
+
+  return self->base + offset;
+}
+
+static void
+prefetch_arena_free (void * opaque,
+                     void * ptr)
+{
 }
 
 #endif
