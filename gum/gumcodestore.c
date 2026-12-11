@@ -47,6 +47,8 @@ static void gum_code_store_summon_blocks (GumCodeStore * store);
 static void gum_code_store_summon_blocks_on_thread (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 static void gum_code_store_patch_summons (GumCodeStore * store);
+static void gum_code_store_ensure_data_capacity (GumCodeStore * store,
+    gsize size);
 #ifdef GUM_HAVE_STALKER_CACHE
 static void gum_code_store_summon_image_blocks (GumCodeStore * store);
 static GumStoreImage * gum_code_store_find_image_block (GumCodeStore * store,
@@ -733,15 +735,31 @@ _gum_code_store_maybe_create_new_code_slabs (GumCodeStore * store,
   gum_code_store_write_helpers (store, ctx);
 }
 
+gpointer
+_gum_code_store_reserve_data (GumCodeStore * store,
+                              gsize size)
+{
+  gum_code_store_ensure_data_capacity (store, size);
+
+  return _gum_slab_reserve (&store->data_slab->slab, size);
+}
+
 void
 _gum_code_store_maybe_create_new_data_slab (GumCodeStore * store)
+{
+  gum_code_store_ensure_data_capacity (store, 0);
+}
+
+static void
+gum_code_store_ensure_data_capacity (GumCodeStore * store,
+                                     gsize size)
 {
   GumDataSlab * data_slab = store->data_slab;
   gsize data_available;
 
   data_available = _gum_slab_available (&data_slab->slab);
 
-  if (data_available >= GUM_DATA_BLOCK_MIN_CAPACITY +
+  if (data_available >= size + GUM_DATA_BLOCK_MIN_CAPACITY +
       _gum_stalker_get_ic_entry_size (store->stalker))
     return;
 

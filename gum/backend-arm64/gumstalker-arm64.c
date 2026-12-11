@@ -234,6 +234,7 @@ struct _GumStalkerIterator
   GumInstruction instruction;
   GumVirtualizationRequirements requirements;
   GumIteratorState state;
+  gsize data_size;
 };
 
 struct _GumBranchTarget
@@ -1210,6 +1211,12 @@ GumStalkerTransformer *
 _gum_stalker_get_current_transformer (void)
 {
   return gum_stalker_get_exec_ctx ()->transformer;
+}
+
+GumStalkerTransformer *
+_gum_stalker_get_current_store_transformer (void)
+{
+  return gum_stalker_get_exec_ctx ()->store->key.transformer;
 }
 
 GumThreadId
@@ -3646,6 +3653,7 @@ gum_exec_ctx_compile_block (GumExecCtx * ctx,
   iterator.exec_context = ctx;
   iterator.exec_block = block;
   iterator.generator_context = &gc;
+  iterator.data_size = 0;
 
   iterator.instruction.ci = NULL;
   iterator.instruction.start = NULL;
@@ -3766,6 +3774,8 @@ gum_stalker_iterator_next (GumStalkerIterator * self,
       return FALSE;
     }
 
+    self->data_size = 0;
+
     if (!skip_implicitly_requested && gum_arm64_relocator_eob (rl))
     {
       gum_generator_context_release_user_data_reg (gc, gc->code_writer);
@@ -3829,7 +3839,8 @@ gum_stalker_iterator_is_out_of_space (GumStalkerIterator * self)
       gum_measure_pending_literals (gc->slow_writer);
 
   return capacity < GUM_EXEC_BLOCK_MIN_CAPACITY + snapshot_size ||
-      pool_capacity < GUM_EXEC_BLOCK_MIN_CAPACITY + pending_literals_size;
+      pool_capacity < GUM_EXEC_BLOCK_MIN_CAPACITY + pending_literals_size +
+      GUM_STALKER_INSTRUCTION_DATA_CAPACITY + 8;
 }
 
 static gsize
@@ -4318,6 +4329,38 @@ gum_stalker_invoke_callout (GumCalloutEntry * entry,
   entry->callout (cpu_context,
       entry->uses_user_data ? ctx->user_data : entry->data);
   ctx->pending_calls--;
+}
+
+gpointer
+_gum_stalker_iterator_reserve_data (GumStalkerIterator * self,
+                                    gsize size)
+{
+  GumArm64Writer * cw = self->generator_context->code_writer;
+  guint8 * location;
+  GumAddress address;
+
+  size = GUM_ALIGN_SIZE (size, 8);
+  if (self->data_size + size > GUM_STALKER_INSTRUCTION_DATA_CAPACITY)
+    return NULL;
+  self->data_size += size;
+
+  location = gum_reserve_literal_pool_data (cw, size, &address);
+  memset (location, 0, size);
+
+  return location;
+}
+
+gboolean
+_gum_stalker_iterator_note_address (GumStalkerIterator * self,
+                                    gconstpointer * field)
+{
+#ifdef GUM_HAVE_STALKER_CACHE
+  return _gum_block_recorder_note_address (
+      &self->exec_block->store->recorder, GUM_ADDRESS (field),
+      GUM_ADDRESS (*field));
+#else
+  return TRUE;
+#endif
 }
 
 void
