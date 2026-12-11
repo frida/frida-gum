@@ -511,6 +511,7 @@ _gum_stalker_cache_query_target (GumStalkerCacheTarget * target)
   target->os_version = (info.dwMajorVersion << 24) |
       ((info.dwMinorVersion & 0xff) << 16) |
       (info.dwBuildNumber & 0xffff);
+  target->page_size = gum_query_page_size ();
 }
 
 GumStalkerCacheFsHandle

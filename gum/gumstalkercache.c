@@ -586,11 +586,16 @@ _gum_stalker_cache_obtain_recipe (GumStalkerCache * self,
                                   GumStalkerCacheBuildImageFunc build_image)
 {
   GumStalkerCacheRecipe * result = NULL;
-  gchar * digest;
+  GChecksum * checksum;
+  gchar digest[GUM_STALKER_CACHE_RECIPE_NAME_LENGTH + 1];
   guint i;
 
-  digest = g_compute_checksum_for_data (G_CHECKSUM_SHA256, recipe, size);
-  digest[GUM_STALKER_CACHE_RECIPE_NAME_LENGTH] = '\0';
+  checksum = g_checksum_new (G_CHECKSUM_SHA256);
+  g_checksum_update (checksum, recipe, size);
+  g_checksum_update (checksum, (const guchar *) &self->target.page_size,
+      sizeof (self->target.page_size));
+  g_strlcpy (digest, g_checksum_get_string (checksum), sizeof (digest));
+  g_checksum_free (checksum);
 
   g_mutex_lock (&self->mutex);
 
@@ -623,8 +628,6 @@ _gum_stalker_cache_obtain_recipe (GumStalkerCache * self,
   }
 
   g_mutex_unlock (&self->mutex);
-
-  g_free (digest);
 
   return result;
 }

@@ -239,6 +239,7 @@ _gum_stalker_cache_query_target (GumStalkerCacheTarget * target)
 
   target->os = gum_process_get_native_os ();
   target->os_version = (major << 16) | ((minor & 0xff) << 8) | (patch & 0xff);
+  target->page_size = gum_query_page_size ();
 }
 
 gboolean
