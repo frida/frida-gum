@@ -2274,7 +2274,8 @@ TESTCODE (arm_kuser_get_tls_call_with_live_r12,
 
 TESTCODE (thumb_kuser_get_tls_call_with_live_r12,
   0x10, 0xb5,             /* push {r4, lr}           */
-  0x4f, 0xf0, 0x42, 0x0c, /* mov.w r12, #0x42        */
+  0x42, 0x20,             /* movs r0, #0x42          */
+  0x84, 0x46,             /* mov r12, r0             */
   0x00, 0xf0, 0x02, 0xf8, /* bl get_tls              */
   0x60, 0x46,             /* mov r0, r12             */
   0x10, 0xbd,             /* pop {r4, pc}            */
@@ -7550,17 +7551,19 @@ TESTCODE (thumb_clone_spawner,
   0x0d, 0x46,             /* mov r5, r1              */
   0x01, 0x46,             /* mov r1, r0              */
   0x14, 0x46,             /* mov r4, r2              */
-  0x40, 0xf6, 0x00, 0x70, /* movw r0, 0xf00          */
-  0xc0, 0xf2, 0x35, 0x00, /* movt r0, 0x35           */
+  0x05, 0x48,             /* ldr r0, flags           */
   0x78, 0x27,             /* movs r7, 120            */
   0x00, 0xdf,             /* svc 0                   */
-  0x20, 0xb9,             /* cbnz r0, parent         */
+  0x00, 0x28,             /* cmp r0, #0              */
+  0x04, 0xd1,             /* bne parent              */
   0x01, 0x23,             /* movs r3, 1              */
   0x2b, 0x60,             /* str r3, [r5]            */
   0x00, 0x20,             /* movs r0, 0              */
   0x01, 0x27,             /* movs r7, 1              */
   0x00, 0xdf,             /* svc 0                   */
   0xb0, 0xbd,             /* parent: pop {r4, r5, r7, pc} */
+  0xc0, 0x46,             /* mov r8, r8              */
+  0x00, 0x0f, 0x35, 0x00, /* flags: .word 0x350f00   */
 );
 
 TESTCODE (arm_clone3_spawner,
@@ -7583,15 +7586,18 @@ TESTCODE (thumb_clone3_spawner,
   0x80, 0xb5,             /* push {r7, lr}       */
   0x0a, 0x46,             /* mov r2, r1          */
   0x40, 0x21,             /* movs r1, 64         */
-  0x40, 0xf2, 0xb3, 0x17, /* movw r7, 435        */
+  0x05, 0x4f,             /* ldr r7, nr_clone3   */
   0x00, 0xdf,             /* svc 0               */
-  0x20, 0xb9,             /* cbnz r0, parent     */
+  0x00, 0x28,             /* cmp r0, #0          */
+  0x04, 0xd1,             /* bne parent          */
   0x01, 0x23,             /* movs r3, 1          */
   0x13, 0x60,             /* str r3, [r2]        */
   0x00, 0x20,             /* movs r0, 0          */
   0x01, 0x27,             /* movs r7, 1          */
   0x00, 0xdf,             /* svc 0               */
   0x80, 0xbd,             /* parent: pop {r7, pc} */
+  0xc0, 0x46,             /* mov r8, r8          */
+  0xb3, 0x01, 0x00, 0x00, /* nr_clone3: .word 435 */
 );
 
 TESTCODE (arm_clone_probe_spawner,
@@ -9114,9 +9120,12 @@ build_thumb_stack_probe (StackProbeKind kind,
       append_stack_thumb_window_copy (code);
       append_stack_thumb_halfword (code, 0xbdb0);
       callee_offset = code->len;
-      append_stack_thumb_halfword (code, 0xf8c4);
-      append_stack_thumb_halfword (code, 0xe000 | (STACK_WINDOW_SLOTS * 4));
-      append_stack_thumb_halfword (code, 0x4770);
+      append_stack_thumb_halfword (code, 0x4671); /* mov r1, lr */
+      append_stack_thumb_halfword (code, 0x4622); /* mov r2, r4 */
+      append_stack_thumb_halfword (code,
+          0x3200 | (STACK_WINDOW_SLOTS * 4)); /* adds r2, #slots */
+      append_stack_thumb_halfword (code, 0x6011); /* str r1, [r2] */
+      append_stack_thumb_halfword (code, 0x4770); /* bx lr */
       imm = (callee_offset - (bl_offset + 4)) / 2;
       code->data[bl_offset + 0] = (imm >> 11) & 0xff;
       code->data[bl_offset + 1] = 0xf0 | ((imm >> 19) & 0x03);
@@ -9164,15 +9173,25 @@ append_stack_thumb_window_fill (GByteArray * code)
 {
   guint i;
 
-  append_stack_thumb_halfword (code, 0xf64b);
-  append_stack_thumb_halfword (code, 0x21be);
-  append_stack_thumb_halfword (code, 0xf6cc);
-  append_stack_thumb_halfword (code, 0x21fe);
+  append_stack_thumb_halfword (code, 0x21ca); /* movs r1, #0xca */
+  append_stack_thumb_halfword (code, 0x0209); /* lsls r1, r1, #8 */
+  append_stack_thumb_halfword (code, 0x31fe); /* adds r1, #0xfe */
+  append_stack_thumb_halfword (code, 0x0209); /* lsls r1, r1, #8 */
+  append_stack_thumb_halfword (code, 0x31ba); /* adds r1, #0xba */
+  append_stack_thumb_halfword (code, 0x0209); /* lsls r1, r1, #8 */
+  append_stack_thumb_halfword (code, 0x31be); /* adds r1, #0xbe */
+
+  append_stack_thumb_halfword (code, 0x466a); /* mov r2, sp */
+  append_stack_thumb_halfword (code,
+      0x3a00 | STACK_PROBE_OFFSET); /* subs r2, #offset */
 
   for (i = 0; i != STACK_WINDOW_SLOTS; i++)
   {
-    append_stack_thumb_halfword (code, 0xf84d);
-    append_stack_thumb_halfword (code, 0x1c00 | (STACK_PROBE_OFFSET - i * 4));
+    if (i == 32)
+      append_stack_thumb_halfword (code, 0x3280); /* adds r2, #128 */
+
+    append_stack_thumb_halfword (code,
+        0x6011 | ((i % 32) << 6)); /* str r1, [r2, #i * 4] */
   }
 }
 
@@ -9181,12 +9200,22 @@ append_stack_thumb_window_copy (GByteArray * code)
 {
   guint i;
 
+  append_stack_thumb_halfword (code, 0x466a); /* mov r2, sp */
+  append_stack_thumb_halfword (code,
+      0x3a00 | STACK_PROBE_OFFSET); /* subs r2, #offset */
+
   for (i = 0; i != STACK_WINDOW_SLOTS; i++)
   {
-    append_stack_thumb_halfword (code, 0xf85d);
-    append_stack_thumb_halfword (code, 0x1c00 | (STACK_PROBE_OFFSET - i * 4));
-    append_stack_thumb_halfword (code, 0xf8c4);
-    append_stack_thumb_halfword (code, 0x1000 | (i * 4));
+    if (i == 32)
+    {
+      append_stack_thumb_halfword (code, 0x3280); /* adds r2, #128 */
+      append_stack_thumb_halfword (code, 0x3480); /* adds r4, #128 */
+    }
+
+    append_stack_thumb_halfword (code,
+        0x6811 | ((i % 32) << 6)); /* ldr r1, [r2, #i * 4] */
+    append_stack_thumb_halfword (code,
+        0x6021 | ((i % 32) << 6)); /* str r1, [r4, #i * 4] */
   }
 }
 
