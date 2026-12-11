@@ -45,6 +45,7 @@
 #define GUM_STALKER_STACK_SIZE      (256 * 1024)
 #define GUM_POOL_SLAB_SIZE          4096
 #define GUM_SLOTTED_POOL_SLAB_SIZE_INITIAL (64 * 1024)
+#define GUM_EXEC_BLOCK_MIN_POOL_CAPACITY 2048
 #define GUM_SLOW_SLAB_SIZE_INITIAL  (128 * 1024)
 #define GUM_DATA_SLAB_SIZE_INITIAL  (GUM_CODE_SLAB_SIZE_INITIAL / 5)
 #define GUM_DATA_SLAB_SIZE_DYNAMIC  (GUM_STALKER_CODE_SLAB_SIZE_DYNAMIC / 5)
@@ -4330,8 +4331,9 @@ gum_stalker_iterator_is_out_of_space (GumStalkerIterator * self)
 
   return capacity < GUM_STALKER_BLOCK_WORST_CASE_CAPACITY + snapshot_size +
       _gum_stalker_get_ic_entry_size (self->exec_context->stalker) ||
-      _gum_slab_available (&block->code_slab->pool->slab) <
-        block->store->block_pool_reserve;
+      (gum_code_store_uses_slots (block->store) &&
+       _gum_slab_available (&block->code_slab->pool->slab) <
+         GUM_EXEC_BLOCK_MIN_POOL_CAPACITY);
 }
 
 void
