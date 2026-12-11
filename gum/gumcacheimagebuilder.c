@@ -162,6 +162,7 @@ static gboolean gum_cache_image_builder_find_unit (GumCacheImageBuilder * self,
     const guint8 * id, guint * index);
 static gboolean gum_cache_image_builder_matches_base (
     GumCacheImageBuilder * self);
+static gint gum_compare_entries_by_key (gconstpointer a, gconstpointer b);
 static void gum_cache_image_builder_plan_block (GumCacheImageBuilder * self,
     const GumStalkerCacheEntry * entry);
 static gboolean gum_cache_image_builder_accepts_fixups (
@@ -315,6 +316,8 @@ _gum_cache_image_builder_build_image (gconstpointer recipe,
     return FALSE;
   }
 
+  qsort (entries, n_entries, sizeof (GumStalkerCacheEntry),
+      gum_compare_entries_by_key);
   for (i = 0; i != n_entries; i++)
     gum_cache_image_builder_plan_block (&builder, &entries[i]);
 
@@ -656,6 +659,20 @@ gum_cache_image_builder_matches_base (GumCacheImageBuilder * self)
       memcmp (
         _gum_cache_image_section_data (base, GUM_CACHE_IMAGE_SECTION_CODE),
         templates->helpers_code.data, self->invalidator_literal) == 0;
+}
+
+static gint
+gum_compare_entries_by_key (gconstpointer a,
+                            gconstpointer b)
+{
+  const GumStalkerCacheEntry * entry_a = a;
+  const GumStalkerCacheEntry * entry_b = b;
+
+  if (entry_a->key < entry_b->key)
+    return -1;
+  if (entry_a->key > entry_b->key)
+    return 1;
+  return 0;
 }
 
 static void

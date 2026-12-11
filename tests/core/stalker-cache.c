@@ -792,6 +792,10 @@ static guint32 run_workload_in_spans (const gchar * cache_dir,
 static GumStalker * make_span_stalker (const gchar * cache_dir,
     gsize span_size);
 static void resolve_workload_imports (const GumMemoryRange * input);
+static GumStalkerTransformer * make_sealable_transformer (
+    const gboolean * sealed);
+static void keep_unless_sealed (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static gchar * build_image_in_two_steps (const gchar * cache_dir,
     gsize span_size, const GumMemoryRange * input);
 static void build_image_in_one_step (const gchar * cache_dir, gsize span_size,
@@ -882,6 +886,9 @@ static GumStalker * make_cache_stalker (const gchar * cache_dir,
 static void remove_cache_dir (gchar * cache_dir);
 static void remove_cache_records (const gchar * cache_dir);
 static void clear_cache_dir (const gchar * cache_dir);
+static gchar * copy_cache_dir (const gchar * cache_dir);
+static void reverse_cache_journals (const gchar * cache_dir);
+static void reverse_cache_journal (const gchar * path);
 static void remove_cache_files (const gchar * cache_dir, const gchar * suffix);
 static gboolean is_current_cache_file (const gchar * cache_dir,
     const gchar * name, const gchar * suffix);
@@ -1907,49 +1914,45 @@ TESTCASE (cache_should_rebuild_image_after_growth)
 
 TESTCASE (cache_should_look_up_image_blocks_in_creation_order)
 {
-  gchar * cache_dir, * path;
-  guint expected_result, n_transforms;
-  GumStalkerTransformer * transformer;
+  gchar * cache_dir, * base_path, * path;
+  GumMemoryRange input;
   guint64 real_offset;
-  CacheImageView view;
+  CacheImageView base, image;
   guint i;
 
   if (skip_if_cache_is_unavailable ())
     return;
 
   cache_dir = make_cache_dir ();
-  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+  input = make_workload_input (fixture->runner_range);
+  resolve_workload_imports (&input);
 
-  n_transforms = 0;
-  transformer = make_counting_transformer (&n_transforms, TRUE);
-  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
-      NULL), ==, expected_result);
+  base_path = build_image_in_two_steps (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+      &input);
+  path = find_cache_image_with_code (cache_dir,
+      GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()), &real_offset);
 
-  path = find_cache_image_with_code (cache_dir, cache_workload, &real_offset);
-  cache_image_view_open (&view, path);
-  g_assert_cmpuint (view.n_lookup_entries, ==, view.n_blocks);
-  g_assert_false (cache_image_view_blocks_are_sorted (&view));
-  for (i = 0; i != view.n_lookup_entries; i++)
+  cache_image_view_open (&base, base_path);
+  cache_image_view_open (&image, path);
+  g_assert_true (cache_image_view_blocks_are_sorted (&base));
+  assert_image_extends_base (&image, &base);
+  g_assert_false (cache_image_view_blocks_are_sorted (&image));
+  g_assert_cmpuint (image.n_lookup_entries, ==, image.n_blocks);
+  for (i = 0; i != image.n_lookup_entries; i++)
   {
-    const CacheImageLookupEntry * entry = &view.lookup[i];
+    const CacheImageLookupEntry * entry = &image.lookup[i];
 
     if (i != 0)
-      g_assert_cmphex (entry->real_offset, >, view.lookup[i - 1].real_offset);
-    g_assert_cmpuint (entry->block, <, view.n_blocks);
-    g_assert_cmphex (view.blocks[entry->block].real_offset, ==,
+      g_assert_cmphex (entry->real_offset, >, image.lookup[i - 1].real_offset);
+    g_assert_cmpuint (entry->block, <, image.n_blocks);
+    g_assert_cmphex (image.blocks[entry->block].real_offset, ==,
         entry->real_offset);
   }
-  cache_image_view_close (&view);
+  cache_image_view_close (&image);
+  cache_image_view_close (&base);
+
   g_free (path);
-
-  remove_cache_records (cache_dir);
-
-  n_transforms = 0;
-  g_assert_cmpuint (run_cache_workload_keeping_images (cache_dir, transformer,
-      NULL), ==, expected_result);
-  g_assert_cmpuint (n_transforms, ==, 0);
-
-  g_object_unref (transformer);
+  g_free (base_path);
   remove_cache_dir (cache_dir);
 }
 
@@ -3662,11 +3665,13 @@ TESTCASE (cache_should_write_image_as_mach_o_bundle)
 TESTCASE (cache_should_write_image_as_elf_shared_object)
 #endif
 {
-  gchar * cache_dir;
-  guint n_transforms;
+  gchar * cache_dir, * twin_dir;
   GumMemoryRange input;
+  gboolean sealed;
   GumStalkerTransformer * transformer;
-  GHashTable * first, * rebuilt, * grown;
+  GumStalker * stalker;
+  guint32 checksum;
+  GHashTable * first, * twin, * grown;
   guint n_identical, n_changed;
 
   if (skip_if_cache_is_unavailable ())
@@ -3674,39 +3679,56 @@ TESTCASE (cache_should_write_image_as_elf_shared_object)
 
   cache_dir = make_cache_dir ();
   input = make_workload_input (fixture->runner_range);
+  resolve_workload_imports (&input);
 
-  n_transforms = 0;
-  transformer = make_counting_transformer (&n_transforms, TRUE);
+  sealed = FALSE;
+  transformer = make_sealable_transformer (&sealed);
+
+  stalker = make_span_stalker (cache_dir, CACHE_IMAGE_SPAN_SIZE);
+  _gum_stalker_set_cache_journal_threshold (stalker, CACHE_KEEP_JOURNAL);
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  checksum = compress_with_preset (&input, CACHE_BASE_PRESET);
+  gum_stalker_unfollow_me (stalker);
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+  g_assert_cmpuint (checksum, ==,
+      compress_with_preset (&input, CACHE_BASE_PRESET));
+  twin_dir = copy_cache_dir (cache_dir);
+  reverse_cache_journals (twin_dir);
+
+  sealed = TRUE;
 
   g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
-      CACHE_BASE_PRESET, transformer, NULL, &input), ==,
-      compress_with_preset (&input, CACHE_BASE_PRESET));
+      CACHE_BASE_PRESET, transformer, NULL, &input), ==, checksum);
   assert_cache_images_are_wrapped (cache_dir);
   first = snapshot_cache_images (cache_dir);
 
-  clear_cache_dir (cache_dir);
-  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
-      CACHE_BASE_PRESET, transformer, NULL, &input), ==,
-      compress_with_preset (&input, CACHE_BASE_PRESET));
-  rebuilt = snapshot_cache_images (cache_dir);
+  g_assert_cmpuint (run_workload_in_spans (twin_dir, CACHE_IMAGE_SPAN_SIZE,
+      CACHE_BASE_PRESET, transformer, NULL, &input), ==, checksum);
+  twin = snapshot_cache_images (twin_dir);
 
-  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
+  sealed = FALSE;
+
+  g_assert_cmpuint (run_workload_in_spans (twin_dir, CACHE_IMAGE_SPAN_SIZE,
       CACHE_DELTA_PRESET, transformer, NULL, &input), ==,
       compress_with_preset (&input, CACHE_DELTA_PRESET));
-  assert_cache_images_are_wrapped (cache_dir);
-  grown = snapshot_cache_images (cache_dir);
+  assert_cache_images_are_wrapped (twin_dir);
+  grown = snapshot_cache_images (twin_dir);
 
   g_object_unref (transformer);
 
-  compare_cache_image_snapshots (first, rebuilt, &n_identical, &n_changed);
+  compare_cache_image_snapshots (first, twin, &n_identical, &n_changed);
   g_assert_cmpuint (n_identical, >, 0);
+  g_assert_cmpuint (n_changed, ==, 0);
 
-  compare_cache_image_snapshots (rebuilt, grown, &n_identical, &n_changed);
+  compare_cache_image_snapshots (twin, grown, &n_identical, &n_changed);
   g_assert_cmpuint (n_changed, >, 0);
 
   g_hash_table_unref (grown);
-  g_hash_table_unref (rebuilt);
+  g_hash_table_unref (twin);
   g_hash_table_unref (first);
+  remove_cache_dir (twin_dir);
   remove_cache_dir (cache_dir);
 }
 
@@ -5802,6 +5824,34 @@ resolve_workload_imports (const GumMemoryRange * input)
   compress_with_preset (input, CACHE_DELTA_PRESET);
 }
 
+static GumStalkerTransformer *
+make_sealable_transformer (const gboolean * sealed)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  inner = gum_stalker_transformer_make_from_callback (keep_unless_sealed,
+      (gpointer) sealed, NULL);
+  transformer = gum_stalker_transformer_make_cacheable (inner, "sealable",
+      NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL, NULL);
+  g_object_unref (inner);
+
+  return transformer;
+}
+
+static void
+keep_unless_sealed (GumStalkerIterator * iterator,
+                    GumStalkerOutput * output,
+                    gpointer user_data)
+{
+  const gboolean * sealed = user_data;
+
+  if (*sealed)
+    gum_stalker_iterator_mark_uncacheable (iterator);
+
+  while (gum_stalker_iterator_next (iterator, NULL))
+    gum_stalker_iterator_keep (iterator);
+}
+
 static gchar *
 build_image_in_two_steps (const gchar * cache_dir,
                           gsize span_size,
@@ -6682,6 +6732,147 @@ static void
 clear_cache_dir (const gchar * cache_dir)
 {
   remove_cache_files (cache_dir, "");
+}
+
+static gchar *
+copy_cache_dir (const gchar * cache_dir)
+{
+  gchar * copy;
+  GDir * dir;
+  const gchar * name;
+
+  copy = make_cache_dir ();
+
+  dir = g_dir_open (cache_dir, 0, NULL);
+  while ((name = g_dir_read_name (dir)) != NULL)
+  {
+    gchar * source_path, * target_path, * content;
+    gsize size;
+
+    source_path = g_build_filename (cache_dir, name, NULL);
+    target_path = g_build_filename (copy, name, NULL);
+    g_assert_true (g_file_get_contents (source_path, &content, &size, NULL));
+    g_assert_true (g_file_set_contents (target_path, content, size, NULL));
+    g_free (content);
+    g_free (target_path);
+    g_free (source_path);
+  }
+  g_dir_close (dir);
+
+  return copy;
+}
+
+static void
+reverse_cache_journals (const gchar * cache_dir)
+{
+  GDir * dir;
+  const gchar * name;
+  guint n_journals;
+
+  n_journals = 0;
+
+  dir = g_dir_open (cache_dir, 0, NULL);
+  while ((name = g_dir_read_name (dir)) != NULL)
+  {
+    gchar * path;
+
+    if (!g_str_has_suffix (name, CACHE_RECORDS_SUFFIX))
+      continue;
+
+    path = g_build_filename (cache_dir, name, NULL);
+    reverse_cache_journal (path);
+    g_free (path);
+
+    n_journals++;
+  }
+  g_dir_close (dir);
+
+  g_assert_cmpuint (n_journals, >, 0);
+}
+
+static void
+reverse_cache_journal (const gchar * path)
+{
+  gchar * contents;
+  CacheRecordsHeader header;
+  GPtrArray * records;
+  GHashTable * keys;
+  GByteArray * journal;
+  GArray * index;
+  CacheIndexHeader index_header;
+  guint64 offset;
+  guint i;
+
+  g_assert_true (g_file_get_contents (path, &contents, NULL, NULL));
+  memcpy (&header, contents, sizeof (header));
+
+  records = g_ptr_array_new ();
+  keys = g_hash_table_new (NULL, NULL);
+  for (offset = sizeof (header); offset != header.committed_size; )
+  {
+    const CacheRecordHeader * record =
+        (const CacheRecordHeader *) (contents + offset);
+
+    if (record->magic == CACHE_RECORD_MAGIC)
+    {
+      g_assert_true (g_hash_table_add (keys, GSIZE_TO_POINTER (record->key)));
+      g_ptr_array_add (records, (gpointer) record);
+      offset += sizeof (CacheRecordHeader) + GUM_ALIGN_SIZE (record->size, 8);
+    }
+    else if (record->magic == CACHE_INDEX_MAGIC)
+    {
+      const CacheIndexHeader * index = (const CacheIndexHeader *) record;
+
+      offset += sizeof (CacheIndexHeader) +
+          (index->n_entries * sizeof (CacheIndexEntry));
+    }
+    else
+    {
+      g_assert_cmphex (record->magic, ==, 0);
+      offset += sizeof (guint64);
+    }
+  }
+  g_assert_cmpuint (records->len, >, 1);
+
+  journal = g_byte_array_new ();
+  g_byte_array_append (journal, (const guint8 *) &header, sizeof (header));
+  index = g_array_new (FALSE, FALSE, sizeof (CacheIndexEntry));
+  for (i = records->len; i != 0; i--)
+  {
+    const CacheRecordHeader * record = g_ptr_array_index (records, i - 1);
+    CacheIndexEntry entry;
+
+    entry.key = record->key;
+    entry.position = journal->len;
+    g_array_append_val (index, entry);
+
+    g_byte_array_append (journal, (const guint8 *) record,
+        sizeof (CacheRecordHeader) + GUM_ALIGN_SIZE (record->size, 8));
+  }
+
+  memset (&index_header, 0, sizeof (index_header));
+  index_header.magic = CACHE_INDEX_MAGIC;
+  index_header.n_entries = index->len;
+  index_header.checksum = compute_cache_checksum (index->data,
+      index->len * sizeof (CacheIndexEntry));
+
+  header.last_index = journal->len;
+  header.committed_size = header.last_index + sizeof (index_header) +
+      (index->len * sizeof (CacheIndexEntry));
+  memcpy (journal->data, &header, sizeof (header));
+  g_byte_array_append (journal, (const guint8 *) &index_header,
+      sizeof (index_header));
+  g_byte_array_append (journal, (const guint8 *) index->data,
+      index->len * sizeof (CacheIndexEntry));
+
+  g_assert_true (g_file_set_contents (path, (const gchar *) journal->data,
+      journal->len, NULL));
+
+  g_array_unref (index);
+  g_byte_array_unref (journal);
+  g_hash_table_unref (keys);
+  g_ptr_array_unref (records);
+  g_free (contents);
 }
 
 static void
