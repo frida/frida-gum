@@ -17,6 +17,9 @@
 G_BEGIN_DECLS
 
 typedef struct _GumArmWriter GumArmWriter;
+typedef guint GumArmAddressing;
+typedef struct _GumArmReference GumArmReference;
+typedef guint GumArmReferenceKind;
 
 struct _GumArmWriter
 {
@@ -35,6 +38,29 @@ struct _GumArmWriter
   GumMetalArray literal_refs;
   const guint32 * earliest_literal_insn;
   guint literal_commit_inhibit;
+
+  GumMetalArray * reference_log;
+  GumArmAddressing call_addressing;
+};
+
+enum _GumArmAddressing
+{
+  GUM_ARM_ADDRESSING_RELATIVE,
+  GUM_ARM_ADDRESSING_ABSOLUTE,
+};
+
+struct _GumArmReference
+{
+  GumArmReferenceKind kind;
+  GumAddress pc;
+  GumAddress target;
+};
+
+enum _GumArmReferenceKind
+{
+  GUM_ARM_REFERENCE_ADDRESS_LITERAL,
+  GUM_ARM_REFERENCE_INTEGER_LITERAL,
+  GUM_ARM_REFERENCE_PC_RELATIVE,
 };
 
 GUM_API GumArmWriter * gum_arm_writer_new (gpointer code_address);

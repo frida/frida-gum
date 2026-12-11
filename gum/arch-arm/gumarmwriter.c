@@ -5,7 +5,7 @@
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
-#include "gumarmwriter.h"
+#include "gumarmwriter-priv.h"
 
 #include "gumarmreg.h"
 #include "gumlibc.h"
@@ -25,6 +25,8 @@ struct _GumArmLiteralRef
 {
   guint32 * insn;
   guint32 val;
+  GumArmReferenceKind kind;
+  guint32 * slot;
 };
 
 static void gum_arm_writer_reset_refs (GumArmWriter * self);
@@ -37,6 +39,8 @@ static void gum_arm_writer_put_argument_list_teardown (GumArmWriter * self,
     guint n_args);
 static void gum_arm_writer_put_call_address_body (GumArmWriter * self,
     GumAddress address);
+static void gum_arm_writer_put_ldr_reg_literal (GumArmWriter * self,
+    arm_reg reg, guint32 val, GumArmReferenceKind kind);
 static gboolean gum_arm_writer_put_vector_push_or_pop_range (
     GumArmWriter * self, guint32 insn_template, arm_reg first_reg,
     arm_reg last_reg);
@@ -44,6 +48,10 @@ static gboolean gum_arm_writer_put_vector_push_or_pop_range (
 static gboolean gum_arm_writer_try_commit_label_refs (GumArmWriter * self);
 static void gum_arm_writer_maybe_commit_literals (GumArmWriter * self);
 static void gum_arm_writer_write_literals (GumArmWriter * self);
+static guint32 * gum_arm_writer_find_literal_slot (GumArmWriter * self,
+    guint ref_index);
+static void gum_arm_writer_log_reference (GumArmWriter * self,
+    GumArmReferenceKind kind, GumAddress pc, GumAddress target);
 
 static guint32 gum_arm_condify (arm_cc cc);
 static guint32 gum_arm_shiftify (arm_shifter shifter);
@@ -93,6 +101,9 @@ gum_arm_writer_init (GumArmWriter * writer,
   writer->literal_commit_inhibit = 0;
   writer->label_refs.data = NULL;
   writer->literal_refs.data = NULL;
+
+  writer->reference_log = NULL;
+  writer->call_addressing = GUM_ARM_ADDRESSING_RELATIVE;
 
   gum_arm_writer_reset (writer, code_address);
 }
@@ -203,6 +214,28 @@ error:
 }
 
 void
+_gum_arm_writer_log_pending_literals (GumArmWriter * self,
+                                      GumMetalArray * log)
+{
+  guint i;
+
+  if (!gum_arm_writer_has_literal_refs (self))
+    return;
+
+  for (i = 0; i != self->literal_refs.length; i++)
+  {
+    const GumArmLiteralRef * r =
+        gum_metal_array_element_at (&self->literal_refs, i);
+    GumArmReference * reference;
+
+    reference = gum_metal_array_append (log);
+    reference->kind = r->kind;
+    reference->pc = self->pc - ((guint8 *) self->code - (guint8 *) r->insn);
+    reference->target = r->val;
+  }
+}
+
+void
 gum_arm_writer_commit_literals (GumArmWriter * self)
 {
   guint32 * branch;
@@ -250,7 +283,8 @@ gum_arm_writer_add_label_reference_here (GumArmWriter * self,
 
 static void
 gum_arm_writer_add_literal_reference_here (GumArmWriter * self,
-                                           guint32 val)
+                                           guint32 val,
+                                           GumArmReferenceKind kind)
 {
   GumArmLiteralRef * r;
 
@@ -260,6 +294,7 @@ gum_arm_writer_add_literal_reference_here (GumArmWriter * self,
   r = gum_metal_array_append (&self->literal_refs);
   r->insn = self->code;
   r->val = val;
+  r->kind = kind;
 
   if (self->earliest_literal_insn == NULL)
     self->earliest_literal_insn = r->insn;
@@ -436,7 +471,8 @@ gum_arm_writer_put_call_address_body (GumArmWriter * self,
 
   aligned_address = address & ~GUM_ADDRESS (1);
 
-  if (gum_arm_writer_can_branch_directly_between (self, self->pc,
+  if (self->call_addressing == GUM_ARM_ADDRESSING_RELATIVE &&
+      gum_arm_writer_can_branch_directly_between (self, self->pc,
       aligned_address))
   {
     if (aligned_address == address)
@@ -457,7 +493,8 @@ void
 gum_arm_writer_put_branch_address (GumArmWriter * self,
                                    GumAddress address)
 {
-  if (gum_arm_writer_can_branch_directly_between (self, self->pc, address))
+  if (self->call_addressing == GUM_ARM_ADDRESSING_RELATIVE &&
+      gum_arm_writer_can_branch_directly_between (self, self->pc, address))
   {
     gum_arm_writer_put_b_imm (self, address);
   }
@@ -495,6 +532,8 @@ gum_arm_writer_put_b_cond_imm (GumArmWriter * self,
   if (!GUM_IS_WITHIN_INT26_RANGE (distance))
     return FALSE;
 
+  gum_arm_writer_log_reference (self, GUM_ARM_REFERENCE_PC_RELATIVE, self->pc,
+      target);
   gum_arm_writer_put_instruction (self, 0x0a000000 | gum_arm_condify (cc) |
       ((distance >> 2) & GUM_INT24_MASK));
 
@@ -527,6 +566,8 @@ gum_arm_writer_put_bl_imm (GumArmWriter * self,
   if (!GUM_IS_WITHIN_INT26_RANGE (distance))
     return FALSE;
 
+  gum_arm_writer_log_reference (self, GUM_ARM_REFERENCE_PC_RELATIVE, self->pc,
+      target);
   gum_arm_writer_put_instruction (self, 0xeb000000 |
       ((distance >> 2) & GUM_INT24_MASK));
 
@@ -546,6 +587,8 @@ gum_arm_writer_put_blx_imm (GumArmWriter * self,
 
   halfword_bit = (distance >> 1) & 1;
 
+  gum_arm_writer_log_reference (self, GUM_ARM_REFERENCE_PC_RELATIVE, self->pc,
+      target | 1);
   gum_arm_writer_put_instruction (self, 0xfa000000 | (halfword_bit << 24) |
       ((distance >> 2) & GUM_INT24_MASK));
 
@@ -722,7 +765,10 @@ gum_arm_writer_put_ldr_reg_address (GumArmWriter * self,
                                     arm_reg reg,
                                     GumAddress address)
 {
-  return gum_arm_writer_put_ldr_reg_u32 (self, reg, (guint32) address);
+  gum_arm_writer_put_ldr_reg_literal (self, reg, (guint32) address,
+      GUM_ARM_REFERENCE_ADDRESS_LITERAL);
+
+  return TRUE;
 }
 
 gboolean
@@ -730,14 +776,24 @@ gum_arm_writer_put_ldr_reg_u32 (GumArmWriter * self,
                                 arm_reg reg,
                                 guint32 val)
 {
+  gum_arm_writer_put_ldr_reg_literal (self, reg, val,
+      GUM_ARM_REFERENCE_INTEGER_LITERAL);
+
+  return TRUE;
+}
+
+static void
+gum_arm_writer_put_ldr_reg_literal (GumArmWriter * self,
+                                    arm_reg reg,
+                                    guint32 val,
+                                    GumArmReferenceKind kind)
+{
   GumArmRegInfo ri;
 
   gum_arm_reg_describe (reg, &ri);
 
-  gum_arm_writer_add_literal_reference_here (self, val);
+  gum_arm_writer_add_literal_reference_here (self, val, kind);
   gum_arm_writer_put_instruction (self, 0xe51f0000 | (ri.index << 12));
-
-  return TRUE;
 }
 
 gboolean
@@ -1331,17 +1387,16 @@ gum_arm_writer_write_literals (GumArmWriter * self)
 
     r = gum_metal_array_element_at (&self->literal_refs, ref_index);
 
-    for (cur_slot = first_slot; cur_slot != last_slot; cur_slot++)
+    cur_slot = gum_arm_writer_find_literal_slot (self, ref_index);
+    if (cur_slot == NULL)
     {
-      if (*cur_slot == r->val)
-        break;
-    }
-
-    if (cur_slot == last_slot)
-    {
+      cur_slot = last_slot;
       *cur_slot = r->val;
+      gum_arm_writer_log_reference (self, r->kind,
+          self->pc + ((guint8 *) cur_slot - (guint8 *) first_slot), r->val);
       last_slot++;
     }
+    r->slot = cur_slot;
 
     distance_in_words = cur_slot - (r->insn + 2);
 
@@ -1356,6 +1411,44 @@ gum_arm_writer_write_literals (GumArmWriter * self)
   self->pc += (guint8 *) last_slot - (guint8 *) first_slot;
 
   gum_metal_array_remove_all (&self->literal_refs);
+}
+
+static guint32 *
+gum_arm_writer_find_literal_slot (GumArmWriter * self,
+                                  guint ref_index)
+{
+  const GumArmLiteralRef * r;
+  guint i;
+
+  r = gum_metal_array_element_at (&self->literal_refs, ref_index);
+
+  for (i = 0; i != ref_index; i++)
+  {
+    const GumArmLiteralRef * other =
+        gum_metal_array_element_at (&self->literal_refs, i);
+
+    if (other->val == r->val && other->kind == r->kind)
+      return other->slot;
+  }
+
+  return NULL;
+}
+
+static void
+gum_arm_writer_log_reference (GumArmWriter * self,
+                              GumArmReferenceKind kind,
+                              GumAddress pc,
+                              GumAddress target)
+{
+  GumArmReference * reference;
+
+  if (self->reference_log == NULL)
+    return;
+
+  reference = gum_metal_array_append (self->reference_log);
+  reference->kind = kind;
+  reference->pc = pc;
+  reference->target = target;
 }
 
 static guint32
