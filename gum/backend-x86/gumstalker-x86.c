@@ -2842,6 +2842,22 @@ _gum_stalker_generated_code_is_thread_agnostic (void)
   return _gum_stalker_exec_ctx_slot.has_layout;
 }
 
+#ifdef GUM_HAVE_STALKER_CACHE
+
+gboolean
+_gum_stalker_can_cache_generated_code (GError ** error)
+{
+# if GLIB_SIZEOF_VOID_P == 8
+  return TRUE;
+# else
+  g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+      "Stalker's code cache is not supported on 32-bit x86");
+  return FALSE;
+# endif
+}
+
+#endif
+
 static gint
 gum_compare_memory_ranges (gconstpointer a,
                            gconstpointer b)
