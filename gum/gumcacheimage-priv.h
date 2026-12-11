@@ -95,6 +95,7 @@ struct _GumCachedBlockHeader
   guint32 n_links;
   guint32 cache_data_size;
   guint32 call_target_unit;
+  guint32 padding;
   guint64 call_target_offset;
 };
 
