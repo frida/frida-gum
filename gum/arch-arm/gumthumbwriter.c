@@ -5,7 +5,7 @@
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
-#include "gumthumbwriter.h"
+#include "gumthumbwriter-priv.h"
 
 #include "gumarmreg.h"
 #include "gumlibc.h"
@@ -38,8 +38,10 @@ struct _GumThumbLabelRef
 struct _GumThumbLiteralRef
 {
   guint32 val;
+  GumArmReferenceKind kind;
   guint16 * insn;
   GumAddress pc;
+  guint32 * slot;
 };
 
 enum _GumThumbMemoryOperation
@@ -56,7 +58,8 @@ static void gum_thumb_writer_put_argument_list_setup_va (GumThumbWriter * self,
     guint n_args, va_list args);
 static void gum_thumb_writer_put_argument_list_teardown (GumThumbWriter * self,
     guint n_args);
-static void gum_thumb_writer_put_word (GumThumbWriter * self, guint32 word);
+static void gum_thumb_writer_put_word (GumThumbWriter * self, guint32 word,
+    GumArmReferenceKind kind);
 static void gum_thumb_writer_put_branch_imm (GumThumbWriter * self,
     GumAddress target, gboolean link, gboolean thumb);
 static gboolean gum_thumb_writer_put_push_or_pop_regs (GumThumbWriter * self,
@@ -68,6 +71,8 @@ static gboolean gum_thumb_writer_put_push_or_pop_regs_va (GumThumbWriter * self,
 static gboolean gum_thumb_writer_put_vector_push_or_pop_range (
     GumThumbWriter * self, guint16 upper_template, arm_reg first_reg,
     arm_reg last_reg);
+static void gum_thumb_writer_put_ldr_reg_literal (GumThumbWriter * self,
+    arm_reg reg, guint32 val, GumArmReferenceKind kind);
 static void gum_thumb_writer_put_load_reg_reg (GumThumbWriter * self,
     guint16 narrow_template, guint16 wide_template, arm_reg dst_reg,
     arm_reg src_reg);
@@ -95,6 +100,10 @@ static void gum_thumb_writer_maybe_commit_literals (GumThumbWriter * self);
 static gboolean gum_thumb_writer_has_unresolved_short_branches (
     GumThumbWriter * self);
 static void gum_thumb_writer_write_literals (GumThumbWriter * self);
+static guint32 * gum_thumb_writer_find_literal_slot (GumThumbWriter * self,
+    guint ref_index);
+static void gum_thumb_writer_log_reference (GumThumbWriter * self,
+    GumArmReferenceKind kind, GumAddress pc, GumAddress target);
 
 static gboolean gum_instruction_is_t1_load (guint16 instruction);
 
@@ -146,6 +155,9 @@ gum_thumb_writer_init (GumThumbWriter * writer,
   writer->label_defs = NULL;
   writer->label_refs.data = NULL;
   writer->literal_refs.data = NULL;
+
+  writer->reference_log = NULL;
+  writer->call_addressing = GUM_ARM_ADDRESSING_RELATIVE;
 
   gum_thumb_writer_reset (writer, code_address);
 }
@@ -256,6 +268,28 @@ error:
 }
 
 void
+_gum_thumb_writer_log_pending_literals (GumThumbWriter * self,
+                                        GumMetalArray * log)
+{
+  guint i;
+
+  if (!gum_thumb_writer_has_literal_refs (self))
+    return;
+
+  for (i = 0; i != self->literal_refs.length; i++)
+  {
+    const GumThumbLiteralRef * r =
+        gum_metal_array_element_at (&self->literal_refs, i);
+    GumArmReference * reference;
+
+    reference = gum_metal_array_append (log);
+    reference->kind = r->kind;
+    reference->pc = r->pc - 4;
+    reference->target = r->val;
+  }
+}
+
+void
 gum_thumb_writer_commit_literals (GumThumbWriter * self)
 {
   guint16 * branch;
@@ -342,7 +376,8 @@ gum_thumb_writer_add_label_reference_here (GumThumbWriter * self,
 
 static void
 gum_thumb_writer_add_literal_reference_here (GumThumbWriter * self,
-                                             guint32 val)
+                                             guint32 val,
+                                             GumArmReferenceKind kind)
 {
   GumThumbLiteralRef * r;
 
@@ -351,6 +386,7 @@ gum_thumb_writer_add_literal_reference_here (GumThumbWriter * self,
 
   r = gum_metal_array_append (&self->literal_refs);
   r->val = val;
+  r->kind = kind;
   r->insn = self->code;
   r->pc = self->pc + 4;
 
@@ -516,10 +552,12 @@ gum_thumb_writer_put_branch_address (GumThumbWriter * self,
   gint64 distance = (gint64) (address & ~((GumAddress) 1)) -
       (gint64) (self->pc + 4);
 
+  gboolean relative = self->call_addressing == GUM_ARM_ADDRESSING_RELATIVE;
+
   if ((self->cpu_features & GUM_CPU_THUMB2) != 0)
   {
-    if (gum_thumb_writer_can_branch_directly_between (self, self->pc,
-        address))
+    if (relative && gum_thumb_writer_can_branch_directly_between (self,
+        self->pc, address))
     {
       gum_thumb_writer_put_b_imm (self, address);
     }
@@ -528,7 +566,7 @@ gum_thumb_writer_put_branch_address (GumThumbWriter * self,
       gum_thumb_writer_put_ldr_reg_address (self, ARM_REG_PC, address | 1);
     }
   }
-  else if (GUM_IS_WITHIN_INT11_RANGE (distance / 2))
+  else if (relative && GUM_IS_WITHIN_INT11_RANGE (distance / 2))
   {
     gum_thumb_writer_put_instruction (self,
         0xe000 | ((distance / 2) & GUM_INT11_MASK));
@@ -538,7 +576,8 @@ gum_thumb_writer_put_branch_address (GumThumbWriter * self,
     gum_thumb_writer_put_arm_veneer_entry (self);
     gum_thumb_writer_put_arm_instruction (self,
         0xe51ff004); /* ldr pc, [pc, #-4] */
-    gum_thumb_writer_put_word (self, address | 1);
+    gum_thumb_writer_put_word (self, address | 1,
+        GUM_ARM_REFERENCE_ADDRESS_LITERAL);
     gum_thumb_writer_maybe_commit_literals (self);
   }
 }
@@ -552,8 +591,9 @@ gum_thumb_writer_put_branch_link_address (GumThumbWriter * self,
       (gint64) (self->pc + 4);
   gboolean has_thumb2 = (self->cpu_features & GUM_CPU_THUMB2) != 0;
 
-  if (has_thumb2 ? GUM_IS_WITHIN_INT24_RANGE (distance)
-      : GUM_IS_WITHIN_INT21_RANGE (distance / 2))
+  if (self->call_addressing == GUM_ARM_ADDRESSING_RELATIVE &&
+      (has_thumb2 ? GUM_IS_WITHIN_INT24_RANGE (distance)
+      : GUM_IS_WITHIN_INT21_RANGE (distance / 2)))
   {
     if (thumb_target)
     {
@@ -576,16 +616,21 @@ gum_thumb_writer_put_branch_link_address (GumThumbWriter * self,
         0xe59fe000); /* ldr lr, [pc] */
     gum_thumb_writer_put_arm_instruction (self,
         0xe59ff000); /* ldr pc, [pc] */
-    gum_thumb_writer_put_word (self, self->pc + 8 + 1);
-    gum_thumb_writer_put_word (self, address);
+    gum_thumb_writer_put_word (self, self->pc + 8 + 1,
+        GUM_ARM_REFERENCE_ADDRESS_LITERAL);
+    gum_thumb_writer_put_word (self, address,
+        GUM_ARM_REFERENCE_ADDRESS_LITERAL);
     gum_thumb_writer_maybe_commit_literals (self);
   }
 }
 
 static void
 gum_thumb_writer_put_word (GumThumbWriter * self,
-                           guint32 word)
+                           guint32 word,
+                           GumArmReferenceKind kind)
 {
+  gum_thumb_writer_log_reference (self, kind, self->pc, word);
+
   gum_memcpy (self->code, &word, sizeof (word));
   self->code += sizeof (word) / sizeof (guint16);
   self->pc += sizeof (word);
@@ -700,6 +745,9 @@ gum_thumb_writer_put_branch_imm (GumThumbWriter * self,
 
     imm10 = (distance.u >> 11) & GUM_INT10_MASK;
     imm11 =  distance.u        & GUM_INT11_MASK;
+
+    gum_thumb_writer_log_reference (self, GUM_ARM_REFERENCE_PC_RELATIVE,
+        self->pc, thumb ? (target | 1) : (target & ~((GumAddress) 3)));
   }
   else
   {
@@ -997,7 +1045,10 @@ gum_thumb_writer_put_ldr_reg_address (GumThumbWriter * self,
                                       arm_reg reg,
                                       GumAddress address)
 {
-  return gum_thumb_writer_put_ldr_reg_u32 (self, reg, (guint32) address);
+  gum_thumb_writer_put_ldr_reg_literal (self, reg, (guint32) address,
+      GUM_ARM_REFERENCE_ADDRESS_LITERAL);
+
+  return TRUE;
 }
 
 gboolean
@@ -1005,20 +1056,32 @@ gum_thumb_writer_put_ldr_reg_u32 (GumThumbWriter * self,
                                   arm_reg reg,
                                   guint32 val)
 {
+  gum_thumb_writer_put_ldr_reg_literal (self, reg, val,
+      GUM_ARM_REFERENCE_INTEGER_LITERAL);
+
+  return TRUE;
+}
+
+static void
+gum_thumb_writer_put_ldr_reg_literal (GumThumbWriter * self,
+                                      arm_reg reg,
+                                      guint32 val,
+                                      GumArmReferenceKind kind)
+{
   GumArmRegInfo ri;
 
   gum_arm_reg_describe (reg, &ri);
 
   if (ri.meta <= GUM_ARM_MREG_R7)
   {
-    gum_thumb_writer_add_literal_reference_here (self, val);
+    gum_thumb_writer_add_literal_reference_here (self, val, kind);
     gum_thumb_writer_put_instruction (self, 0x4800 | (ri.index << 8));
   }
   else if ((self->cpu_features & GUM_CPU_THUMB2) != 0)
   {
     gboolean add = TRUE;
 
-    gum_thumb_writer_add_literal_reference_here (self, val);
+    gum_thumb_writer_add_literal_reference_here (self, val, kind);
     gum_thumb_writer_put_instruction_wide (self,
         0xf85f | (add << 7),
         (ri.index << 12));
@@ -1028,7 +1091,7 @@ gum_thumb_writer_put_ldr_reg_u32 (GumThumbWriter * self,
     gum_thumb_writer_put_arm_veneer_entry (self);
     gum_thumb_writer_put_arm_instruction (self,
         0xe51ff004); /* ldr pc, [pc, #-4] */
-    gum_thumb_writer_put_word (self, val);
+    gum_thumb_writer_put_word (self, val, kind);
     gum_thumb_writer_maybe_commit_literals (self);
   }
   else
@@ -1038,12 +1101,11 @@ gum_thumb_writer_put_ldr_reg_u32 (GumThumbWriter * self,
         0xe59f0000 | (ri.index << 12)); /* ldr reg, [pc] */
     gum_thumb_writer_put_arm_instruction (self,
         0xe59ff000); /* ldr pc, [pc] */
-    gum_thumb_writer_put_word (self, val);
-    gum_thumb_writer_put_word (self, (self->pc + 4) | 1);
+    gum_thumb_writer_put_word (self, val, kind);
+    gum_thumb_writer_put_word (self, (self->pc + 4) | 1,
+        GUM_ARM_REFERENCE_ADDRESS_LITERAL);
     gum_thumb_writer_maybe_commit_literals (self);
   }
-
-  return TRUE;
 }
 
 void
@@ -1294,7 +1356,8 @@ gum_thumb_writer_put_transfer_reg_reg_offset_in_arm (
     }
     else
     {
-      gum_thumb_writer_add_literal_reference_here (self, right_offset);
+      gum_thumb_writer_add_literal_reference_here (self, right_offset,
+          GUM_ARM_REFERENCE_INTEGER_LITERAL);
       gum_thumb_writer_put_instruction (self, 0x4800 | (lr->index << 8));
       gum_thumb_writer_put_instruction (self, 0x4440 |
           ((rr->index - GUM_ARM_MREG_R8) << 3) | lr->index);
@@ -1948,7 +2011,8 @@ gum_thumb_writer_put_arm_excursion (GumThumbWriter * self,
   gum_thumb_writer_put_arm_instruction (self, arm_insn);
   gum_thumb_writer_put_arm_instruction (self,
       0xe51ff004); /* ldr pc, [pc, #-4] */
-  gum_thumb_writer_put_word (self, (self->pc + 4) | 1);
+  gum_thumb_writer_put_word (self, (self->pc + 4) | 1,
+      GUM_ARM_REFERENCE_ADDRESS_LITERAL);
   gum_thumb_writer_maybe_commit_literals (self);
 }
 
@@ -2202,19 +2266,17 @@ gum_thumb_writer_write_literals (GumThumbWriter * self)
     r = gum_metal_array_element_at (&self->literal_refs, ref_index);
     insn = GUINT16_FROM_LE (r->insn[0]);
 
-    for (cur_slot = first_slot; cur_slot != last_slot; cur_slot++)
+    cur_slot = gum_thumb_writer_find_literal_slot (self, ref_index);
+    if (cur_slot == NULL)
     {
-      if (*cur_slot == r->val)
-        break;
-    }
-
-    if (cur_slot == last_slot)
-    {
+      cur_slot = last_slot;
       *cur_slot = r->val;
+      gum_thumb_writer_log_reference (self, r->kind, self->pc, r->val);
       self->code += 2;
       self->pc += 4;
       last_slot++;
     }
+    r->slot = cur_slot;
 
     slot_pc = self->pc - ((guint8 *) last_slot - (guint8 *) first_slot) +
         ((guint8 *) cur_slot - (guint8 *) first_slot);
@@ -2233,6 +2295,44 @@ gum_thumb_writer_write_literals (GumThumbWriter * self)
   }
 
   gum_metal_array_remove_all (&self->literal_refs);
+}
+
+static guint32 *
+gum_thumb_writer_find_literal_slot (GumThumbWriter * self,
+                                    guint ref_index)
+{
+  const GumThumbLiteralRef * r;
+  guint i;
+
+  r = gum_metal_array_element_at (&self->literal_refs, ref_index);
+
+  for (i = 0; i != ref_index; i++)
+  {
+    const GumThumbLiteralRef * other =
+        gum_metal_array_element_at (&self->literal_refs, i);
+
+    if (other->val == r->val && other->kind == r->kind)
+      return other->slot;
+  }
+
+  return NULL;
+}
+
+static void
+gum_thumb_writer_log_reference (GumThumbWriter * self,
+                                GumArmReferenceKind kind,
+                                GumAddress pc,
+                                GumAddress target)
+{
+  GumArmReference * reference;
+
+  if (self->reference_log == NULL)
+    return;
+
+  reference = gum_metal_array_append (self->reference_log);
+  reference->kind = kind;
+  reference->pc = pc;
+  reference->target = target;
 }
 
 static gboolean

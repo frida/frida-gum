@@ -37,6 +37,11 @@ TESTLIST_BEGIN (thumbwriter)
   TESTENTRY (vpush_range)
   TESTENTRY (vpop_range)
   TESTENTRY (ldr_u32)
+  TESTENTRY (literals_should_be_logged_by_kind)
+  TESTENTRY (inline_literals_without_thumb2_should_be_logged)
+  TESTENTRY (branch_imm_should_be_logged)
+  TESTENTRY (absolute_branch_should_load_target)
+  TESTENTRY (absolute_branch_without_thumb2_should_load_target)
   TESTENTRY (ldr_u32_at_unaligned_pc_in_large_block)
   TESTENTRY (ldr_pc_u32_without_thumb2)
   TESTENTRY (ldr_high_reg_u32_at_unaligned_pc_without_thumb2)
@@ -528,6 +533,141 @@ TESTCASE (ldr_u32)
   assert_output_n_equals (2, 0x4a00);
   g_assert_cmphex (((guint32 *) fixture->output)[2], ==, 0x1337);
   g_assert_cmphex (((guint32 *) fixture->output)[3], ==, 0x1227);
+}
+
+TESTCASE (literals_should_be_logged_by_kind)
+{
+  GumAddress base = GUM_ADDRESS (fixture->output);
+  GumMetalArray log;
+  const GumArmReference * r;
+
+  gum_metal_array_init (&log, sizeof (GumArmReference));
+  fixture->tw.reference_log = &log;
+
+  gum_thumb_writer_put_ldr_reg_address (&fixture->tw, ARM_REG_R0, 0x1337);
+  gum_thumb_writer_put_ldr_reg_u32 (&fixture->tw, ARM_REG_R1, 0x1337);
+  gum_thumb_writer_flush (&fixture->tw);
+  assert_output_n_equals (0, 0x4800);
+  assert_output_n_equals (1, 0x4901);
+  assert_output_word_n_equals (2, 0x1337);
+  assert_output_word_n_equals (4, 0x1337);
+
+  g_assert_cmpuint (log.length, ==, 2);
+  r = gum_metal_array_element_at (&log, 0);
+  g_assert_cmpuint (r->kind, ==, GUM_ARM_REFERENCE_ADDRESS_LITERAL);
+  g_assert_cmphex (r->pc, ==, base + 4);
+  g_assert_cmphex (r->target, ==, 0x1337);
+  r = gum_metal_array_element_at (&log, 1);
+  g_assert_cmpuint (r->kind, ==, GUM_ARM_REFERENCE_INTEGER_LITERAL);
+  g_assert_cmphex (r->pc, ==, base + 8);
+  g_assert_cmphex (r->target, ==, 0x1337);
+
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (inline_literals_without_thumb2_should_be_logged)
+{
+  GumAddress base = GUM_ADDRESS (fixture->output);
+  GumMetalArray log;
+  const GumArmReference * r;
+
+  gum_metal_array_init (&log, sizeof (GumArmReference));
+  fixture->tw.reference_log = &log;
+  fixture->tw.cpu_features = 0;
+
+  gum_thumb_writer_put_ldr_reg_address (&fixture->tw, ARM_REG_R8, 0x1337);
+  gum_thumb_writer_flush (&fixture->tw);
+  assert_output_n_equals (0, 0x4778);
+  assert_output_word_n_equals (6, 0x1337);
+  assert_output_word_n_equals (8, (guint32) (base + 21));
+
+  g_assert_cmpuint (log.length, ==, 2);
+  r = gum_metal_array_element_at (&log, 0);
+  g_assert_cmpuint (r->kind, ==, GUM_ARM_REFERENCE_ADDRESS_LITERAL);
+  g_assert_cmphex (r->pc, ==, base + 12);
+  g_assert_cmphex (r->target, ==, 0x1337);
+  r = gum_metal_array_element_at (&log, 1);
+  g_assert_cmpuint (r->kind, ==, GUM_ARM_REFERENCE_ADDRESS_LITERAL);
+  g_assert_cmphex (r->pc, ==, base + 16);
+  g_assert_cmphex (r->target, ==, (guint32) (base + 21));
+
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (branch_imm_should_be_logged)
+{
+  GumAddress base = GUM_ADDRESS (fixture->output);
+  GumMetalArray log;
+  const GumArmReference * r;
+
+  gum_metal_array_init (&log, sizeof (GumArmReference));
+  fixture->tw.reference_log = &log;
+
+  gum_thumb_writer_put_bl_imm (&fixture->tw, base + 0x101);
+  gum_thumb_writer_put_blx_imm (&fixture->tw, base + 0x200);
+  gum_thumb_writer_flush (&fixture->tw);
+
+  g_assert_cmpuint (log.length, ==, 2);
+  r = gum_metal_array_element_at (&log, 0);
+  g_assert_cmpuint (r->kind, ==, GUM_ARM_REFERENCE_PC_RELATIVE);
+  g_assert_cmphex (r->pc, ==, base);
+  g_assert_cmphex (r->target, ==, base + 0x101);
+  r = gum_metal_array_element_at (&log, 1);
+  g_assert_cmpuint (r->kind, ==, GUM_ARM_REFERENCE_PC_RELATIVE);
+  g_assert_cmphex (r->pc, ==, base + 4);
+  g_assert_cmphex (r->target, ==, base + 0x200);
+
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (absolute_branch_should_load_target)
+{
+  GumAddress base = GUM_ADDRESS (fixture->output);
+  GumMetalArray log;
+  const GumArmReference * r;
+
+  gum_metal_array_init (&log, sizeof (GumArmReference));
+  fixture->tw.reference_log = &log;
+  fixture->tw.call_addressing = GUM_ARM_ADDRESSING_ABSOLUTE;
+
+  gum_thumb_writer_put_branch_address (&fixture->tw, 0x10041);
+  gum_thumb_writer_flush (&fixture->tw);
+  assert_output_n_equals (0, 0xf8df);
+  assert_output_n_equals (1, 0xf000);
+  assert_output_word_n_equals (2, 0x10041);
+
+  g_assert_cmpuint (log.length, ==, 1);
+  r = gum_metal_array_element_at (&log, 0);
+  g_assert_cmpuint (r->kind, ==, GUM_ARM_REFERENCE_ADDRESS_LITERAL);
+  g_assert_cmphex (r->pc, ==, base + 4);
+  g_assert_cmphex (r->target, ==, 0x10041);
+
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (absolute_branch_without_thumb2_should_load_target)
+{
+  GumAddress base = GUM_ADDRESS (fixture->output);
+  GumMetalArray log;
+  const GumArmReference * r;
+
+  gum_metal_array_init (&log, sizeof (GumArmReference));
+  fixture->tw.reference_log = &log;
+  fixture->tw.call_addressing = GUM_ARM_ADDRESSING_ABSOLUTE;
+  fixture->tw.cpu_features = 0;
+
+  gum_thumb_writer_put_branch_address (&fixture->tw, 0x10041);
+  gum_thumb_writer_flush (&fixture->tw);
+  assert_output_n_equals (0, 0x4778);
+  assert_output_word_n_equals (4, 0x10041);
+
+  g_assert_cmpuint (log.length, ==, 1);
+  r = gum_metal_array_element_at (&log, 0);
+  g_assert_cmpuint (r->kind, ==, GUM_ARM_REFERENCE_ADDRESS_LITERAL);
+  g_assert_cmphex (r->pc, ==, base + 8);
+  g_assert_cmphex (r->target, ==, 0x10041);
+
+  gum_metal_array_free (&log);
 }
 
 TESTCASE (ldr_u32_at_unaligned_pc_in_large_block)

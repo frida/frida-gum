@@ -8,6 +8,7 @@
 #define __GUM_THUMB_WRITER_H__
 
 #include <capstone.h>
+#include <gum/arch-arm/gumarmwriter.h>
 #include <gum/gumdefs.h>
 #include <gum/gummetalarray.h>
 #include <gum/gummetalhash.h>
@@ -34,6 +35,9 @@ struct _GumThumbWriter
   GumMetalArray label_refs;
   GumMetalArray literal_refs;
   const guint16 * earliest_literal_insn;
+
+  GumMetalArray * reference_log;
+  GumArmAddressing call_addressing;
 };
 
 GUM_API GumThumbWriter * gum_thumb_writer_new (gpointer code_address);
