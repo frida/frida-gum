@@ -285,6 +285,7 @@ gum_thumb_relocator_read_one (GumThumbRelocator * self,
         self->eoi = FALSE;
         break;
       case ARM_INS_MOV:
+      case ARM_INS_ADD:
       case ARM_INS_LDR:
         self->eob = self->eoi = gum_reg_dest_is_pc (insn);
         break;
@@ -346,6 +347,8 @@ gum_thumb_relocator_is_eob_instruction (const cs_insn * instruction)
     case ARM_INS_TBB:
     case ARM_INS_TBH:
       return TRUE;
+    case ARM_INS_MOV:
+    case ARM_INS_ADD:
     case ARM_INS_LDR:
       return gum_reg_dest_is_pc (instruction);
     case ARM_INS_POP:

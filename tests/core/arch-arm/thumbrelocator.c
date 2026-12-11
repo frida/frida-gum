@@ -82,6 +82,8 @@ TESTLIST_BEGIN (thumbrelocator)
   TESTENTRY (it_block_child_after_compare_should_be_retested)
   TESTENTRY (it_block_child_after_flag_setting_sibling_should_be_retested)
   TESTENTRY (eob_and_eoi_on_ret)
+  TESTENTRY (eob_and_eoi_on_mov_into_pc)
+  TESTENTRY (eob_and_eoi_on_add_into_pc)
 #ifdef HAVE_ARM
   TESTENTRY (relocated_ldr_into_pc_should_match_native)
   TESTENTRY (relocated_ldr_into_sp_should_match_native)
@@ -2189,6 +2191,36 @@ TESTCASE (eob_and_eoi_on_ret)
   g_assert_true (gum_thumb_relocator_eob (&fixture->rl));
   g_assert_true (gum_thumb_relocator_eoi (&fixture->rl));
   g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, NULL), ==, 0);
+}
+
+TESTCASE (eob_and_eoi_on_mov_into_pc)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0x46ff)  /* mov pc, pc */
+  };
+  const cs_insn * insn;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
+  g_assert_true (gum_thumb_relocator_eob (&fixture->rl));
+  g_assert_true (gum_thumb_relocator_eoi (&fixture->rl));
+  g_assert_true (gum_thumb_relocator_is_eob_instruction (insn));
+}
+
+TESTCASE (eob_and_eoi_on_add_into_pc)
+{
+  const guint16 input[] = {
+    GUINT16_TO_LE (0x448f)  /* add pc, r1 */
+  };
+  const cs_insn * insn;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  g_assert_cmpuint (gum_thumb_relocator_read_one (&fixture->rl, &insn), ==, 2);
+  g_assert_true (gum_thumb_relocator_eob (&fixture->rl));
+  g_assert_true (gum_thumb_relocator_eoi (&fixture->rl));
+  g_assert_true (gum_thumb_relocator_is_eob_instruction (insn));
 }
 
 #ifdef HAVE_ARM
