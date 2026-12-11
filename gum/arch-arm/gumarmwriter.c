@@ -236,6 +236,18 @@ _gum_arm_writer_log_pending_literals (GumArmWriter * self,
 }
 
 void
+_gum_arm_writer_put_address (GumArmWriter * self,
+                             GumAddress address)
+{
+  guint32 word = address;
+
+  gum_arm_writer_log_reference (self, GUM_ARM_REFERENCE_ADDRESS_LITERAL,
+      self->pc, address);
+
+  gum_arm_writer_put_bytes (self, (const guint8 *) &word, sizeof (word));
+}
+
+void
 gum_arm_writer_commit_literals (GumArmWriter * self)
 {
   guint32 * branch;
