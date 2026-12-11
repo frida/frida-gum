@@ -295,6 +295,9 @@ TESTLIST_BEGIN (stalker)
   TESTGROUP_END ()
 #endif
 
+  TESTENTRY (stack_range_should_be_unavailable_before_stalker_exists)
+  TESTENTRY_SIMPLE ("Core/Stalker", test_stalker, stack_range_helper)
+
   TESTGROUP_BEGIN ("RunOnThread")
     TESTENTRY (run_on_thread_current)
     TESTENTRY (run_on_thread_current_sync)
@@ -302,6 +305,8 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (run_on_thread_other_sync)
   TESTGROUP_END ()
 TESTLIST_END ()
+
+#define STACK_RANGE_HELPER_ENV "GUM_STALKER_STACK_RANGE_TEST_HELPER"
 
 #ifdef HAVE_LINUX
 
@@ -13230,6 +13235,132 @@ TESTCASE (try_and_catch_excluded_through_pointer)
   test_check_bit (&val, 3);
   test_check_bit (&val, 31);
   g_assert_cmpuint (val, ==, 0);
+}
+
+#endif
+
+TESTCASE (stack_range_should_be_unavailable_before_stalker_exists)
+{
+  gchar ** envp;
+  gchar * output;
+
+  envp = g_environ_setenv (g_get_environ (), STACK_RANGE_HELPER_ENV, "1",
+      TRUE);
+  output = run_test_helper ("/Core/Stalker/stack_range_helper", envp);
+  g_strfreev (envp);
+
+  g_assert_nonnull (strstr (output, "<stack_range=unavailable>"));
+
+  g_free (output);
+}
+
+void
+test_stalker_stack_range_helper (void)
+{
+  gpointer base, top;
+
+  if (g_getenv (STACK_RANGE_HELPER_ENV) == NULL)
+    return;
+
+  g_assert_null (g_type_class_peek (GUM_TYPE_STALKER));
+  g_assert_false (gum_stalker_get_current_stack_range (NULL, &base, &top));
+
+  g_print ("<stack_range=unavailable> ");
+}
+
+#ifdef HAVE_WINDOWS
+
+gchar *
+run_test_helper (const gchar * test_path,
+                 gchar ** envp)
+{
+  gchar * command_line;
+  gunichar2 * command_line_utf16;
+  GArray * environment;
+  gchar ** entry;
+  SECURITY_ATTRIBUTES inheritable = { sizeof (SECURITY_ATTRIBUTES), NULL,
+      TRUE };
+  HANDLE output_read, output_write, null_output;
+  STARTUPINFOW si = { 0, };
+  PROCESS_INFORMATION pi;
+  GString * output;
+  gchar chunk[4096];
+  DWORD n, exit_code;
+
+  command_line = g_strdup_printf ("\"%s\" -p %s",
+      gum_module_get_path (gum_process_get_main_module ()), test_path);
+  command_line_utf16 = g_utf8_to_utf16 (command_line, -1, NULL, NULL, NULL);
+
+  environment = g_array_new (TRUE, FALSE, sizeof (gunichar2));
+  for (entry = envp; *entry != NULL; entry++)
+  {
+    gunichar2 * entry_utf16;
+    glong length;
+
+    entry_utf16 = g_utf8_to_utf16 (*entry, -1, NULL, &length, NULL);
+    g_array_append_vals (environment, entry_utf16, length + 1);
+    g_free (entry_utf16);
+  }
+
+  g_assert_true (CreatePipe (&output_read, &output_write, &inheritable, 0));
+  SetHandleInformation (output_read, HANDLE_FLAG_INHERIT, 0);
+  null_output = CreateFileW (L"NUL", GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, 0,
+      NULL);
+  g_assert_true (null_output != INVALID_HANDLE_VALUE);
+
+  si.cb = sizeof (si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdOutput = output_write;
+  si.hStdError = null_output;
+  g_assert_true (CreateProcessW (NULL, (WCHAR *) command_line_utf16, NULL,
+      NULL, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+      environment->data, NULL, &si, &pi));
+  CloseHandle (pi.hThread);
+  CloseHandle (null_output);
+  CloseHandle (output_write);
+
+  output = g_string_new (NULL);
+  while (ReadFile (output_read, chunk, sizeof (chunk), &n, NULL) && n != 0)
+    g_string_append_len (output, chunk, n);
+  CloseHandle (output_read);
+
+  WaitForSingleObject (pi.hProcess, INFINITE);
+  g_assert_true (GetExitCodeProcess (pi.hProcess, &exit_code));
+  CloseHandle (pi.hProcess);
+  if (exit_code != 0)
+    g_error ("Test helper %s failed:\n%s", test_path, output->str);
+
+  g_array_free (environment, TRUE);
+  g_free (command_line_utf16);
+  g_free (command_line);
+
+  return g_string_free (output, FALSE);
+}
+
+#else
+
+gchar *
+run_test_helper (const gchar * test_path,
+                 gchar ** envp)
+{
+  gchar * output = NULL;
+  const gchar * argv[] = {
+    gum_module_get_path (gum_process_get_main_module ()),
+    "-p", test_path,
+    NULL
+  };
+  gint wait_status;
+  GError * error = NULL;
+
+  g_assert_true (g_spawn_sync (NULL, (gchar **) argv, envp,
+      G_SPAWN_LEAVE_DESCRIPTORS_OPEN | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL,
+      &output, NULL, &wait_status, &error));
+  g_assert_no_error (error);
+  if (!g_spawn_check_wait_status (wait_status, NULL))
+    g_error ("Test helper %s failed:\n%s", test_path, output);
+
+  return output;
 }
 
 #endif
