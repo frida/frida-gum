@@ -13,9 +13,9 @@
 # include "gumelfmodule.h"
 #endif
 
+#include <lzma.h>
 #ifndef HAVE_WINDOWS
 # include <fcntl.h>
-# include <lzma.h>
 # include <unistd.h>
 #endif
 
@@ -328,18 +328,7 @@ TESTLIST_END ()
 
 #ifdef HAVE_LINUX
 
-#define GUM_TYPE_TEST_STALKER_OBSERVER (gum_test_stalker_observer_get_type ())
-G_DECLARE_FINAL_TYPE (GumTestStalkerObserver, gum_test_stalker_observer, GUM,
-                      TEST_STALKER_OBSERVER, GObject)
-
 typedef struct _PrefetchBackpatchContext PrefetchBackpatchContext;
-
-struct _GumTestStalkerObserver
-{
-  GObject parent;
-
-  guint64 total;
-};
 
 struct _PrefetchBackpatchContext
 {
@@ -354,9 +343,11 @@ struct _PrefetchBackpatchContext
 
 #endif
 
-#if defined (HAVE_DARWIN)
+#if defined (HAVE_WINDOWS)
+# define WORKLOAD_MODULE_FILENAME "stalker-workload.dll"
+#elif defined (HAVE_DARWIN)
 # define WORKLOAD_MODULE_FILENAME "stalker-workload.dylib"
-#elif !defined (HAVE_WINDOWS)
+#else
 # define WORKLOAD_MODULE_FILENAME "stalker-workload.so"
 #endif
 
@@ -374,10 +365,6 @@ typedef gint (* CrossRangeFunc) (void);
 #ifdef HAVE_LINUX
 typedef struct _PltSearch PltSearch;
 #endif
-typedef enum _TestWaitKind TestWaitKind;
-typedef struct _WaitLoop WaitLoop;
-typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
-    guint32 preset, gconstpointer allocator, guint32 * checksum);
 
 enum _TestStubKind
 {
@@ -493,16 +480,6 @@ struct _PltSearch
 };
 #endif
 
-enum _TestWaitKind
-{
-  TEST_WAIT_NONE,
-#ifndef HAVE_WINDOWS
-  TEST_WAIT_READ,
-#endif
-  TEST_WAIT_SLEEP,
-  TEST_WAIT_CONDITION
-};
-
 #ifdef HAVE_LINUX
 
 # define CHILD_EXIT_STATUS 42
@@ -552,20 +529,6 @@ struct _ChildTls
 
 #endif
 
-struct _WaitLoop
-{
-  TestWaitKind kind;
-  volatile GumThreadId thread_id;
-  volatile gboolean stop;
-  volatile guint iterations;
-#ifndef HAVE_WINDOWS
-  gint pipe_fds[2];
-#endif
-  GMutex mutex;
-  GCond cond;
-  guint wakeups;
-};
-
 static gpointer run_stalked_briefly (gpointer data);
 static gpointer run_stalked_loop (gpointer data);
 #ifdef HAVE_LINUX
@@ -596,18 +559,10 @@ static GumStalkerTransformer * make_block_counter (volatile gint * count);
 static void count_blocks (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void count_block (GumCpuContext * cpu_context, gpointer user_data);
-static void wait_loop_init (WaitLoop * self, TestWaitKind kind);
-static void wait_loop_clear (WaitLoop * self);
 static void wait_loop_step (WaitLoop * self);
-static void wait_loop_wake (WaitLoop * self);
 static gpointer run_wait_loop (gpointer data);
-static void wait_loop_wait (WaitLoop * self);
 static void patch_code (gpointer code, gconstpointer new_code, gsize size);
 static void do_patch_instruction (gpointer mem, gpointer user_data);
-#ifndef HAVE_WINDOWS
-static void pretend_workload (const GumMemoryRange * runner_range);
-static WorkloadCompressFunc get_workload_compress_func (void);
-#endif
 static void test_call_through_stub (TestStalkerFixture * fixture,
     TestStubKind kind);
 static void insert_extra_increment_after_xor (GumStalkerIterator * iterator,
@@ -692,6 +647,36 @@ static StalkerTestFunc invoke_short_loop (TestStalkerFixture * fixture,
 static void invoke_follow_return_code (TestStalkerFixture * fixture);
 static void invoke_unfollow_deep_code (TestStalkerFixture * fixture);
 
+#ifdef GUM_HAVE_STALKER_CACHE
+GumStalkerCacheLoadMode cache_load_mode = GUM_STALKER_CACHE_LOAD_AUTOMATIC;
+#endif
+
+static void gum_test_stalker_observer_iface_init (gpointer g_iface,
+    gpointer iface_data);
+static void gum_test_stalker_observer_class_init (
+    GumTestStalkerObserverClass * klass);
+static void gum_test_stalker_observer_init (GumTestStalkerObserver * self);
+static void gum_test_stalker_observer_increment_total (
+    GumStalkerObserver * observer);
+static void gum_test_stalker_observer_increment_call_reg (
+    GumStalkerObserver * observer);
+static void gum_test_stalker_observer_increment_ret (
+    GumStalkerObserver * observer);
+static void gum_test_stalker_observer_increment_jmp_reg (
+    GumStalkerObserver * observer);
+static void gum_test_stalker_observer_increment_static_branch (
+    GumStalkerObserver * observer);
+static void gum_test_stalker_observer_notify_backpatch (
+    GumStalkerObserver * observer, const GumBackpatch * backpatch,
+    gsize size);
+
+G_DEFINE_TYPE_EXTENDED (GumTestStalkerObserver,
+                        gum_test_stalker_observer,
+                        G_TYPE_OBJECT,
+                        0,
+                        G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_OBSERVER,
+                            gum_test_stalker_observer_iface_init))
+
 #ifdef HAVE_LINUX
 static void prefetch_on_event (const GumEvent * event,
     GumCpuContext * cpu_context, gpointer user_data);
@@ -708,24 +693,7 @@ static int prefetch_on_fork (void);
 static void prefetch_backpatch_simple_workload (
     const GumMemoryRange * runner_range);
 
-static void gum_test_stalker_observer_iface_init (gpointer g_iface,
-    gpointer iface_data);
-static void gum_test_stalker_observer_class_init (
-    GumTestStalkerObserverClass * klass);
-static void gum_test_stalker_observer_init (GumTestStalkerObserver * self);
-static void gum_test_stalker_observer_increment_total (
-    GumStalkerObserver * observer);
-static void gum_test_stalker_observer_notify_backpatch (
-    GumStalkerObserver * self, const GumBackpatch * backpatch, gsize size);
-
 static gsize get_max_pipe_size (void);
-
-G_DEFINE_TYPE_EXTENDED (GumTestStalkerObserver,
-                        gum_test_stalker_observer,
-                        G_TYPE_OBJECT,
-                        0,
-                        G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_OBSERVER,
-                            gum_test_stalker_observer_iface_init))
 
 static GHashTable * prefetch_compiled = NULL;
 static GHashTable * prefetch_executed = NULL;
@@ -2193,7 +2161,6 @@ struct _ResumeRun
   ResumeFunc func;
 };
 
-static gboolean skip_if_stores_are_private (void);
 static void test_store_sharing (TestStalkerFixture * fixture,
     GumStalkerTransformer * transformer_a, GumEventType mask_a,
     GumStalkerTransformer * transformer_b, GumEventType mask_b,
@@ -2224,8 +2191,6 @@ static guint sharing_workload (guint n);
 static guint sharing_workload_leaf (guint x);
 static guint sharing_workload_mix (guint x);
 static guint sharing_workload_bump (guint x);
-static GumStalkerTransformer * make_counting_transformer (
-    guint * n_transforms);
 static void count_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void user_data_session_init (UserDataSession * self);
@@ -2346,7 +2311,7 @@ TESTCASE (keyless_transformer_should_not_share_store)
   guint n_transforms = 0;
   GumStalkerTransformer * transformer;
 
-  transformer = make_counting_transformer (&n_transforms);
+  transformer = make_counting_transformer (&n_transforms, FALSE);
   test_store_sharing (fixture, transformer, GUM_COMPILE, transformer,
       GUM_COMPILE, FALSE);
   g_object_unref (transformer);
@@ -2908,7 +2873,7 @@ TESTCASE (excluded_indirect_call_should_stay_excluded_after_private_activation)
   gum_stalker_exclude (fixture->stalker, &excluded);
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
 
-  transformer = make_counting_transformer (&n_transforms);
+  transformer = make_counting_transformer (&n_transforms, FALSE);
   fixture->sink->mask = GUM_EXEC;
 
   gum_stalker_follow_me (fixture->stalker, transformer,
@@ -2939,7 +2904,7 @@ TESTCASE (excluded_direct_call_should_stay_excluded_after_private_activation)
   gum_stalker_exclude (fixture->stalker, &excluded);
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
 
-  transformer = make_counting_transformer (&n_transforms);
+  transformer = make_counting_transformer (&n_transforms, FALSE);
   fixture->sink->mask = GUM_EXEC;
 
   gum_stalker_follow_me (fixture->stalker, transformer,
@@ -3443,7 +3408,7 @@ TESTCASE (recompiled_block_should_stay_intact_for_thread_parked_in_it)
   parked_code_clear (&code);
 }
 
-static gboolean
+gboolean
 skip_if_stores_are_private (void)
 {
   if (_gum_stalker_generated_code_is_thread_agnostic ())
@@ -3786,11 +3751,57 @@ sharing_workload_bump (guint x)
   return x + 7;
 }
 
-static GumStalkerTransformer *
-make_counting_transformer (guint * n_transforms)
+STALKED_CODE guint
+cache_workload (guint n)
 {
-  return gum_stalker_transformer_make_from_callback (count_and_keep,
+  volatile guint acc = 0;
+  guint i;
+
+  for (i = 0; i != n; i++)
+  {
+    acc = cache_workload_leaf (acc + i);
+    acc = cache_workload_rejected (acc);
+    acc = cache_workload_uncacheable (acc);
+  }
+
+  return acc;
+}
+
+STALKED_CODE guint
+cache_workload_leaf (guint x)
+{
+  return (x * 3) + 1;
+}
+
+STALKED_CODE guint
+cache_workload_rejected (guint x)
+{
+  return x ^ 0x5a5a;
+}
+
+STALKED_CODE guint
+cache_workload_uncacheable (guint x)
+{
+  return x + 7;
+}
+
+GumStalkerTransformer *
+make_counting_transformer (guint * n_transforms,
+                           gboolean cacheable)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  inner = gum_stalker_transformer_make_from_callback (count_and_keep,
       n_transforms, NULL);
+  if (!cacheable)
+    return inner;
+
+  transformer = gum_stalker_transformer_make_cacheable (inner,
+      "count-and-keep", NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL,
+      NULL);
+  g_object_unref (inner);
+
+  return transformer;
 }
 
 static void
@@ -5316,7 +5327,7 @@ count_block (GumCpuContext * cpu_context,
   g_atomic_int_inc (count);
 }
 
-static void
+void
 wait_loop_init (WaitLoop * self,
                 TestWaitKind kind)
 {
@@ -5324,7 +5335,10 @@ wait_loop_init (WaitLoop * self,
   self->thread_id = 0;
   self->stop = FALSE;
   self->iterations = 0;
-#ifndef HAVE_WINDOWS
+#ifdef HAVE_WINDOWS
+  g_assert_true (CreatePipe (&self->pipe_handles[0], &self->pipe_handles[1],
+      NULL, 0));
+#else
   g_assert_cmpint (pipe (self->pipe_fds), ==, 0);
 #endif
   g_mutex_init (&self->mutex);
@@ -5332,12 +5346,15 @@ wait_loop_init (WaitLoop * self,
   self->wakeups = 0;
 }
 
-static void
+void
 wait_loop_clear (WaitLoop * self)
 {
   g_cond_clear (&self->cond);
   g_mutex_clear (&self->mutex);
-#ifndef HAVE_WINDOWS
+#ifdef HAVE_WINDOWS
+  CloseHandle (self->pipe_handles[1]);
+  CloseHandle (self->pipe_handles[0]);
+#else
   close (self->pipe_fds[1]);
   close (self->pipe_fds[0]);
 #endif
@@ -5354,7 +5371,7 @@ wait_loop_step (WaitLoop * self)
     g_usleep (1000);
 }
 
-static void
+void
 wait_loop_wake (WaitLoop * self)
 {
   switch (self->kind)
@@ -5362,17 +5379,22 @@ wait_loop_wake (WaitLoop * self)
     case TEST_WAIT_NONE:
     case TEST_WAIT_SLEEP:
       break;
-#ifndef HAVE_WINDOWS
     case TEST_WAIT_READ:
     {
       const guint8 byte = 0;
+#ifdef HAVE_WINDOWS
+      DWORD n;
 
+      g_assert_true (WriteFile (self->pipe_handles[1], &byte, sizeof (byte),
+          &n, NULL));
+      g_assert_cmpuint (n, ==, sizeof (byte));
+#else
       g_assert_cmpint (write (self->pipe_fds[1], &byte, sizeof (byte)), ==,
           sizeof (byte));
+#endif
 
       break;
     }
-#endif
     case TEST_WAIT_CONDITION:
       g_mutex_lock (&self->mutex);
       self->wakeups++;
@@ -5398,24 +5420,29 @@ run_wait_loop (gpointer data)
   return NULL;
 }
 
-STALKED_CODE static void
+STALKED_CODE void
 wait_loop_wait (WaitLoop * self)
 {
   switch (self->kind)
   {
     case TEST_WAIT_NONE:
       break;
-#ifndef HAVE_WINDOWS
     case TEST_WAIT_READ:
     {
       guint8 byte;
+#ifdef HAVE_WINDOWS
+      DWORD n;
 
+      g_assert_true (ReadFile (self->pipe_handles[0], &byte, sizeof (byte), &n,
+          NULL));
+      g_assert_cmpuint (n, ==, sizeof (byte));
+#else
       g_assert_cmpint (read (self->pipe_fds[0], &byte, sizeof (byte)), ==,
           sizeof (byte));
+#endif
 
       break;
     }
-#endif
     case TEST_WAIT_SLEEP:
       g_usleep (10000);
       break;
@@ -5740,21 +5767,91 @@ TESTCASE (performance)
       duration_direct, duration_stalked, duration_stalked / duration_direct);
 }
 
-STALKED_CODE static void
+#endif
+
+STALKED_CODE void
 pretend_workload (const GumMemoryRange * runner_range)
+{
+  GumMemoryRange input;
+
+  input.base_address = runner_range->base_address;
+  input.size = MIN (runner_range->size, 65536);
+
+  compress_with_preset (&input, 9 | LZMA_PRESET_EXTREME);
+}
+
+gdouble
+measure_cold_workload (const GumMemoryRange * runner_range,
+                       GumEventSink * sink)
+{
+  return measure_cold_workload_with_cache (runner_range, sink, NULL);
+}
+
+gdouble
+measure_cold_workload_with_cache (const GumMemoryRange * runner_range,
+                                  GumEventSink * sink,
+                                  const gchar * cache_dir)
+{
+  gdouble duration;
+  GumStalker * stalker;
+  GTimer * timer;
+
+  stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
+  gum_stalker_set_trust_threshold (stalker, 0);
+#ifdef GUM_HAVE_STALKER_CACHE
+  _gum_stalker_set_cache_load_mode (stalker, cache_load_mode);
+#endif
+  g_assert_true (gum_stalker_set_cache_dir (stalker, cache_dir, NULL));
+
+  timer = g_timer_new ();
+  gum_stalker_follow_me (stalker, NULL, sink);
+  pretend_workload (runner_range);
+  gum_stalker_unfollow_me (stalker);
+  duration = g_timer_elapsed (timer, NULL);
+  g_timer_destroy (timer);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+
+  return duration;
+}
+
+GumMemoryRange
+make_workload_input (const GumMemoryRange * runner_range)
+{
+  GumMemoryRange input;
+
+  input.base_address = runner_range->base_address;
+  input.size = MIN (runner_range->size, WORKLOAD_INPUT_SIZE);
+
+  return input;
+}
+
+STALKED_CODE guint32
+compress_and_checksum (const GumMemoryRange * input)
+{
+  return compress_with_preset (input, 1);
+}
+
+STALKED_CODE guint32
+compress_with_preset (const GumMemoryRange * input,
+                      guint32 preset)
 {
   WorkloadCompressFunc compress;
   guint32 checksum;
   gint ret;
 
   compress = get_workload_compress_func ();
-  ret = compress (GSIZE_TO_POINTER (runner_range->base_address),
-      MIN (runner_range->size, 65536), 9 | LZMA_PRESET_EXTREME,
+  ret = compress (GSIZE_TO_POINTER (input->base_address), input->size, preset,
       test_util_get_workload_allocator (), &checksum);
   g_assert_cmpint (ret, ==, LZMA_STREAM_END);
+
+  return checksum;
 }
 
-static WorkloadCompressFunc
+WorkloadCompressFunc
 get_workload_compress_func (void)
 {
   static gsize cached_func = 0;
@@ -5782,6 +5879,101 @@ get_workload_compress_func (void)
 
   return GUM_POINTER_TO_FUNCPTR (WorkloadCompressFunc,
       GSIZE_TO_POINTER (cached_func));
+}
+
+#ifdef HAVE_WINDOWS
+
+gchar *
+run_test_helper (const gchar * test_path,
+                 gchar ** envp)
+{
+  gchar * command_line;
+  gunichar2 * command_line_utf16;
+  GArray * environment;
+  gchar ** entry;
+  SECURITY_ATTRIBUTES inheritable = { sizeof (SECURITY_ATTRIBUTES), NULL,
+      TRUE };
+  HANDLE output_read, output_write, null_output;
+  STARTUPINFOW si = { 0, };
+  PROCESS_INFORMATION pi;
+  GString * output;
+  gchar chunk[4096];
+  DWORD n, exit_code;
+
+  command_line = g_strdup_printf ("\"%s\" -p %s",
+      gum_module_get_path (gum_process_get_main_module ()), test_path);
+  command_line_utf16 = g_utf8_to_utf16 (command_line, -1, NULL, NULL, NULL);
+
+  environment = g_array_new (TRUE, FALSE, sizeof (gunichar2));
+  for (entry = envp; *entry != NULL; entry++)
+  {
+    gunichar2 * entry_utf16;
+    glong length;
+
+    entry_utf16 = g_utf8_to_utf16 (*entry, -1, NULL, &length, NULL);
+    g_array_append_vals (environment, entry_utf16, length + 1);
+    g_free (entry_utf16);
+  }
+
+  g_assert_true (CreatePipe (&output_read, &output_write, &inheritable, 0));
+  SetHandleInformation (output_read, HANDLE_FLAG_INHERIT, 0);
+  null_output = CreateFileW (L"NUL", GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, 0,
+      NULL);
+  g_assert_true (null_output != INVALID_HANDLE_VALUE);
+
+  si.cb = sizeof (si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdOutput = output_write;
+  si.hStdError = null_output;
+  g_assert_true (CreateProcessW (NULL, (WCHAR *) command_line_utf16, NULL,
+      NULL, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+      environment->data, NULL, &si, &pi));
+  CloseHandle (pi.hThread);
+  CloseHandle (null_output);
+  CloseHandle (output_write);
+
+  output = g_string_new (NULL);
+  while (ReadFile (output_read, chunk, sizeof (chunk), &n, NULL) && n != 0)
+    g_string_append_len (output, chunk, n);
+  CloseHandle (output_read);
+
+  WaitForSingleObject (pi.hProcess, INFINITE);
+  g_assert_true (GetExitCodeProcess (pi.hProcess, &exit_code));
+  CloseHandle (pi.hProcess);
+  if (exit_code != 0)
+    g_error ("Test helper %s failed:\n%s", test_path, output->str);
+
+  g_array_free (environment, TRUE);
+  g_free (command_line_utf16);
+  g_free (command_line);
+
+  return g_string_free (output, FALSE);
+}
+
+#else
+
+gchar *
+run_test_helper (const gchar * test_path,
+                 gchar ** envp)
+{
+  gchar * output = NULL;
+  const gchar * argv[] = {
+    gum_module_get_path (gum_process_get_main_module ()),
+    "-p", test_path,
+    NULL
+  };
+  gint wait_status;
+  GError * error = NULL;
+
+  g_assert_true (g_spawn_sync (NULL, (gchar **) argv, envp,
+      G_SPAWN_LEAVE_DESCRIPTORS_OPEN | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL,
+      &output, NULL, &wait_status, &error));
+  g_assert_no_error (error);
+  if (!g_spawn_check_wait_status (wait_status, NULL))
+    g_error ("Test helper %s failed:\n%s", test_path, output);
+
+  return output;
 }
 
 #endif
@@ -10434,16 +10626,12 @@ return_ten_thousand (void)
   return 10000;
 }
 
-#define RETURN_SITE_COUNT 16
-#define RETURN_SITE_ITERATIONS 100
 #define RETURN_SITE_ESCAPE_DEPTH 8
 #define RETURN_SITE_RECURSION_DEPTH 1000
 #define INDIRECT_SITE_TARGET_COUNT_LOG2 4
 #define INDIRECT_SITE_TARGET_COUNT (1 << INDIRECT_SITE_TARGET_COUNT_LOG2)
-#define INDIRECT_SITE_ITERATIONS 100
 #define INDIRECT_SITE_ROUND_SUM \
     (INDIRECT_SITE_TARGET_COUNT * (INDIRECT_SITE_TARGET_COUNT + 1) / 2)
-#define INDIRECT_SITE_SETTLING_ROUNDS 3
 #define INDIRECT_SITE_EXCLUDED_COUNT 2
 #define INDIRECT_SITE_THRASHING_EXCLUDED_COUNT 8
 #define RETURN_ADDRESS_SITE_COUNT 2048
@@ -10467,7 +10655,6 @@ G_DECLARE_FINAL_TYPE (TestSlowPathObserver, test_slow_path_observer, TEST,
 G_DECLARE_FINAL_TYPE (TestSwitchingObserver, test_switching_observer, TEST,
                       SWITCHING_OBSERVER, GObject)
 
-typedef guint (* ReturnSiteFunc) (guint n);
 typedef struct _SlowPathMeasurement SlowPathMeasurement;
 typedef guint (* SlowPathMeterFunc) (SlowPathMeasurement * measurement);
 typedef struct _ReturnSiteCode ReturnSiteCode;
@@ -10628,8 +10815,8 @@ static void test_switch_callback_edges (TestStalkerFixture * fixture,
     EdgeSiteKind kind);
 static guint count_entry_gate_visits (ReturnSiteFunc run, guint n,
     guint * result);
-static guint64 count_slow_paths (SlowPathMeterFunc meter, guint n,
-    const volatile guint64 * counter, guint * result);
+static guint64 count_metered_slow_paths (SlowPathMeterFunc meter,
+    guint n, const volatile guint64 * counter, guint * result);
 static guint64 count_slow_paths_in_round (SlowPathMeterFunc meter, guint n,
     const volatile guint64 * counter, guint * result);
 static void count_slow_paths_per_round (SlowPathMeterFunc meter,
@@ -10733,8 +10920,8 @@ TESTCASE (returns_to_many_call_sites_should_bypass_slow_path)
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
   gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
   gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
-  n_slow_returns = count_slow_paths (code.metered_run, RETURN_SITE_ITERATIONS,
-      &observer->n_rets, &result);
+  n_slow_returns = count_metered_slow_paths (code.metered_run,
+      RETURN_SITE_ITERATIONS, &observer->n_rets, &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
 
@@ -10778,7 +10965,7 @@ TESTCASE (escape_from_nested_calls_should_leave_returns_intact)
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
   gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
   gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
-  n_slow_returns = count_slow_paths (code.metered_run_after_escape,
+  n_slow_returns = count_metered_slow_paths (code.metered_run_after_escape,
       RETURN_SITE_ITERATIONS, &observer->n_rets, &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
@@ -10807,8 +10994,8 @@ TESTCASE (prefetched_return_targets_should_bypass_slow_path)
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
   gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
   gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (recorder));
-  count_slow_paths (code.metered_run, RETURN_SITE_ITERATIONS, &recorder->n_rets,
-      &result);
+  count_metered_slow_paths (code.metered_run, RETURN_SITE_ITERATIONS,
+      &recorder->n_rets, &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
 
@@ -10821,8 +11008,8 @@ TESTCASE (prefetched_return_targets_should_bypass_slow_path)
   gum_stalker_set_observer (stalker, GUM_STALKER_OBSERVER (observer));
   gum_stalker_activate (stalker, code.recurse);
   code.recurse (0);
-  n_slow_returns = count_slow_paths (code.metered_run, RETURN_SITE_ITERATIONS,
-      &observer->n_rets, &result);
+  n_slow_returns = count_metered_slow_paths (code.metered_run,
+      RETURN_SITE_ITERATIONS, &observer->n_rets, &result);
   gum_stalker_set_observer (stalker, NULL);
   gum_stalker_unfollow_me (stalker);
 
@@ -10863,16 +11050,16 @@ TESTCASE (invalidation_should_reach_block_at_return_target)
   gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
   gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
 
-  count_slow_paths (code.metered_run, RETURN_SITE_ITERATIONS, &observer->n_rets,
-      &result);
+  count_metered_slow_paths (code.metered_run, RETURN_SITE_ITERATIONS,
+      &observer->n_rets, &result);
   g_assert_cmpuint (result, ==, RETURN_SITE_ITERATIONS * per_round);
 
   for (round = 1; round != 5; round++)
   {
     ctx.n = round;
     gum_stalker_invalidate (fixture->stalker, ctx.target_function);
-    n_slow_returns = count_slow_paths (code.metered_run, RETURN_SITE_ITERATIONS,
-        &observer->n_rets, &result);
+    n_slow_returns = count_metered_slow_paths (code.metered_run,
+        RETURN_SITE_ITERATIONS, &observer->n_rets, &result);
     g_assert_cmpuint (result, ==, RETURN_SITE_ITERATIONS * (per_round + round));
     g_assert_cmpuint (n_slow_returns, ==, 0);
   }
@@ -11336,8 +11523,8 @@ TESTCASE (shared_store_should_share_return_targets)
   gum_stalker_follow_me (fixture->stalker, NULL,
       GUM_EVENT_SINK (fixture->sink));
   gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
-  n_slow_returns = count_slow_paths (code.metered_run, RETURN_SITE_ITERATIONS,
-      &observer->n_rets, &result);
+  n_slow_returns = count_metered_slow_paths (code.metered_run,
+      RETURN_SITE_ITERATIONS, &observer->n_rets, &result);
   gum_stalker_set_observer (fixture->stalker, NULL);
   gum_stalker_unfollow_me (fixture->stalker);
 
@@ -11388,7 +11575,8 @@ test_store_sharing_of_indirect_site (TestStalkerFixture * fixture,
   gum_stalker_follow_me (fixture->stalker, NULL,
       GUM_EVENT_SINK (fixture->sink));
   gum_stalker_set_observer (fixture->stalker, GUM_STALKER_OBSERVER (observer));
-  n_slow_paths = count_slow_paths (code.metered_run, INDIRECT_SITE_ITERATIONS,
+  n_slow_paths = count_metered_slow_paths (code.metered_run,
+      INDIRECT_SITE_ITERATIONS,
       (kind == INDIRECT_SITE_JUMPS)
           ? &observer->n_jmp_regs
           : &observer->n_call_regs,
@@ -11494,11 +11682,33 @@ count_entry_gate_visits (ReturnSiteFunc run,
   return _gum_stalker_get_current_entry_gate_visits () - visits_before;
 }
 
-STALKED_CODE static guint64
-count_slow_paths (SlowPathMeterFunc meter,
+STALKED_CODE guint64
+count_slow_paths (ReturnSiteFunc func,
                   guint n,
                   const volatile guint64 * counter,
                   guint * result)
+{
+  guint64 n_slow_paths = 0;
+  const guint rounds[] = { 0, n };
+  volatile guint n_rounds = G_N_ELEMENTS (rounds);
+  guint i;
+  guint64 count_before;
+
+  for (i = 0; i != n_rounds; i++)
+  {
+    count_before = *counter;
+    *result = func (rounds[i]);
+    n_slow_paths = *counter - count_before;
+  }
+
+  return n_slow_paths;
+}
+
+STALKED_CODE static guint64
+count_metered_slow_paths (SlowPathMeterFunc meter,
+                          guint n,
+                          const volatile guint64 * counter,
+                          guint * result)
 {
   count_slow_paths_in_round (meter, 0, counter, result);
 
@@ -11546,7 +11756,7 @@ count_slow_paths_per_round (SlowPathMeterFunc meter,
 
   for (i = 0; i != INDIRECT_SITE_SETTLING_ROUNDS; i++)
   {
-    n_slow_paths[i] = count_slow_paths (meter, INDIRECT_SITE_ITERATIONS,
+    n_slow_paths[i] = count_metered_slow_paths (meter, INDIRECT_SITE_ITERATIONS,
         counter, result);
   }
 }
@@ -13313,6 +13523,25 @@ TESTCASE (observer)
   g_assert_cmpuint (test_observer->total, !=, 0);
 }
 
+static gsize
+get_max_pipe_size (void)
+{
+  guint64 val;
+  gchar * contents;
+
+  g_assert_true (g_file_get_contents ("/proc/sys/fs/pipe-max-size", &contents,
+      NULL, NULL));
+
+  val = g_ascii_strtoull (contents, NULL, 10);
+  g_assert_cmpuint (val, <=, G_MAXINT32);
+
+  g_free (contents);
+
+  return (gsize) val;
+}
+
+#endif
+
 static void
 gum_test_stalker_observer_iface_init (gpointer g_iface,
                                       gpointer iface_data)
@@ -13320,6 +13549,17 @@ gum_test_stalker_observer_iface_init (gpointer g_iface,
   GumStalkerObserverInterface * iface = g_iface;
 
   iface->increment_total = gum_test_stalker_observer_increment_total;
+  iface->increment_call_imm = gum_test_stalker_observer_increment_static_branch;
+  iface->increment_call_reg = gum_test_stalker_observer_increment_call_reg;
+  iface->increment_call_mem = gum_test_stalker_observer_increment_call_reg;
+  iface->increment_ret_slow_path = gum_test_stalker_observer_increment_ret;
+  iface->increment_jmp_imm = gum_test_stalker_observer_increment_static_branch;
+  iface->increment_jmp_reg = gum_test_stalker_observer_increment_jmp_reg;
+  iface->increment_jmp_mem = gum_test_stalker_observer_increment_jmp_reg;
+  iface->increment_jmp_cond_imm =
+      gum_test_stalker_observer_increment_static_branch;
+  iface->increment_jmp_cond_jcxz =
+      gum_test_stalker_observer_increment_static_branch;
   iface->notify_backpatch = gum_test_stalker_observer_notify_backpatch;
 }
 
@@ -13340,40 +13580,73 @@ gum_test_stalker_observer_increment_total (GumStalkerObserver * observer)
 }
 
 static void
-gum_test_stalker_observer_notify_backpatch (GumStalkerObserver * self,
+gum_test_stalker_observer_increment_call_reg (GumStalkerObserver * observer)
+{
+  GUM_TEST_STALKER_OBSERVER (observer)->n_call_regs++;
+}
+
+static void
+gum_test_stalker_observer_increment_ret (GumStalkerObserver * observer)
+{
+  GUM_TEST_STALKER_OBSERVER (observer)->n_rets++;
+}
+
+static void
+gum_test_stalker_observer_increment_jmp_reg (GumStalkerObserver * observer)
+{
+  GUM_TEST_STALKER_OBSERVER (observer)->n_jmp_regs++;
+}
+
+static void
+gum_test_stalker_observer_increment_static_branch (
+    GumStalkerObserver * observer)
+{
+  GUM_TEST_STALKER_OBSERVER (observer)->n_static_branches++;
+}
+
+static void
+gum_test_stalker_observer_notify_backpatch (GumStalkerObserver * observer,
                                             const GumBackpatch * backpatch,
                                             gsize size)
 {
-  int written;
+  GumTestStalkerObserver * self = GUM_TEST_STALKER_OBSERVER (observer);
+  guint8 * record;
 
-  if (!bp_ctx.entry_reached)
+#ifdef HAVE_LINUX
+  if (bp_ctx.entry_reached)
+  {
+    int written;
+
+    written = write (bp_ctx.pipes[STDOUT_FILENO], &size, sizeof (size));
+    g_assert_cmpint (written, ==, sizeof (size));
+
+    written = write (bp_ctx.pipes[STDOUT_FILENO], backpatch, size);
+    g_assert_cmpint (written, ==, size);
+  }
+#endif
+
+  if (gum_stalker_backpatch_get_to (backpatch) == self->backpatch_target)
+    self->n_backpatches_to_target++;
+
+  if (self->backpatch_range != NULL &&
+      GUM_MEMORY_RANGE_INCLUDES (self->backpatch_range,
+        GUM_ADDRESS (gum_stalker_backpatch_get_from (backpatch))) &&
+      GUM_MEMORY_RANGE_INCLUDES (self->backpatch_range,
+        GUM_ADDRESS (gum_stalker_backpatch_get_to (backpatch))))
+  {
+    self->n_backpatches_within_range++;
+  }
+
+  if (self->recorded_backpatches == NULL)
     return;
 
-  written = write (bp_ctx.pipes[STDOUT_FILENO], &size, sizeof (size));
-  g_assert_cmpint (written, ==, sizeof (size));
-
-  written = write (bp_ctx.pipes[STDOUT_FILENO], backpatch, size);
-  g_assert_cmpint (written, ==, size);
+  g_assert_cmpuint (self->recorded_size + sizeof (gsize) + size, <=,
+      RECORDED_BACKPATCHES_CAPACITY);
+  record = self->recorded_backpatches + self->recorded_size;
+  memcpy (record, &size, sizeof (gsize));
+  memcpy (record + sizeof (gsize), backpatch, size);
+  self->recorded_size += GUM_ALIGN_SIZE (sizeof (gsize) + size, 8);
 }
-
-static gsize
-get_max_pipe_size (void)
-{
-  guint64 val;
-  gchar * contents;
-
-  g_assert_true (g_file_get_contents ("/proc/sys/fs/pipe-max-size", &contents,
-      NULL, NULL));
-
-  val = g_ascii_strtoull (contents, NULL, 10);
-  g_assert_cmpuint (val, <=, G_MAXINT32);
-
-  g_free (contents);
-
-  return (gsize) val;
-}
-
-#endif
 
 #ifndef HAVE_WINDOWS
 
@@ -14303,103 +14576,6 @@ test_stalker_stack_range_helper (void)
 
   g_print ("<stack_range=unavailable> ");
 }
-
-#ifdef HAVE_WINDOWS
-
-gchar *
-run_test_helper (const gchar * test_path,
-                 gchar ** envp)
-{
-  gchar * command_line;
-  gunichar2 * command_line_utf16;
-  GArray * environment;
-  gchar ** entry;
-  SECURITY_ATTRIBUTES inheritable = { sizeof (SECURITY_ATTRIBUTES), NULL,
-      TRUE };
-  HANDLE output_read, output_write, null_output;
-  STARTUPINFOW si = { 0, };
-  PROCESS_INFORMATION pi;
-  GString * output;
-  gchar chunk[4096];
-  DWORD n, exit_code;
-
-  command_line = g_strdup_printf ("\"%s\" -p %s",
-      gum_module_get_path (gum_process_get_main_module ()), test_path);
-  command_line_utf16 = g_utf8_to_utf16 (command_line, -1, NULL, NULL, NULL);
-
-  environment = g_array_new (TRUE, FALSE, sizeof (gunichar2));
-  for (entry = envp; *entry != NULL; entry++)
-  {
-    gunichar2 * entry_utf16;
-    glong length;
-
-    entry_utf16 = g_utf8_to_utf16 (*entry, -1, NULL, &length, NULL);
-    g_array_append_vals (environment, entry_utf16, length + 1);
-    g_free (entry_utf16);
-  }
-
-  g_assert_true (CreatePipe (&output_read, &output_write, &inheritable, 0));
-  SetHandleInformation (output_read, HANDLE_FLAG_INHERIT, 0);
-  null_output = CreateFileW (L"NUL", GENERIC_WRITE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, 0,
-      NULL);
-  g_assert_true (null_output != INVALID_HANDLE_VALUE);
-
-  si.cb = sizeof (si);
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdOutput = output_write;
-  si.hStdError = null_output;
-  g_assert_true (CreateProcessW (NULL, (WCHAR *) command_line_utf16, NULL,
-      NULL, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-      environment->data, NULL, &si, &pi));
-  CloseHandle (pi.hThread);
-  CloseHandle (null_output);
-  CloseHandle (output_write);
-
-  output = g_string_new (NULL);
-  while (ReadFile (output_read, chunk, sizeof (chunk), &n, NULL) && n != 0)
-    g_string_append_len (output, chunk, n);
-  CloseHandle (output_read);
-
-  WaitForSingleObject (pi.hProcess, INFINITE);
-  g_assert_true (GetExitCodeProcess (pi.hProcess, &exit_code));
-  CloseHandle (pi.hProcess);
-  if (exit_code != 0)
-    g_error ("Test helper %s failed:\n%s", test_path, output->str);
-
-  g_array_free (environment, TRUE);
-  g_free (command_line_utf16);
-  g_free (command_line);
-
-  return g_string_free (output, FALSE);
-}
-
-#else
-
-gchar *
-run_test_helper (const gchar * test_path,
-                 gchar ** envp)
-{
-  gchar * output = NULL;
-  const gchar * argv[] = {
-    gum_module_get_path (gum_process_get_main_module ()),
-    "-p", test_path,
-    NULL
-  };
-  gint wait_status;
-  GError * error = NULL;
-
-  g_assert_true (g_spawn_sync (NULL, (gchar **) argv, envp,
-      G_SPAWN_LEAVE_DESCRIPTORS_OPEN | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL,
-      &output, NULL, &wait_status, &error));
-  g_assert_no_error (error);
-  if (!g_spawn_check_wait_status (wait_status, NULL))
-    g_error ("Test helper %s failed:\n%s", test_path, output);
-
-  return output;
-}
-
-#endif
 
 TESTCASE (run_on_thread_current)
 {
