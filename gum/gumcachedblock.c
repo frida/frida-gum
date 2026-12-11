@@ -27,6 +27,10 @@ struct _GumCacheLoad
   gssize writable_deltas[GUM_N_CODE_PARTS];
 };
 
+G_STATIC_ASSERT (sizeof (GumCachedBlockHeader) == 72);
+G_STATIC_ASSERT (G_STRUCT_OFFSET (GumCachedBlockHeader, call_target_offset) ==
+    64);
+
 static GumCachedBlockLookup gum_cached_block_place (const GumCachedBlock * self,
     GumExecCtx * ctx, GumExecBlock * block, const GumStalkerCacheUnit * unit);
 static gboolean gum_cache_load_init (GumCacheLoad * self, GumExecBlock * block,
