@@ -5945,6 +5945,7 @@ gum_exec_block_put_aligned_syscall (GumExecBlock * block,
                                     const cs_insn * insn)
 {
   GumArm64Writer * cw = gc->code_writer;
+  gboolean thaws_code;
   gsize page_size, page_mask;
   guint page_offset_start, pad_start;
   guint page_offset_end, pad_end;
@@ -5964,12 +5965,14 @@ gum_exec_block_put_aligned_syscall (GumExecBlock * block,
    * scheduler) attempting to execute a non-executable page.
    */
 
+  thaws_code = gc->ctx->stalker->code_write_mode ==
+      GUM_CODE_WRITE_WHILE_THAWED;
   page_size = gum_query_page_size ();
   page_mask = page_size - 1;
 
   page_offset_start = GPOINTER_TO_SIZE (cw->code) & page_mask;
   g_assert ((page_offset_start % 4) == 0);
-  pad_start = (page_size - page_offset_start) / 4;
+  pad_start = thaws_code ? (page_size - page_offset_start) / 4 : 0;
 
   if (pad_start != 0)
   {
@@ -5992,7 +5995,7 @@ gum_exec_block_put_aligned_syscall (GumExecBlock * block,
 
   page_offset_end = GPOINTER_TO_SIZE (cw->code) & page_mask;
   g_assert ((page_offset_end % 4) == 0);
-  pad_end = (page_size - page_offset_end) / 4;
+  pad_end = thaws_code ? (page_size - page_offset_end) / 4 : 0;
 
   if (pad_end != 0)
   {
