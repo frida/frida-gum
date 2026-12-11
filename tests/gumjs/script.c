@@ -6569,14 +6569,14 @@ run_stalked_through_nested_functions (gpointer data)
     "const cm = new CModule(`" \
     "#include <gum/gumstalker.h>\n" \
     "\n" \
-    "extern volatile guint numTransforms;\n" \
+    "extern volatile guint numTransformedBytes;\n" \
     "extern volatile guint numRestores;\n" \
     "extern volatile guint numMismatches;\n" \
-    "extern volatile guint numBlockHits;\n" \
+    "extern volatile guint numInstructionHits;\n" \
     "extern const guint8 workloadStart[];\n" \
     "extern const guint8 workloadEnd[];\n" \
     "\n" \
-    "void on_block (GumCpuContext * cpu_context, gpointer user_data);\n" \
+    "void on_instruction (GumCpuContext * cpu_context, gpointer user_data);\n" \
     "\n" \
     "void\n" \
     "transform (GumStalkerIterator * iterator,\n" \
@@ -6585,29 +6585,28 @@ run_stalked_through_nested_functions (gpointer data)
     "{\n" \
     "  const cs_insn * insn;\n" \
     "  guint32 n = 0;\n" \
-    "  gboolean in_workload = FALSE;\n" \
+    "  guint32 n_workload = 0;\n" \
     "\n" \
     "  while (gum_stalker_iterator_next (iterator, &insn))\n" \
     "  {\n" \
-    "    if (n == 0)\n" \
-    "    {\n" \
-    "      in_workload = insn->address >= (guint64) workloadStart &&\n" \
-    "          insn->address < (guint64) workloadEnd;\n" \
-    "    }\n" \
-    "    if (n == 0 && in_workload &&\n" \
+    "    gboolean in_workload = insn->address >= (guint64) workloadStart &&\n" \
+    "        insn->address < (guint64) workloadEnd;\n" \
+    "\n" \
+    "    if (in_workload &&\n" \
     "        gum_stalker_iterator_get_memory_access (iterator) ==\n" \
     "        GUM_MEMORY_ACCESS_OPEN)\n" \
     "    {\n" \
-    "      gum_stalker_iterator_put_callout (iterator, on_block, NULL,\n" \
-    "          NULL);\n" \
+    "      gum_stalker_iterator_put_callout (iterator, on_instruction,\n" \
+    "          NULL, NULL);\n" \
     "    }\n" \
     "    gum_stalker_iterator_keep (iterator);\n" \
     "    n += insn->size;\n" \
+    "    if (in_workload)\n" \
+    "      n_workload += insn->size;\n" \
     "  }\n" \
     "\n" \
     "  %s\n" \
-    "  if (in_workload)\n" \
-    "    numTransforms++;\n" \
+    "  numTransformedBytes += n_workload;\n" \
     "}\n" \
     "\n" \
     "void\n" \
@@ -6643,16 +6642,16 @@ run_stalked_through_nested_functions (gpointer data)
     "}\n" \
     "\n" \
     "void\n" \
-    "on_block (GumCpuContext * cpu_context,\n" \
-    "          gpointer user_data)\n" \
+    "on_instruction (GumCpuContext * cpu_context,\n" \
+    "                gpointer user_data)\n" \
     "{\n" \
-    "  numBlockHits++;\n" \
+    "  numInstructionHits++;\n" \
     "}\n" \
     "`, {" \
-    "  numTransforms: " GUM_PTR_CONST "," \
+    "  numTransformedBytes: " GUM_PTR_CONST "," \
     "  numRestores: " GUM_PTR_CONST "," \
     "  numMismatches: " GUM_PTR_CONST "," \
-    "  numBlockHits: " GUM_PTR_CONST "," \
+    "  numInstructionHits: " GUM_PTR_CONST "," \
     "  workloadStart: workload.base," \
     "  workloadEnd: workload.base.add(workload.size)" \
     "});"
@@ -6661,7 +6660,9 @@ run_stalked_through_nested_functions (gpointer data)
     "data: ptr(3)," \
     "cache: {" \
     "  key: 'counting'," \
-    "  regions: [{ name: 'callouts', base: cm.on_block.strip(), size: 4 }]," \
+    "  regions: [" \
+    "    { name: 'callouts', base: cm.on_instruction.strip(), size: 4 }" \
+    "  ]," \
     "  restore: cm.restore" \
     "}"
 
@@ -6687,7 +6688,8 @@ TESTCASE (follow_with_default_transform_can_be_cached)
 TESTCASE (follow_with_cmodule_transform_can_be_cached)
 {
   TestCacheWorkload workload;
-  guint n_transforms[2], n_restores[2], n_mismatches[2], n_block_hits[2];
+  guint n_transformed_bytes[2], n_restores[2], n_mismatches[2];
+  guint n_instruction_hits[2];
   guint loads[2];
   guint i;
 
@@ -6700,31 +6702,31 @@ TESTCASE (follow_with_cmodule_transform_can_be_cached)
   {
     gchar * setup_code;
 
-    n_transforms[i] = 0;
+    n_transformed_bytes[i] = 0;
     n_restores[i] = 0;
     n_mismatches[i] = 0;
-    n_block_hits[i] = 0;
+    n_instruction_hits[i] = 0;
 
     setup_code = g_strdup_printf (CACHE_COUNTING_CMODULE_TEMPLATE,
         "gum_stalker_iterator_set_cache_data (iterator, &n, sizeof (n));",
-        GPOINTER_TO_SIZE (&n_transforms[i]),
+        GPOINTER_TO_SIZE (&n_transformed_bytes[i]),
         GPOINTER_TO_SIZE (&n_restores[i]),
         GPOINTER_TO_SIZE (&n_mismatches[i]),
-        GPOINTER_TO_SIZE (&n_block_hits[i]));
+        GPOINTER_TO_SIZE (&n_instruction_hits[i]));
     loads[i] = run_cache_workload (fixture, &workload, setup_code,
         CACHE_COUNTING_CMODULE_FOLLOW_OPTIONS);
     g_free (setup_code);
   }
 
   g_assert_cmpuint (loads[0], ==, 0);
-  g_assert_cmpuint (n_transforms[0], >, 0);
-  g_assert_cmpuint (n_block_hits[0], >, 0);
+  g_assert_cmpuint (n_transformed_bytes[0], >, 0);
+  g_assert_cmpuint (n_instruction_hits[0], >, 0);
 
   g_assert_cmpuint (loads[1], >, 0);
   g_assert_cmpuint (n_restores[1], >=, loads[1]);
   g_assert_cmpuint (n_mismatches[1], ==, 0);
-  g_assert_cmpuint (n_transforms[1], <=, n_transforms[0] / 10);
-  g_assert_cmpuint (n_block_hits[1], ==, n_block_hits[0]);
+  g_assert_cmpuint (n_transformed_bytes[1], <=, n_transformed_bytes[0] / 10);
+  g_assert_cmpuint (n_instruction_hits[1], ==, n_instruction_hits[0]);
 
   cache_workload_finalize (&workload);
 }
@@ -6732,7 +6734,8 @@ TESTCASE (follow_with_cmodule_transform_can_be_cached)
 TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
 {
   TestCacheWorkload workload;
-  guint n_transforms[2], n_restores[2], n_mismatches[2], n_block_hits[2];
+  guint n_transformed_bytes[2], n_restores[2], n_mismatches[2];
+  guint n_instruction_hits[2];
   guint loads[2];
   guint i;
 
@@ -6745,26 +6748,26 @@ TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
   {
     gchar * setup_code;
 
-    n_transforms[i] = 0;
+    n_transformed_bytes[i] = 0;
     n_restores[i] = 0;
     n_mismatches[i] = 0;
-    n_block_hits[i] = 0;
+    n_instruction_hits[i] = 0;
 
     setup_code = g_strdup_printf (CACHE_COUNTING_CMODULE_TEMPLATE,
         "gum_stalker_iterator_mark_uncacheable (iterator);",
-        GPOINTER_TO_SIZE (&n_transforms[i]),
+        GPOINTER_TO_SIZE (&n_transformed_bytes[i]),
         GPOINTER_TO_SIZE (&n_restores[i]),
         GPOINTER_TO_SIZE (&n_mismatches[i]),
-        GPOINTER_TO_SIZE (&n_block_hits[i]));
+        GPOINTER_TO_SIZE (&n_instruction_hits[i]));
     loads[i] = run_cache_workload (fixture, &workload, setup_code,
         CACHE_COUNTING_CMODULE_FOLLOW_OPTIONS);
     g_free (setup_code);
   }
 
-  g_assert_cmpuint (n_transforms[0], >, 0);
+  g_assert_cmpuint (n_transformed_bytes[0], >, 0);
   g_assert_cmpuint (loads[1], ==, 0);
   g_assert_cmpuint (n_restores[1], ==, 0);
-  g_assert_cmpuint (n_transforms[1], ==, n_transforms[0]);
+  g_assert_cmpuint (n_transformed_bytes[1], ==, n_transformed_bytes[0]);
 
   cache_workload_finalize (&workload);
 }

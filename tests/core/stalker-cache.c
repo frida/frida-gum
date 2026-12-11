@@ -354,8 +354,8 @@ struct _SpinLoop
 
 struct _CacheTestState
 {
-  guint64 block_count;
-  guint64 last_block_start;
+  guint64 insn_count;
+  guint64 last_insn_address;
   guint64 callout_count;
   guint result;
   guint n_transforms;
@@ -383,7 +383,7 @@ struct _CacheTestState
   guint cached_block_loads;
   gconstpointer rejected_block;
   gconstpointer uncacheable_block;
-  GumAddress bump_block_count;
+  GumAddress bump_insn_count;
   GumAddress count_callout;
 };
 
@@ -397,7 +397,7 @@ struct _CacheHelperResult
 {
   guint n_lzma_transforms;
   guint n_transforms;
-  guint64 block_count;
+  guint64 insn_count;
   guint64 callout_count;
 };
 
@@ -1675,7 +1675,7 @@ TESTCASE (cache_should_serve_other_processes)
   g_assert_cmpuint (warm.n_lzma_transforms, <=, cold.n_lzma_transforms / 10);
   assert_cache_growth (size_after_cold, size_after_warm,
       warm.n_lzma_transforms);
-  g_assert_cmpuint (warm.block_count, ==, cold.block_count);
+  g_assert_cmpuint (warm.insn_count, ==, cold.insn_count);
   g_assert_cmpuint (warm.callout_count, ==, cold.callout_count);
 
   remove_cache_dir (lzma_cache_dir);
@@ -3742,7 +3742,7 @@ TESTCASE (cache_should_restore_image_blocks_in_one_call)
   g_assert_cmpuint (second.n_uncacheable_transforms, ==, 1);
   g_assert_cmpuint (second.n_transforms, ==, 1);
   g_assert_cmpuint (second.cached_block_loads, >, 0);
-  g_assert_cmpuint (second.block_count, ==, first.block_count);
+  g_assert_cmpuint (second.insn_count, ==, first.insn_count);
   g_assert_cmpuint (second.callout_count, ==, first.callout_count);
 
   remove_cache_dir (cache_dir);
@@ -3769,9 +3769,9 @@ TESTCASE (cache_should_restore_blocks_from_image)
   assert_itrace_warm_run (&second);
   g_assert_cmpuint (second.n_restore_calls, ==, 1);
   g_assert_cmpuint (second.n_rejected_restores, ==, 1);
-  g_assert_cmpuint (second.block_count, ==, first.block_count);
+  g_assert_cmpuint (second.insn_count, ==, first.insn_count);
   g_assert_cmpuint (second.callout_count, ==, first.callout_count);
-  g_assert_cmphex (second.last_block_start, ==, first.last_block_start);
+  g_assert_cmphex (second.last_insn_address, ==, first.last_insn_address);
 
   remove_cache_dir (cache_dir);
 }
@@ -3869,7 +3869,7 @@ TESTCASE (cache_should_keep_deferred_image_block_for_later_run)
   g_assert_cmpuint (deferring.n_rejected_restores, ==,
       CACHE_WORKLOAD_ITERATIONS + 1);
   g_assert_cmpuint (deferring.n_rejected_transforms, ==, 1);
-  g_assert_cmpuint (deferring.block_count, ==, first.block_count);
+  g_assert_cmpuint (deferring.insn_count, ==, first.insn_count);
 
   g_hash_table_iter_init (&iter, before_deferral);
   while (g_hash_table_iter_next (&iter, &name, &generation))
@@ -3880,7 +3880,7 @@ TESTCASE (cache_should_keep_deferred_image_block_for_later_run)
   g_assert_cmpuint (accepting.n_rejected_restores, ==, 1);
   g_assert_cmpuint (accepting.n_rejected_transforms, ==, 0);
   g_assert_cmpuint (accepting.n_transforms, ==, 1);
-  g_assert_cmpuint (accepting.block_count, ==, first.block_count);
+  g_assert_cmpuint (accepting.insn_count, ==, first.insn_count);
   g_assert_cmpuint (accepting.callout_count, ==, first.callout_count);
 
   g_hash_table_unref (after_deferral);
@@ -3926,7 +3926,7 @@ TESTCASE (cache_should_keep_deferred_journal_block_for_later_run)
   g_assert_cmpuint (deferring.n_rejected_restores, ==, 1);
   g_assert_cmpuint (deferring.n_rejected_transforms, ==, 1);
   g_assert_cmpuint (deferring.n_transforms, ==, 2);
-  g_assert_cmpuint (deferring.block_count, ==, first.block_count);
+  g_assert_cmpuint (deferring.insn_count, ==, first.insn_count);
 
   g_assert_cmpuint (accepting.result, ==, first.result);
   g_assert_cmpuint (accepting.n_rejected_restores, ==, 1);
@@ -3968,7 +3968,7 @@ TESTCASE (cache_should_transform_rejected_requested_block)
   g_assert_cmpuint (rejecting.n_first_requested_transforms, ==, 1);
   g_assert_cmpuint (rejecting.n_transforms, ==, accepting.n_transforms + 1);
   g_assert_cmpuint (rejecting.cached_block_loads, >, 0);
-  g_assert_cmpuint (rejecting.block_count, ==, first.block_count);
+  g_assert_cmpuint (rejecting.insn_count, ==, first.insn_count);
   g_assert_cmpuint (rejecting.callout_count, ==, first.callout_count);
 
   remove_cache_dir (cache_dir);
@@ -4260,8 +4260,8 @@ TESTCASE (cache_should_drop_refollow_unfollowed_before_thread_wakes)
 
   cache_refollow_finalize (&refollow);
 
-  g_assert_cmpuint (first.block_count, >=, CACHE_WORKLOAD_ITERATIONS);
-  g_assert_cmpuint (second.block_count, ==, 0);
+  g_assert_cmpuint (first.insn_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (second.insn_count, ==, 0);
 }
 
 TESTCASE (cache_should_let_latest_refollow_take_over)
@@ -4285,10 +4285,10 @@ TESTCASE (cache_should_let_latest_refollow_take_over)
 
   cache_refollow_finalize (&refollow);
 
-  g_assert_cmpuint (first.block_count, >=, CACHE_WORKLOAD_ITERATIONS);
-  g_assert_cmpuint (second.block_count, ==, 0);
-  g_assert_cmpuint (third.block_count, >=, CACHE_WORKLOAD_ITERATIONS);
-  g_assert_cmpuint (third.callout_count, ==, third.block_count);
+  g_assert_cmpuint (first.insn_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (second.insn_count, ==, 0);
+  g_assert_cmpuint (third.insn_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (third.callout_count, ==, third.insn_count);
 }
 
 #ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
@@ -4705,7 +4705,7 @@ TESTCASE (cache_helper)
     assert_itrace_cold_run (&state);
 
   g_print ("<" CACHE_HELPER_RESULT_FORMAT "> ", n_lzma_transforms,
-      n_transforms, state.block_count, state.callout_count);
+      n_transforms, state.insn_count, state.callout_count);
 }
 
 TESTCASE (cache_preset_helper)
@@ -4942,9 +4942,9 @@ test_cache_itrace (GumStalkerUserDataUse user_data_use)
   g_assert_cmpuint (second.n_misplaced_requested_blocks, ==, 0);
   g_assert_true (second.first_requested_block == first.first_transformed_block);
   g_assert_cmpuint (second.n_restore_calls, ==, second.n_restores);
-  g_assert_cmpuint (second.block_count, ==, first.block_count);
+  g_assert_cmpuint (second.insn_count, ==, first.insn_count);
   g_assert_cmpuint (second.callout_count, ==, first.callout_count);
-  g_assert_cmphex (second.last_block_start, ==, first.last_block_start);
+  g_assert_cmphex (second.last_insn_address, ==, first.last_insn_address);
 
   remove_cache_dir (cache_dir);
 }
@@ -4975,9 +4975,9 @@ test_cache_image_deferral (const GumStalkerRestoreResult * verdicts,
   g_assert_cmpuint (state->n_rejected_block_requests, ==,
       state->n_single_block_restore_calls);
   g_assert_cmpuint (state->n_uncacheable_transforms, ==, 1);
-  g_assert_cmpuint (state->block_count, ==, first.block_count);
+  g_assert_cmpuint (state->insn_count, ==, first.insn_count);
   g_assert_cmpuint (state->callout_count, ==, first.callout_count);
-  g_assert_cmphex (state->last_block_start, ==, first.last_block_start);
+  g_assert_cmphex (state->last_insn_address, ==, first.last_insn_address);
 
   remove_cache_dir (cache_dir);
 }
@@ -5059,25 +5059,20 @@ add_heap_referencing_callout (GumStalkerIterator * iterator,
                               gpointer user_data)
 {
   HeapReferenceState * state = user_data;
-  gboolean is_first = TRUE;
 
   state->n_transforms++;
 
   while (gum_stalker_iterator_next (iterator, NULL))
   {
-    if (is_first)
+    if (state->kind == HEAP_REFERENCE_DATA)
     {
-      if (state->kind == HEAP_REFERENCE_DATA)
-      {
-        gum_stalker_iterator_put_callout (iterator, bump_heap_counter,
-            state->heap_counter, NULL);
-      }
-      else
-      {
-        gum_stalker_iterator_put_callout (iterator, bump_callout_count,
-            &state->n_callouts, forget_callout_data);
-      }
-      is_first = FALSE;
+      gum_stalker_iterator_put_callout (iterator, bump_heap_counter,
+          state->heap_counter, NULL);
+    }
+    else
+    {
+      gum_stalker_iterator_put_callout (iterator, bump_callout_count,
+          &state->n_callouts, forget_callout_data);
     }
 
     gum_stalker_iterator_keep (iterator);
@@ -5245,7 +5240,7 @@ run_cache_helper (const gchar * cache_dir,
   g_assert_nonnull (line);
   g_assert_cmpint (sscanf (line + 1, CACHE_HELPER_RESULT_FORMAT,
       &result->n_lzma_transforms, &result->n_transforms,
-      &result->block_count, &result->callout_count), ==, 4);
+      &result->insn_count, &result->callout_count), ==, 4);
 
   g_free (output);
   g_strfreev (envp);
@@ -5429,13 +5424,13 @@ make_itrace_runtime (CacheTestState * state,
 
 #if defined (HAVE_I386)
   gum_x86_writer_init (&cw, page);
-  state->bump_block_count = cw.pc;
+  state->bump_insn_count = cw.pc;
   gum_x86_writer_put_push_reg (&cw, GUM_X86_XCX);
   gum_x86_writer_put_mov_reg_reg_offset_ptr (&cw, GUM_X86_XCX, GUM_X86_XAX,
-      G_STRUCT_OFFSET (CacheTestState, block_count));
+      G_STRUCT_OFFSET (CacheTestState, insn_count));
   gum_x86_writer_put_lea_reg_reg_offset (&cw, GUM_X86_XCX, GUM_X86_XCX, 1);
   gum_x86_writer_put_mov_reg_offset_ptr_reg (&cw, GUM_X86_XAX,
-      G_STRUCT_OFFSET (CacheTestState, block_count), GUM_X86_XCX);
+      G_STRUCT_OFFSET (CacheTestState, insn_count), GUM_X86_XCX);
   gum_x86_writer_put_pop_reg (&cw, GUM_X86_XCX);
   gum_x86_writer_put_ret (&cw);
   state->count_callout = cw.pc;
@@ -5445,12 +5440,12 @@ make_itrace_runtime (CacheTestState * state,
   gum_x86_writer_clear (&cw);
 #elif defined (HAVE_ARM64)
   gum_arm64_writer_init (&cw, page);
-  state->bump_block_count = cw.pc;
+  state->bump_insn_count = cw.pc;
   gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X16, ARM64_REG_X0,
-      G_STRUCT_OFFSET (CacheTestState, block_count));
+      G_STRUCT_OFFSET (CacheTestState, insn_count));
   gum_arm64_writer_put_add_reg_reg_imm (&cw, ARM64_REG_X16, ARM64_REG_X16, 1);
   gum_arm64_writer_put_str_reg_reg_offset (&cw, ARM64_REG_X16, ARM64_REG_X0,
-      G_STRUCT_OFFSET (CacheTestState, block_count));
+      G_STRUCT_OFFSET (CacheTestState, insn_count));
   gum_arm64_writer_put_ret (&cw);
   state->count_callout = cw.pc;
   gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X16,
@@ -5503,14 +5498,15 @@ transform_itrace_style (GumStalkerIterator * iterator,
 
   while (gum_stalker_iterator_next (iterator, &insn))
   {
+#if defined (HAVE_I386)
+    GumX86Reg reg;
+#elif defined (HAVE_ARM64)
+    arm64_reg reg;
+#endif
+
     if (is_first)
     {
       gconstpointer start = GSIZE_TO_POINTER (insn->address);
-#if defined (HAVE_I386)
-      GumX86Reg reg;
-#elif defined (HAVE_ARM64)
-      arm64_reg reg;
-#endif
 
       if (state->first_transformed_block == NULL)
         state->first_transformed_block = start;
@@ -5540,56 +5536,56 @@ transform_itrace_style (GumStalkerIterator * iterator,
 
       gum_stalker_iterator_set_cache_data (iterator, insn->bytes, insn->size);
 
-#if defined (HAVE_I386)
-      reg = gum_x86_reg_from_capstone (
-          gum_stalker_iterator_get_user_data_reg (iterator));
-      gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
-          -CACHE_TEST_FRAME_SIZE);
-      gum_x86_writer_put_mov_reg_ptr_reg (cw, GUM_X86_XSP, GUM_X86_XAX);
-      gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XSP,
-          sizeof (gpointer), GUM_X86_XCX);
-      gum_x86_writer_put_mov_reg_reg (cw, GUM_X86_XCX, reg);
-      gum_x86_writer_put_mov_reg_reg (cw, GUM_X86_XAX, GUM_X86_XCX);
-      gum_x86_writer_put_call_address (cw, state->bump_block_count);
-      gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX,
-          GUM_ADDRESS (start));
-      gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XCX,
-          G_STRUCT_OFFSET (CacheTestState, last_block_start), GUM_X86_XAX);
-      gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XCX, GUM_X86_XSP,
-          sizeof (gpointer));
-      gum_x86_writer_put_mov_reg_reg_ptr (cw, GUM_X86_XAX, GUM_X86_XSP);
-      gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
-          CACHE_TEST_FRAME_SIZE);
-#elif defined (HAVE_ARM64)
-      reg = gum_stalker_iterator_get_user_data_reg (iterator);
-      gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
-          CACHE_TEST_FRAME_SIZE);
-      gum_arm64_writer_put_stp_reg_reg_reg_offset (cw, ARM64_REG_X0,
-          ARM64_REG_X16, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
-      gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_LR,
-          ARM64_REG_SP, 16);
-      gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X0, reg);
-      gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X16,
-          state->bump_block_count);
-      gum_arm64_writer_put_blr_reg_no_auth (cw, ARM64_REG_X16);
-      gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X16,
-          GUM_ADDRESS (start));
-      gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X16, reg,
-          G_STRUCT_OFFSET (CacheTestState, last_block_start));
-      gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_LR,
-          ARM64_REG_SP, 16);
-      gum_arm64_writer_put_ldp_reg_reg_reg_offset (cw, ARM64_REG_X0,
-          ARM64_REG_X16, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
-      gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
-          CACHE_TEST_FRAME_SIZE);
-#endif
-
-      gum_stalker_iterator_put_callout (iterator,
-          gum_sign_code_pointer (GSIZE_TO_POINTER (state->count_callout)),
-          state, NULL);
-
       is_first = FALSE;
     }
+
+#if defined (HAVE_I386)
+    reg = gum_x86_reg_from_capstone (
+        gum_stalker_iterator_get_user_data_reg (iterator));
+    gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
+        -CACHE_TEST_FRAME_SIZE);
+    gum_x86_writer_put_mov_reg_ptr_reg (cw, GUM_X86_XSP, GUM_X86_XAX);
+    gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XSP,
+        sizeof (gpointer), GUM_X86_XCX);
+    gum_x86_writer_put_mov_reg_reg (cw, GUM_X86_XCX, reg);
+    gum_x86_writer_put_mov_reg_reg (cw, GUM_X86_XAX, GUM_X86_XCX);
+    gum_x86_writer_put_call_address (cw, state->bump_insn_count);
+    gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX,
+        GUM_ADDRESS (insn->address));
+    gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XCX,
+        G_STRUCT_OFFSET (CacheTestState, last_insn_address), GUM_X86_XAX);
+    gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_XCX, GUM_X86_XSP,
+        sizeof (gpointer));
+    gum_x86_writer_put_mov_reg_reg_ptr (cw, GUM_X86_XAX, GUM_X86_XSP);
+    gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XSP, GUM_X86_XSP,
+        CACHE_TEST_FRAME_SIZE);
+#elif defined (HAVE_ARM64)
+    reg = gum_stalker_iterator_get_user_data_reg (iterator);
+    gum_arm64_writer_put_sub_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
+        CACHE_TEST_FRAME_SIZE);
+    gum_arm64_writer_put_stp_reg_reg_reg_offset (cw, ARM64_REG_X0,
+        ARM64_REG_X16, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
+    gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_LR,
+        ARM64_REG_SP, 16);
+    gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X0, reg);
+    gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X16,
+        state->bump_insn_count);
+    gum_arm64_writer_put_blr_reg_no_auth (cw, ARM64_REG_X16);
+    gum_arm64_writer_put_ldr_reg_address (cw, ARM64_REG_X16,
+        GUM_ADDRESS (insn->address));
+    gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X16, reg,
+        G_STRUCT_OFFSET (CacheTestState, last_insn_address));
+    gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_LR,
+        ARM64_REG_SP, 16);
+    gum_arm64_writer_put_ldp_reg_reg_reg_offset (cw, ARM64_REG_X0,
+        ARM64_REG_X16, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
+    gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
+        CACHE_TEST_FRAME_SIZE);
+#endif
+
+    gum_stalker_iterator_put_callout (iterator,
+        gum_sign_code_pointer (GSIZE_TO_POINTER (state->count_callout)),
+        state, NULL);
 
     gum_stalker_iterator_keep (iterator);
   }
@@ -5694,9 +5690,9 @@ assert_itrace_cold_run (const CacheTestState * state)
   g_assert_cmpuint (state->n_rejected_transforms, ==, 1);
   g_assert_cmpuint (state->n_uncacheable_transforms, ==, 1);
   g_assert_cmpuint (state->n_transforms, >, 2);
-  g_assert_cmpuint (state->block_count, >=, CACHE_WORKLOAD_ITERATIONS);
-  g_assert_cmpuint (state->callout_count, ==, state->block_count);
-  g_assert_cmphex (state->last_block_start, !=, 0);
+  g_assert_cmpuint (state->insn_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (state->callout_count, ==, state->insn_count);
+  g_assert_cmphex (state->last_insn_address, !=, 0);
 }
 
 static void
@@ -5709,9 +5705,9 @@ assert_itrace_warm_run (const CacheTestState * state)
   g_assert_cmpuint (state->n_rejected_transforms, ==, 1);
   g_assert_cmpuint (state->n_uncacheable_transforms, ==, 1);
   g_assert_cmpuint (state->n_transforms, ==, 2);
-  g_assert_cmpuint (state->block_count, >=, CACHE_WORKLOAD_ITERATIONS);
-  g_assert_cmpuint (state->callout_count, ==, state->block_count);
-  g_assert_cmphex (state->last_block_start, !=, 0);
+  g_assert_cmpuint (state->insn_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (state->callout_count, ==, state->insn_count);
+  g_assert_cmphex (state->last_insn_address, !=, 0);
 }
 
 static guint32
@@ -6179,10 +6175,10 @@ test_cache_refollow (TestWaitKind kind)
 
   cache_refollow_finalize (&refollow);
 
-  g_assert_cmpuint (first.block_count, >=, CACHE_WORKLOAD_ITERATIONS);
-  g_assert_cmpuint (first.callout_count, ==, first.block_count);
-  g_assert_cmpuint (second.block_count, >=, CACHE_WORKLOAD_ITERATIONS);
-  g_assert_cmpuint (second.callout_count, ==, second.block_count);
+  g_assert_cmpuint (first.insn_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (first.callout_count, ==, first.insn_count);
+  g_assert_cmpuint (second.insn_count, >=, CACHE_WORKLOAD_ITERATIONS);
+  g_assert_cmpuint (second.callout_count, ==, second.insn_count);
 }
 
 static void
@@ -6226,7 +6222,7 @@ cache_refollow_follow (CacheRefollow * self,
   GumStalkerTransformer * transformer;
 
   cache_test_state_init (state);
-  state->bump_block_count = self->runtime_state.bump_block_count;
+  state->bump_insn_count = self->runtime_state.bump_insn_count;
   state->count_callout = self->runtime_state.count_callout;
 
   transformer = make_itrace_transformer (state, &self->region,
