@@ -1051,29 +1051,33 @@ TESTCODE (arm_call_probe,
 );
 
 TESTCODE (thumb_call_probe,
-  0x2d, 0xe9, 0x00, 0x44, /* push.w {r10, lr} */
-  0x4f, 0xf0, 0xaa, 0x0a, /* mov.w r10, 0xaa  */
-  0x4f, 0xf0, 0x44, 0x03, /* mov.w r3, 0x44   */
-  0x4f, 0xf0, 0x33, 0x02, /* mov.w r2, 0x33   */
-  0x4f, 0xf0, 0x22, 0x01, /* mov.w r1, 0x22   */
-  0x4f, 0xf0, 0x11, 0x00, /* mov.w r0, 0x11   */
-  0x03, 0xb4,             /* push {r0, r1}    */
-  0x00, 0xf0, 0x0d, 0xf8, /* bl func_a        */
-  0x03, 0xbc,             /* pop {r0, r1}     */
-  0x4f, 0xf0, 0x88, 0x03, /* mov.w r3, 0x88   */
-  0x4f, 0xf0, 0x77, 0x02, /* mov.w r2, 0x77   */
-  0x4f, 0xf0, 0x66, 0x01, /* mov.w r1, 0x66   */
-  0x4f, 0xf0, 0x55, 0x00, /* mov.w r0, 0x55   */
-  0x00, 0xf0, 0x05, 0xf8, /* bl func_b        */
-  0xbd, 0xe8, 0x00, 0x84, /* pop.w {r10, pc}  */
+  0x50, 0x46,             /* mov r0, r10    */
+  0x01, 0xb5,             /* push {r0, lr}  */
+  0xaa, 0x20,             /* movs r0, #0xaa */
+  0x82, 0x46,             /* mov r10, r0    */
+  0x44, 0x23,             /* movs r3, #0x44 */
+  0x33, 0x22,             /* movs r2, #0x33 */
+  0x22, 0x21,             /* movs r1, #0x22 */
+  0x11, 0x20,             /* movs r0, #0x11 */
+  0x03, 0xb4,             /* push {r0, r1}  */
+  0x00, 0xf0, 0x0a, 0xf8, /* bl func_a      */
+  0x03, 0xbc,             /* pop {r0, r1}   */
+  0x88, 0x23,             /* movs r3, #0x88 */
+  0x77, 0x22,             /* movs r2, #0x77 */
+  0x66, 0x21,             /* movs r1, #0x66 */
+  0x55, 0x20,             /* movs r0, #0x55 */
+  0x00, 0xf0, 0x05, 0xf8, /* bl func_b      */
+  0x02, 0xbc,             /* pop {r1}       */
+  0x8a, 0x46,             /* mov r10, r1    */
+  0x00, 0xbd,             /* pop {pc}       */
 
   /* func_a: */
-  0x4f, 0xf0, 0x88, 0x00, /* mov.w r0, 0x88   */
-  0x70, 0x47,             /* bx lr            */
+  0x88, 0x20,             /* movs r0, #0x88 */
+  0x70, 0x47,             /* bx lr          */
 
   /* func_b: */
-  0x4f, 0xf0, 0x99, 0x00, /* mov.w r0, 0x99   */
-  0x70, 0x47,             /* bx lr            */
+  0x99, 0x20,             /* movs r0, #0x99 */
+  0x70, 0x47,             /* bx lr          */
 );
 
 TESTCASE (arm_call_probe)
@@ -1093,8 +1097,8 @@ TESTCASE (thumb_call_probe)
 
   test_call_probe (
       func + 1,
-      func + 56 + 1,
-      func + 30 + 1,
+      func + 42 + 1,
+      func + 22 + 1,
       fixture);
 }
 
@@ -1926,26 +1930,37 @@ TESTCODE (arm_excluded_callee_registers,
 );
 
 TESTCODE (thumb_excluded_callee_registers,
-  0x2d, 0xe9, 0x40, 0x4a, /* push.w {r6, r9, r11, lr} */
-  0x00, 0xf0, 0x0c, 0xf8, /* bl write_registers      */
-  0x1b, 0x46,             /* mov r3, r3              */
-  0x48, 0xb4,             /* push {r3, r6}           */
-  0x48, 0xbc,             /* pop {r3, r6}            */
-  0x2d, 0xe9, 0x48, 0x02, /* push.w {r3, r6, r9}     */
-  0xbd, 0xe8, 0x48, 0x02, /* pop.w {r3, r6, r9}      */
-  0x06, 0x48,             /* ldr r0, regs            */
-  0x80, 0xe8, 0x48, 0x0a, /* stm.w r0, {r3, r6, r9, r11} */
-  0xbd, 0xe8, 0x40, 0x8a, /* pop.w {r6, r9, r11, pc} */
+  0x40, 0xb5,             /* push {r6, lr}      */
+  0x49, 0x46,             /* mov r1, r9         */
+  0x5a, 0x46,             /* mov r2, r11        */
+  0x06, 0xb4,             /* push {r1, r2}      */
+  0x00, 0xf0, 0x0f, 0xf8, /* bl write_registers */
+  0x1b, 0x46,             /* mov r3, r3         */
+  0x48, 0xb4,             /* push {r3, r6}      */
+  0x48, 0xbc,             /* pop {r3, r6}       */
+  0xc9, 0x46,             /* mov r9, r9         */
+  0x08, 0x48,             /* ldr r0, regs       */
+  0x03, 0x60,             /* str r3, [r0]       */
+  0x46, 0x60,             /* str r6, [r0, #4]   */
+  0x49, 0x46,             /* mov r1, r9         */
+  0x81, 0x60,             /* str r1, [r0, #8]   */
+  0x59, 0x46,             /* mov r1, r11        */
+  0xc1, 0x60,             /* str r1, [r0, #12]  */
+  0x06, 0xbc,             /* pop {r1, r2}       */
+  0x89, 0x46,             /* mov r9, r1         */
+  0x93, 0x46,             /* mov r11, r2        */
+  0x40, 0xbd,             /* pop {r6, pc}       */
 
-  /* write_registers:                                */
-  0x33, 0x23,             /* movs r3, 0x33           */
-  0x66, 0x26,             /* movs r6, 0x66           */
-  0x4f, 0xf0, 0x99, 0x09, /* mov.w r9, 0x99          */
-  0x4f, 0xf0, 0xbb, 0x0b, /* mov.w r11, 0xbb         */
-  0x70, 0x47,             /* bx lr                   */
-  0x00, 0xbf,             /* nop                     */
+  /* write_registers:                           */
+  0x33, 0x23,             /* movs r3, #0x33     */
+  0x66, 0x26,             /* movs r6, #0x66     */
+  0x99, 0x22,             /* movs r2, #0x99     */
+  0x91, 0x46,             /* mov r9, r2         */
+  0xbb, 0x22,             /* movs r2, #0xbb     */
+  0x93, 0x46,             /* mov r11, r2        */
+  0x70, 0x47,             /* bx lr              */
 
-  /* regs:                                           */
+  /* regs:                                      */
   0x00, 0x00, 0x00, 0x00,
 );
 
@@ -1960,7 +1975,7 @@ TESTCASE (thumb_excluded_callee_registers_should_reach_caller)
 {
   GumAddress code = DUP_TESTCODE (thumb_excluded_callee_registers);
 
-  test_excluded_callee_registers (fixture, code, code + 1, 32, 16, 48);
+  test_excluded_callee_registers (fixture, code, code + 1, 42, 14, 56);
 }
 
 static void
@@ -2013,21 +2028,25 @@ TESTCODE (arm_excluded_callee_lr_and_r12,
 );
 
 TESTCODE (thumb_excluded_callee_lr_and_r12,
-  0x10, 0xb5,             /* push {r4, lr}           */
-  0x00, 0xf0, 0x07, 0xf8, /* bl write_lr_and_r12     */
-  0x06, 0x48,             /* ldr r0, regs            */
-  0xc0, 0xf8, 0x00, 0xc0, /* str.w r12, [r0]         */
-  0xc0, 0xf8, 0x04, 0xe0, /* str.w lr, [r0, #4]      */
-  0x10, 0xbd,             /* pop {r4, pc}            */
-  0x00, 0xbf,             /* nop                     */
+  0x10, 0xb5,             /* push {r4, lr}       */
+  0x00, 0xf0, 0x06, 0xf8, /* bl write_lr_and_r12 */
+  0x06, 0x48,             /* ldr r0, regs        */
+  0x61, 0x46,             /* mov r1, r12         */
+  0x01, 0x60,             /* str r1, [r0]        */
+  0x71, 0x46,             /* mov r1, lr          */
+  0x41, 0x60,             /* str r1, [r0, #4]    */
+  0x10, 0xbd,             /* pop {r4, pc}        */
 
-  /* write_lr_and_r12:                               */
-  0x4f, 0xf0, 0xcc, 0x0c, /* mov.w r12, 0xcc         */
-  0x72, 0x46,             /* mov r2, lr              */
-  0x4f, 0xf0, 0xee, 0x0e, /* mov.w lr, 0xee          */
-  0x10, 0x47,             /* bx r2                   */
+  /* write_lr_and_r12:                           */
+  0xcc, 0x21,             /* movs r1, #0xcc      */
+  0x8c, 0x46,             /* mov r12, r1         */
+  0x72, 0x46,             /* mov r2, lr          */
+  0xee, 0x21,             /* movs r1, #0xee      */
+  0x8e, 0x46,             /* mov lr, r1          */
+  0x10, 0x47,             /* bx r2               */
+  0xc0, 0x46,             /* mov r8, r8          */
 
-  /* regs:                                           */
+  /* regs:                                       */
   0x00, 0x00, 0x00, 0x00,
 );
 
@@ -2042,7 +2061,7 @@ TESTCASE (thumb_excluded_callee_r12_should_reach_caller)
 {
   GumAddress code = DUP_TESTCODE (thumb_excluded_callee_lr_and_r12);
 
-  test_excluded_callee_lr_and_r12 (fixture, code, code + 1, 20, 12, 32,
+  test_excluded_callee_lr_and_r12 (fixture, code, code + 1, 18, 12, 32,
       code + 6 + 1);
 }
 
@@ -2165,32 +2184,43 @@ TESTCODE (arm_unfollow_in_excluded_callee,
 );
 
 TESTCODE (thumb_unfollow_in_excluded_callee,
-  0x2d, 0xe9, 0x40, 0x4a, /* push.w {r6, r9, r11, lr} */
-  0x00, 0xf0, 0x06, 0xf8, /* bl unfollow             */
-  0x0a, 0x48,             /* ldr r0, regs            */
-  0x80, 0xe8, 0x48, 0x0a, /* stm.w r0, {r3, r6, r9, r11} */
-  0xbd, 0xe8, 0x40, 0x8a, /* pop.w {r6, r9, r11, pc} */
-  0x00, 0xbf,             /* nop                     */
+  0x40, 0xb5,             /* push {r6, lr}       */
+  0x49, 0x46,             /* mov r1, r9          */
+  0x5a, 0x46,             /* mov r2, r11         */
+  0x06, 0xb4,             /* push {r1, r2}       */
+  0x00, 0xf0, 0x0b, 0xf8, /* bl unfollow         */
+  0x0c, 0x48,             /* ldr r0, regs        */
+  0x03, 0x60,             /* str r3, [r0]        */
+  0x46, 0x60,             /* str r6, [r0, #4]    */
+  0x49, 0x46,             /* mov r1, r9          */
+  0x81, 0x60,             /* str r1, [r0, #8]    */
+  0x59, 0x46,             /* mov r1, r11         */
+  0xc1, 0x60,             /* str r1, [r0, #12]   */
+  0x06, 0xbc,             /* pop {r1, r2}        */
+  0x89, 0x46,             /* mov r9, r1          */
+  0x93, 0x46,             /* mov r11, r2         */
+  0x40, 0xbd,             /* pop {r6, pc}        */
 
-  /* unfollow:                                       */
-  0x10, 0xb5,             /* push {r4, lr}           */
-  0x05, 0x48,             /* ldr r0, stalker         */
-  0x05, 0x49,             /* ldr r1, unfollow_me     */
-  0x88, 0x47,             /* blx r1                  */
-  0x33, 0x23,             /* movs r3, 0x33           */
-  0x66, 0x26,             /* movs r6, 0x66           */
-  0x4f, 0xf0, 0x99, 0x09, /* mov.w r9, 0x99          */
-  0x4f, 0xf0, 0xbb, 0x0b, /* mov.w r11, 0xbb         */
-  0x10, 0xbd,             /* pop {r4, pc}            */
-  0x00, 0xbf,             /* nop                     */
+  /* unfollow:                                   */
+  0x10, 0xb5,             /* push {r4, lr}       */
+  0x04, 0x48,             /* ldr r0, stalker     */
+  0x05, 0x49,             /* ldr r1, unfollow_me */
+  0x88, 0x47,             /* blx r1              */
+  0x33, 0x23,             /* movs r3, #0x33      */
+  0x66, 0x26,             /* movs r6, #0x66      */
+  0x99, 0x22,             /* movs r2, #0x99      */
+  0x91, 0x46,             /* mov r9, r2          */
+  0xbb, 0x22,             /* movs r2, #0xbb      */
+  0x93, 0x46,             /* mov r11, r2         */
+  0x10, 0xbd,             /* pop {r4, pc}        */
 
-  /* stalker:                                        */
+  /* stalker:                                    */
   0x00, 0x00, 0x00, 0x00,
 
-  /* unfollow_me:                                    */
+  /* unfollow_me:                                */
   0x00, 0x00, 0x00, 0x00,
 
-  /* regs:                                           */
+  /* regs:                                       */
   0x00, 0x00, 0x00, 0x00,
 );
 
@@ -2205,7 +2235,7 @@ TESTCASE (thumb_unfollow_in_excluded_callee_should_keep_scratch_registers)
 {
   GumAddress code = DUP_TESTCODE (thumb_unfollow_in_excluded_callee);
 
-  test_unfollow_in_excluded_callee (fixture, code, code + 1, 20, 24);
+  test_unfollow_in_excluded_callee (fixture, code, code + 1, 34, 22);
 }
 
 static void
@@ -4967,14 +4997,10 @@ TESTCASE (thumb_many_callouts_should_not_overflow_literal_pool)
       add_callout_for_every_instruction, &num_callouts, NULL);
   fixture->sink->mask = GUM_NOTHING;
 
-  /*
-   * Each add emits an IT AL prefix plus the add itself, i.e. two halfwords,
-   * so reserve two slots per instruction in addition to the trailing bx.
-   */
-  code = g_malloc (((MANY_CALLOUTS_INSN_COUNT * 2) + 1) * sizeof (guint16));
+  code = g_malloc ((MANY_CALLOUTS_INSN_COUNT + 1) * sizeof (guint16));
   gum_thumb_writer_init (&cw, code);
   for (i = 0; i != MANY_CALLOUTS_INSN_COUNT; i++)
-    gum_thumb_writer_put_add_reg_imm (&cw, ARM_REG_R0, 1);
+    gum_thumb_writer_put_instruction (&cw, 0x3001); /* adds r0, #1 */
   gum_thumb_writer_put_bx_reg (&cw, ARM_REG_LR);
   gum_thumb_writer_flush (&cw);
 
@@ -5451,19 +5477,28 @@ TESTCODE (arm_callout_scratch_registers,
 );
 
 TESTCODE (thumb_callout_scratch_registers,
-  0x2d, 0xe9, 0x40, 0x4a, /* push.w {r6, r9, r11, lr} */
-  0x00, 0xbf,             /* nop                     */
-  0x1b, 0x46,             /* mov r3, r3              */
-  0x48, 0xb4,             /* push {r3, r6}           */
-  0x48, 0xbc,             /* pop {r3, r6}            */
-  0x2d, 0xe9, 0x48, 0x02, /* push.w {r3, r6, r9}     */
-  0xbd, 0xe8, 0x48, 0x02, /* pop.w {r3, r6, r9}      */
-  0x02, 0x48,             /* ldr r0, regs            */
-  0x80, 0xe8, 0x48, 0x0a, /* stm.w r0, {r3, r6, r9, r11} */
-  0xbd, 0xe8, 0x40, 0x8a, /* pop.w {r6, r9, r11, pc} */
-  0x00, 0xbf,             /* nop                     */
+  0x40, 0xb5,             /* push {r6, lr}     */
+  0x49, 0x46,             /* mov r1, r9        */
+  0x5a, 0x46,             /* mov r2, r11       */
+  0x06, 0xb4,             /* push {r1, r2}     */
+  0xc0, 0x46,             /* mov r8, r8        */
+  0x1b, 0x46,             /* mov r3, r3        */
+  0x48, 0xb4,             /* push {r3, r6}     */
+  0x48, 0xbc,             /* pop {r3, r6}      */
+  0xc9, 0x46,             /* mov r9, r9        */
+  0x05, 0x48,             /* ldr r0, regs      */
+  0x03, 0x60,             /* str r3, [r0]      */
+  0x46, 0x60,             /* str r6, [r0, #4]  */
+  0x49, 0x46,             /* mov r1, r9        */
+  0x81, 0x60,             /* str r1, [r0, #8]  */
+  0x59, 0x46,             /* mov r1, r11       */
+  0xc1, 0x60,             /* str r1, [r0, #12] */
+  0x06, 0xbc,             /* pop {r1, r2}      */
+  0x89, 0x46,             /* mov r9, r1        */
+  0x93, 0x46,             /* mov r11, r2       */
+  0x40, 0xbd,             /* pop {r6, pc}      */
 
-  /* regs:                                           */
+  /* regs:                                     */
   0x00, 0x00, 0x00, 0x00,
 );
 
@@ -5478,7 +5513,7 @@ TESTCASE (thumb_callout_should_be_able_to_write_scratch_registers)
 {
   GumAddress code = DUP_TESTCODE (thumb_callout_scratch_registers);
 
-  test_callout_writing_scratch_registers (fixture, code, code + 1, 4, 32);
+  test_callout_writing_scratch_registers (fixture, code, code + 1, 8, 40);
 }
 
 static void
@@ -5550,22 +5585,31 @@ TESTCODE (arm_call_probe_scratch_registers,
 );
 
 TESTCODE (thumb_call_probe_scratch_registers,
-  0x2d, 0xe9, 0x40, 0x4a, /* push.w {r6, r9, r11, lr} */
-  0x00, 0xf0, 0x02, 0xf8, /* bl probed               */
-  0xbd, 0xe8, 0x40, 0x8a, /* pop.w {r6, r9, r11, pc} */
+  0x40, 0xb5,             /* push {r6, lr}     */
+  0x49, 0x46,             /* mov r1, r9        */
+  0x5a, 0x46,             /* mov r2, r11       */
+  0x06, 0xb4,             /* push {r1, r2}     */
+  0x00, 0xf0, 0x04, 0xf8, /* bl probed         */
+  0x06, 0xbc,             /* pop {r1, r2}      */
+  0x89, 0x46,             /* mov r9, r1        */
+  0x93, 0x46,             /* mov r11, r2       */
+  0x40, 0xbd,             /* pop {r6, pc}      */
 
-  /* probed:                                         */
-  0x1b, 0x46,             /* mov r3, r3              */
-  0x48, 0xb4,             /* push {r3, r6}           */
-  0x48, 0xbc,             /* pop {r3, r6}            */
-  0x2d, 0xe9, 0x48, 0x02, /* push.w {r3, r6, r9}     */
-  0xbd, 0xe8, 0x48, 0x02, /* pop.w {r3, r6, r9}      */
-  0x02, 0x48,             /* ldr r0, regs            */
-  0x80, 0xe8, 0x48, 0x0a, /* stm.w r0, {r3, r6, r9, r11} */
-  0x70, 0x47,             /* bx lr                   */
-  0x00, 0xbf,             /* nop                     */
+  /* probed:                                   */
+  0x1b, 0x46,             /* mov r3, r3        */
+  0x48, 0xb4,             /* push {r3, r6}     */
+  0x48, 0xbc,             /* pop {r3, r6}      */
+  0xc9, 0x46,             /* mov r9, r9        */
+  0x03, 0x48,             /* ldr r0, regs      */
+  0x03, 0x60,             /* str r3, [r0]      */
+  0x46, 0x60,             /* str r6, [r0, #4]  */
+  0x49, 0x46,             /* mov r1, r9        */
+  0x81, 0x60,             /* str r1, [r0, #8]  */
+  0x59, 0x46,             /* mov r1, r11       */
+  0xc1, 0x60,             /* str r1, [r0, #12] */
+  0x70, 0x47,             /* bx lr             */
 
-  /* regs:                                           */
+  /* regs:                                     */
   0x00, 0x00, 0x00, 0x00,
 );
 
@@ -5582,7 +5626,7 @@ TESTCASE (thumb_call_probe_should_be_able_to_write_scratch_registers)
   GumAddress code = DUP_TESTCODE (thumb_call_probe_scratch_registers);
 
   test_call_probe_writing_scratch_registers (fixture, code, code + 1,
-      code + 12 + 1, 36);
+      code + 20 + 1, 44);
 }
 
 static void
