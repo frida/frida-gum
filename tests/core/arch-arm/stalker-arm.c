@@ -2689,6 +2689,8 @@ TESTCASE (thumb_branch_cc_block_events_generated)
   GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 3, end, func + 28 + 1);
 }
 
+static gboolean check_thumb2_support (void);
+
 TESTCODE (thumb_cbz_cbnz,
   0x00, 0xb5, /* push {lr}        */
   0x00, 0x1a, /* subs r0, r0, r0  */
@@ -2719,6 +2721,9 @@ TESTCASE (thumb_cbz_cbnz_block_events_generated)
 {
   GumAddress func;
 
+  if (!check_thumb2_support ())
+    return;
+
   func = INVOKE_THUMB_EXPECTING (GUM_BLOCK, thumb_cbz_cbnz, 6);
 
   g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT + 4);
@@ -2734,6 +2739,18 @@ TESTCASE (thumb_cbz_cbnz_block_events_generated)
 
   GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 3, start, func + 20 + 1);
   GUM_ASSERT_EVENT_ADDR (block, INVOKEE_BLOCK_INDEX + 3, end, func + 24 + 1);
+}
+
+static gboolean
+check_thumb2_support (void)
+{
+  if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
+  {
+    g_test_skip ("CPU does not support Thumb-2");
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
 TESTCODE (thumb2_mov_pc_reg,
@@ -2756,6 +2773,9 @@ TESTCASE (thumb2_mov_pc_reg_exec_events_generated)
 {
   GumAddress func;
 
+  if (!check_thumb2_support ())
+    return;
+
   func = DUP_TESTCODE (thumb2_mov_pc_reg);
   patch_code_pointer (func, 6 * 2, func + (8 * 2) + 1);
 
@@ -2775,6 +2795,9 @@ TESTCASE (thumb2_mov_pc_reg_exec_events_generated)
 TESTCASE (thumb2_mov_pc_reg_without_thumb_bit_set)
 {
   GumAddress func;
+
+  if (!check_thumb2_support ())
+    return;
 
   func = DUP_TESTCODE (thumb2_mov_pc_reg);
   patch_code_pointer (func, 6 * 2, func + (8 * 2) + 0);
@@ -2811,6 +2834,9 @@ TESTCODE (thumb2_mov_pc_reg_no_clobber_reg,
 TESTCASE (thumb2_mov_pc_reg_no_clobber_reg)
 {
   GumAddress func;
+
+  if (!check_thumb2_support ())
+    return;
 
   func = DUP_TESTCODE (thumb2_mov_pc_reg_no_clobber_reg);
   patch_code_pointer (func, 6 * 2, func + (8 * 2) + 0);
@@ -3228,6 +3254,9 @@ TESTCODE (thumb_it_eq,
 
 TESTCASE (thumb_it_eq)
 {
+  if (!check_thumb2_support ())
+    return;
+
   INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_it_eq, 1);
 
   g_assert_cmpuint (fixture->sink->events->length, ==, 0);
@@ -3248,6 +3277,9 @@ TESTCODE (thumb_it_al,
 
 TESTCASE (thumb_it_al)
 {
+  if (!check_thumb2_support ())
+    return;
+
   INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_it_al, 7);
 
   g_assert_cmpuint (fixture->sink->events->length, ==, 0);
@@ -3274,6 +3306,9 @@ TESTCODE (thumb_it_eq_branch,
 TESTCASE (thumb_it_eq_branch)
 {
   GumAddress func;
+
+  if (!check_thumb2_support ())
+    return;
 
   func = INVOKE_THUMB_EXPECTING (GUM_BLOCK, thumb_it_eq_branch, 0);
 
@@ -3308,6 +3343,9 @@ TESTCASE (thumb_itt_eq_branch)
 {
   GumAddress func;
 
+  if (!check_thumb2_support ())
+    return;
+
   func = INVOKE_THUMB_EXPECTING (GUM_BLOCK, thumb_itt_eq_branch, 1);
 
   g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_BLOCK_COUNT + 2);
@@ -3340,6 +3378,9 @@ TESTCODE (thumb_ite_eq_branch,
 TESTCASE (thumb_ite_eq_branch)
 {
   GumAddress func;
+
+  if (!check_thumb2_support ())
+    return;
 
   func = INVOKE_THUMB_EXPECTING (GUM_BLOCK, thumb_ite_eq_branch, 2);
 
@@ -3375,6 +3416,9 @@ TESTCASE (thumb_it_eq_branch_link)
 {
   GumAddress func;
 
+  if (!check_thumb2_support ())
+    return;
+
   func = INVOKE_THUMB_EXPECTING (GUM_CALL, thumb_it_eq_branch_link, 1);
 
   g_assert_cmpuint (fixture->sink->events->length, ==,
@@ -3387,6 +3431,9 @@ TESTCASE (thumb_it_eq_branch_link)
 TESTCASE (thumb_it_eq_branch_link_excluded)
 {
   GumAddress func;
+
+  if (!check_thumb2_support ())
+    return;
 
   func = DUP_TESTCODE (thumb_it_eq_branch_link);
 
@@ -3440,6 +3487,9 @@ TESTCASE (thumb_it_eq_pop)
 {
   GumAddress func;
 
+  if (!check_thumb2_support ())
+    return;
+
   func = INVOKE_THUMB_EXPECTING (GUM_RET, thumb_it_eq_pop, 2);
 
   g_assert_cmpuint (fixture->sink->events->length, ==, 3);
@@ -3483,6 +3533,9 @@ TESTCODE (thumb_itttt_eq_blx_reg,
 
 TESTCASE (thumb_itttt_eq_blx_reg)
 {
+  if (!check_thumb2_support ())
+    return;
+
   INVOKE_THUMB_EXPECTING (GUM_EXEC | GUM_CALL, thumb_itttt_eq_blx_reg, 4);
   g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 16);
 }
@@ -3502,6 +3555,9 @@ TESTCODE (thumb_it_flags,
 
 TESTCASE (thumb_it_flags)
 {
+  if (!check_thumb2_support ())
+    return;
+
   INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_it_flags, 3);
 
   g_assert_cmpuint (fixture->sink->events->length, ==, 0);
@@ -3522,6 +3578,9 @@ TESTCODE (thumb_it_flags2,
 
 TESTCASE (thumb_it_flags2)
 {
+  if (!check_thumb2_support ())
+    return;
+
   INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_it_flags2, 2);
 
   g_assert_cmpuint (fixture->sink->events->length, ==, 0);
@@ -3545,6 +3604,9 @@ TESTCODE (thumb_it_scratch_regs,
 
 TESTCASE (thumb_it_scratch_regs)
 {
+  if (!check_thumb2_support ())
+    return;
+
   INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_it_scratch_regs, 7);
 }
 
@@ -3574,6 +3636,9 @@ TESTCODE (thumb_tbb,
 TESTCASE (thumb_tbb)
 {
   GumAddress func;
+
+  if (!check_thumb2_support ())
+    return;
 
   func = INVOKE_THUMB_EXPECTING (GUM_RET, thumb_tbb, 5);
 
@@ -3614,6 +3679,9 @@ TESTCODE (thumb_tbh,
 TESTCASE (thumb_tbh)
 {
   GumAddress func;
+
+  if (!check_thumb2_support ())
+    return;
 
   func = INVOKE_THUMB_EXPECTING (GUM_RET, thumb_tbh, 3);
 
@@ -4472,22 +4540,16 @@ TESTCASE (thumb_lent_reg_should_be_restored_before_callout)
 
 TESTCASE (thumb_lent_reg_should_be_restored_after_it_child_taken)
 {
-  if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
-  {
-    g_test_skip ("CPU does not support Thumb-2");
+  if (!check_thumb2_support ())
     return;
-  }
 
   INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_lent_reg_it_child_taken, 42);
 }
 
 TESTCASE (thumb_lent_reg_should_be_restored_after_it_child_not_taken)
 {
-  if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
-  {
-    g_test_skip ("CPU does not support Thumb-2");
+  if (!check_thumb2_support ())
     return;
-  }
 
   INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_lent_reg_it_child_not_taken,
       42);
@@ -6797,6 +6859,9 @@ TESTCASE (thumb_it_block_child_should_leave_flags_intact)
       GSIZE_TO_POINTER (code + 1);
   gint native, followed;
 
+  if (!check_thumb2_support ())
+    return;
+
   native = add_unless_lower_or_same (5, 1);
 
   gum_stalker_follow_me (fixture->stalker, NULL, NULL);
@@ -6824,6 +6889,9 @@ TESTCASE (thumb_it_block_child_should_be_able_to_set_flags)
       GSIZE_TO_POINTER (code + 1);
   gint native, followed;
 
+  if (!check_thumb2_support ())
+    return;
+
   native = add_unless_carry_clear (5, 1);
 
   gum_stalker_follow_me (fixture->stalker, NULL, NULL);
@@ -6849,6 +6917,9 @@ TESTCASE (thumb_it_block_child_should_see_flags_set_by_compare)
       GSIZE_TO_POINTER (code + 1);
   gint native, followed;
 
+  if (!check_thumb2_support ())
+    return;
+
   native = seven_unless_zero_or_equal (5, 5);
 
   gum_stalker_follow_me (fixture->stalker, NULL, NULL);
@@ -6872,6 +6943,9 @@ TESTCASE (thumb_it_block_child_should_see_flags_set_by_sibling)
   GumAddress code = DUP_TESTCODE (thumb_it_block_with_flag_setting_sibling);
   gint (* increment_then_seven) (gint a) = GSIZE_TO_POINTER (code + 1);
   gint native, followed;
+
+  if (!check_thumb2_support ())
+    return;
 
   native = increment_then_seven (0);
 
@@ -8531,11 +8605,8 @@ TESTCASE (thumb_addw_pc_should_not_write_below_stack_pointer)
     0xf20f, 0x0204, /* addw r2, pc, #4 */
   };
 
-  if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
-  {
-    g_test_skip ("CPU does not support Thumb-2");
+  if (!check_thumb2_support ())
     return;
-  }
 
   run_thumb_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
 }
@@ -8573,11 +8644,8 @@ TESTCASE (thumb_ldr_sp_literal_should_not_write_below_stack_pointer)
     0xf8df, 0xd000, /* ldr.w sp, [pc, #0] */
   };
 
-  if ((gum_query_cpu_features () & GUM_CPU_THUMB2) == 0)
-  {
-    g_test_skip ("CPU does not support Thumb-2");
+  if (!check_thumb2_support ())
     return;
-  }
 
   run_thumb_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
 }
