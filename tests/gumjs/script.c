@@ -525,6 +525,9 @@ TESTLIST_BEGIN (script)
 #if defined (HAVE_I386) || defined (HAVE_ARM64)
     TESTENTRY (call_can_be_probed)
     TESTENTRY (follow_can_exclude_ranges_of_its_own)
+    TESTENTRY (stack_overflow_can_be_caught_after_transform_on_js_thread)
+    TESTENTRY (transform_can_call_native_callback)
+    TESTENTRY (transform_can_call_native_callback_of_other_script)
 #endif
 #if defined (HAVE_ARM64) && defined (GUM_HAVE_STALKER_CACHE)
     TESTENTRY (follow_with_default_transform_can_be_cached)
@@ -6325,6 +6328,123 @@ TESTCASE (follow_can_exclude_ranges_of_its_own)
   g_thread_join (thread);
 
   sdc_finalize (&channel);
+}
+
+TESTCASE (stack_overflow_can_be_caught_after_transform_on_js_thread)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      EXCLUDE_TEST_RUNNER_CODE
+
+      "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
+          "{ traps: 'all' });"
+
+      "Stalker.follow({"
+      "  transform(iterator) {"
+      "    while (iterator.next() !== null)"
+      "      iterator.keep();"
+      "  }"
+      "});"
+      "a(42);"
+      "Stalker.unfollow();"
+
+      "function recurse() {"
+      "  return recurse() + 1;"
+      "}"
+
+      "try {"
+      "  recurse();"
+      "} catch (e) {"
+      "  send(e.name);"
+      "}"
+      "send(1 + 1);",
+
+      target_function_nested_a);
+  EXPECT_SEND_MESSAGE_WITH (GUM_QUICK_IS_SCRIPT_BACKEND (fixture->backend)
+      ? "\"InternalError\""
+      : "\"RangeError\"");
+  EXPECT_SEND_MESSAGE_WITH ("2");
+  EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (transform_can_call_native_callback)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      EXCLUDE_TEST_RUNNER_CODE
+
+      "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
+          "{ traps: 'all' });"
+      "const callback = new NativeCallback(() => 7, 'int', []);"
+      "const b = new NativeFunction(callback, 'int', []);"
+
+      "let failures = 0;"
+      "Stalker.follow({"
+      "  transform(iterator) {"
+      "    while (iterator.next() !== null)"
+      "      iterator.keep();"
+      "    try {"
+      "      b();"
+      "      [1, 2, 3].map(x => x + 1);"
+      "    } catch (e) {"
+      "      failures++;"
+      "    }"
+      "  }"
+      "});"
+      "a(42);"
+      "Stalker.unfollow();"
+
+      "send(failures);",
+
+      target_function_nested_a);
+  EXPECT_SEND_MESSAGE_WITH ("0");
+  EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (transform_can_call_native_callback_of_other_script)
+{
+  GumScript * other_script;
+  GError * error = NULL;
+  gpointer callback;
+
+  other_script = gum_script_backend_create_sync (fixture->backend, "other",
+      "const callback = new NativeCallback(() => {"
+      "  return [1, 2, 3].map(x => x + 1).length;"
+      "}, 'int', []);"
+      "send(callback);",
+      NULL, NULL, &error);
+  g_assert_nonnull (other_script);
+  g_assert_null (error);
+  gum_script_set_message_handler (other_script,
+      test_script_fixture_store_message, fixture, NULL);
+  gum_script_load_sync (other_script, NULL);
+  callback = EXPECT_SEND_MESSAGE_WITH_POINTER ();
+
+  COMPILE_AND_LOAD_SCRIPT (
+      EXCLUDE_TEST_RUNNER_CODE
+
+      "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
+          "{ traps: 'all' });"
+      "const b = new NativeFunction(" GUM_PTR_CONST ", 'int', []);"
+
+      "const results = new Set();"
+      "Stalker.follow({"
+      "  transform(iterator) {"
+      "    while (iterator.next() !== null)"
+      "      iterator.keep();"
+      "    results.add(b());"
+      "  }"
+      "});"
+      "a(42);"
+      "Stalker.unfollow();"
+
+      "send([...results]);",
+
+      target_function_nested_a,
+      callback);
+  EXPECT_SEND_MESSAGE_WITH ("[3]");
+  EXPECT_NO_MESSAGES ();
+
+  gum_script_unload_sync (other_script, NULL);
+  g_object_unref (other_script);
 }
 
 static gpointer

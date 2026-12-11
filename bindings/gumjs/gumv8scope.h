@@ -38,6 +38,20 @@ private:
   GumV8Script * parent;
 };
 
+class GumV8StalkerStackScope
+{
+public:
+  GumV8StalkerStackScope (v8::Isolate * isolate);
+  ~GumV8StalkerStackScope ();
+
+  void Enter (GumStalker * stalker);
+
+private:
+  v8::Isolate * isolate;
+  gboolean active;
+  GumV8StalkerStackScope * outer;
+};
+
 class ScriptScope
 {
 public:
@@ -47,6 +61,7 @@ public:
   bool HasPendingException () const { return trycatch.HasCaught (); }
   void ProcessAnyPendingException ();
   void PerformPendingIO ();
+  void UseStalkerStack (GumStalker * stalker);
 
   void AddTickCallback (v8::Local<v8::Function> callback);
   void AddScheduledSource (GSource * source);
@@ -58,6 +73,7 @@ private:
   ScriptInterceptorScope interceptor_scope;
   v8::Locker locker;
   v8::Isolate::Scope isolate_scope;
+  GumV8StalkerStackScope stalker_stack_scope;
   v8::HandleScope handle_scope;
   v8::Local<v8::Context> context;
   v8::Context::Scope context_scope;
