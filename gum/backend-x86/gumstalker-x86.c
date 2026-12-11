@@ -2254,6 +2254,9 @@ gum_stalker_get_current_stack_range (GumStalker * self,
   volatile guint8 marker = 0;
   gsize here;
 
+  if (g_type_class_peek (GUM_TYPE_STALKER) == NULL)
+    return FALSE;
+
   ctx = gum_stalker_get_exec_ctx ();
   if (ctx == NULL && self != NULL)
   {

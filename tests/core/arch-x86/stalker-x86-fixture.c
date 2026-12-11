@@ -276,3 +276,5 @@ struct _InvalidationTarget
   StalkerDummyChannel channel;
   volatile gboolean finished;
 };
+
+gchar * run_test_helper (const gchar * test_path, gchar ** envp);
