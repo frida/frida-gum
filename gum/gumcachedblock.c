@@ -239,7 +239,8 @@ _gum_cached_block_is_well_formed (const GumCachedBlock * self)
   {
     const GumCachedLink * link = &self->links[i];
 
-    if (link->code_offset % GUM_STALKER_FIELD_ALIGNMENT != 0 ||
+    if ((link->code_offset - GUM_STALKER_ENTRY_FIELD_OFFSET) %
+          GUM_STALKER_FIELD_ALIGNMENT != 0 ||
         link->code_offset >= header->code_size ||
         link->target_unit >= header->n_units)
     {
