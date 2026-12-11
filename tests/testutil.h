@@ -165,6 +165,8 @@ void test_util_await_thread_parked (GumThreadId thread_id);
 #if defined (HAVE_I386) || defined (HAVE_ARM64)
 void test_util_add_outside_detour (TestOutsideDetour * detour,
     gpointer function);
+void test_util_add_outside_detour_at (TestOutsideDetour * detour,
+    gpointer function, gpointer code);
 void test_util_remove_outside_detour (TestOutsideDetour * detour);
 #endif
 
