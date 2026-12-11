@@ -1709,6 +1709,26 @@ gum_stalker_prefetch_backpatch (GumStalker * self,
   ctx = gum_stalker_get_exec_ctx ();
   g_assert (ctx != NULL);
 
+  if (backpatch->type == GUM_BACKPATCH_EXCLUDED_CALL)
+  {
+    block_from = gum_exec_ctx_obtain_block_for (ctx, backpatch->from,
+        &code_address_from);
+
+    gum_spinlock_acquire (&ctx->store->code_lock);
+    block_from->recycle_count = self->trust_threshold;
+    _gum_code_store_unlock (ctx->store);
+
+    /*
+     * Note that for excluded calls we don't have a target block as our
+     * destination. We don't compile a GumExecBlock for an excluded range, but
+     * rather allow the target to execute the original real code instead. Thus
+     * the arguments here are little asymmetric to those below.
+     */
+    gum_exec_block_backpatch_excluded_call (block_from, ctx, backpatch->to,
+        from_insn);
+    return;
+  }
+
   block_to = gum_exec_ctx_obtain_block_for (ctx, backpatch->to,
       &code_address_to);
   block_from = gum_exec_ctx_obtain_block_for (ctx, backpatch->from,
@@ -1738,18 +1758,6 @@ gum_stalker_prefetch_backpatch (GumStalker * self,
     case GUM_BACKPATCH_INLINE_CACHE:
     {
       gum_exec_block_backpatch_inline_cache (block_to, ctx, block_from,
-          from_insn);
-      break;
-    }
-    case GUM_BACKPATCH_EXCLUDED_CALL:
-    {
-      /*
-       * Note that for excluded calls we don't have a target block as our
-       * destination. We don't compile a GumExecBlock for an excluded range, but
-       * rather allow the target to execute the original real code instead. Thus
-       * the arguments here are little asymmetric to those above.
-       */
-      gum_exec_block_backpatch_excluded_call (block_from, ctx, backpatch->to,
           from_insn);
       break;
     }
