@@ -191,6 +191,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_user_data_reg_should_hold_target_value_once_released)
   TESTENTRY (arm_callout)
   TESTENTRY (thumb_callout)
+  TESTENTRY (thumb_callout_should_preserve_flags_and_registers)
   TESTENTRY (arm_transformer_should_be_able_to_replace_call_with_callout)
   TESTENTRY (arm_transformer_should_be_able_to_replace_jumpout_with_callout)
   TESTENTRY (arm_many_callouts_should_not_overflow_literal_pool)
@@ -471,6 +472,12 @@ static void transform_thumb_return_value (GumStalkerIterator * iterator,
 static void on_thumb_ret (GumCpuContext * cpu_context,
     gpointer user_data);
 static gboolean is_thumb_pop_pc (const guint8 * bytes, gsize size);
+static void transform_thumb_flag_probes (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void on_thumb_flag_probe_before (GumCpuContext * cpu_context,
+    gpointer user_data);
+static void on_thumb_flag_probe_after (GumCpuContext * cpu_context,
+    gpointer user_data);
 static void replace_call_with_callout (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void replace_jumpout_with_callout (GumStalkerIterator * iterator,
@@ -4653,6 +4660,117 @@ is_thumb_pop_pc (const guint8 * bytes,
     return FALSE;
 
   return memcmp (bytes, pop_pc, size) == 0;
+}
+
+TESTCODE (thumb_flag_probes,
+  0xf0, 0xb5, /* push {r4-r7, lr} */
+  0x22, 0x22, /* movs r2, #0x22   */
+  0x33, 0x23, /* movs r3, #0x33   */
+  0x44, 0x24, /* movs r4, #0x44   */
+  0x55, 0x25, /* movs r5, #0x55   */
+  0x66, 0x26, /* movs r6, #0x66   */
+  0x77, 0x27, /* movs r7, #0x77   */
+  0xbe, 0x46, /* mov lr, r7       */
+  0x00, 0x20, /* movs r0, #0      */
+  0x01, 0x21, /* movs r1, #1      */
+  0xc9, 0x07, /* lsls r1, r1, #31 */
+  0x92, 0x42, /* cmp r2, r2       */
+  0xc0, 0x46, /* mov r8, r8       */
+  0xc9, 0x46, /* mov r9, r9       */
+  0x9a, 0x42, /* cmp r2, r3       */
+  0xc0, 0x46, /* mov r8, r8       */
+  0xc9, 0x46, /* mov r9, r9       */
+  0x88, 0x42, /* cmp r0, r1       */
+  0xc0, 0x46, /* mov r8, r8       */
+  0xc9, 0x46, /* mov r9, r9       */
+  0x91, 0x42, /* cmp r1, r2       */
+  0xc0, 0x46, /* mov r8, r8       */
+  0xc9, 0x46, /* mov r9, r9       */
+  0x70, 0x46, /* mov r0, lr       */
+  0xf0, 0xbd, /* pop {r4-r7, pc}  */
+);
+
+typedef struct _ThumbFlagProbeState ThumbFlagProbeState;
+
+struct _ThumbFlagProbeState
+{
+  guint n;
+  GumCpuContext before;
+};
+
+TESTCASE (thumb_callout_should_preserve_flags_and_registers)
+{
+  ThumbFlagProbeState state = { 0, };
+
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      transform_thumb_flag_probes, &state, NULL);
+
+  INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_flag_probes, 0x77);
+  g_assert_cmpuint (state.n, ==, 4);
+}
+
+static void
+transform_thumb_flag_probes (GumStalkerIterator * iterator,
+                             GumStalkerOutput * output,
+                             gpointer user_data)
+{
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->size == 2 && insn->bytes[1] == 0x46)
+    {
+      if (insn->bytes[0] == 0xc0)
+      {
+        gum_stalker_iterator_put_callout (iterator, on_thumb_flag_probe_before,
+            user_data, NULL);
+      }
+      else if (insn->bytes[0] == 0xc9)
+      {
+        gum_stalker_iterator_put_callout (iterator, on_thumb_flag_probe_after,
+            user_data, NULL);
+      }
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+on_thumb_flag_probe_before (GumCpuContext * cpu_context,
+                            gpointer user_data)
+{
+  ThumbFlagProbeState * state = user_data;
+  const guint32 expected_nzcv[] = { 0x6, 0x8, 0x9, 0x3 };
+
+  g_assert_cmpuint (state->n, <, G_N_ELEMENTS (expected_nzcv));
+  g_assert_cmphex (cpu_context->cpsr >> 28, ==, expected_nzcv[state->n]);
+  g_assert_cmphex (cpu_context->lr, ==, 0x77);
+  g_assert_cmphex (cpu_context->r[7], ==, 0x77);
+
+  state->before = *cpu_context;
+}
+
+static void
+on_thumb_flag_probe_after (GumCpuContext * cpu_context,
+                           gpointer user_data)
+{
+  ThumbFlagProbeState * state = user_data;
+  const GumCpuContext * before = &state->before;
+  guint i;
+
+  g_assert_cmphex (cpu_context->cpsr >> 28, ==, before->cpsr >> 28);
+  g_assert_cmphex (cpu_context->sp, ==, before->sp);
+  g_assert_cmphex (cpu_context->lr, ==, before->lr);
+  for (i = 0; i != G_N_ELEMENTS (before->r); i++)
+    g_assert_cmphex (cpu_context->r[i], ==, before->r[i]);
+  g_assert_cmphex (cpu_context->r8, ==, before->r8);
+  g_assert_cmphex (cpu_context->r9, ==, before->r9);
+  g_assert_cmphex (cpu_context->r10, ==, before->r10);
+  g_assert_cmphex (cpu_context->r11, ==, before->r11);
+  g_assert_cmphex (cpu_context->r12, ==, before->r12);
+
+  state->n++;
 }
 
 TESTCODE (arm_simple_call,
