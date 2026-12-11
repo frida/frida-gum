@@ -21,7 +21,6 @@ G_BEGIN_DECLS
 #ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _GumBlockRecorder GumBlockRecorder;
 #endif
-typedef struct _GumCodeStoreKey GumCodeStoreKey;
 typedef struct _GumPoolGeometry GumPoolGeometry;
 typedef struct _GumAddressMap GumAddressMap;
 typedef struct _GumAddressMapEntry GumAddressMapEntry;

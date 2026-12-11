@@ -31,6 +31,7 @@ typedef struct _GumThreadCellLayout GumThreadCellLayout;
 typedef struct _GumThreadCell GumThreadCell;
 typedef struct _GumExecCtxSlot GumExecCtxSlot;
 typedef struct _GumCodeStore GumCodeStore;
+typedef struct _GumCodeStoreKey GumCodeStoreKey;
 typedef struct _GumCodeStoreWriters GumCodeStoreWriters;
 typedef struct _GumExecBlock GumExecBlock;
 typedef guint GumFieldWriteMode;
@@ -134,7 +135,7 @@ G_GNUC_INTERNAL gsize _gum_stalker_snapshot_space_needed_for (GumStalker * self,
     gsize real_size);
 G_GNUC_INTERNAL gsize _gum_stalker_get_ic_entry_size (GumStalker * self);
 G_GNUC_INTERNAL void _gum_code_store_writers_init (GumCodeStoreWriters * self,
-    GumStalker * stalker);
+    GumStalker * stalker, const GumCodeStoreKey * key);
 G_GNUC_INTERNAL void _gum_code_store_writers_clear (GumCodeStoreWriters * self);
 
 G_GNUC_INTERNAL void _gum_exec_ctx_compile_new_block (GumExecCtx * ctx,
