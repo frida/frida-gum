@@ -2262,9 +2262,6 @@ static void summon_reader_escape (SummonSpinner * relinker,
     gpointer zero_source, gpointer pipe_source);
 static void summon_reader_start (SummonSpinner * self, GumStalker * stalker,
     GumStalkerTransformer * transformer, SummonCode * code, gpointer source);
-static void await_thread_blocked (GumThreadId thread_id);
-static gboolean collect_thread_state (const GumThreadDetails * details,
-    gpointer user_data);
 #endif
 static void parked_code_init (ParkedCode * self, GumStalker * stalker);
 static void parked_code_clear (ParkedCode * self);
@@ -3121,7 +3118,7 @@ TESTCASE (departure_should_not_be_held_for_thread_in_system_call)
   g_assert_cmpint (write (pipe_fds[1], "", 1), ==, 1);
   while (g_atomic_int_get (&reader.iterations) < 2)
     g_thread_yield ();
-  await_thread_blocked (reader.thread_id);
+  test_util_await_thread_parked (reader.thread_id);
 
   gum_stalker_unfollow (fixture->stalker, reader.thread_id);
   g_assert_false (_gum_stalker_is_holding_departures (fixture->stalker));
@@ -4598,7 +4595,7 @@ summon_reader_escape (SummonSpinner * relinker,
   summon_reader_start (relinker, stalker, transformer, code, zero_source);
   summon_spinner_await_progress (relinker);
   summon_reader_start (reader, stalker, transformer, code, pipe_source);
-  await_thread_blocked (reader->thread_id);
+  test_util_await_thread_parked (reader->thread_id);
 
   gum_stalker_unfollow (stalker, reader->thread_id);
   summon_spinner_await_progress (relinker);
@@ -4621,43 +4618,6 @@ summon_reader_start (SummonSpinner * self,
       self);
   while (!g_atomic_int_get (&self->parked))
     g_thread_yield ();
-}
-
-static void
-await_thread_blocked (GumThreadId thread_id)
-{
-  gint64 deadline;
-  GumThreadDetails details;
-
-  deadline = g_get_monotonic_time () +
-      (SUMMON_DEADLINE_SECONDS * G_USEC_PER_SEC);
-  do
-  {
-    details.id = thread_id;
-    details.state = GUM_THREAD_RUNNING;
-    gum_process_enumerate_threads (collect_thread_state, &details,
-        GUM_THREAD_FLAGS_STATE);
-    if (details.state == GUM_THREAD_WAITING)
-      return;
-    g_usleep (1000);
-  }
-  while (g_get_monotonic_time () < deadline);
-
-  g_assert_not_reached ();
-}
-
-static gboolean
-collect_thread_state (const GumThreadDetails * details,
-                      gpointer user_data)
-{
-  GumThreadDetails * wanted = user_data;
-
-  if (details->id != wanted->id)
-    return TRUE;
-
-  wanted->state = details->state;
-
-  return FALSE;
 }
 
 #endif

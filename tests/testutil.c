@@ -40,10 +40,17 @@
 # if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 #  include <dlfcn.h>
 # endif
+# if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+#  include <sys/syscall.h>
+# endif
 #endif
 #include <lzma.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define TEST_UTIL_PARK_DEADLINE_SECONDS 30
+#define TEST_UTIL_DARWIN_UNIX_SYSCALL(n) ((2 << 24) | (n))
+#define TEST_UTIL_LINUX_ERESTARTSYS 512
 
 #define TESTCASE(NAME) \
     void test_testutil_ ## NAME (void)
@@ -63,6 +70,12 @@ static gboolean exclude_runner_code_section (const GumSectionDetails * details,
     gpointer user_data);
 static void * workload_alloc (void * opaque, size_t nmemb, size_t size);
 static void workload_free (void * opaque, void * ptr);
+static gboolean query_thread_park (GumThreadId thread_id, GumAddress * pc,
+    GumAddress * sp);
+static gboolean capture_thread_details (const GumThreadDetails * details,
+    gpointer user_data);
+static gboolean cpu_context_is_in_blocking_syscall (
+    const GumCpuContext * cpu_context);
 
 static gchar * byte_array_to_hex_string (const guint8 * bytes, guint length);
 static gchar * byte_array_to_bin_string (const guint8 * bytes, guint length);
@@ -489,6 +502,122 @@ workload_free (void * opaque,
                void * ptr)
 {
   g_free (ptr);
+}
+
+void
+test_util_await_thread_parked (GumThreadId thread_id)
+{
+  gint64 deadline;
+  GumAddress previous_pc, previous_sp;
+
+  deadline = g_get_monotonic_time () +
+      (TEST_UTIL_PARK_DEADLINE_SECONDS * G_USEC_PER_SEC);
+  previous_pc = 0;
+  previous_sp = 0;
+
+  while (TRUE)
+  {
+    GumAddress pc, sp;
+
+    if (!query_thread_park (thread_id, &pc, &sp))
+    {
+      pc = 0;
+      sp = 0;
+    }
+    else if (pc == previous_pc && sp == previous_sp)
+    {
+      return;
+    }
+
+    g_assert_cmpint (g_get_monotonic_time (), <, deadline);
+    g_usleep (1000);
+
+    previous_pc = pc;
+    previous_sp = sp;
+  }
+}
+
+static gboolean
+query_thread_park (GumThreadId thread_id,
+                   GumAddress * pc,
+                   GumAddress * sp)
+{
+  GumThreadDetails details;
+  const GumCpuContext * cpu_context = &details.cpu_context;
+
+  details.id = thread_id;
+  details.state = GUM_THREAD_RUNNING;
+  gum_process_enumerate_threads (capture_thread_details, &details,
+      GUM_THREAD_FLAGS_STATE | GUM_THREAD_FLAGS_CPU_CONTEXT);
+  if (details.state != GUM_THREAD_WAITING)
+    return FALSE;
+
+#if defined (HAVE_I386)
+  *pc = GUM_CPU_CONTEXT_XIP (cpu_context);
+  *sp = GUM_CPU_CONTEXT_XSP (cpu_context);
+#elif defined (HAVE_ARM)
+  *pc = cpu_context->pc;
+  *sp = cpu_context->sp;
+#elif defined (HAVE_ARM64)
+  *pc = GUM_ADDRESS (gum_strip_code_pointer (GSIZE_TO_POINTER (
+      cpu_context->pc)));
+  *sp = cpu_context->sp;
+#elif defined (HAVE_MIPS)
+  *pc = cpu_context->pc;
+  *sp = cpu_context->sp;
+#endif
+
+  return cpu_context_is_in_blocking_syscall (cpu_context);
+}
+
+static gboolean
+capture_thread_details (const GumThreadDetails * details,
+                        gpointer user_data)
+{
+  GumThreadDetails * wanted = user_data;
+
+  if (details->id != wanted->id)
+    return TRUE;
+
+  wanted->state = details->state;
+  wanted->cpu_context = details->cpu_context;
+
+  return FALSE;
+}
+
+static gboolean
+cpu_context_is_in_blocking_syscall (const GumCpuContext * cpu_context)
+{
+#if defined (HAVE_DARWIN) && defined (HAVE_I386)
+  const guint8 * pc = GSIZE_TO_POINTER (GUM_CPU_CONTEXT_XIP (cpu_context));
+  gsize number = GUM_CPU_CONTEXT_XAX (cpu_context);
+
+  return pc[-2] == 0x0f && pc[-1] == 0x05 &&
+      (number == TEST_UTIL_DARWIN_UNIX_SYSCALL (SYS_read) ||
+       number == TEST_UTIL_DARWIN_UNIX_SYSCALL (SYS_psynch_cvwait));
+#elif defined (HAVE_DARWIN) && defined (HAVE_ARM64)
+  const guint32 * pc = gum_strip_code_pointer (GSIZE_TO_POINTER (
+      cpu_context->pc));
+  guint64 number = cpu_context->x[16];
+
+  return pc[-1] == 0xd4001001 &&
+      (number == SYS_read || number == SYS_psynch_cvwait);
+#elif defined (HAVE_LINUX) && defined (HAVE_I386)
+  const guint8 * pc = GSIZE_TO_POINTER (GUM_CPU_CONTEXT_XIP (cpu_context));
+  gssize result = GUM_CPU_CONTEXT_XAX (cpu_context);
+
+  return ((pc[-2] == 0x0f && pc[-1] == 0x05) ||
+      (pc[-2] == 0xcd && pc[-1] == 0x80)) &&
+      result == -TEST_UTIL_LINUX_ERESTARTSYS;
+#elif defined (HAVE_LINUX) && defined (HAVE_ARM64)
+  const guint32 * pc = GSIZE_TO_POINTER (cpu_context->pc);
+  guint64 number = cpu_context->x[8];
+
+  return pc[0] == 0xd4000001 &&
+      (number == SYS_read || number == SYS_futex);
+#else
+  return TRUE;
+#endif
 }
 
 gboolean
