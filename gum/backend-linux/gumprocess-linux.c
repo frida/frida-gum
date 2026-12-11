@@ -1931,9 +1931,11 @@ gum_linux_query_guard_size (const pthread_attr_t * attr)
 {
   size_t guard_size;
 
-#ifdef HAVE_GLIBC
+#if defined (HAVE_GLIBC)
   if (gum_linux_stack_includes_guard ())
     return 0;
+#elif defined (HAVE_ANDROID)
+  return 0;
 #endif
 
   guard_size = 0;
