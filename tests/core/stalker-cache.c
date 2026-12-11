@@ -151,6 +151,8 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_serve_other_processes)
     TESTENTRY (cache_should_not_duplicate_blocks_committed_by_other_process)
     TESTENTRY (cache_should_serve_blocks_from_image)
+    TESTENTRY (cache_should_resume_excluded_indirect_call_from_image)
+    TESTENTRY (cache_image_should_not_embed_addresses)
     TESTENTRY (cache_should_not_serve_changed_blocks_from_image)
     TESTENTRY (cache_should_ignore_image_with_damaged_header)
     TESTENTRY (cache_should_rebuild_image_after_growth)
@@ -862,6 +864,17 @@ static guint indirect_branch_add (guint x);
 static guint indirect_branch_mul (guint x);
 static guint indirect_branch_xor (guint x);
 static guint indirect_branch_rotate (guint x);
+static guint run_excluded_call_workload (const gchar * cache_dir,
+    guint * n_transforms);
+static guint excluded_call_workload (guint n);
+static guint excluded_call_middle (guint x);
+static guint excluded_call_leaf (guint x);
+static guint count_addresses_in_cache_images (const gchar * cache_dir,
+    GArray * ranges);
+static GHashTable * collect_relocated_cache_image_words (
+    const CacheImageView * view);
+static gboolean collect_mapped_range (const GumRangeDetails * details,
+    gpointer user_data);
 static void count_leaf_call (GumInvocationContext * ic, gpointer user_data);
 static void assert_cache_growth (goffset size_before, goffset size_after,
     guint n_transforms);
@@ -1096,6 +1109,8 @@ static GArray * run_data_module_workload (const gchar * cache_dir,
 static void test_cache_of_data_module (const gchar * filename,
     const gchar * function_name, gboolean expect_cached);
 # endif
+
+static volatile guint excluded_call_leaf_calls;
 
 TESTCASE (cached_compile_performance)
 {
@@ -1755,6 +1770,218 @@ TESTCASE (cache_should_serve_blocks_from_image)
   g_assert_cmpuint (n_transforms_second, <=, n_transforms_first / 10);
 
   remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_resume_excluded_indirect_call_from_image)
+{
+  gchar * cache_dir;
+  guint expected_result, expected_leaf_calls;
+  guint n_transforms_first, n_transforms_second;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  excluded_call_leaf_calls = 0;
+  expected_result = excluded_call_workload (CACHE_WORKLOAD_ITERATIONS);
+  expected_leaf_calls = excluded_call_leaf_calls;
+
+  excluded_call_leaf_calls = 0;
+  n_transforms_first = 0;
+  g_assert_cmpuint (run_excluded_call_workload (cache_dir,
+      &n_transforms_first), ==, expected_result);
+  g_assert_cmpuint (excluded_call_leaf_calls, ==, expected_leaf_calls);
+
+  remove_cache_records (cache_dir);
+
+  excluded_call_leaf_calls = 0;
+  n_transforms_second = 0;
+  g_assert_cmpuint (run_excluded_call_workload (cache_dir,
+      &n_transforms_second), ==, expected_result);
+  g_assert_cmpuint (excluded_call_leaf_calls, ==, expected_leaf_calls);
+
+  g_assert_cmpuint (n_transforms_first, >, 0);
+  g_assert_cmpuint (n_transforms_second, ==, 0);
+
+  remove_cache_dir (cache_dir);
+}
+
+static guint
+run_excluded_call_workload (const gchar * cache_dir,
+                            guint * n_transforms)
+{
+  guint result;
+  GumStalkerTransformer * transformer;
+  GumStalker * stalker;
+
+  transformer = make_counting_transformer (n_transforms, TRUE);
+  stalker = make_cache_stalker (cache_dir, CACHE_BUILD_IMAGES);
+
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  result = excluded_call_workload (CACHE_WORKLOAD_ITERATIONS);
+  gum_stalker_unfollow_me (stalker);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+  g_object_unref (transformer);
+
+  return result;
+}
+
+STALKED_CODE static guint
+excluded_call_workload (guint n)
+{
+  guint acc = 0;
+  guint i;
+
+  for (i = 0; i != n; i++)
+    acc = excluded_call_middle (acc);
+
+  return acc;
+}
+
+STALKED_CODE static guint
+excluded_call_middle (guint x)
+{
+  static guint (* volatile leaf) (guint x) = excluded_call_leaf;
+
+  return leaf (x) + 1;
+}
+
+GUM_NOINLINE static guint
+excluded_call_leaf (guint x)
+{
+  excluded_call_leaf_calls++;
+
+  return (x * 3) + 1;
+}
+
+TESTCASE (cache_image_should_not_embed_addresses)
+{
+  gchar * cache_dir;
+  guint n_transforms;
+  GArray * ranges;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+
+  n_transforms = 0;
+  run_excluded_call_workload (cache_dir, &n_transforms);
+  g_assert_cmpuint (n_transforms, >, 0);
+
+  ranges = g_array_new (FALSE, FALSE, sizeof (GumMemoryRange));
+  gum_process_enumerate_ranges (GUM_PAGE_READ, collect_mapped_range, ranges);
+  g_assert_cmpuint (count_addresses_in_cache_images (cache_dir, ranges), ==,
+      0);
+  g_array_free (ranges, TRUE);
+
+  remove_cache_dir (cache_dir);
+}
+
+static guint
+count_addresses_in_cache_images (const gchar * cache_dir,
+                                 GArray * ranges)
+{
+  guint n_addresses = 0, n_images = 0;
+  GDir * dir;
+  const gchar * name;
+
+  dir = g_dir_open (cache_dir, 0, NULL);
+  while ((name = g_dir_read_name (dir)) != NULL)
+  {
+    gchar * path;
+    CacheImageView view;
+    GHashTable * relocated;
+    guint32 size, offset;
+    guint i;
+
+    if (!is_current_cache_file (cache_dir, name, CACHE_IMAGE_SUFFIX))
+      continue;
+
+    path = g_build_filename (cache_dir, name, NULL);
+    cache_image_view_open (&view, path);
+    relocated = collect_relocated_cache_image_words (&view);
+    size = view.header->sections[CACHE_IMAGE_SECTION_CODE].size;
+
+    for (offset = 0; offset + sizeof (guint64) <= size;
+        offset += sizeof (guint64))
+    {
+      guint64 value;
+
+      if (!cache_image_view_has_data_at (&view, offset, sizeof (guint64)) ||
+          g_hash_table_contains (relocated, GUINT_TO_POINTER (offset)))
+      {
+        continue;
+      }
+
+      memcpy (&value, view.code + offset, sizeof (value));
+      value = GUINT64_FROM_LE (value);
+
+      for (i = 0; i != ranges->len; i++)
+      {
+        const GumMemoryRange * r = &g_array_index (ranges, GumMemoryRange, i);
+
+        if (GUM_MEMORY_RANGE_INCLUDES (r, value))
+        {
+          n_addresses++;
+          break;
+        }
+      }
+    }
+
+    g_hash_table_unref (relocated);
+    cache_image_view_close (&view);
+    g_free (path);
+    n_images++;
+  }
+  g_dir_close (dir);
+
+  g_assert_cmpuint (n_images, !=, 0);
+
+  return n_addresses;
+}
+
+static GHashTable *
+collect_relocated_cache_image_words (const CacheImageView * view)
+{
+  GHashTable * words;
+  const guint32 * slots;
+  guint i, j;
+
+  words = g_hash_table_new (NULL, NULL);
+
+  for (i = 0; i != view->n_spans; i++)
+  {
+    g_hash_table_add (words, GUINT_TO_POINTER (view->spans[i].code_offset +
+        view->header->invalidator_literal));
+  }
+
+  slots = view->slots;
+  for (i = 0; i != view->n_slot_groups; i++)
+  {
+    const CacheImageSlotGroup * group = &view->slot_groups[i];
+
+    for (j = 0; j != group->n_slots; j++)
+      g_hash_table_add (words, GUINT_TO_POINTER (slots[j]));
+
+    slots += group->n_slots;
+  }
+
+  return words;
+}
+
+static gboolean
+collect_mapped_range (const GumRangeDetails * details,
+                      gpointer user_data)
+{
+  GArray * ranges = user_data;
+
+  g_array_append_val (ranges, *details->range);
+
+  return TRUE;
 }
 
 TESTCASE (cache_should_not_serve_changed_blocks_from_image)
