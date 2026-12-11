@@ -25,9 +25,6 @@ typedef struct _GumCodeStoreKey GumCodeStoreKey;
 typedef struct _GumPoolGeometry GumPoolGeometry;
 typedef struct _GumAddressMap GumAddressMap;
 typedef struct _GumAddressMapEntry GumAddressMapEntry;
-#ifdef GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS
-typedef struct _GumExcludedCallReturn GumExcludedCallReturn;
-#endif
 typedef struct _GumPendingActivation GumPendingActivation;
 typedef struct _GumStoreRange GumStoreRange;
 typedef guint GumExecBlockFlags;

@@ -36,6 +36,7 @@ typedef guint GumFieldWriteMode;
 typedef struct _GumCodeWriteBatch GumCodeWriteBatch;
 typedef struct _GumCodeSlab GumCodeSlab;
 typedef struct _GumIcEntry GumIcEntry;
+typedef struct _GumExcludedCallReturn GumExcludedCallReturn;
 #ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _GumCacheRecipe GumCacheRecipe;
 typedef guint GumCachedFixupForm;
