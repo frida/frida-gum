@@ -316,6 +316,7 @@ struct _GumBranchDirectRegShift
 {
   arm_reg base;
   arm_reg index;
+  gboolean subtracted;
   arm_shifter shifter;
   guint32 shift_value;
 };
@@ -331,6 +332,7 @@ struct _GumBranchIndirectRegShift
 {
   arm_reg base;
   arm_reg index;
+  gboolean subtracted;
   arm_shifter shifter;
   guint32 shift_value;
 };
@@ -4517,14 +4519,13 @@ gum_stalker_get_target_address (const cs_insn * insn,
       cs_arm_op * op2 = &arm->operands[1];
       g_assert (op2->type == ARM_OP_MEM);
 
-      if (op2->shift.value == 0)
+      if (op2->mem.index == ARM_REG_INVALID)
       {
         GumBranchIndirectRegOffset * value = &target->value.indirect_reg_offset;
 
         target->type = GUM_TARGET_INDIRECT_REG_OFFSET;
 
         value->reg = op2->mem.base;
-        g_assert (op2->mem.index == ARM_REG_INVALID);
         value->offset = op2->mem.disp;
         value->write_back = FALSE;
       }
@@ -4536,6 +4537,7 @@ gum_stalker_get_target_address (const cs_insn * insn,
 
         value->base = op2->mem.base;
         value->index = op2->mem.index;
+        value->subtracted = op2->subtracted;
         value->shifter = op2->shift.type;
         value->shift_value = op2->shift.value;
       }
@@ -4572,6 +4574,7 @@ gum_stalker_get_target_address (const cs_insn * insn,
 
         value->base = base->reg;
         value->index = index->reg;
+        value->subtracted = insn->id == ARM_INS_SUB;
         value->shifter = index->shift.type;
         value->shift_value = index->shift.value;
       }
@@ -5829,8 +5832,17 @@ gum_exec_ctx_write_arm_mov_branch_target (GumExecCtx * ctx,
       gum_exec_ctx_arm_load_real_register_into (ctx, ARM_REG_R12, value->index,
           gc);
 
-      gum_arm_writer_put_add_reg_reg_reg_shift (cw, reg, reg, ARM_REG_R12,
-          value->shifter, value->shift_value);
+      if (value->subtracted)
+      {
+        gum_arm_writer_put_mov_reg_reg_shift (cw, ARM_REG_R12, ARM_REG_R12,
+            value->shifter, value->shift_value);
+        gum_arm_writer_put_sub_reg_reg_reg (cw, reg, reg, ARM_REG_R12);
+      }
+      else
+      {
+        gum_arm_writer_put_add_reg_reg_reg_shift (cw, reg, reg, ARM_REG_R12,
+            value->shifter, value->shift_value);
+      }
 
       gum_arm_writer_put_pop_regs (cw, 1, ARM_REG_R12);
 
@@ -5882,8 +5894,17 @@ gum_exec_ctx_write_arm_mov_branch_target (GumExecCtx * ctx,
       gum_exec_ctx_arm_load_real_register_into (ctx, ARM_REG_R12, value->index,
           gc);
 
-      gum_arm_writer_put_add_reg_reg_reg_shift (cw, reg, reg, ARM_REG_R12,
-          value->shifter, value->shift_value);
+      if (value->subtracted)
+      {
+        gum_arm_writer_put_mov_reg_reg_shift (cw, ARM_REG_R12, ARM_REG_R12,
+            value->shifter, value->shift_value);
+        gum_arm_writer_put_sub_reg_reg_reg (cw, reg, reg, ARM_REG_R12);
+      }
+      else
+      {
+        gum_arm_writer_put_add_reg_reg_reg_shift (cw, reg, reg, ARM_REG_R12,
+            value->shifter, value->shift_value);
+      }
 
       gum_arm_writer_put_pop_regs (cw, 1, ARM_REG_R12);
 
@@ -5964,15 +5985,21 @@ gum_exec_ctx_write_thumb_mov_branch_target (GumExecCtx * ctx,
         break;
       }
 
-      g_assert (value->offset >= 0);
-
       gum_exec_ctx_thumb_load_real_register_into (ctx, reg, value->reg, gc);
 
       /*
        * If the target is indirect, then we need to dereference it.
        * E.g. LDR pc, [r3, #4]
        */
-      gum_thumb_writer_put_ldr_reg_reg_offset (cw, reg, reg, value->offset);
+      if (value->offset >= 0)
+      {
+        gum_thumb_writer_put_ldr_reg_reg_offset (cw, reg, reg, value->offset);
+      }
+      else
+      {
+        gum_thumb_writer_put_sub_reg_reg_imm (cw, reg, reg, -value->offset);
+        gum_thumb_writer_put_ldr_reg_reg (cw, reg, reg);
+      }
 
       break;
     }
@@ -6017,9 +6044,28 @@ gum_exec_ctx_write_thumb_mov_branch_target (GumExecCtx * ctx,
 
       break;
     }
-    case GUM_TARGET_INDIRECT_REG_SHIFT: /* E.g. 'LDR pc, [pc, r0, lsl #2]' */
+    case GUM_TARGET_INDIRECT_REG_SHIFT: /* E.g. 'LDR pc, [r1, r0, lsl #2]' */
     {
-      g_assert_not_reached ();
+      const GumBranchIndirectRegShift * value =
+          &target->value.indirect_reg_shift;
+      arm_reg index_reg;
+
+      gum_exec_ctx_thumb_load_real_register_into (ctx, reg, value->base, gc);
+
+      index_reg = (reg != ARM_REG_R0) ? ARM_REG_R0 : ARM_REG_R1;
+      gum_thumb_writer_put_push_regs (cw, 1, index_reg);
+      gum_exec_ctx_thumb_load_real_register_into (ctx, index_reg, value->index,
+          gc);
+      if (value->shift_value != 0)
+      {
+        gum_thumb_writer_put_lsl_reg_reg_imm (cw, index_reg, index_reg,
+            value->shift_value);
+      }
+      gum_thumb_writer_put_add_reg_reg (cw, reg, index_reg);
+      gum_thumb_writer_put_pop_regs (cw, 1, index_reg);
+
+      gum_thumb_writer_put_ldr_reg_reg (cw, reg, reg);
+
       break;
     }
     default:
