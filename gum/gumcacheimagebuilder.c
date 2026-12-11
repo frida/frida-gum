@@ -732,7 +732,8 @@ gum_cache_image_builder_accepts_fixups (GumCacheImageBuilder * self,
         break;
     }
     if (!valid || !_gum_cached_fixup_form_suits_target (fixup) ||
-        fixup->part >= GUM_N_CODE_PARTS)
+        fixup->part >= GUM_N_CODE_PARTS ||
+        (is_slot && fixup->part != GUM_CODE_PART_POOL))
     {
       return FALSE;
     }
