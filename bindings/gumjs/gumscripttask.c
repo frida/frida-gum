@@ -48,6 +48,7 @@ static gboolean gum_script_task_propagate_error (GumScriptTask * self,
     GError ** error);
 
 static void gum_script_task_run (GumScriptTask * self);
+static void gum_script_task_wait_until_requester_parked (GumScriptTask * self);
 static gboolean gum_script_task_complete (GumScriptTask * self);
 
 G_DEFINE_TYPE_EXTENDED (GumScriptTask,
@@ -287,11 +288,12 @@ gum_script_task_run_in_js_thread_sync (GumScriptTask * self,
   g_mutex_init (&self->mutex);
   g_cond_init (&self->cond);
 
+  g_mutex_lock (&self->mutex);
+
   gum_script_scheduler_push_job_on_js_thread (scheduler, G_PRIORITY_DEFAULT,
       (GumScriptJobFunc) gum_script_task_run, g_object_ref (self),
       g_object_unref);
 
-  g_mutex_lock (&self->mutex);
   while (!self->completed)
     g_cond_wait (&self->cond, &self->mutex);
   g_mutex_unlock (&self->mutex);
@@ -303,11 +305,21 @@ gum_script_task_run_in_js_thread_sync (GumScriptTask * self,
 static void
 gum_script_task_run (GumScriptTask * self)
 {
+  if (self->synchronous)
+    gum_script_task_wait_until_requester_parked (self);
+
   if (self->cancellable == NULL ||
       !g_cancellable_is_cancelled (self->cancellable))
   {
     self->func (self, self->source_object, self->task_data, self->cancellable);
   }
+}
+
+static void
+gum_script_task_wait_until_requester_parked (GumScriptTask * self)
+{
+  g_mutex_lock (&self->mutex);
+  g_mutex_unlock (&self->mutex);
 }
 
 static gboolean
