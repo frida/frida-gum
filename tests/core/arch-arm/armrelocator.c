@@ -11,6 +11,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (copied_instruction_should_clobber_no_lent_regs)
   TESTENTRY (ldr_into_sp_should_use_lent_scratch_reg)
   TESTENTRY (str_pc_relative_should_use_lent_scratch_regs)
+  TESTENTRY (stm_with_pc_should_use_lent_scratch_reg)
   TESTENTRY (pc_relative_ldr_positive_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_negative_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_reg_should_be_rewritten)
@@ -43,6 +44,11 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (pc_relative_str_of_sp_with_sp_index_should_see_original_sp)
   TESTENTRY (pc_relative_str_of_pc_should_store_original_pc)
   TESTENTRY (pc_relative_str_with_pc_index_should_be_copied)
+  TESTENTRY (push_with_pc_should_store_original_pc)
+  TESTENTRY (stm_with_pc_should_store_original_pc)
+  TESTENTRY (stmda_with_pc_should_avoid_base_for_scratch)
+  TESTENTRY (stmdb_sp_with_pc_should_keep_stored_words)
+  TESTENTRY (push_cond_with_pc_should_store_original_pc)
   TESTENTRY (pc_relative_mov_should_be_rewritten)
   TESTENTRY (pc_relative_add_with_pc_on_lhs_should_be_rewritten)
   TESTENTRY (pc_relative_add_with_pc_on_rhs_should_be_rewritten)
@@ -102,6 +108,8 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (relocated_sub_with_rrx_should_match_native)
   TESTENTRY (relocated_ldr_with_negative_index_should_match_native)
   TESTENTRY (relocated_ldrh_with_negative_index_should_match_native)
+  TESTENTRY (relocated_push_with_pc_should_match_native)
+  TESTENTRY (relocated_stmdb_sp_with_pc_should_match_native)
 #endif
 TESTLIST_END ()
 
@@ -207,6 +215,30 @@ TESTCASE (str_pc_relative_should_use_lent_scratch_regs)
       (1 << 6) | (1 << 9));
 }
 
+TESTCASE (stm_with_pc_should_use_lent_scratch_reg)
+{
+  const guint32 input[] = {
+    GUINT32_TO_LE (0xe8828002), /* stm r2, {r1, pc} */
+  };
+  const arm_reg lent[] = { ARM_REG_R3, ARM_REG_R6 };
+  const guint32 * output = (const guint32 *) fixture->output;
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_arm_relocator_set_scratch_regs (&fixture->rl, lent,
+      G_N_ELEMENTS (lent));
+
+  gum_arm_relocator_read_one (&fixture->rl, NULL);
+  g_assert_true (gum_arm_relocator_write_one (&fixture->rl));
+  gum_arm_writer_flush (&fixture->aw);
+
+  g_assert_cmphex (GUINT32_FROM_LE (output[0]), ==, 0xe8828002);
+  g_assert_cmphex (GUINT32_FROM_LE (output[1]) & 0xfffff000, ==, 0xe59f3000);
+  g_assert_cmphex (GUINT32_FROM_LE (output[2]), ==, 0xe5823004);
+  g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
+      1 << 3);
+}
+
 typedef struct _BranchScenario BranchScenario;
 #ifdef HAVE_ARM
 typedef enum _StrIndex StrIndex;
@@ -253,6 +285,8 @@ enum _ProofResult
   PROOF_RESULT_R3,
   PROOF_RESULT_SP,
   PROOF_RESULT_LANDING,
+  PROOF_RESULT_STACK_WORD,
+  PROOF_RESULT_WORD_BELOW_STACK,
 };
 #endif
 
@@ -877,6 +911,110 @@ TESTCASE (pc_relative_str_with_pc_index_should_be_copied)
       0xe78f100f,               /* str r1, [pc, pc] */
     }, 1,
     -1, 0,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (push_with_pc_should_store_original_pc)
+{
+  BranchScenario bs = {
+    ARM_INS_PUSH,
+    { 0xe92d8002 }, 1,          /* push {r1, pc}    */
+    {
+      0xe92d8002,               /* push {r1, pc}    */
+      0xe92d0001,               /* push {r0}        */
+      0xe59f0004,               /* ldr r0, [pc, #4] */
+      0xe58d0008,               /* str r0, [sp, #8] */
+      0xe8bd0001,               /* pop {r0}         */
+      0xffffffff                /* <calculated PC   */
+                                /*  goes here>      */
+    }, 6,
+    5, 0,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (stm_with_pc_should_store_original_pc)
+{
+  BranchScenario bs = {
+    ARM_INS_STM,
+    { 0xe8828002 }, 1,          /* stm r2, {r1, pc} */
+    {
+      0xe8828002,               /* stm r2, {r1, pc} */
+      0xe92d0001,               /* push {r0}        */
+      0xe59f0004,               /* ldr r0, [pc, #4] */
+      0xe5820004,               /* str r0, [r2, #4] */
+      0xe8bd0001,               /* pop {r0}         */
+      0xffffffff                /* <calculated PC   */
+                                /*  goes here>      */
+    }, 6,
+    5, 0,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (stmda_with_pc_should_avoid_base_for_scratch)
+{
+  BranchScenario bs = {
+    ARM_INS_STMDA,
+    { 0xe8008002 }, 1,          /* stmda r0, {r1, pc} */
+    {
+      0xe8008002,               /* stmda r0, {r1, pc} */
+      0xe92d0002,               /* push {r1}          */
+      0xe59f1004,               /* ldr r1, [pc, #4]   */
+      0xe5801000,               /* str r1, [r0]       */
+      0xe8bd0002,               /* pop {r1}           */
+      0xffffffff                /* <calculated PC     */
+                                /*  goes here>        */
+    }, 6,
+    5, 0,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (stmdb_sp_with_pc_should_keep_stored_words)
+{
+  BranchScenario bs = {
+    ARM_INS_STMDB,
+    { 0xe90d8002 }, 1,          /* stmdb sp, {r1, pc} */
+    {
+      0xe90d8002,               /* stmdb sp, {r1, pc} */
+      0xe24dd008,               /* sub sp, sp, #8     */
+      0xe92d0001,               /* push {r0}          */
+      0xe59f0008,               /* ldr r0, [pc, #8]   */
+      0xe58d0008,               /* str r0, [sp, #8]   */
+      0xe8bd0001,               /* pop {r0}           */
+      0xe28dd008,               /* add sp, sp, #8     */
+      0xffffffff                /* <calculated PC     */
+                                /*  goes here>        */
+    }, 8,
+    7, 0,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (push_cond_with_pc_should_store_original_pc)
+{
+  BranchScenario bs = {
+    ARM_INS_PUSH,
+    { 0x192d8002 }, 1,          /* pushne {r1, pc}  */
+    {
+      0x1a000000,               /* bne taken        */
+      0xea000004,               /* b not_taken      */
+      0xe92d8002,               /* push {r1, pc}    */
+      0xe92d0001,               /* push {r0}        */
+      0xe59f0004,               /* ldr r0, [pc, #4] */
+      0xe58d0008,               /* str r0, [sp, #8] */
+      0xe8bd0001,               /* pop {r0}         */
+      0xffffffff                /* <calculated PC   */
+                                /*  goes here>      */
+    }, 8,
+    7, 0,
     -1, -1
   };
   branch_scenario_execute (&bs, fixture);
@@ -1746,6 +1884,25 @@ TESTCASE (relocated_ldrh_with_negative_index_should_match_native)
   arm_proof_finalize (&proof);
 }
 
+TESTCASE (relocated_push_with_pc_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe92d8002, PROOF_RESULT_STACK_WORD, 0);
+  g_assert_cmphex (arm_proof_run (&proof, 0), ==, proof.pc);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_stmdb_sp_with_pc_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe90d8002, PROOF_RESULT_WORD_BELOW_STACK,
+      0);
+  g_assert_cmphex (arm_proof_run (&proof, 0), ==, proof.pc);
+  arm_proof_finalize (&proof);
+}
+
 #endif
 
 static void
@@ -1938,9 +2095,11 @@ arm_proof_init (ArmProof * proof,
                 guint32 stack_distance)
 {
   const guint32 results[] = {
-    0xe1a00003, /* mov r0, r3 */
-    0xe1a0000d, /* mov r0, sp */
-    0xe3a00000, /* mov r0, #0 */
+    0xe1a00003, /* mov r0, r3          */
+    0xe1a0000d, /* mov r0, sp          */
+    0xe3a00000, /* mov r0, #0          */
+    0xe59d0004, /* ldr r0, [sp, #4]    */
+    0xe51d0004, /* ldr r0, [sp, #-4]   */
   };
   const guint32 harness[] = {
     0xe92d4010, /* push {r4, lr}       */
