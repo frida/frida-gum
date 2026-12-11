@@ -2940,7 +2940,8 @@ _gum_stalker_resolve_indirect_jump (gconstpointer code)
 
 void
 _gum_code_store_writers_init (GumCodeStoreWriters * self,
-                              GumStalker * stalker)
+                              GumStalker * stalker,
+                              const GumCodeStoreKey * key)
 {
   GumCpuFeatures cpu_features = stalker->cpu_features;
 
