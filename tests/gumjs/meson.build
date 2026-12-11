@@ -5,6 +5,10 @@ gumjs_sources = [
 
 gumjs_c_args = []
 
+if cc.get_argument_syntax() == 'msvc'
+  gumjs_c_args += '/Gy-'
+endif
+
 if cc.has_argument('-mno-outline')
   gumjs_c_args += '-mno-outline'
 endif
