@@ -51,6 +51,9 @@ TESTLIST_BEGIN (x86relocator)
   TESTENTRY (rip_relative_move_with_absolute_addressing)
   TESTENTRY (rip_relative_call_with_absolute_addressing)
   TESTENTRY (rip_relative_with_rex_b_and_absolute_addressing)
+  TESTENTRY (rip_relative_with_vex_b_and_absolute_addressing)
+  TESTENTRY (rip_relative_with_xop_b_and_absolute_addressing)
+  TESTENTRY (rip_relative_with_evex_b_and_absolute_addressing)
   TESTENTRY (jcc_near_outside_block_with_absolute_addressing)
   TESTENTRY (rip_relative_load_with_slotted_addressing)
   TESTENTRY (rip_relative_load_into_r12_with_slotted_addressing)
@@ -60,6 +63,7 @@ TESTLIST_BEGIN (x86relocator)
   TESTENTRY (rip_relative_compare_with_slotted_addressing)
   TESTENTRY (rip_relative_with_rex_b_and_slotted_addressing)
   TESTENTRY (rip_relative_load_with_rex_b_and_slotted_addressing)
+  TESTENTRY (rip_relative_with_vex_b_and_slotted_addressing)
   TESTENTRY (rip_relative_load_into_rsp_with_slotted_addressing)
   TESTENTRY (rip_relative_push_with_slotted_addressing)
   TESTENTRY (rip_relative_call_with_slotted_addressing)
@@ -1190,6 +1194,87 @@ TESTCASE (rip_relative_call_with_absolute_addressing)
   gum_metal_array_free (&log);
 }
 
+TESTCASE (rip_relative_with_vex_b_and_absolute_addressing)
+{
+  const guint8 input[] = {
+    0xc4, 0xc1, 0x7c, 0x28, 0x15,       /* vmovaps ymm2, [rip + 1]    */
+          0x01, 0x00, 0x00, 0x00,       /* (VEX.B)                    */
+  };
+  guint8 expected_output[] = {
+    0x50,                               /* push rax                   */
+    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>             */
+                0xff, 0xff, 0xff, 0xff,
+    0xc4, 0xe1, 0x7c, 0x28, 0x90,       /* vmovaps ymm2, [rax + 1]    */
+          0x01, 0x00, 0x00, 0x00,
+    0x58                                /* pop rax                    */
+  };
+
+  *((gpointer *) (gpointer) (expected_output + 3)) =
+      (gpointer) (input + 9);
+
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
+  SETUP_RELOCATOR_WITH (input);
+
+  g_assert_cmpuint (gum_x86_relocator_read_one (&fixture->rl, NULL), ==, 9);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+}
+
+TESTCASE (rip_relative_with_xop_b_and_absolute_addressing)
+{
+  const guint8 input[] = {
+    0x8f, 0xc9, 0x78, 0x81, 0x15,       /* vfrczps xmm2, [rip + 1]    */
+          0x01, 0x00, 0x00, 0x00,       /* (XOP.B)                    */
+  };
+  guint8 expected_output[] = {
+    0x50,                               /* push rax                   */
+    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>             */
+                0xff, 0xff, 0xff, 0xff,
+    0x8f, 0xe9, 0x78, 0x81, 0x90,       /* vfrczps xmm2, [rax + 1]    */
+          0x01, 0x00, 0x00, 0x00,
+    0x58                                /* pop rax                    */
+  };
+
+  *((gpointer *) (gpointer) (expected_output + 3)) =
+      (gpointer) (input + 9);
+
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
+  SETUP_RELOCATOR_WITH (input);
+
+  g_assert_cmpuint (gum_x86_relocator_read_one (&fixture->rl, NULL), ==, 9);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+}
+
+TESTCASE (rip_relative_with_evex_b_and_absolute_addressing)
+{
+  const guint8 input[] = {
+    0x62, 0xd1, 0x7c, 0x48, 0x28, 0x15, /* vmovaps zmm2, [rip + 1]    */
+          0x01, 0x00, 0x00, 0x00,       /* (EVEX.B)                   */
+  };
+  guint8 expected_output[] = {
+    0x50,                               /* push rax                   */
+    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>             */
+                0xff, 0xff, 0xff, 0xff,
+    0x62, 0xf1, 0x7c, 0x48, 0x28, 0x90, /* vmovaps zmm2, [rax + 1]    */
+          0x01, 0x00, 0x00, 0x00,
+    0x58                                /* pop rax                    */
+  };
+
+  *((gpointer *) (gpointer) (expected_output + 3)) =
+      (gpointer) (input + 10);
+
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
+  SETUP_RELOCATOR_WITH (input);
+
+  g_assert_cmpuint (gum_x86_relocator_read_one (&fixture->rl, NULL), ==, 10);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+}
+
 TESTCASE (jcc_near_outside_block_with_absolute_addressing)
 {
   const guint8 input[] = {
@@ -1455,6 +1540,41 @@ TESTCASE (rip_relative_load_with_rex_b_and_slotted_addressing)
   assert_output_equals (expected_output);
 
   g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 7 + 1);
+}
+
+TESTCASE (rip_relative_with_vex_b_and_slotted_addressing)
+{
+  const guint8 input[] = {
+    0xc4, 0xc1, 0x7c, 0x28, 0x15,       /* vmovaps ymm2, [rip + 0x10] */
+          0x10, 0x00, 0x00, 0x00,       /* (VEX.B)                    */
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  const GumAddress cell = output + 0xff8;
+  guint8 expected_output[] = {
+    0x48, 0x89, 0x05, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rax    */
+          0x00,
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]    */
+          0x00,
+    0xc4, 0xe1, 0x7c, 0x28, 0x90,       /* vmovaps ymm2, [rax + 0]    */
+          0x00, 0x00, 0x00, 0x00,
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <cell>]    */
+          0x00,
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 3, cell - (output + 7));
+  put_s32 (expected_output + 10, pool.base - (output + 14));
+  put_s32 (expected_output + 26, cell - (output + 30));
+  SETUP_RELOCATOR_WITH (input);
+  gum_x86_relocator_set_scratch_spill_slot (&fixture->rl,
+      GSIZE_TO_POINTER (cell));
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 9 + 0x10);
 }
 
 TESTCASE (rip_relative_load_into_rsp_with_slotted_addressing)
