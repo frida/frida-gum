@@ -245,6 +245,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (unfollow_should_take_effect_in_chained_code)
 #ifndef HAVE_WINDOWS
   TESTENTRY (unfollow_should_take_effect_after_blocking_read)
+  TESTENTRY (arm_refollow_should_take_effect_after_blocking_read)
+  TESTENTRY (thumb_refollow_should_take_effect_after_blocking_read)
 #endif
   TESTENTRY (unfollow_should_take_effect_after_sleep)
   TESTENTRY (unfollow_should_take_effect_after_condition_wait)
@@ -286,6 +288,8 @@ typedef struct _WaitLoop WaitLoop;
 typedef struct _CodeSnapshot CodeSnapshot;
 typedef struct _RerouteSpinner RerouteSpinner;
 typedef struct _ObservedSwitch ObservedSwitch;
+typedef void (* WaitLoopBody) (WaitLoop * self,
+    void (* wait) (WaitLoop * self));
 typedef gint (* RerouteFunc) (void);
 typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
     guint32 preset, guint32 * checksum);
@@ -354,7 +358,11 @@ struct _WaitLoop
   GMutex mutex;
   GCond cond;
   guint wakeups;
+  WaitLoopBody body;
 };
+
+G_STATIC_ASSERT (G_STRUCT_OFFSET (WaitLoop, stop) == 8);
+G_STATIC_ASSERT (G_STRUCT_OFFSET (WaitLoop, iterations) == 12);
 
 struct _CodeSnapshot
 {
@@ -597,6 +605,13 @@ static gpointer run_stalked_briefly (gpointer data);
 static gpointer run_stalked_into_termination (gpointer data);
 static void test_unfollow_of_looping_thread (TestArmStalkerFixture * fixture,
     TestWaitKind kind);
+#ifndef HAVE_WINDOWS
+static void test_refollow_after_blocking_read (TestArmStalkerFixture * fixture,
+    cs_mode mode);
+#endif
+static GThread * start_wait_loop_body (TestArmStalkerFixture * fixture,
+    WaitLoop * loop, cs_mode mode);
+static gpointer run_wait_loop_body (gpointer data);
 static void count_compile_event (const GumEvent * event,
     GumCpuContext * cpu_context, gpointer user_data);
 static void wait_loop_init (WaitLoop * self, TestWaitKind kind);
@@ -7472,6 +7487,138 @@ test_unfollow_of_looping_thread (TestArmStalkerFixture * fixture,
   g_thread_join (thread);
 
   wait_loop_clear (&loop);
+}
+
+#ifndef HAVE_WINDOWS
+
+TESTCASE (arm_refollow_should_take_effect_after_blocking_read)
+{
+  if (!check_thread_modification_support ())
+    return;
+
+  test_refollow_after_blocking_read (fixture, CS_MODE_ARM);
+}
+
+TESTCASE (thumb_refollow_should_take_effect_after_blocking_read)
+{
+  if (!check_thread_modification_support ())
+    return;
+
+  test_refollow_after_blocking_read (fixture, CS_MODE_THUMB);
+}
+
+static void
+test_refollow_after_blocking_read (TestArmStalkerFixture * fixture,
+                                   cs_mode mode)
+{
+  WaitLoop loop;
+  GThread * thread;
+  guint round, i, iterations;
+  gint64 deadline;
+
+  wait_loop_init (&loop, TEST_WAIT_READ);
+
+  thread = start_wait_loop_body (fixture, &loop, mode);
+
+  for (round = 0; round != 2; round++)
+  {
+    gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+        GUM_EVENT_SINK (fixture->sink));
+    for (i = 0; i != 3; i++)
+      wait_loop_step (&loop);
+    g_usleep (10000);
+
+    gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+  }
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (fixture->stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    wait_loop_step (&loop);
+  }
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+
+  iterations = loop.iterations;
+  wait_loop_step (&loop);
+  g_assert_cmpuint (loop.iterations, >, iterations);
+
+  loop.stop = TRUE;
+  wait_loop_wake (&loop);
+  g_thread_join (thread);
+
+  wait_loop_clear (&loop);
+}
+
+#endif
+
+TESTCODE (arm_wait_loop_body,
+  0x70, 0x40, 0x2d, 0xe9, /* push {r4, r5, r6, lr} */
+  0x00, 0x40, 0xa0, 0xe1, /* mov r4, r0            */
+  0x01, 0x50, 0xa0, 0xe1, /* mov r5, r1            */
+  /* again:                                        */
+  0x08, 0x00, 0x94, 0xe5, /* ldr r0, [r4, #8]      */
+  0x00, 0x00, 0x50, 0xe3, /* cmp r0, #0            */
+  0x05, 0x00, 0x00, 0x1a, /* bne done              */
+  0x04, 0x00, 0xa0, 0xe1, /* mov r0, r4            */
+  0x35, 0xff, 0x2f, 0xe1, /* blx r5                */
+  0x0c, 0x00, 0x94, 0xe5, /* ldr r0, [r4, #12]     */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1        */
+  0x0c, 0x00, 0x84, 0xe5, /* str r0, [r4, #12]     */
+  0xf6, 0xff, 0xff, 0xea, /* b again               */
+  /* done:                                         */
+  0x70, 0x80, 0xbd, 0xe8  /* pop {r4, r5, r6, pc}  */
+);
+
+TESTCODE (thumb_wait_loop_body,
+  0x70, 0xb5, /* push {r4, r5, r6, lr} */
+  0x04, 0x1c, /* adds r4, r0, #0       */
+  0x0d, 0x1c, /* adds r5, r1, #0       */
+  /* again:                            */
+  0xa0, 0x68, /* ldr r0, [r4, #8]      */
+  0x00, 0x28, /* cmp r0, #0            */
+  0x05, 0xd1, /* bne done              */
+  0x20, 0x1c, /* adds r0, r4, #0       */
+  0xa8, 0x47, /* blx r5                */
+  0xe0, 0x68, /* ldr r0, [r4, #12]     */
+  0x01, 0x30, /* adds r0, #1           */
+  0xe0, 0x60, /* str r0, [r4, #12]     */
+  0xf6, 0xe7, /* b again               */
+  /* done:                             */
+  0x70, 0xbd  /* pop {r4, r5, r6, pc}  */
+);
+
+static GThread *
+start_wait_loop_body (TestArmStalkerFixture * fixture,
+                      WaitLoop * loop,
+                      cs_mode mode)
+{
+  GumAddress body;
+  GThread * thread;
+
+  if (mode == CS_MODE_THUMB)
+    body = DUP_TESTCODE (thumb_wait_loop_body) + 1;
+  else
+    body = DUP_TESTCODE (arm_wait_loop_body);
+  loop->body = GSIZE_TO_POINTER (body);
+
+  thread = g_thread_new ("stalker-test-loop", run_wait_loop_body, loop);
+  while (loop->thread_id == 0)
+    g_thread_yield ();
+
+  return thread;
+}
+
+static gpointer
+run_wait_loop_body (gpointer data)
+{
+  WaitLoop * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  self->body (self, wait_loop_wait);
+
+  return NULL;
 }
 
 TESTCASE (unfollow_should_not_recompile_summoned_blocks)
