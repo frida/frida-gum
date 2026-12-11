@@ -499,8 +499,8 @@ static void gum_test_stalker_observer_switch_callback (
     GumStalkerObserver * observer, gpointer from_address,
     gpointer start_address, gpointer from_insn, gpointer * target);
 
-static guint32 pretend_workload (const GumMemoryRange * runner_range);
-static guint32 run_workload (const GumMemoryRange * runner_range,
+static guint32 pretend_workload (const GumMemoryRange * input);
+static guint32 run_workload (const GumMemoryRange * input,
     gconstpointer allocator);
 static WorkloadCompressFunc get_workload_compress_func (void);
 static gboolean test_log_fatal_func (const gchar * log_domain,
@@ -697,7 +697,7 @@ struct _PrefetchArena
 static void prefetch_on_event (const GumEvent * event,
     GumCpuContext * cpu_context, gpointer user_data);
 static void prefetch_run_child (GumStalker * stalker,
-    const GumMemoryRange * runner_range, PrefetchArena * arena,
+    const GumMemoryRange * input, PrefetchArena * arena,
     int compile_fd, int execute_fd);
 static void prefetch_activation_target (void);
 static void prefetch_write_blocks (int fd, GHashTable * table);
@@ -4640,7 +4640,7 @@ TESTCODE (call_workload,
 TESTCASE (can_follow_workload)
 {
   GumAddress func;
-  guint32 (* call_workload_impl) (const GumMemoryRange * runner_range);
+  guint32 (* call_workload_impl) (const GumMemoryRange * input);
   guint32 crc, crc_followed;
 
   if (!g_test_slow ())
@@ -4653,7 +4653,7 @@ TESTCASE (can_follow_workload)
   patch_code_pointer (func, 4 * 4, GUM_ADDRESS (pretend_workload));
   call_workload_impl = GSIZE_TO_POINTER (func);
 
-  crc = call_workload_impl (fixture->runner_range);
+  crc = call_workload_impl (fixture->workload_input);
 
   g_test_log_set_fatal_handler (test_log_fatal_func, NULL);
   g_log_set_writer_func (test_log_writer_func, NULL, NULL);
@@ -4662,14 +4662,14 @@ TESTCASE (can_follow_workload)
   gum_stalker_follow_me (fixture->stalker, fixture->transformer,
       GUM_EVENT_SINK (fixture->sink));
 
-  call_workload_impl (fixture->runner_range);
+  call_workload_impl (fixture->workload_input);
 
   gum_stalker_unfollow_me (fixture->stalker);
 
   gum_stalker_follow_me (fixture->stalker, fixture->transformer,
       GUM_EVENT_SINK (fixture->sink));
 
-  crc_followed = call_workload_impl (fixture->runner_range);
+  crc_followed = call_workload_impl (fixture->workload_input);
 
   gum_stalker_unfollow_me (fixture->stalker);
 
@@ -4692,14 +4692,14 @@ TESTCASE (performance)
   }
 
   timer = g_timer_new ();
-  pretend_workload (fixture->runner_range);
+  pretend_workload (fixture->workload_input);
 
   g_timer_reset (timer);
-  pretend_workload (fixture->runner_range);
+  pretend_workload (fixture->workload_input);
   normal_cold = g_timer_elapsed (timer, NULL);
 
   g_timer_reset (timer);
-  pretend_workload (fixture->runner_range);
+  pretend_workload (fixture->workload_input);
   normal_hot = g_timer_elapsed (timer, NULL);
 
   g_test_log_set_fatal_handler (test_log_fatal_func, NULL);
@@ -4710,11 +4710,11 @@ TESTCASE (performance)
       GUM_EVENT_SINK (fixture->sink));
 
   g_timer_reset (timer);
-  pretend_workload (fixture->runner_range);
+  pretend_workload (fixture->workload_input);
   stalker_cold = g_timer_elapsed (timer, NULL);
 
   g_timer_reset (timer);
-  pretend_workload (fixture->runner_range);
+  pretend_workload (fixture->workload_input);
   stalker_hot = g_timer_elapsed (timer, NULL);
 
   gum_stalker_unfollow_me (fixture->stalker);
@@ -4731,13 +4731,13 @@ TESTCASE (performance)
 }
 
 STALKED_CODE static guint32
-pretend_workload (const GumMemoryRange * runner_range)
+pretend_workload (const GumMemoryRange * input)
 {
-  return run_workload (runner_range, test_util_get_workload_allocator ());
+  return run_workload (input, test_util_get_workload_allocator ());
 }
 
 STALKED_CODE static guint32
-run_workload (const GumMemoryRange * runner_range,
+run_workload (const GumMemoryRange * input,
               gconstpointer allocator)
 {
   WorkloadCompressFunc compress;
@@ -4745,9 +4745,8 @@ run_workload (const GumMemoryRange * runner_range,
   gint ret;
 
   compress = get_workload_compress_func ();
-  ret = compress (GSIZE_TO_POINTER (runner_range->base_address),
-      MIN (runner_range->size, 65536), LZMA_PRESET_DEFAULT, allocator,
-      &checksum);
+  ret = compress (GSIZE_TO_POINTER (input->base_address), input->size,
+      LZMA_PRESET_DEFAULT, allocator, &checksum);
   g_assert_cmpint (ret, ==, LZMA_STREAM_END);
 
   return checksum;
@@ -9608,7 +9607,7 @@ TESTCASE (prefetch)
   prefetch_arena_init (&arena);
 
   /* Run the child */
-  prefetch_run_child (fixture->stalker, fixture->runner_range, &arena,
+  prefetch_run_child (fixture->stalker, fixture->workload_input, &arena,
       compile_pipes[STDOUT_FILENO], execute_pipes[STDOUT_FILENO]);
 
   /* Read the results */
@@ -9637,7 +9636,7 @@ TESTCASE (prefetch)
   }
 
   /* Run the child again */
-  prefetch_run_child (fixture->stalker, fixture->runner_range, &arena,
+  prefetch_run_child (fixture->stalker, fixture->workload_input, &arena,
       compile_pipes[STDOUT_FILENO], execute_pipes[STDOUT_FILENO]);
 
   /* Read the results */
@@ -9706,7 +9705,7 @@ prefetch_on_event (const GumEvent * event,
 
 static void
 prefetch_run_child (GumStalker * stalker,
-                    const GumMemoryRange * runner_range,
+                    const GumMemoryRange * input,
                     PrefetchArena * arena,
                     int compile_fd,
                     int execute_fd)
@@ -9729,7 +9728,7 @@ prefetch_run_child (GumStalker * stalker,
 
     gum_stalker_activate (stalker, prefetch_activation_target);
     prefetch_activation_target ();
-    run_workload (runner_range, &arena->allocator);
+    run_workload (input, &arena->allocator);
     gum_stalker_unfollow_me (stalker);
 
     prefetch_write_blocks (compile_fd, prefetch_compiled);
