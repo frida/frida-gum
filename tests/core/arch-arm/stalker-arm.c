@@ -250,6 +250,10 @@ TESTLIST_BEGIN (stalker)
 #endif
   TESTENTRY (unfollow_should_take_effect_after_sleep)
   TESTENTRY (unfollow_should_take_effect_after_condition_wait)
+  TESTENTRY (arm_follow_should_take_over_followed_thread)
+  TESTENTRY (thumb_follow_should_take_over_followed_thread)
+  TESTENTRY (arm_follow_should_take_over_refollowed_thread)
+  TESTENTRY (thumb_follow_should_take_over_refollowed_thread)
   TESTENTRY (unfollow_should_take_effect_after_call_from_transform)
   TESTENTRY (garbage_collection_should_wait_for_departing_thread)
   TESTENTRY (unfollow_should_not_recompile_summoned_blocks)
@@ -284,6 +288,7 @@ typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef struct _BlockingCallLoop BlockingCallLoop;
 typedef enum _TestWaitKind TestWaitKind;
+typedef enum _TestFollowHistory TestFollowHistory;
 typedef struct _WaitLoop WaitLoop;
 typedef struct _CodeSnapshot CodeSnapshot;
 typedef struct _RerouteSpinner RerouteSpinner;
@@ -344,6 +349,12 @@ enum _TestWaitKind
 #endif
   TEST_WAIT_SLEEP,
   TEST_WAIT_CONDITION
+};
+
+enum _TestFollowHistory
+{
+  TEST_FOLLOWED,
+  TEST_REFOLLOWED
 };
 
 struct _WaitLoop
@@ -609,6 +620,12 @@ static void test_unfollow_of_looping_thread (TestArmStalkerFixture * fixture,
 static void test_refollow_after_blocking_read (TestArmStalkerFixture * fixture,
     cs_mode mode);
 #endif
+static void test_follow_of_running_thread (TestArmStalkerFixture * fixture,
+    TestFollowHistory history, cs_mode mode);
+static GumStalkerTransformer * make_block_counter (volatile gint * count);
+static void count_blocks (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void count_block (GumCpuContext * cpu_context, gpointer user_data);
 static GThread * start_wait_loop_body (TestArmStalkerFixture * fixture,
     WaitLoop * loop, cs_mode mode);
 static gpointer run_wait_loop_body (gpointer data);
@@ -7551,6 +7568,148 @@ test_refollow_after_blocking_read (TestArmStalkerFixture * fixture,
 }
 
 #endif
+
+TESTCASE (arm_follow_should_take_over_followed_thread)
+{
+  if (!check_thread_modification_support ())
+    return;
+
+  test_follow_of_running_thread (fixture, TEST_FOLLOWED, CS_MODE_ARM);
+}
+
+TESTCASE (thumb_follow_should_take_over_followed_thread)
+{
+  if (!check_thread_modification_support ())
+    return;
+
+  test_follow_of_running_thread (fixture, TEST_FOLLOWED, CS_MODE_THUMB);
+}
+
+TESTCASE (arm_follow_should_take_over_refollowed_thread)
+{
+  if (!check_thread_modification_support ())
+    return;
+
+  test_follow_of_running_thread (fixture, TEST_REFOLLOWED, CS_MODE_ARM);
+}
+
+TESTCASE (thumb_follow_should_take_over_refollowed_thread)
+{
+  if (!check_thread_modification_support ())
+    return;
+
+  test_follow_of_running_thread (fixture, TEST_REFOLLOWED, CS_MODE_THUMB);
+}
+
+static void
+test_follow_of_running_thread (TestArmStalkerFixture * fixture,
+                               TestFollowHistory history,
+                               cs_mode mode)
+{
+  WaitLoop loop;
+  GThread * thread;
+  volatile gint n_superseded_blocks, n_latest_blocks;
+  GumStalkerTransformer * superseded, * latest;
+  guint round;
+  gint64 deadline;
+  gint n;
+
+  wait_loop_init (&loop, TEST_WAIT_NONE);
+
+  thread = start_wait_loop_body (fixture, &loop, mode);
+
+  n_superseded_blocks = 0;
+  superseded = make_block_counter (&n_superseded_blocks);
+
+  for (round = 0; round != 20; round++)
+  {
+    gum_stalker_follow (fixture->stalker, loop.thread_id, superseded,
+        GUM_EVENT_SINK (fixture->sink));
+    g_usleep (g_random_int_range (0, 15000));
+
+    if (history == TEST_REFOLLOWED)
+    {
+      gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+      gum_stalker_follow (fixture->stalker, loop.thread_id, superseded,
+          GUM_EVENT_SINK (fixture->sink));
+      g_usleep (g_random_int_range (0, 15000));
+    }
+
+    n_latest_blocks = 0;
+    latest = make_block_counter (&n_latest_blocks);
+    gum_stalker_follow (fixture->stalker, loop.thread_id, latest,
+        GUM_EVENT_SINK (fixture->sink));
+
+    deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+    while (g_atomic_int_get (&n_latest_blocks) == 0 &&
+        g_get_monotonic_time () < deadline)
+    {
+      g_usleep (1000);
+    }
+    g_assert_cmpint (g_atomic_int_get (&n_latest_blocks), >, 0);
+
+    n = g_atomic_int_get (&n_superseded_blocks);
+    wait_loop_step (&loop);
+    g_usleep (10000);
+    g_assert_cmpint (g_atomic_int_get (&n_superseded_blocks), ==, n);
+
+    gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+    deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+    while (gum_stalker_garbage_collect (fixture->stalker) &&
+        g_get_monotonic_time () < deadline)
+    {
+      wait_loop_step (&loop);
+    }
+    g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+
+    g_object_unref (latest);
+  }
+
+  g_object_unref (superseded);
+
+  loop.stop = TRUE;
+  wait_loop_wake (&loop);
+  g_thread_join (thread);
+
+  wait_loop_clear (&loop);
+}
+
+static GumStalkerTransformer *
+make_block_counter (volatile gint * count)
+{
+  return gum_stalker_transformer_make_from_callback (count_blocks,
+      (gpointer) count, NULL);
+}
+
+static void
+count_blocks (GumStalkerIterator * iterator,
+              GumStalkerOutput * output,
+              gpointer user_data)
+{
+  gboolean is_first_instruction = TRUE;
+
+  while (gum_stalker_iterator_next (iterator, NULL))
+  {
+    if (is_first_instruction)
+    {
+      gum_stalker_iterator_put_callout (iterator, count_block, user_data,
+          NULL);
+      is_first_instruction = FALSE;
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+count_block (GumCpuContext * cpu_context,
+             gpointer user_data)
+{
+  volatile gint * count = user_data;
+
+  g_atomic_int_inc (count);
+}
 
 TESTCODE (arm_wait_loop_body,
   0x70, 0x40, 0x2d, 0xe9, /* push {r4, r5, r6, lr} */

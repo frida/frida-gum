@@ -91,6 +91,7 @@ enum _GumSuccession
 {
   GUM_SUCCESSION_NONE,
   GUM_SUCCESSION_QUEUED,
+  GUM_SUCCESSION_AWAITING_UNFOLLOW,
   GUM_SUCCESSION_AWAITING_DEPARTURE
 };
 
@@ -384,10 +385,12 @@ static void gum_stalker_finalize (GObject * object);
 G_GNUC_INTERNAL gpointer _gum_stalker_do_follow_me (GumStalker * self,
     GumStalkerTransformer * transformer, GumEventSink * sink,
     gpointer ret_addr, const guint32 * scratch_values);
+static void gum_stalker_unfollow_exec_ctx (GumStalker * self,
+    GumExecCtx * ctx);
 static gboolean gum_stalker_queue_behind_departing_exec_ctx (
     GumStalker * self, GumExecCtx * ctx);
 static GumSuccession gum_stalker_try_queue_exec_ctx (GumStalker * self,
-    GumExecCtx * ctx);
+    GumExecCtx * ctx, GumExecCtx ** active);
 static void gum_stalker_infect (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 static gpointer gum_exec_ctx_write_infect_thunk (GumExecCtx * ctx);
@@ -1773,27 +1776,34 @@ gum_stalker_unfollow (GumStalker * self,
     if (ctx == NULL)
       return;
 
-    if (!g_atomic_int_compare_and_exchange (&ctx->state, GUM_EXEC_CTX_ACTIVE,
-        GUM_EXEC_CTX_UNFOLLOW_PENDING))
-      return;
+    gum_stalker_unfollow_exec_ctx (self, ctx);
+  }
+}
 
-    if (!gum_exec_ctx_has_executed (ctx))
-    {
-      GumDisinfectContext dc;
+static void
+gum_stalker_unfollow_exec_ctx (GumStalker * self,
+                               GumExecCtx * ctx)
+{
+  if (!g_atomic_int_compare_and_exchange (&ctx->state, GUM_EXEC_CTX_ACTIVE,
+      GUM_EXEC_CTX_UNFOLLOW_PENDING))
+    return;
 
-      dc.exec_ctx = ctx;
-      dc.success = FALSE;
+  if (!gum_exec_ctx_has_executed (ctx))
+  {
+    GumDisinfectContext dc;
 
-      gum_process_modify_thread (thread_id, gum_stalker_disinfect, &dc,
-          GUM_MODIFY_THREAD_FLAGS_NONE);
+    dc.exec_ctx = ctx;
+    dc.success = FALSE;
 
-      if (dc.success)
-        gum_stalker_destroy_exec_ctx (self, ctx);
-    }
-    else
-    {
-      _gum_code_store_request_summon (ctx->store);
-    }
+    gum_process_modify_thread (ctx->thread_id, gum_stalker_disinfect, &dc,
+        GUM_MODIFY_THREAD_FLAGS_NONE);
+
+    if (dc.success)
+      gum_stalker_destroy_exec_ctx (self, ctx);
+  }
+  else
+  {
+    _gum_code_store_request_summon (ctx->store);
   }
 }
 
@@ -1802,11 +1812,15 @@ gum_stalker_queue_behind_departing_exec_ctx (GumStalker * self,
                                              GumExecCtx * ctx)
 {
   GumSuccession succession;
+  GumExecCtx * active;
 
-  while ((succession = gum_stalker_try_queue_exec_ctx (self, ctx)) ==
-      GUM_SUCCESSION_AWAITING_DEPARTURE)
+  while ((succession = gum_stalker_try_queue_exec_ctx (self, ctx, &active)) !=
+      GUM_SUCCESSION_NONE && succession != GUM_SUCCESSION_QUEUED)
   {
-    g_thread_yield ();
+    if (succession == GUM_SUCCESSION_AWAITING_UNFOLLOW)
+      gum_stalker_unfollow_exec_ctx (self, active);
+    else
+      g_thread_yield ();
   }
 
   return succession == GUM_SUCCESSION_QUEUED;
@@ -1814,7 +1828,8 @@ gum_stalker_queue_behind_departing_exec_ctx (GumStalker * self,
 
 static GumSuccession
 gum_stalker_try_queue_exec_ctx (GumStalker * self,
-                                GumExecCtx * ctx)
+                                GumExecCtx * ctx,
+                                GumExecCtx ** active)
 {
   GumSuccession succession;
   GumExecCtx * latest, * predecessor;
@@ -1876,7 +1891,8 @@ gum_stalker_try_queue_exec_ctx (GumStalker * self,
   }
   else
   {
-    succession = GUM_SUCCESSION_NONE;
+    *active = latest;
+    succession = GUM_SUCCESSION_AWAITING_UNFOLLOW;
   }
 
   GUM_STALKER_UNLOCK (self);
