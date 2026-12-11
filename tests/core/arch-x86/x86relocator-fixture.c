@@ -101,9 +101,23 @@ test_relocator_fixture_assert_output_equals (TestRelocatorFixture * fixture,
 }
 
 #if GLIB_SIZEOF_VOID_P == 8
+typedef struct _TestSlotPool TestSlotPool;
+
+struct _TestSlotPool
+{
+  GumAddress base;
+  GumAddress values[4];
+  guint n_values;
+};
+
 static void assert_reference_equals (GumMetalArray * log, guint index,
     GumX86ReferenceKind kind, guint size, GumAddress field, GumAddress pc,
     GumAddress target);
+static void use_slotted_addressing (TestRelocatorFixture * fixture,
+    TestSlotPool * pool);
+static GumAddress test_slot_pool_take (GumX86Writer * writer,
+    GumAddress value, gpointer user_data);
+static void put_s32 (guint8 * code, gint64 value);
 #endif
 
 static const guint8 cleared_outbuf[TEST_OUTBUF_SIZE] = { 0, };

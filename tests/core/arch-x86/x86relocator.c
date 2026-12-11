@@ -52,6 +52,18 @@ TESTLIST_BEGIN (x86relocator)
   TESTENTRY (rip_relative_call_with_absolute_addressing)
   TESTENTRY (rip_relative_with_rex_b_and_absolute_addressing)
   TESTENTRY (jcc_near_outside_block_with_absolute_addressing)
+  TESTENTRY (rip_relative_load_with_slotted_addressing)
+  TESTENTRY (rip_relative_load_into_r12_with_slotted_addressing)
+  TESTENTRY (rip_relative_load_into_r13d_with_slotted_addressing)
+  TESTENTRY (rip_relative_lea_with_slotted_addressing)
+  TESTENTRY (rip_relative_movzx_with_slotted_addressing)
+  TESTENTRY (rip_relative_compare_with_slotted_addressing)
+  TESTENTRY (rip_relative_with_rex_b_and_slotted_addressing)
+  TESTENTRY (rip_relative_load_with_rex_b_and_slotted_addressing)
+  TESTENTRY (rip_relative_load_into_rsp_with_slotted_addressing)
+  TESTENTRY (rip_relative_push_with_slotted_addressing)
+  TESTENTRY (rip_relative_call_with_slotted_addressing)
+  TESTENTRY (jcc_near_outside_block_with_slotted_addressing)
 #endif
 TESTLIST_END ()
 
@@ -1218,6 +1230,413 @@ TESTCASE (jcc_near_outside_block_with_absolute_addressing)
 
   fixture->cw.reference_log = NULL;
   gum_metal_array_free (&log);
+}
+
+TESTCASE (rip_relative_load_with_slotted_addressing)
+{
+  const guint8 input[] = {
+    0x8b, 0x15, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rip + 1]       */
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  guint8 expected_output[] = {
+    0x48, 0x8b, 0x15, 0x00, 0x00, 0x00, /* mov rdx, [rip + <slot>]  */
+          0x00,
+    0x8b, 0x12,                         /* mov edx, [rdx]           */
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 3, pool.base - (output + 7));
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmpuint (pool.n_values, ==, 1);
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 6 + 1);
+}
+
+TESTCASE (rip_relative_load_into_r12_with_slotted_addressing)
+{
+  const guint8 input[] = {
+    0x4c, 0x8b, 0x25, 0x01, 0x00, 0x00, /* mov r12, [rip + 1]       */
+          0x00,
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  guint8 expected_output[] = {
+    0x4f, 0x8b, 0x25, 0x00, 0x00, 0x00, /* mov r12, [rip + <slot>]  */
+          0x00,
+    0x4d, 0x8b, 0x24, 0x24,             /* mov r12, [r12]           */
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 3, pool.base - (output + 7));
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 7 + 1);
+}
+
+TESTCASE (rip_relative_load_into_r13d_with_slotted_addressing)
+{
+  const guint8 input[] = {
+    0x44, 0x8b, 0x2d, 0x01, 0x00, 0x00, /* mov r13d, [rip + 1]      */
+          0x00,
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  guint8 expected_output[] = {
+    0x4f, 0x8b, 0x2d, 0x00, 0x00, 0x00, /* mov r13, [rip + <slot>]  */
+          0x00,
+    0x45, 0x8b, 0x6d, 0x00,             /* mov r13d, [r13 + 0]      */
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 3, pool.base - (output + 7));
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 7 + 1);
+}
+
+TESTCASE (rip_relative_lea_with_slotted_addressing)
+{
+  const guint8 input[] = {
+    0x48, 0x8d, 0x0d, 0x10, 0x00, 0x00, /* lea rcx, [rip + 0x10]    */
+          0x00,
+    0x8d, 0x05, 0x20, 0x00, 0x00, 0x00, /* lea eax, [rip + 0x20]    */
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  guint8 expected_output[] = {
+    0x48, 0x8b, 0x0d, 0x00, 0x00, 0x00, /* mov rcx, [rip + <slot0>] */
+          0x00,
+    0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, /* mov eax, [rip + <slot1>] */
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 3, pool.base - (output + 7));
+  put_s32 (expected_output + 9, pool.base + 8 - (output + 13));
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_all (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmpuint (pool.n_values, ==, 2);
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 7 + 0x10);
+  g_assert_cmphex (pool.values[1], ==, GUM_ADDRESS (input) + 13 + 0x20);
+}
+
+TESTCASE (rip_relative_movzx_with_slotted_addressing)
+{
+  const guint8 input[] = {
+    0x0f, 0xb6, 0x05, 0x10, 0x00, 0x00, /* movzx eax, byte [rip + 0x10] */
+          0x00,
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  guint8 expected_output[] = {
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]      */
+          0x00,
+    0x0f, 0xb6, 0x00,                   /* movzx eax, byte [rax]        */
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 3, pool.base - (output + 7));
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 7 + 0x10);
+}
+
+TESTCASE (rip_relative_compare_with_slotted_addressing)
+{
+  const guint8 input[] = {
+    0x83, 0x3d, 0x10, 0x00, 0x00, 0x00, /* cmp dword [rip + 0x10], 5  */
+          0x05,
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  const GumAddress cell = output + 0xff8;
+  guint8 expected_output[] = {
+    0x48, 0x89, 0x05, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rax    */
+          0x00,
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]    */
+          0x00,
+    0x83, 0xb8, 0x00, 0x00, 0x00, 0x00, /* cmp dword [rax + 0], 5     */
+          0x05,
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <cell>]    */
+          0x00,
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 3, cell - (output + 7));
+  put_s32 (expected_output + 10, pool.base - (output + 14));
+  put_s32 (expected_output + 24, cell - (output + 28));
+  SETUP_RELOCATOR_WITH (input);
+  gum_x86_relocator_set_scratch_spill_slot (&fixture->rl,
+      GSIZE_TO_POINTER (cell));
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 7 + 0x10);
+}
+
+TESTCASE (rip_relative_with_rex_b_and_slotted_addressing)
+{
+  const guint8 input[] = {
+    0x49, 0x03, 0x15, 0x10, 0x00, 0x00, /* add rdx, [rip + 0x10] (REX.B) */
+          0x00,
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  const GumAddress cell = output + 0xff8;
+  guint8 expected_output[] = {
+    0x48, 0x89, 0x05, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rax    */
+          0x00,
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]    */
+          0x00,
+    0x48, 0x03, 0x90, 0x00, 0x00, 0x00, /* add rdx, [rax + 0]         */
+          0x00,
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <cell>]    */
+          0x00,
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 3, cell - (output + 7));
+  put_s32 (expected_output + 10, pool.base - (output + 14));
+  put_s32 (expected_output + 24, cell - (output + 28));
+  SETUP_RELOCATOR_WITH (input);
+  gum_x86_relocator_set_scratch_spill_slot (&fixture->rl,
+      GSIZE_TO_POINTER (cell));
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 7 + 0x10);
+}
+
+TESTCASE (rip_relative_load_with_rex_b_and_slotted_addressing)
+{
+  const guint8 input[] = {
+    0x41, 0x8b, 0x15, 0x01, 0x00, 0x00, /* mov edx, [rip + 1] (REX.B) */
+          0x00,
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  guint8 expected_output[] = {
+    0x48, 0x8b, 0x15, 0x00, 0x00, 0x00, /* mov rdx, [rip + <slot>]    */
+          0x00,
+    0x40, 0x8b, 0x12,                   /* mov edx, [rdx]             */
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 3, pool.base - (output + 7));
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 7 + 1);
+}
+
+TESTCASE (rip_relative_load_into_rsp_with_slotted_addressing)
+{
+  const guint8 input[] = {
+    0x48, 0x8b, 0x25, 0x10, 0x00, 0x00, /* mov rsp, [rip + 0x10]      */
+          0x00,
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  const GumAddress cell = output + 0xff8;
+  guint8 expected_output[] = {
+    0x48, 0x89, 0x05, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rax    */
+          0x00,
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]    */
+          0x00,
+    0x48, 0x8b, 0xa0, 0x00, 0x00, 0x00, /* mov rsp, [rax + 0]         */
+          0x00,
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <cell>]    */
+          0x00,
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 3, cell - (output + 7));
+  put_s32 (expected_output + 10, pool.base - (output + 14));
+  put_s32 (expected_output + 24, cell - (output + 28));
+  SETUP_RELOCATOR_WITH (input);
+  gum_x86_relocator_set_scratch_spill_slot (&fixture->rl,
+      GSIZE_TO_POINTER (cell));
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+}
+
+TESTCASE (rip_relative_push_with_slotted_addressing)
+{
+  const guint8 input[] = {
+    0xff, 0x35, 0x10, 0x00, 0x00, 0x00, /* push qword [rip + 0x10]    */
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  const GumAddress cell = output + 0xff8;
+  guint8 expected_output[] = {
+    0x50,                               /* push rax                   */
+    0x48, 0x89, 0x05, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rax    */
+          0x00,
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]    */
+          0x00,
+    0x48, 0x8b, 0x40, 0x00,             /* mov rax, [rax + 0]         */
+    0x48, 0x89, 0x04, 0x24,             /* mov [rsp], rax             */
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <cell>]    */
+          0x00,
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 4, cell - (output + 8));
+  put_s32 (expected_output + 11, pool.base - (output + 15));
+  put_s32 (expected_output + 26, cell - (output + 30));
+  SETUP_RELOCATOR_WITH (input);
+  gum_x86_relocator_set_scratch_spill_slot (&fixture->rl,
+      GSIZE_TO_POINTER (cell));
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 6 + 0x10);
+}
+
+TESTCASE (rip_relative_call_with_slotted_addressing)
+{
+  const guint8 input[] = {
+    0xff, 0x15, 0x34, 0x12, 0x00, 0x00, /* call [rip + 0x1234]          */
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  guint8 expected_output[] = {
+    0x50,                               /* push rax                     */
+    0x48, 0x8d, 0x05, 0x00, 0x00, 0x00, /* lea rax, [rip + <return>]    */
+          0x00,
+    0x48, 0x87, 0x04, 0x24,             /* xchg qword [rsp], rax        */
+    0x50,                               /* push rax                     */
+    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]      */
+          0x00,
+    0x48, 0x8b, 0x40, 0x00,             /* mov rax, qword [rax]         */
+    0x48, 0x87, 0x04, 0x24,             /* xchg qword [rsp], rax        */
+    0xc3,                               /* ret                          */
+    /* return: */
+  };
+  const GumAddress return_address = output + sizeof (expected_output);
+  TestSlotPool pool;
+  GumMetalArray log;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 4, return_address - (output + 8));
+  put_s32 (expected_output + 16, pool.base - (output + 20));
+
+  gum_metal_array_init (&log, sizeof (GumX86Reference));
+  fixture->cw.reference_log = &log;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_UNIX);
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 6 + 0x1234);
+
+  g_assert_cmpuint (log.length, ==, 2);
+  assert_reference_equals (&log, 0, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      output + 16, output + 20, pool.base);
+  assert_reference_equals (&log, 1, GUM_X86_REFERENCE_PC_RELATIVE, 4,
+      output + 4, output + 8, return_address);
+
+  fixture->cw.reference_log = NULL;
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (jcc_near_outside_block_with_slotted_addressing)
+{
+  const guint8 input[] = {
+    0x0f, 0x84, 0xda, 0x00, 0x00, 0x00, /* jz +218                  */
+    0xc3                                /* retn                     */
+  };
+  const GumAddress output = GUM_ADDRESS (fixture->output);
+  guint8 expected_output[] = {
+    0x74, 0x02,                         /* jz is_true               */
+    0xeb, 0x08,                         /* jmp is_false             */
+  /* is_true: */
+    0xff, 0x25, 0x00, 0x00, 0x00, 0x00, /* jmp qword [rip + <slot>] */
+    0x0f, 0x0b,                         /* ud2                      */
+  /* is_false: */
+    0xc3                                /* retn                     */
+  };
+  TestSlotPool pool;
+
+  use_slotted_addressing (fixture, &pool);
+  put_s32 (expected_output + 6, pool.base - (output + 10));
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_all (&fixture->rl);
+  gum_x86_writer_flush (&fixture->cw);
+  assert_output_equals (expected_output);
+
+  g_assert_cmphex (pool.values[0], ==, GUM_ADDRESS (input) + 6 + 218);
+}
+
+static void
+use_slotted_addressing (TestRelocatorFixture * fixture,
+                        TestSlotPool * pool)
+{
+  pool->base = GUM_ADDRESS (fixture->output) + 0x800;
+  pool->n_values = 0;
+
+  fixture->cw.addressing = GUM_X86_ADDRESSING_SLOTTED;
+  fixture->cw.slot_func = test_slot_pool_take;
+  fixture->cw.slot_data = pool;
+}
+
+static GumAddress
+test_slot_pool_take (GumX86Writer * writer,
+                     GumAddress value,
+                     gpointer user_data)
+{
+  TestSlotPool * pool = user_data;
+  guint index;
+
+  index = pool->n_values++;
+  pool->values[index] = value;
+
+  return pool->base + (index * sizeof (GumAddress));
+}
+
+static void
+put_s32 (guint8 * code,
+         gint64 value)
+{
+  gint32 raw = GINT32_TO_LE ((gint32) value);
+
+  memcpy (code, &raw, sizeof (raw));
 }
 
 static void
