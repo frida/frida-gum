@@ -651,16 +651,11 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
   }
   else
   {
-    if (src->subtracted)
-    {
-      /* FIXME: 'LDR Rt, [Rn, -Rm, #x]' not yet supported. */
-      gum_arm_writer_put_breakpoint (ctx->output);
-      return TRUE;
-    }
-
     /* Handle 'LDR Rt, [Rn, Rm, lsl #x]' */
     gum_arm_relocator_put_original_value (ctx, target, src->mem.index,
         src->shift.type, src->shift.value, pushed_size);
+    if (src->subtracted)
+      gum_arm_writer_put_rsb_reg_reg_imm (ctx->output, target, target, 0);
 
     gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
   }
