@@ -13,6 +13,8 @@ G_BEGIN_DECLS
 
 G_GNUC_INTERNAL void _gum_arm_writer_log_pending_literals (
     GumArmWriter * self, GumMetalArray * log);
+G_GNUC_INTERNAL void _gum_arm_writer_put_address (GumArmWriter * self,
+    GumAddress address);
 
 G_END_DECLS
 

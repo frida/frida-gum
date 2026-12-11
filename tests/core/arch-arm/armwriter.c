@@ -12,6 +12,7 @@ TESTLIST_BEGIN (armwriter)
   TESTENTRY (literals_should_be_logged_by_kind)
   TESTENTRY (branch_imm_should_be_logged)
   TESTENTRY (absolute_call_addressing_should_load_target)
+  TESTENTRY (put_address_should_be_logged)
   TESTENTRY (commit_literals_should_branch_over_pool)
   TESTENTRY (commit_literals_without_literals_should_be_noop)
   TESTENTRY (far_branch_should_not_touch_stack)
@@ -137,6 +138,29 @@ TESTCASE (absolute_call_addressing_should_load_target)
   g_assert_cmpuint (r->kind, ==, GUM_ARM_REFERENCE_ADDRESS_LITERAL);
   g_assert_cmphex (r->pc, ==, base + 12);
   g_assert_cmphex (r->target, ==, 0x10040);
+
+  gum_metal_array_free (&log);
+}
+
+TESTCASE (put_address_should_be_logged)
+{
+  GumAddress base = GUM_ADDRESS (fixture->output);
+  GumMetalArray log;
+  const GumArmReference * r;
+
+  gum_metal_array_init (&log, sizeof (GumArmReference));
+  fixture->aw.reference_log = &log;
+
+  gum_arm_writer_put_nop (&fixture->aw);
+  _gum_arm_writer_put_address (&fixture->aw, 0x10041);
+  gum_arm_writer_flush (&fixture->aw);
+  g_assert_cmphex (fixture->output[1], ==, 0x10041);
+
+  g_assert_cmpuint (log.length, ==, 1);
+  r = gum_metal_array_element_at (&log, 0);
+  g_assert_cmpuint (r->kind, ==, GUM_ARM_REFERENCE_ADDRESS_LITERAL);
+  g_assert_cmphex (r->pc, ==, base + 4);
+  g_assert_cmphex (r->target, ==, 0x10041);
 
   gum_metal_array_free (&log);
 }

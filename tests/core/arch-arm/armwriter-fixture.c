@@ -5,6 +5,7 @@
  */
 
 #include "gumarmwriter.h"
+#include "gumarmwriter-priv.h"
 
 #include "gumarmreg.h"
 #include "testutil.h"
