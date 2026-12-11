@@ -198,11 +198,15 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (clone_fork_child_should_start_unfollowed)
   TESTENTRY (clone_vfork_child_should_start_unfollowed)
   TESTENTRY (vfork_child_should_leave_parent_intact)
+  TESTENTRY (vfork_child_should_start_unfollowed)
+  TESTENTRY (vfork_child_should_be_able_to_exit)
+  TESTENTRY (vfork_child_should_be_able_to_exec)
   TESTENTRY (plt_tail_calls_should_return_to_own_callers)
 # if GLIB_SIZEOF_VOID_P == 4
   TESTENTRY (sysenter_should_pass_arguments_intact)
   TESTENTRY (sysenter_should_return_to_own_callers)
   TESTENTRY (plt_tail_calls_and_sysenter_should_alternate)
+  TESTENTRY (sysenter_vfork_child_should_start_unfollowed)
 # endif
 #endif
   TESTENTRY (unfollow_should_handle_terminated_thread)
@@ -512,6 +516,8 @@ typedef struct _Clone3Args Clone3Args;
 typedef glong (* Clone3SpawnFunc) (Clone3Args * args,
     volatile guint * child_ran);
 typedef glong (* VforkSpawnFunc) (volatile guint * child_ran);
+typedef guint (* VforkIssueFunc) (gpointer vsyscall);
+typedef enum _TestVforkAction TestVforkAction;
 typedef struct _ChildTls ChildTls;
 # if GLIB_SIZEOF_VOID_P == 4
 typedef glong (* VsyscallInvokeFunc) (gpointer vsyscall, glong nr, glong a,
@@ -528,6 +534,12 @@ struct _Clone3Args
   guint64 stack;
   guint64 stack_size;
   guint64 tls;
+};
+
+enum _TestVforkAction
+{
+  TEST_VFORK_EXIT,
+  TEST_VFORK_EXEC
 };
 
 struct _ChildTls
@@ -559,6 +571,14 @@ static gpointer run_stalked_loop (gpointer data);
 #ifdef HAVE_LINUX
 static gpointer run_spawned_thread (gpointer data);
 static gint run_forked_child (GumStalker * stalker);
+static void test_vfork_child (TestStalkerFixture * fixture,
+    const guint8 * issuer_code, gsize issuer_size, gpointer vsyscall,
+    gsize child_start, gsize child_end);
+static void test_vfork_from_c (TestStalkerFixture * fixture,
+    TestVforkAction action);
+static gint issue_vfork (TestVforkAction action, guint * canary);
+static void assert_no_compile_events_in (TestStalkerFixture * fixture,
+    gconstpointer start, gconstpointer end);
 static gpointer child_tls_init (ChildTls * tls);
 static void await_thread_exit (volatile gint * tid);
 static void assert_child_exited_with_status (glong pid, gint expected_status);
@@ -1047,7 +1067,134 @@ static const guint8 vfork_spawner_code[] = {
 #endif
 };
 
+static const guint8 vfork_issuer_code[] = {
+#if GLIB_SIZEOF_VOID_P == 8
+  0x53,                                     /* push rbx              */
+  0x41, 0x54,                               /* push r12              */
+  0x41, 0x55,                               /* push r13              */
+  0x41, 0x56,                               /* push r14              */
+  0xbb, 0x33, 0x00, 0x00, 0x00,             /* mov ebx, 0x33         */
+  0x41, 0xbc, 0x66, 0x00, 0x00, 0x00,       /* mov r12d, 0x66        */
+  0x41, 0xbd, 0x99, 0x00, 0x00, 0x00,       /* mov r13d, 0x99        */
+  0x41, 0xbe, 0xbb, 0x00, 0x00, 0x00,       /* mov r14d, 0xbb        */
+  0xb8, 0x3a, 0x00, 0x00, 0x00,             /* mov eax, __NR_vfork   */
+  0x0f, 0x05,                               /* syscall               */
+  0x48, 0x85, 0xc0,                         /* test rax, rax         */
+  0x75, 0x17,                               /* jnz parent            */
+  0xbb, 0x01, 0x00, 0x00, 0x00,             /* mov ebx, 1            */
+  0x41, 0xbc, 0x01, 0x00, 0x00, 0x00,       /* mov r12d, 1           */
+  0xb8, 0x3c, 0x00, 0x00, 0x00,             /* mov eax, __NR_exit    */
+  0xbf, 0x2a, 0x00, 0x00, 0x00,             /* mov edi, 42           */
+  0x0f, 0x05,                               /* syscall               */
+  0x31, 0xc0,                               /* parent: xor eax, eax  */
+  0x48, 0x83, 0xfb, 0x33,                   /* cmp rbx, 0x33         */
+  0x74, 0x03,                               /* je 1f                 */
+  0x83, 0xc8, 0x01,                         /* or eax, 1             */
+  0x49, 0x83, 0xfc, 0x66,                   /* 1: cmp r12, 0x66      */
+  0x74, 0x03,                               /* je 2f                 */
+  0x83, 0xc8, 0x02,                         /* or eax, 2             */
+  0x49, 0x81, 0xfd, 0x99, 0x00, 0x00, 0x00, /* 2: cmp r13, 0x99      */
+  0x74, 0x03,                               /* je 3f                 */
+  0x83, 0xc8, 0x04,                         /* or eax, 4             */
+  0x49, 0x81, 0xfe, 0xbb, 0x00, 0x00, 0x00, /* 3: cmp r14, 0xbb      */
+  0x74, 0x03,                               /* je 4f                 */
+  0x83, 0xc8, 0x08,                         /* or eax, 8             */
+  0x41, 0x5e,                               /* 4: pop r14            */
+  0x41, 0x5d,                               /* pop r13               */
+  0x41, 0x5c,                               /* pop r12               */
+  0x5b,                                     /* pop rbx               */
+  0xc3,                                     /* ret                   */
+#else
+  0x53,                                     /* push ebx              */
+  0x56,                                     /* push esi              */
+  0x57,                                     /* push edi              */
+  0x55,                                     /* push ebp              */
+  0xbb, 0x33, 0x00, 0x00, 0x00,             /* mov ebx, 0x33         */
+  0xbe, 0x66, 0x00, 0x00, 0x00,             /* mov esi, 0x66         */
+  0xbf, 0x99, 0x00, 0x00, 0x00,             /* mov edi, 0x99         */
+  0xbd, 0xbb, 0x00, 0x00, 0x00,             /* mov ebp, 0xbb         */
+  0xb8, 0xbe, 0x00, 0x00, 0x00,             /* mov eax, __NR_vfork   */
+  0xcd, 0x80,                               /* int 0x80              */
+  0x85, 0xc0,                               /* test eax, eax         */
+  0x75, 0x16,                               /* jnz parent            */
+  0xbf, 0x01, 0x00, 0x00, 0x00,             /* mov edi, 1            */
+  0xbe, 0x01, 0x00, 0x00, 0x00,             /* mov esi, 1            */
+  0xb8, 0x01, 0x00, 0x00, 0x00,             /* mov eax, __NR_exit    */
+  0xbb, 0x2a, 0x00, 0x00, 0x00,             /* mov ebx, 42           */
+  0xcd, 0x80,                               /* int 0x80              */
+  0x31, 0xc0,                               /* parent: xor eax, eax  */
+  0x83, 0xfb, 0x33,                         /* cmp ebx, 0x33         */
+  0x74, 0x03,                               /* je 1f                 */
+  0x83, 0xc8, 0x01,                         /* or eax, 1             */
+  0x83, 0xfe, 0x66,                         /* 1: cmp esi, 0x66      */
+  0x74, 0x03,                               /* je 2f                 */
+  0x83, 0xc8, 0x02,                         /* or eax, 2             */
+  0x81, 0xff, 0x99, 0x00, 0x00, 0x00,       /* 2: cmp edi, 0x99      */
+  0x74, 0x03,                               /* je 3f                 */
+  0x83, 0xc8, 0x04,                         /* or eax, 4             */
+  0x81, 0xfd, 0xbb, 0x00, 0x00, 0x00,       /* 3: cmp ebp, 0xbb      */
+  0x74, 0x03,                               /* je 4f                 */
+  0x83, 0xc8, 0x08,                         /* or eax, 8             */
+  0x5d,                                     /* 4: pop ebp            */
+  0x5f,                                     /* pop edi               */
+  0x5e,                                     /* pop esi               */
+  0x5b,                                     /* pop ebx               */
+  0xc3,                                     /* ret                   */
+#endif
+};
+
+#if GLIB_SIZEOF_VOID_P == 8
+# define VFORK_ISSUER_CHILD_START 0x2a
+# define VFORK_ISSUER_CHILD_END 0x41
+#else
+# define VFORK_ISSUER_CHILD_START 0x23
+# define VFORK_ISSUER_CHILD_END 0x39
+#endif
+
 #if GLIB_SIZEOF_VOID_P == 4
+static const guint8 sysenter_vfork_issuer_code[] = {
+  0x53,                                     /* push ebx              */
+  0x56,                                     /* push esi              */
+  0x57,                                     /* push edi              */
+  0x55,                                     /* push ebp              */
+  0x8b, 0x7c, 0x24, 0x14,                   /* mov edi, [esp + 20]   */
+  0xbb, 0x33, 0x00, 0x00, 0x00,             /* mov ebx, 0x33         */
+  0xbe, 0x66, 0x00, 0x00, 0x00,             /* mov esi, 0x66         */
+  0xbd, 0xbb, 0x00, 0x00, 0x00,             /* mov ebp, 0xbb         */
+  0xb8, 0xbe, 0x00, 0x00, 0x00,             /* mov eax, __NR_vfork   */
+  0xff, 0xd7,                               /* call edi              */
+  0x85, 0xc0,                               /* test eax, eax         */
+  0x75, 0x1b,                               /* jnz parent            */
+  0x83, 0xec, 0x40,                         /* sub esp, 64           */
+  0xbe, 0x01, 0x00, 0x00, 0x00,             /* mov esi, 1            */
+  0xb8, 0x01, 0x00, 0x00, 0x00,             /* mov eax, __NR_exit    */
+  0xbb, 0x2a, 0x00, 0x00, 0x00,             /* mov ebx, 42           */
+  0xff, 0xd7,                               /* call edi              */
+  0xb8, 0x10, 0x00, 0x00, 0x00,             /* mov eax, 16           */
+  0xeb, 0x26,                               /* jmp done              */
+  0x31, 0xc0,                               /* parent: xor eax, eax  */
+  0x83, 0xfb, 0x33,                         /* cmp ebx, 0x33         */
+  0x74, 0x03,                               /* je 1f                 */
+  0x83, 0xc8, 0x01,                         /* or eax, 1             */
+  0x83, 0xfe, 0x66,                         /* 1: cmp esi, 0x66      */
+  0x74, 0x03,                               /* je 2f                 */
+  0x83, 0xc8, 0x02,                         /* or eax, 2             */
+  0x3b, 0x7c, 0x24, 0x14,                   /* 2: cmp edi, [esp + 20] */
+  0x74, 0x03,                               /* je 3f                 */
+  0x83, 0xc8, 0x04,                         /* or eax, 4             */
+  0x81, 0xfd, 0xbb, 0x00, 0x00, 0x00,       /* 3: cmp ebp, 0xbb      */
+  0x74, 0x03,                               /* je done               */
+  0x83, 0xc8, 0x08,                         /* or eax, 8             */
+  0x5d,                                     /* done: pop ebp         */
+  0x5f,                                     /* pop edi               */
+  0x5e,                                     /* pop esi               */
+  0x5b,                                     /* pop ebx               */
+  0xc3,                                     /* ret                   */
+};
+
+# define SYSENTER_VFORK_ISSUER_CHILD_START 0x22
+# define SYSENTER_VFORK_ISSUER_CHILD_END 0x3d
+
 static const guint8 vsyscall_invoker_code[] = {
   0x53,                                     /* push ebx              */
   0x8b, 0x44, 0x24, 0x0c,                   /* mov eax, [esp + 12]   */
@@ -1188,6 +1335,147 @@ TESTCASE (vfork_child_should_leave_parent_intact)
   g_assert_cmpint (ret, >, 0);
   assert_child_exited_with_status (ret, CHILD_EXIT_STATUS);
   g_assert_cmpuint (child_ran, ==, 1);
+}
+
+TESTCASE (vfork_child_should_start_unfollowed)
+{
+  test_vfork_child (fixture, vfork_issuer_code, sizeof (vfork_issuer_code),
+      NULL, VFORK_ISSUER_CHILD_START, VFORK_ISSUER_CHILD_END);
+}
+
+#if GLIB_SIZEOF_VOID_P == 4
+
+TESTCASE (sysenter_vfork_child_should_start_unfollowed)
+{
+  gpointer vsyscall;
+
+  vsyscall = find_sysenter_vsyscall ();
+  if (vsyscall == NULL)
+  {
+    g_print ("<skipping, vDSO does not use sysenter> ");
+    return;
+  }
+
+  test_vfork_child (fixture, sysenter_vfork_issuer_code,
+      sizeof (sysenter_vfork_issuer_code), vsyscall,
+      SYSENTER_VFORK_ISSUER_CHILD_START, SYSENTER_VFORK_ISSUER_CHILD_END);
+}
+
+#endif
+
+static void
+test_vfork_child (TestStalkerFixture * fixture,
+                  const guint8 * issuer_code,
+                  gsize issuer_size,
+                  gpointer vsyscall,
+                  gsize child_start,
+                  gsize child_end)
+{
+  const guint8 * code;
+  VforkIssueFunc issue;
+  guint corrupted_regs;
+  int status;
+
+  code = test_stalker_fixture_dup_code (fixture, issuer_code, issuer_size);
+  issue = GUM_POINTER_TO_FUNCPTR (VforkIssueFunc, code);
+
+  fixture->sink->mask = GUM_COMPILE;
+  gum_stalker_follow_me (fixture->stalker, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  corrupted_regs = issue (vsyscall);
+  g_assert_true (gum_stalker_is_following_me (fixture->stalker));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (waitpid (-1, &status, 0), >, 0);
+  g_assert_true (WIFEXITED (status));
+  g_assert_cmpint (WEXITSTATUS (status), ==, CHILD_EXIT_STATUS);
+
+  g_assert_cmpuint (corrupted_regs, ==, 0);
+
+  assert_no_compile_events_in (fixture, code + child_start, code + child_end);
+
+  g_assert_false (gum_stalker_is_following_me (fixture->stalker));
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+}
+
+TESTCASE (vfork_child_should_be_able_to_exit)
+{
+  test_vfork_from_c (fixture, TEST_VFORK_EXIT);
+}
+
+TESTCASE (vfork_child_should_be_able_to_exec)
+{
+  test_vfork_from_c (fixture, TEST_VFORK_EXEC);
+}
+
+static void
+test_vfork_from_c (TestStalkerFixture * fixture,
+                   TestVforkAction action)
+{
+  guint canary = 0x1234;
+  gint status;
+  const guint8 * exit_impl = GUM_FUNCPTR_TO_POINTER (_exit);
+  const guint8 * execve_impl = GUM_FUNCPTR_TO_POINTER (execve);
+
+  fixture->sink->mask = GUM_COMPILE;
+  gum_stalker_follow_me (fixture->stalker, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  status = issue_vfork (action, &canary);
+  g_assert_true (gum_stalker_is_following_me (fixture->stalker));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_false (gum_stalker_is_following_me (fixture->stalker));
+  g_assert_cmpuint (canary, ==, 0x1234);
+  g_assert_true (WIFEXITED (status));
+  g_assert_cmpint (WEXITSTATUS (status), ==, CHILD_EXIT_STATUS);
+  assert_no_compile_events_in (fixture, exit_impl, exit_impl + 1);
+  assert_no_compile_events_in (fixture, execve_impl, execve_impl + 1);
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+}
+
+STALKED_CODE static gint
+issue_vfork (TestVforkAction action,
+             guint * canary)
+{
+  pid_t pid;
+  int status;
+
+  pid = vfork ();
+  if (pid == 0)
+  {
+    if (action == TEST_VFORK_EXEC)
+    {
+      char * argv[] = { "/nonexistent", NULL };
+
+      execve (argv[0], argv, environ);
+    }
+
+    _exit (CHILD_EXIT_STATUS);
+  }
+
+  *canary ^= 0x5555;
+  waitpid (pid, &status, 0);
+  *canary ^= 0x5555;
+
+  return status;
+}
+
+static void
+assert_no_compile_events_in (TestStalkerFixture * fixture,
+                             gconstpointer start,
+                             gconstpointer end)
+{
+  GumMetalArray * events = fixture->sink->events;
+  guint i;
+
+  for (i = 0; i != events->length; i++)
+  {
+    const GumEvent * ev = gum_metal_array_element_at (events, i);
+    const guint8 * block_start = ev->compile.start;
+
+    g_assert_false (block_start >= (const guint8 *) start &&
+        block_start < (const guint8 *) end);
+  }
 }
 
 #if GLIB_SIZEOF_VOID_P == 4
