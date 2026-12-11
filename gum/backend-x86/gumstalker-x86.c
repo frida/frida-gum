@@ -6913,6 +6913,10 @@ gum_exec_block_put_clone_check (GumExecBlock * block,
       -__NR_clone3);
   gum_x86_writer_put_jcc_short_label (cw, GUM_X86_INS_JXCXZ, is_clone,
       GUM_NO_HINT);
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XCX, GUM_X86_XAX,
+      -__NR_vfork);
+  gum_x86_writer_put_jcc_short_label (cw, GUM_X86_INS_JXCXZ, is_clone,
+      GUM_NO_HINT);
   gum_exec_ctx_write_unspill (ctx, GUM_X86_XCX, cw);
   gum_x86_writer_put_jmp_near_label (cw, not_clone);
 
