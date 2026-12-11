@@ -15,6 +15,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (pc_relative_ldr_negative_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_reg_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_reg_shift_should_be_rewritten)
+  TESTENTRY (pc_relative_ldr_reg_rrx_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_into_pc_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_into_pc_with_shift_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_into_pc_with_sp_index_should_see_original_sp)
@@ -30,6 +31,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (pc_relative_ldrh_cond_should_be_rewritten)
   TESTENTRY (pc_relative_str_reg_should_be_rewritten)
   TESTENTRY (pc_relative_str_reg_shift_should_be_rewritten)
+  TESTENTRY (pc_relative_str_reg_rrx_should_be_rewritten)
   TESTENTRY (pc_relative_str_reg_negative_should_be_rewritten)
   TESTENTRY (pc_relative_str_reg_should_avoid_operands_for_scratch)
   TESTENTRY (pc_relative_str_imm_should_be_rewritten)
@@ -43,6 +45,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (pc_relative_add_with_pc_on_lhs_should_be_rewritten)
   TESTENTRY (pc_relative_add_with_pc_on_rhs_should_be_rewritten)
   TESTENTRY (pc_relative_add_lsl_should_be_rewritten)
+  TESTENTRY (pc_relative_add_rrx_should_be_rewritten)
   TESTENTRY (pc_relative_add_imm_should_be_rewritten)
   TESTENTRY (pc_relative_add_imm_ror_should_be_rewritten)
   TESTENTRY (pc_relative_add_with_two_registers_should_be_rewritten)
@@ -63,6 +66,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (pc_relative_sub_shift_imm_should_be_rewritten)
   TESTENTRY (pc_relative_sub_pc_shift_reg_should_be_rewritten)
   TESTENTRY (pc_relative_sub_shift_reg_should_be_rewritten)
+  TESTENTRY (pc_relative_sub_rrx_should_be_rewritten)
   TESTENTRY (pc_relative_sub_into_pc_with_sp_should_see_original_sp)
   TESTENTRY (pc_relative_sub_pc_from_sp_into_pc_should_see_original_sp)
   TESTENTRY (pc_relative_sub_into_sp_should_not_compute_in_sp)
@@ -91,6 +95,9 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (relocated_sub_rm_from_pc_should_match_native)
   TESTENTRY (relocated_sub_pc_from_rn_should_match_native)
   TESTENTRY (relocated_sub_into_sp_should_match_native)
+  TESTENTRY (relocated_ldr_with_rrx_index_should_match_native)
+  TESTENTRY (relocated_add_with_rrx_should_match_native)
+  TESTENTRY (relocated_sub_with_rrx_should_match_native)
 #endif
 TESTLIST_END ()
 
@@ -233,6 +240,7 @@ struct _ArmProof
   gpointer extra_page;
   guint32 pc;
   guint32 sp;
+  guint32 flags;
   guint32 landing;
 };
 
@@ -321,6 +329,23 @@ TESTCASE (pc_relative_ldr_reg_shift_should_be_rewritten)
       0xe2833c08,               /* add r3, r3, <0x08 >>> 0xc*2> */
       0xe2833008,               /* add r3, r3, #8               */
       0xe5933000,               /* ldr r3, [r3]                 */
+    }, 4,
+    -1, -1,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_ldr_reg_rrx_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_LDR,
+    { 0xe79f0061 }, 1,          /* ldr r0, [pc, r1, rrx] */
+    {
+      0xe1a00061,               /* rrx r0, r1            */
+      0xe2800c08,               /* add r0, r0, #8, #24   */
+      0xe2800008,               /* add r0, r0, #8        */
+      0xe5900000                /* ldr r0, [r0]          */
     }, 4,
     -1, -1,
     -1, -1
@@ -620,6 +645,25 @@ TESTCASE (pc_relative_str_reg_shift_should_be_rewritten)
   branch_scenario_execute (&bs, fixture);
 }
 
+TESTCASE (pc_relative_str_reg_rrx_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_STR,
+    { 0xe78f1062 }, 1,          /* str r1, [pc, r2, rrx] */
+    {
+      0xe92d0001,               /* push {r0}             */
+      0xe1a00062,               /* rrx r0, r2            */
+      0xe2800c08,               /* add r0, r0, #8, #24   */
+      0xe2800008,               /* add r0, r0, #8        */
+      0xe5801000,               /* str r1, [r0]          */
+      0xe8bd0001                /* pop {r0}              */
+    }, 6,
+    -1, -1,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
 TESTCASE (pc_relative_str_reg_negative_should_be_rewritten)
 {
   BranchScenario bs = {
@@ -856,6 +900,23 @@ TESTCASE (pc_relative_add_lsl_should_be_rewritten)
       0xe58d1004,               /* str r1, [sp, #4]             */
       0xe8bd8002,               /* pop {r1, pc}                 */
     }, 6,
+    -1, -1,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
+TESTCASE (pc_relative_add_rrx_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_ADD,
+    { 0xe08f3061 }, 1,          /* add r3, pc, r1, rrx */
+    {
+      0xe2813000,               /* add r3, r1, #0      */
+      0xe1a03063,               /* rrx r3, r3          */
+      0xe2833c08,               /* add r3, r3, #8, #24 */
+      0xe2833008                /* add r3, r3, #8      */
+    }, 4,
     -1, -1,
     -1, -1
   };
@@ -1220,6 +1281,23 @@ TESTCASE (pc_relative_sub_shift_reg_should_be_rewritten)
   branch_scenario_execute (&bs, fixture);
 }
 
+TESTCASE (pc_relative_sub_rrx_should_be_rewritten)
+{
+  BranchScenario bs = {
+    ARM_INS_SUB,
+    { 0xe04f3061 }, 1,          /* sub r3, pc, r1, rrx */
+    {
+      0xe1a03061,               /* rrx r3, r1          */
+      0xe2633000,               /* rsb r3, r3, #0      */
+      0xe2833c08,               /* add r3, r3, #8, #24 */
+      0xe2833008                /* add r3, r3, #8      */
+    }, 4,
+    -1, -1,
+    -1, -1
+  };
+  branch_scenario_execute (&bs, fixture);
+}
+
 TESTCASE (pc_relative_sub_into_pc_with_sp_should_see_original_sp)
 {
   BranchScenario bs = {
@@ -1571,6 +1649,39 @@ TESTCASE (relocated_sub_into_sp_should_match_native)
   arm_proof_finalize (&proof);
 }
 
+TESTCASE (relocated_ldr_with_rrx_index_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe79f3061, PROOF_RESULT_R3, 0);
+  proof.flags = 0x20000000;
+  arm_proof_store_at (&proof, proof.pc + 0x80000000 + 0x800, 0x13371337);
+  g_assert_cmphex (arm_proof_run (&proof, 0x1000), ==, 0x13371337);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_add_with_rrx_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe08f3061, PROOF_RESULT_R3, 0);
+  proof.flags = 0x20000000;
+  g_assert_cmphex (arm_proof_run (&proof, 0x1000), ==,
+      proof.pc + 0x80000800);
+  arm_proof_finalize (&proof);
+}
+
+TESTCASE (relocated_sub_with_rrx_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe04f3061, PROOF_RESULT_R3, 0);
+  proof.flags = 0x20000000;
+  g_assert_cmphex (arm_proof_run (&proof, 0x1000), ==,
+      proof.pc - 0x80000800);
+  arm_proof_finalize (&proof);
+}
+
 #endif
 
 static void
@@ -1771,6 +1882,7 @@ arm_proof_init (ArmProof * proof,
     0xe92d4010, /* push {r4, lr}       */
     0xe1a0400d, /* mov r4, sp          */
     0xe1a0d000, /* mov sp, r0          */
+    0xe128f002, /* msr apsr_nzcvq, r2  */
     insn,
     results[result],
     0xe1a0d004, /* mov sp, r4          */
@@ -1785,19 +1897,20 @@ arm_proof_init (ArmProof * proof,
   proof->fixture = fixture;
   proof->page_size = gum_query_page_size ();
   proof->extra_page = NULL;
+  proof->flags = 0;
 
   proof->native = gum_memory_allocate (NULL, proof->page_size,
       proof->page_size, GUM_PAGE_RW);
   memcpy (proof->native, harness, sizeof (harness));
   gum_memory_mark_code (proof->native, sizeof (harness));
-  proof->pc = GPOINTER_TO_SIZE (proof->native) + (3 * sizeof (guint32)) + 8;
-  proof->landing = GPOINTER_TO_SIZE (proof->native) + (8 * sizeof (guint32));
+  proof->pc = GPOINTER_TO_SIZE (proof->native) + (4 * sizeof (guint32)) + 8;
+  proof->landing = GPOINTER_TO_SIZE (proof->native) + (9 * sizeof (guint32));
 
   proof->relocated = gum_memory_allocate (NULL, proof->page_size,
       proof->page_size, GUM_PAGE_RW);
   gum_arm_writer_reset (&fixture->aw, proof->relocated);
   gum_arm_relocator_init (&fixture->rl, proof->native, &fixture->aw);
-  for (i = 0; i != 7; i++)
+  for (i = 0; i != 8; i++)
   {
     if (gum_arm_relocator_read_one (&fixture->rl, NULL) == 0)
       break;
@@ -1834,7 +1947,7 @@ arm_proof_land_at (ArmProof * proof,
   memset (arm_proof_allocate_at (proof, address), 0xff, proof->page_size);
 
   landing = GSIZE_TO_POINTER (address);
-  memcpy (landing, proof->native + 8, 3 * sizeof (guint32));
+  memcpy (landing, proof->native + 9, 3 * sizeof (guint32));
   gum_memory_mark_code (landing, 3 * sizeof (guint32));
 }
 
@@ -1867,15 +1980,16 @@ static guint32
 arm_proof_run (ArmProof * proof,
                guint32 r1)
 {
-  guint32 (* run) (guint32 sp, guint32 r1);
+  guint32 (* run) (guint32 sp, guint32 r1, guint32 flags);
   guint32 native_result, relocated_result;
 
-  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32), proof->native);
-  native_result = run (proof->sp, r1);
+  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32, guint32),
+      proof->native);
+  native_result = run (proof->sp, r1, proof->flags);
 
-  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32),
+  run = GUM_POINTER_TO_FUNCPTR (guint32 (*) (guint32, guint32, guint32),
       proof->relocated);
-  relocated_result = run (proof->sp, r1);
+  relocated_result = run (proof->sp, r1, proof->flags);
 
   g_assert_cmphex (relocated_result, ==, native_result);
 
