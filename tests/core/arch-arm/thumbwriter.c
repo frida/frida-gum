@@ -38,6 +38,9 @@ TESTLIST_BEGIN (thumbwriter)
   TESTENTRY (vpop_range)
   TESTENTRY (ldr_u32)
   TESTENTRY (ldr_u32_at_unaligned_pc_in_large_block)
+  TESTENTRY (ldr_pc_u32_without_thumb2)
+  TESTENTRY (ldr_high_reg_u32_at_unaligned_pc_without_thumb2)
+  TESTENTRY (literals_do_not_split_arm_excursion)
   TESTENTRY (literals_do_not_split_wide_instruction)
   TESTENTRY (literals_do_not_separate_short_branch_from_label)
   TESTENTRY (literals_do_not_hijack_label)
@@ -50,6 +53,8 @@ TESTLIST_BEGIN (thumbwriter)
   TESTENTRY (far_branch_should_reach_target_without_thumb2)
   TESTENTRY (far_call_should_return_from_target)
   TESTENTRY (far_call_should_return_from_target_without_thumb2)
+  TESTENTRY (ldr_high_reg_should_load_value_without_thumb2)
+  TESTENTRY (ldr_pc_should_reach_target_without_thumb2)
 #endif
   TESTENTRY (ldr_reg_reg_offset)
   TESTENTRY (ldr_reg_reg)
@@ -93,6 +98,9 @@ enum _FarTransfer
 };
 
 static void gum_emit_ldr_in_large_block (gpointer mem, gpointer user_data);
+static void gum_emit_ldr_high_reg_without_thumb2 (gpointer mem,
+    gpointer user_data);
+static void gum_emit_ldr_pc_without_thumb2 (gpointer mem, gpointer user_data);
 static void assert_far_transfer_reaches_target (FarTransfer transfer,
     GumCpuFeatures cpu_features);
 #endif
@@ -532,6 +540,62 @@ TESTCASE (ldr_u32_at_unaligned_pc_in_large_block)
   g_assert_cmphex (*((guint32 *) literal), ==, 0x1337);
 }
 
+TESTCASE (ldr_pc_u32_without_thumb2)
+{
+  fixture->tw.cpu_features = 0;
+  gum_thumb_writer_put_ldr_reg_u32 (&fixture->tw, ARM_REG_PC, 0x1235);
+  gum_thumb_writer_flush (&fixture->tw);
+  g_assert_cmpuint (gum_thumb_writer_offset (&fixture->tw), ==, 12);
+  assert_output_n_equals (0, 0x4778); /* bx pc */
+  assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
+  assert_output_word_n_equals (2, 0xe51ff004); /* ldr pc, [pc, #-4] */
+  assert_output_word_n_equals (4, 0x1235);
+}
+
+TESTCASE (ldr_high_reg_u32_at_unaligned_pc_without_thumb2)
+{
+  GumAddress start = fixture->tw.pc;
+
+  fixture->tw.cpu_features = 0;
+  gum_thumb_writer_put_nop (&fixture->tw);
+  gum_thumb_writer_put_ldr_reg_u32 (&fixture->tw, ARM_REG_R12, 0x1337);
+  gum_thumb_writer_flush (&fixture->tw);
+  g_assert_cmpuint (gum_thumb_writer_offset (&fixture->tw), ==, 24);
+  assert_output_n_equals (0, 0x46c0); /* mov r8, r8 */
+  assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
+  assert_output_n_equals (2, 0x4778); /* bx pc */
+  assert_output_n_equals (3, 0x46c0); /* mov r8, r8 */
+  assert_output_word_n_equals (4, 0xe59fc000); /* ldr r12, [pc] */
+  assert_output_word_n_equals (6, 0xe59ff000); /* ldr pc, [pc] */
+  assert_output_word_n_equals (8, 0x1337);
+  assert_output_word_n_equals (10, (start + 24) | 1);
+}
+
+TESTCASE (literals_do_not_split_arm_excursion)
+{
+  guint i;
+  guint16 ldr;
+  const guint8 * literal;
+
+  fixture->tw.cpu_features = 0;
+  gum_thumb_writer_put_ldr_reg_u32 (&fixture->tw, ARM_REG_R0, 0x1337);
+  for (i = 0; i != 369; i++)
+    gum_thumb_writer_put_nop (&fixture->tw);
+  gum_thumb_writer_put_ldr_reg_u32 (&fixture->tw, ARM_REG_PC, 0x1235);
+  g_assert_true (gum_thumb_writer_flush (&fixture->tw));
+
+  assert_output_n_equals (370, 0x4778); /* bx pc */
+  assert_output_n_equals (371, 0x46c0); /* mov r8, r8 */
+  assert_output_word_n_equals (372, 0xe51ff004); /* ldr pc, [pc, #-4] */
+  assert_output_word_n_equals (374, 0x1235);
+
+  ldr = GUINT16_FROM_LE (((guint16 *) fixture->output)[0]);
+  g_assert_cmphex (ldr & 0xff00, ==, 0x4800);
+
+  literal = (const guint8 *) fixture->output + 4 + ((ldr & 0xff) * 4);
+  g_assert_cmphex (*((guint32 *) literal), ==, 0x1337);
+}
+
 TESTCASE (literals_do_not_split_wide_instruction)
 {
   guint i;
@@ -704,6 +768,84 @@ TESTCASE (far_call_should_return_from_target)
 TESTCASE (far_call_should_return_from_target_without_thumb2)
 {
   assert_far_transfer_reaches_target (FAR_TRANSFER_CALL, 0);
+}
+
+TESTCASE (ldr_high_reg_should_load_value_without_thumb2)
+{
+  gsize page_size;
+  gpointer code;
+  gint (* impl) (void);
+
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  gum_memory_patch_code (code, page_size, gum_emit_ldr_high_reg_without_thumb2,
+      code);
+
+  impl = GSIZE_TO_POINTER (GPOINTER_TO_SIZE (code) | 1);
+  g_assert_cmpint (impl (), ==, 0x1337);
+
+  gum_memory_free (code, page_size);
+}
+
+static void
+gum_emit_ldr_high_reg_without_thumb2 (gpointer mem,
+                                      gpointer user_data)
+{
+  gpointer code = user_data;
+  GumThumbWriter tw;
+
+  gum_thumb_writer_init (&tw, mem);
+  tw.pc = GUM_ADDRESS (code);
+  tw.cpu_features = 0;
+
+  gum_thumb_writer_put_push_regs (&tw, 2, ARM_REG_R4, ARM_REG_LR);
+  gum_thumb_writer_put_ldr_reg_u32 (&tw, ARM_REG_R12, 0x1300);
+  gum_thumb_writer_put_ldr_reg_u32 (&tw, ARM_REG_LR, 0x37);
+  gum_thumb_writer_put_mov_reg_reg (&tw, ARM_REG_R0, ARM_REG_R12);
+  gum_thumb_writer_put_mov_reg_reg (&tw, ARM_REG_R1, ARM_REG_LR);
+  gum_thumb_writer_put_instruction (&tw, 0x1840); /* adds r0, r0, r1 */
+  gum_thumb_writer_put_pop_regs (&tw, 2, ARM_REG_R4, ARM_REG_PC);
+
+  gum_thumb_writer_clear (&tw);
+}
+
+TESTCASE (ldr_pc_should_reach_target_without_thumb2)
+{
+  gsize page_size;
+  gpointer code;
+  gint (* impl) (void);
+
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
+  gum_memory_patch_code (code, page_size, gum_emit_ldr_pc_without_thumb2,
+      code);
+
+  impl = GSIZE_TO_POINTER (GPOINTER_TO_SIZE (code) | 1);
+  g_assert_cmpint (impl (), ==, 42);
+
+  gum_memory_free (code, page_size);
+}
+
+static void
+gum_emit_ldr_pc_without_thumb2 (gpointer mem,
+                                gpointer user_data)
+{
+  gpointer code = user_data;
+  GumThumbWriter tw;
+  guint16 * target = (guint16 *) mem + 64;
+
+  target[0] = GUINT16_TO_LE (0x202a); /* movs r0, #42 */
+  target[1] = GUINT16_TO_LE (0x4770); /* bx lr        */
+
+  gum_thumb_writer_init (&tw, mem);
+  tw.pc = GUM_ADDRESS (code);
+  tw.cpu_features = 0;
+
+  gum_thumb_writer_put_nop (&tw);
+  gum_thumb_writer_put_ldr_reg_u32 (&tw, ARM_REG_PC,
+      GPOINTER_TO_SIZE ((guint16 *) code + 64) | 1);
+
+  gum_thumb_writer_clear (&tw);
 }
 
 static void
