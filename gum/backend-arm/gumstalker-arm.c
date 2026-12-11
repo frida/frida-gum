@@ -7075,9 +7075,19 @@ gum_exec_block_write_thumb_link_site (GumExecBlock * block,
 
   gum_thumb_writer_commit_literals (cw);
 
-  if (cw->pc % 4 != 0)
-    gum_thumb_writer_put_nop (cw);
-  gum_thumb_writer_put_instruction_wide (cw, 0xf8df, 0xf000); /* ldr pc, [pc] */
+  if ((cw->cpu_features & GUM_CPU_THUMB2) == 0)
+  {
+    gum_thumb_writer_put_arm_veneer_entry (cw);
+    gum_thumb_writer_put_arm_instruction (cw,
+        0xe51ff004); /* ldr pc, [pc, #-4] */
+  }
+  else
+  {
+    if (cw->pc % 4 != 0)
+      gum_thumb_writer_put_nop (cw);
+    gum_thumb_writer_put_instruction_wide (cw,
+        0xf8df, 0xf000); /* ldr pc, [pc] */
+  }
   link_offset = cw->pc - GUM_ADDRESS (block->code_start);
   gum_thumb_writer_put_bytes (cw, (const guint8 *) &slow_code,
       sizeof (slow_code));
