@@ -1011,6 +1011,13 @@ static guint32 run_workload (const gchar * cache_dir,
 static guint32 run_workload_in_spans (const gchar * cache_dir,
     gsize span_size, guint32 preset, GumStalkerTransformer * transformer,
     GumStalkerObserver * observer, const GumMemoryRange * input);
+static guint32 run_growing_workload_in_spans (const gchar * cache_dir,
+    gsize span_size, guint32 preset, GumStalkerTransformer * transformer,
+    const GumMemoryRange * input);
+static guint32 run_workload_in_spans_with_growth_limit (
+    const gchar * cache_dir, gsize span_size, guint32 preset,
+    GumStalkerTransformer * transformer, GumStalkerObserver * observer,
+    const GumMemoryRange * input, gsize image_growth_limit);
 static GumStalker * make_span_stalker (const gchar * cache_dir,
     gsize span_size);
 static void resolve_workload_imports (const GumMemoryRange * input);
@@ -2545,8 +2552,8 @@ TESTCASE (cache_should_rebuild_image_after_growth)
       compress_with_preset (&input, CACHE_BASE_PRESET));
   before_growth = snapshot_cache_image_generations (cache_dir);
 
-  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
-      CACHE_DELTA_PRESET, transformer, NULL, &input), ==,
+  g_assert_cmpuint (run_growing_workload_in_spans (cache_dir,
+      CACHE_IMAGE_SPAN_SIZE, CACHE_DELTA_PRESET, transformer, &input), ==,
       compress_with_preset (&input, CACHE_DELTA_PRESET));
   after_growth = snapshot_cache_image_generations (cache_dir);
 
@@ -3751,8 +3758,8 @@ TESTCASE (cache_should_advance_generations)
   assert_cache_generation_exists (prefix, first - 1, FALSE);
   assert_cache_generation_exists (prefix, first, TRUE);
 
-  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
-      CACHE_DELTA_PRESET, transformer, NULL, &input), ==,
+  g_assert_cmpuint (run_growing_workload_in_spans (cache_dir,
+      CACHE_IMAGE_SPAN_SIZE, CACHE_DELTA_PRESET, transformer, &input), ==,
       compress_with_preset (&input, CACHE_DELTA_PRESET));
   g_assert_cmpuint (read_cache_generation (prefix), ==, first + 1);
   assert_cache_generation_exists (prefix, first, FALSE);
@@ -3808,8 +3815,8 @@ TESTCASE (cache_should_retry_failed_generation_removal)
   slot.oldest_generation = first - 1;
   write_cache_head_slot (head_path, current_index ^ 1, &slot);
 
-  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
-      CACHE_DELTA_PRESET, transformer, NULL, &input), ==,
+  g_assert_cmpuint (run_growing_workload_in_spans (cache_dir,
+      CACHE_IMAGE_SPAN_SIZE, CACHE_DELTA_PRESET, transformer, &input), ==,
       compress_with_preset (&input, CACHE_DELTA_PRESET));
   read_cache_head (head_path, &slot);
   g_assert_cmpuint (slot.generation, ==, first + 1);
@@ -4488,8 +4495,8 @@ TESTCASE (cache_should_write_image_as_elf_shared_object)
 
   sealed = FALSE;
 
-  g_assert_cmpuint (run_workload_in_spans (twin_dir, CACHE_IMAGE_SPAN_SIZE,
-      CACHE_DELTA_PRESET, transformer, NULL, &input), ==,
+  g_assert_cmpuint (run_growing_workload_in_spans (twin_dir,
+      CACHE_IMAGE_SPAN_SIZE, CACHE_DELTA_PRESET, transformer, &input), ==,
       compress_with_preset (&input, CACHE_DELTA_PRESET));
   assert_cache_images_are_wrapped (twin_dir);
   grown = snapshot_cache_images (twin_dir);
@@ -5660,8 +5667,8 @@ TESTCASE (cache_preset_helper)
 
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
-  g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
-      preset, transformer, NULL, &input), ==,
+  g_assert_cmpuint (run_growing_workload_in_spans (cache_dir,
+      CACHE_IMAGE_SPAN_SIZE, preset, transformer, &input), ==,
       compress_with_preset (&input, preset));
   g_object_unref (transformer);
 }
@@ -6998,10 +7005,35 @@ run_workload_in_spans (const gchar * cache_dir,
                        GumStalkerObserver * observer,
                        const GumMemoryRange * input)
 {
+  return run_workload_in_spans_with_growth_limit (cache_dir, span_size, preset,
+      transformer, observer, input, G_MAXSIZE);
+}
+
+static guint32
+run_growing_workload_in_spans (const gchar * cache_dir,
+                               gsize span_size,
+                               guint32 preset,
+                               GumStalkerTransformer * transformer,
+                               const GumMemoryRange * input)
+{
+  return run_workload_in_spans_with_growth_limit (cache_dir, span_size, preset,
+      transformer, NULL, input, 0);
+}
+
+static guint32
+run_workload_in_spans_with_growth_limit (const gchar * cache_dir,
+                                         gsize span_size,
+                                         guint32 preset,
+                                         GumStalkerTransformer * transformer,
+                                         GumStalkerObserver * observer,
+                                         const GumMemoryRange * input,
+                                         gsize image_growth_limit)
+{
   guint32 checksum;
   GumStalker * stalker;
 
   stalker = make_span_stalker (cache_dir, span_size);
+  _gum_stalker_set_cache_image_growth_limit (stalker, image_growth_limit);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   gum_stalker_set_observer (stalker, observer);
@@ -7094,8 +7126,8 @@ build_image_in_two_steps (const gchar * cache_dir,
   g_free (content);
   g_free (path);
 
-  g_assert_cmpuint (run_workload_in_spans (cache_dir, span_size,
-      CACHE_DELTA_PRESET, transformer, NULL, input), ==,
+  g_assert_cmpuint (run_growing_workload_in_spans (cache_dir, span_size,
+      CACHE_DELTA_PRESET, transformer, input), ==,
       compress_with_preset (input, CACHE_DELTA_PRESET));
   g_object_unref (transformer);
 
