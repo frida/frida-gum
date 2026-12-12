@@ -37,6 +37,7 @@
 #else
 # define WORKLOAD_MODULE_FILENAME "stalker-workload.so"
 #endif
+#define WORKLOAD_THREAD_COUNT 4
 
 TESTLIST_BEGIN (stalker)
   TESTENTRY (trust_should_be_one_by_default)
@@ -855,7 +856,6 @@ struct _PrefetchArena
 
 #define PREFETCH_ARENA_SIZE (128 * 1024 * 1024)
 #define PREFETCH_ARENA_ALIGNMENT 64
-#define WORKLOAD_THREAD_COUNT 4
 
 static void prefetch_on_event (const GumEvent * event,
     GumCpuContext * cpu_context, gpointer user_data);

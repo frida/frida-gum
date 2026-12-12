@@ -556,6 +556,7 @@ static gboolean gum_stalker_install_unwind_resume_context (
 static GumExecCtx * gum_exec_ctx_new (GumStalker * self, GumThreadId thread_id,
     GumStalkerTransformer * transformer, GumEventSink * sink);
 static void gum_exec_ctx_select_branch_targets (GumExecCtx * ctx);
+static gboolean gum_exec_ctx_consults_switch_callback (GumExecCtx * ctx);
 static void gum_exec_ctx_withhold_branch_targets (GumExecCtx * ctx);
 static gboolean gum_exec_ctx_uses_branch_targets (GumExecCtx * ctx);
 static void gum_exec_ctx_write_thunks (GumExecCtx * ctx);
@@ -761,7 +762,6 @@ static gpointer gum_exec_block_encode_instruction_pointer (
     const GumExecBlock * block, gpointer ptr);
 
 #ifdef GUM_HAVE_STALKER_CACHE
-static gboolean gum_exec_ctx_consults_switch_callback (GumExecCtx * ctx);
 static void gum_cache_image_write_helpers (const GumCacheRecipe * recipe,
     GumCacheImageTemplates * templates);
 static void gum_cache_image_write_invalidator (GumExecCtx * ctx,
@@ -3936,6 +3936,13 @@ gum_exec_ctx_select_branch_targets (GumExecCtx * ctx)
 #ifdef HAVE_LINUX
   gum_exec_ctx_publish_kuser_stubs (ctx);
 #endif
+}
+
+static gboolean
+gum_exec_ctx_consults_switch_callback (GumExecCtx * ctx)
+{
+  return ctx->observer != NULL &&
+      GUM_STALKER_OBSERVER_GET_IFACE (ctx->observer)->switch_callback != NULL;
 }
 
 static void
@@ -7973,13 +7980,6 @@ _gum_exec_ctx_may_link_image (GumExecCtx * ctx)
 {
   return (ctx->store->key.sink_mask & GUM_COMPILE) == 0 &&
       !gum_exec_ctx_consults_switch_callback (ctx);
-}
-
-static gboolean
-gum_exec_ctx_consults_switch_callback (GumExecCtx * ctx)
-{
-  return ctx->observer != NULL &&
-      GUM_STALKER_OBSERVER_GET_IFACE (ctx->observer)->switch_callback != NULL;
 }
 
 void
