@@ -89,10 +89,10 @@ void
 _gum_module_registry_enumerate_rtld_notifiers (GumFoundRtldNotifierFunc func,
                                                gpointer user_data)
 {
-  struct r_debug * dbg = NULL;
+  struct r_debug * dbg;
   GumRtldNotifierDetails notifier;
 
-  dl_iterate_phdr (gum_find_r_debug, &dbg);
+  dbg = _gum_module_registry_find_r_debug ();
   g_assert (dbg != NULL);
 
   notifier.point_cut = GUM_POINT_LEAVE;
@@ -102,6 +102,16 @@ _gum_module_registry_enumerate_rtld_notifiers (GumFoundRtldNotifierFunc func,
 
   notifier.location = dlsym (RTLD_DEFAULT, "dlclose");
   func (&notifier, user_data);
+}
+
+struct r_debug *
+_gum_module_registry_find_r_debug (void)
+{
+  struct r_debug * dbg = NULL;
+
+  dl_iterate_phdr (gum_find_r_debug, &dbg);
+
+  return dbg;
 }
 
 static int
