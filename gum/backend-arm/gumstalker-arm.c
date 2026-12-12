@@ -7485,7 +7485,6 @@ static void
 gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
                                             GumThumbWriter * cw)
 {
-  GumExecCtxFrame * frame = block->store->owner->frame;
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
   const GumExecCtxSlot * slot = block->store->ctx_slot;
 
@@ -7517,7 +7516,8 @@ gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
   gum_thumb_writer_put_bl_imm (cw, GUM_ADDRESS (
       block->code_slab->invalidators[GUM_INVALIDATOR_THUMB]));
   gum_thumb_writer_put_bytes (cw, (guint8 *) &block, sizeof (GumExecBlock *));
-  gum_thumb_writer_put_bytes (cw, (guint8 *) &frame, sizeof (gpointer));
+  gum_thumb_writer_put_bytes (cw, (guint8 *) &block->store->owner->frame,
+      sizeof (gpointer));
   while (gum_thumb_writer_offset (cw) != GUM_INVALIDATE_STUB_SIZE)
     gum_thumb_writer_put_nop (cw);
 }
@@ -7554,7 +7554,6 @@ static void
 gum_exec_block_write_arm_invalidate_stub (GumExecBlock * block,
                                           GumArmWriter * cw)
 {
-  GumExecCtxFrame * frame = block->store->owner->frame;
   gpointer invalidator =
       block->code_slab->invalidators[GUM_INVALIDATOR_ARM];
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
@@ -7579,7 +7578,8 @@ gum_exec_block_write_arm_invalidate_stub (GumExecBlock * block,
       0xe583e000 | G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
   gum_arm_writer_put_bl_imm (cw, GUM_ADDRESS (invalidator));
   gum_arm_writer_put_bytes (cw, (guint8 *) &block, sizeof (GumExecBlock *));
-  gum_arm_writer_put_bytes (cw, (guint8 *) &frame, sizeof (gpointer));
+  gum_arm_writer_put_bytes (cw, (guint8 *) &block->store->owner->frame,
+      sizeof (gpointer));
   while (gum_arm_writer_offset (cw) != GUM_INVALIDATE_STUB_SIZE)
     gum_arm_writer_put_nop (cw);
 }
