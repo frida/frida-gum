@@ -750,6 +750,8 @@ static void gum_exec_ctx_backpatch_arm_branch_to_current (GumExecBlock * block,
 static void gum_exec_ctx_backpatch_thumb_branch_to_current (
     GumExecBlock * block, GumExecCtx * ctx, GumExecBlock * from,
     gpointer from_insn, gsize code_offset);
+static gboolean gum_exec_ctx_query_link_target (GumExecCtx * ctx,
+    GumExecBlock * block, gpointer from_insn, gpointer * target);
 
 static void gum_exec_block_virtualize_arm_branch_insn (GumExecBlock * block,
     const GumBranchTarget * target, arm_cc cc, GumWriteback * writeback,
@@ -2762,7 +2764,7 @@ gum_stalker_invalidate_block (GumExecCtx * ctx,
                               GumExecBlock * block,
                               GumActivation * activation)
 {
-  if (ctx == activation->ctx)
+  if (_gum_code_store_is_shareable (ctx->store) || ctx == activation->ctx)
   {
     _gum_exec_block_invalidate (block);
   }
@@ -3802,7 +3804,10 @@ static void
 gum_exec_ctx_write_thunks (GumExecCtx * ctx)
 {
   GumStalker * stalker = ctx->stalker;
-  GumArmWriter * cw = &ctx->store->writers.arm_writer;
+  GumCodeStore * store = ctx->store;
+  GumArmWriter * cw = &store->writers.arm_writer;
+
+  gum_spinlock_acquire (&store->code_lock);
 
   _gum_stalker_thaw (stalker, ctx->thunks, stalker->thunks_size);
   gum_arm_writer_reset (cw, ctx->thunks);
@@ -3813,6 +3818,8 @@ gum_exec_ctx_write_thunks (GumExecCtx * ctx)
   ctx->infect_thunk = gum_arm_writer_cur (cw);
 
   _gum_stalker_freeze (stalker, cw->base, gum_arm_writer_offset (cw));
+
+  _gum_code_store_unlock (store);
 }
 
 static void
@@ -4263,7 +4270,7 @@ gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
     if (still_up_to_date)
     {
       if (trust_threshold > 0)
-        block->recycle_count++;
+        g_atomic_int_inc (&block->recycle_count);
     }
     else
     {
@@ -7958,9 +7965,8 @@ gum_exec_ctx_backpatch_arm_branch_to_current (GumExecBlock * block,
   if (!gum_exec_ctx_may_now_backpatch (ctx, block))
     return;
 
-  target = block->code_start;
-  gum_exec_ctx_query_block_switch_callback (ctx, block, block->real_start,
-      from_insn, &target);
+  if (!gum_exec_ctx_query_link_target (ctx, block, from_insn, &target))
+    return;
 
   if (!_gum_code_store_link (ctx->store, ctx, from, code_offset,
         gum_exec_block_encode_instruction_pointer (block, target)))
@@ -8002,9 +8008,8 @@ gum_exec_ctx_backpatch_thumb_branch_to_current (GumExecBlock * block,
   if (!gum_exec_ctx_may_now_backpatch (ctx, block))
     return;
 
-  target = block->code_start;
-  gum_exec_ctx_query_block_switch_callback (ctx, block, block->real_start,
-      from_insn, &target);
+  if (!gum_exec_ctx_query_link_target (ctx, block, from_insn, &target))
+    return;
 
   if (!_gum_code_store_link (ctx->store, ctx, from, code_offset,
         gum_exec_block_encode_instruction_pointer (block, target)))
@@ -8027,6 +8032,20 @@ gum_exec_ctx_backpatch_thumb_branch_to_current (GumExecBlock * block,
 
     gum_stalker_observer_notify_backpatch (ctx->observer, &p, sizeof (p));
   }
+}
+
+static gboolean
+gum_exec_ctx_query_link_target (GumExecCtx * ctx,
+                                GumExecBlock * block,
+                                gpointer from_insn,
+                                gpointer * target)
+{
+  *target = block->code_start;
+  gum_exec_ctx_query_block_switch_callback (ctx, block, block->real_start,
+      from_insn, target);
+
+  return *target == block->code_start ||
+      !_gum_code_store_is_shareable (ctx->store);
 }
 
 static void
