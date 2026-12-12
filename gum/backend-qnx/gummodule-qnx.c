@@ -7,6 +7,8 @@
 #include "gummodule-elf.h"
 
 #include <dlfcn.h>
+#include <limits.h>
+#include <stdlib.h>
 
 GumModule *
 gum_module_load (const gchar * module_name,
@@ -14,12 +16,14 @@ gum_module_load (const gchar * module_name,
 {
   GumModule * module;
   gpointer handle;
+  gchar real_path[PATH_MAX];
 
   handle = dlopen (module_name, RTLD_LAZY);
   if (handle == NULL)
     goto not_found;
 
-  module = gum_process_find_module_by_name (module_name);
+  module = gum_process_find_module_by_name (
+      (realpath (module_name, real_path) != NULL) ? real_path : module_name);
   g_assert (module != NULL);
 
   return module;
