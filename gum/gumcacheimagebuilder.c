@@ -181,6 +181,8 @@ static void gum_cache_image_builder_flag_late_sites (
 static const GumCacheImagePlan * gum_cache_image_builder_find_plan (
     GumCacheImageBuilder * self, guint64 real_offset);
 static void gum_cache_image_builder_lay_out (GumCacheImageBuilder * self);
+static guint32 gum_cache_image_measure_block_body (
+    const GumCachedBlockHeader * header);
 static gboolean gum_cache_image_builder_chunk_can_take (
     GumCacheImageBuilder * self, const GumCacheImageChunk * chunk,
     const GumCacheImagePlan * plan, const guint32 * sizes);
@@ -1017,8 +1019,7 @@ gum_cache_image_builder_lay_out (GumCacheImageBuilder * self)
 
     sizes[GUM_CODE_PART_FAST] = GUM_ALIGN_SIZE (GUM_CACHE_IMAGE_ENTRY_LEAD +
         GUM_STALKER_TRAMPOLINE_SIZE +
-        header->code_size +
-        GUM_ALIGN_SIZE (header->real_size, GUM_STALKER_CODE_ALIGNMENT) +
+        gum_cache_image_measure_block_body (header) +
         (plan->n_late_sites * self->templates.late_link_stub_size),
         GUM_STALKER_FIELD_ALIGNMENT);
     sizes[GUM_CODE_PART_SLOW] = header->slow_size;
@@ -1065,6 +1066,14 @@ gum_cache_image_builder_lay_out (GumCacheImageBuilder * self)
     if (plan->included)
       plan->included = gum_cache_image_builder_can_relocate (self, plan);
   }
+}
+
+static guint32
+gum_cache_image_measure_block_body (const GumCachedBlockHeader * header)
+{
+  return GUM_ALIGN_SIZE (header->code_size +
+      GUM_ALIGN_SIZE (header->real_size, GUM_STALKER_CODE_ALIGNMENT),
+      GUM_STALKER_STUB_ALIGNMENT);
 }
 
 static gboolean
@@ -1829,8 +1838,8 @@ gum_cache_image_builder_add_late_link (GumCacheImageBuilder * self,
 
   stub = gum_metal_array_append (&self->late_link_stubs);
   stub->field = field;
-  stub->stub = positions[GUM_CODE_PART_FAST] + header->code_size +
-      GUM_ALIGN_SIZE (header->real_size, GUM_STALKER_CODE_ALIGNMENT) +
+  stub->stub = positions[GUM_CODE_PART_FAST] +
+      gum_cache_image_measure_block_body (header) +
       (request->late_index * self->templates.late_link_stub_size);
   stub->cell = late->cell;
 }

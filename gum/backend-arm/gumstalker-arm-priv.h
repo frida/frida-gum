@@ -39,6 +39,7 @@
 #define GUM_STALKER_BLOCK_WORST_CASE_CAPACITY      4096
 #define GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY (8 * 1024)
 #define GUM_STALKER_BRANCH_TARGET_SHIFT            0
+#define GUM_STALKER_STUB_ALIGNMENT                 4
 #define GUM_STALKER_TAG_EXCLUDED_CALL(t)           ((guint8 *) (t) + 1)
 #define GUM_STALKER_CPU_TYPE                       GUM_CPU_ARM
 #define GUM_STALKER_CODE_VERSION                   1

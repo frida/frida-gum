@@ -62,6 +62,7 @@
 #define GUM_STALKER_BODY_OFFSET                    0
 #define GUM_STALKER_ENTRY_FIELD_OFFSET             1
 #define GUM_STALKER_FIELD_ALIGNMENT                4
+#define GUM_STALKER_STUB_ALIGNMENT                 1
 
 #define GUM_LATE_LINK_STUB_MAX_SIZE                64
 
