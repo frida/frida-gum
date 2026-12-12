@@ -175,6 +175,9 @@ struct _GumExecCtx
 
   gpointer thunks;
   gpointer departure_thunk;
+#ifdef HAVE_LINUX
+  GumIcEntry * kuser_entries;
+#endif
   gpointer infect_thunk;
 };
 

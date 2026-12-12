@@ -236,6 +236,12 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_returns_should_survive_signals)
   TESTENTRY (thumb_returns_should_survive_signals)
   TESTENTRY (thumb1_returns_should_survive_signals)
+  TESTENTRY (arm_kuser_helpers_should_bypass_slow_path)
+  TESTENTRY (thumb_kuser_helpers_should_bypass_slow_path)
+  TESTENTRY (thumb1_kuser_helpers_should_bypass_slow_path)
+  TESTENTRY (arm_kuser_helpers_should_survive_signals)
+  TESTENTRY (thumb_kuser_helpers_should_survive_signals)
+  TESTENTRY (thumb1_kuser_helpers_should_survive_signals)
 #endif
   TESTENTRY (arm_bx_reg_should_bypass_slow_path)
   TESTENTRY (thumb_bx_reg_should_bypass_slow_path)
@@ -4933,6 +4939,9 @@ collect_call_events (TestArmStalkerFixture * fixture,
 #define RETURN_LOOP_ITERATIONS 64
 #define RETURN_STORM_ITERATIONS 100000
 #define RETURN_STORM_MIN_HITS 16
+#define KUSER_LOOP_ITERATIONS 64
+#define KUSER_STORM_ITERATIONS 20000
+#define KUSER_LOOP_MIN_VERSION 3
 #define MANY_RETURN_SITES 64
 #define MANY_RETURN_SITE_ROUNDS 8
 #define RETURN_RECURSION_DEPTH 1000
@@ -4996,8 +5005,15 @@ static void invalidate_return_site_midway (GumCpuContext * cpu_context,
 #ifdef HAVE_LINUX
 static void test_returns_under_signals (TestArmStalkerFixture * fixture,
     ReturnCodeFlavor flavor);
+static void test_under_signal_storm (TestArmStalkerFixture * fixture,
+    ReturnSiteFunc f, guint n, guint expected_result);
 static gpointer return_signal_storm_main (gpointer data);
 static void scribble_on_return_signal (int signum);
+static void test_kuser_helpers_bypassing_slow_path (
+    TestArmStalkerFixture * fixture, GumAddress func);
+static void test_kuser_helpers_under_signals (TestArmStalkerFixture * fixture,
+    GumAddress func);
+static gboolean check_kuser_helpers (guint min_version);
 #endif
 
 static const guint8 return_loop_again_tag;
@@ -5698,15 +5714,26 @@ static void
 test_returns_under_signals (TestArmStalkerFixture * fixture,
                             ReturnCodeFlavor flavor)
 {
-  guint (* f) (void);
+  GumAddress func;
   guint expected_result;
+
+  func = dup_pop_return_loop (fixture, flavor, RETURN_STORM_ITERATIONS,
+      &expected_result);
+
+  test_under_signal_storm (fixture,
+      GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc, func), 0, expected_result);
+}
+
+static void
+test_under_signal_storm (TestArmStalkerFixture * fixture,
+                         ReturnSiteFunc f,
+                         guint n,
+                         guint expected_result)
+{
   ReturnSignalStorm storm;
   struct sigaction action, old_action;
   GThread * thread;
   guint value;
-
-  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void), dup_pop_return_loop (fixture,
-      flavor, RETURN_STORM_ITERATIONS, &expected_result));
 
   memset (&action, 0, sizeof (action));
   action.sa_handler = scribble_on_return_signal;
@@ -5725,7 +5752,7 @@ test_returns_under_signals (TestArmStalkerFixture * fixture,
   gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
   g_atomic_int_set (&storm.running, TRUE);
   do
-    value = f ();
+    value = f (n);
   while (value == expected_result &&
       g_atomic_int_get (&return_signal_storm_hits) < RETURN_STORM_MIN_HITS);
   g_atomic_int_set (&storm.stop, TRUE);
@@ -5772,6 +5799,205 @@ scribble_on_return_signal (int signum)
     scratch[i] = 0xa5;
 
   g_atomic_int_inc (&return_signal_storm_hits);
+}
+
+TESTCODE (arm_kuser_helper_loop,
+  0x30, 0x40, 0x2d, 0xe9, /* push {r4, r5, lr}            */
+  0x08, 0xd0, 0x4d, 0xe2, /* sub sp, sp, #8               */
+  0x00, 0x50, 0xa0, 0xe3, /* mov r5, #0                   */
+  0x00, 0x40, 0xb0, 0xe1, /* movs r4, r0                  */
+  0x18, 0x00, 0x00, 0x0a, /* beq done                     */
+  /* again:                                               */
+  0x1a, 0x00, 0x00, 0xeb, /* bl get_tls                   */
+  0x0e, 0x10, 0x4f, 0xe0, /* sub r1, pc, lr               */
+  0x01, 0x50, 0x85, 0xe0, /* add r5, r5, r1               */
+  0x00, 0x50, 0x85, 0xe0, /* add r5, r5, r0               */
+  0x60, 0x30, 0x9f, 0xe5, /* ldr r3, kuser_memory_barrier */
+  0x33, 0xff, 0x2f, 0xe1, /* blx r3                       */
+  0x0e, 0x10, 0x4f, 0xe0, /* sub r1, pc, lr               */
+  0x01, 0x50, 0x85, 0xe0, /* add r5, r5, r1               */
+  0x0f, 0x0a, 0xe0, 0xe3, /* mvn r0, #0xf000              */
+  0x0f, 0xe0, 0xa0, 0xe1, /* mov lr, pc                   */
+  0x1f, 0xf0, 0x40, 0xe2, /* sub pc, r0, #0x1f            */
+  0x0e, 0x10, 0x4f, 0xe0, /* sub r1, pc, lr               */
+  0x01, 0x50, 0x85, 0xe0, /* add r5, r5, r1               */
+  0x00, 0x50, 0x85, 0xe0, /* add r5, r5, r0               */
+  0x00, 0x50, 0x8d, 0xe5, /* str r5, [sp]                 */
+  0x05, 0x00, 0xa0, 0xe1, /* mov r0, r5                   */
+  0x01, 0x10, 0x85, 0xe2, /* add r1, r5, #1               */
+  0x0d, 0x20, 0xa0, 0xe1, /* mov r2, sp                   */
+  0x2c, 0x30, 0x9f, 0xe5, /* ldr r3, kuser_cmpxchg        */
+  0x33, 0xff, 0x2f, 0xe1, /* blx r3                       */
+  0x00, 0x50, 0xa5, 0xe0, /* adc r5, r5, r0               */
+  0x00, 0x10, 0x9d, 0xe5, /* ldr r1, [sp]                 */
+  0x01, 0x50, 0x85, 0xe0, /* add r5, r5, r1               */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1              */
+  0xe6, 0xff, 0xff, 0x1a, /* bne again                    */
+  /* done:                                                */
+  0x05, 0x00, 0xa0, 0xe1, /* mov r0, r5                   */
+  0x08, 0xd0, 0x8d, 0xe2, /* add sp, sp, #8               */
+  0x30, 0x80, 0xbd, 0xe8, /* pop {r4, r5, pc}             */
+
+  /* get_tls:                                             */
+  0x08, 0x30, 0x9f, 0xe5, /* ldr r3, kuser_get_tls        */
+  0x13, 0xff, 0x2f, 0xe1, /* bx r3                        */
+
+  /* kuser_memory_barrier:                                */
+  0xa0, 0x0f, 0xff, 0xff,
+  /* kuser_cmpxchg:                                       */
+  0xc0, 0x0f, 0xff, 0xff,
+  /* kuser_get_tls:                                       */
+  0xe0, 0x0f, 0xff, 0xff,
+);
+
+TESTCODE (thumb_kuser_helper_loop,
+  0x70, 0xb5,             /* push {r4, r5, r6, lr}        */
+  0x82, 0xb0,             /* sub sp, #8                   */
+  0x00, 0x25,             /* movs r5, #0                  */
+  0x04, 0x00,             /* movs r4, r0                  */
+  0x17, 0xd0,             /* beq done                     */
+  /* again:                                               */
+  0x00, 0xf0, 0x19, 0xf8, /* bl get_tls                   */
+  0x79, 0x46,             /* mov r1, pc                   */
+  0x72, 0x46,             /* mov r2, lr                   */
+  0x89, 0x1a,             /* subs r1, r1, r2              */
+  0x6d, 0x18,             /* adds r5, r5, r1              */
+  0x2d, 0x18,             /* adds r5, r5, r0              */
+  0x0a, 0x4b,             /* ldr r3, kuser_memory_barrier */
+  0x98, 0x47,             /* blx r3                       */
+  0x79, 0x46,             /* mov r1, pc                   */
+  0x72, 0x46,             /* mov r2, lr                   */
+  0x89, 0x1a,             /* subs r1, r1, r2              */
+  0x6d, 0x18,             /* adds r5, r5, r1              */
+  0x00, 0x95,             /* str r5, [sp]                 */
+  0x28, 0x00,             /* movs r0, r5                  */
+  0x69, 0x1c,             /* adds r1, r5, #1              */
+  0x6a, 0x46,             /* mov r2, sp                   */
+  0x06, 0x4b,             /* ldr r3, kuser_cmpxchg        */
+  0x98, 0x47,             /* blx r3                       */
+  0x45, 0x41,             /* adcs r5, r0                  */
+  0x00, 0x99,             /* ldr r1, [sp]                 */
+  0x6d, 0x18,             /* adds r5, r5, r1              */
+  0x01, 0x3c,             /* subs r4, #1                  */
+  0xe7, 0xd1,             /* bne again                    */
+  /* done:                                                */
+  0x28, 0x00,             /* movs r0, r5                  */
+  0x02, 0xb0,             /* add sp, #8                   */
+  0x70, 0xbd,             /* pop {r4, r5, r6, pc}         */
+
+  /* get_tls:                                             */
+  0x02, 0x4b,             /* ldr r3, kuser_get_tls        */
+  0x18, 0x47,             /* bx r3                        */
+
+  /* kuser_memory_barrier:                                */
+  0xa0, 0x0f, 0xff, 0xff,
+  /* kuser_cmpxchg:                                       */
+  0xc0, 0x0f, 0xff, 0xff,
+  /* kuser_get_tls:                                       */
+  0xe0, 0x0f, 0xff, 0xff,
+);
+
+TESTCASE (arm_kuser_helpers_should_bypass_slow_path)
+{
+  test_kuser_helpers_bypassing_slow_path (fixture,
+      DUP_TESTCODE (arm_kuser_helper_loop));
+}
+
+TESTCASE (thumb_kuser_helpers_should_bypass_slow_path)
+{
+  test_kuser_helpers_bypassing_slow_path (fixture,
+      DUP_TESTCODE (thumb_kuser_helper_loop) + 1);
+}
+
+TESTCASE (thumb1_kuser_helpers_should_bypass_slow_path)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_kuser_helpers_bypassing_slow_path (fixture,
+      DUP_TESTCODE (thumb_kuser_helper_loop) + 1);
+}
+
+static void
+test_kuser_helpers_bypassing_slow_path (TestArmStalkerFixture * fixture,
+                                        GumAddress func)
+{
+  ReturnSiteFunc f;
+  guint expected_result, result;
+  GumTestStalkerObserver * observer;
+  guint64 n_slow_paths;
+
+  if (!check_kuser_helpers (KUSER_LOOP_MIN_VERSION))
+    return;
+
+  f = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc, func);
+  expected_result = f (KUSER_LOOP_ITERATIONS);
+
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker,
+      GUM_STALKER_OBSERVER (observer));
+  f (KUSER_LOOP_ITERATIONS);
+  n_slow_paths = count_slow_paths (f, KUSER_LOOP_ITERATIONS, &observer->total,
+      &result);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (result, ==, expected_result);
+  g_assert_cmpuint (n_slow_paths, ==, 0);
+
+  g_object_unref (observer);
+}
+
+TESTCASE (arm_kuser_helpers_should_survive_signals)
+{
+  test_kuser_helpers_under_signals (fixture,
+      DUP_TESTCODE (arm_kuser_helper_loop));
+}
+
+TESTCASE (thumb_kuser_helpers_should_survive_signals)
+{
+  test_kuser_helpers_under_signals (fixture,
+      DUP_TESTCODE (thumb_kuser_helper_loop) + 1);
+}
+
+TESTCASE (thumb1_kuser_helpers_should_survive_signals)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_kuser_helpers_under_signals (fixture,
+      DUP_TESTCODE (thumb_kuser_helper_loop) + 1);
+}
+
+static void
+test_kuser_helpers_under_signals (TestArmStalkerFixture * fixture,
+                                  GumAddress func)
+{
+  ReturnSiteFunc f;
+
+  if (!check_kuser_helpers (KUSER_LOOP_MIN_VERSION))
+    return;
+
+  f = GUM_POINTER_TO_FUNCPTR (ReturnSiteFunc, func);
+
+  test_under_signal_storm (fixture, f, KUSER_STORM_ITERATIONS,
+      f (KUSER_STORM_ITERATIONS));
+}
+
+static gboolean
+check_kuser_helpers (guint min_version)
+{
+  const GumAddress kuser_helper_version = 0xffff0ffc;
+
+  if (!gum_memory_is_readable (GSIZE_TO_POINTER (kuser_helper_version),
+        sizeof (guint32)) ||
+      *((guint32 *) GSIZE_TO_POINTER (kuser_helper_version)) < min_version)
+  {
+    g_test_skip ("Kernel does not provide the kuser helpers needed");
+    return FALSE;
+  }
+
+  return TRUE;
 }
 
 #endif
