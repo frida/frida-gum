@@ -512,6 +512,8 @@ static guint32 run_workload (const GumMemoryRange * input,
     gconstpointer allocator);
 static void count_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static guint64 count_round_slow_paths (ReturnSiteFunc func, guint n,
+    const volatile guint64 * counter, guint * result);
 static gboolean test_log_fatal_func (const gchar * log_domain,
     GLogLevelFlags log_level, const gchar * message, gpointer user_data);
 static GLogWriterOutput test_log_writer_func (GLogLevelFlags log_level,
@@ -5395,16 +5397,25 @@ count_slow_paths (ReturnSiteFunc func,
   guint64 n_slow_paths = 0;
   const guint rounds[] = { 0, n };
   guint i;
-  guint64 count_before;
 
   for (i = 0; i != G_N_ELEMENTS (rounds); i++)
-  {
-    count_before = *counter;
-    *result = func (rounds[i]);
-    n_slow_paths = *counter - count_before;
-  }
+    n_slow_paths = count_round_slow_paths (func, rounds[i], counter, result);
 
   return n_slow_paths;
+}
+
+STALKED_CODE static guint64
+count_round_slow_paths (ReturnSiteFunc func,
+                        guint n,
+                        const volatile guint64 * counter,
+                        guint * result)
+{
+  guint64 count_before;
+
+  count_before = *counter;
+  *result = func (n);
+
+  return *counter - count_before;
 }
 
 gchar *
