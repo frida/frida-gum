@@ -4393,7 +4393,7 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
 {
   GumExecBlock ** block_ptr, * block;
   gpointer start_address;
-  gboolean compiled;
+  gboolean compiled, holding = FALSE;
 
   block_ptr = gum_strip_thumb_bit (trampoline_return_address);
   block = *block_ptr;
@@ -4414,7 +4414,8 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
   }
   else
   {
-    if (!_gum_code_store_is_holding_departures (ctx->store))
+    holding = _gum_code_store_is_holding_departures (ctx->store);
+    if (!holding)
       _gum_exec_block_update_patch_point (block);
     compiled = FALSE;
   }
@@ -4436,6 +4437,9 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
 
   if (compiled)
     gum_exec_ctx_maybe_emit_compile_event (ctx, block);
+
+  if (holding)
+    g_thread_yield ();
 
   gum_exec_ctx_maybe_unfollow (ctx, start_address);
 }

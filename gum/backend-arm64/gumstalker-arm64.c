@@ -3203,7 +3203,7 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
 {
   GumCodeStore * store = block->store;
   const gpointer start_address = block->real_start;
-  gboolean compiled;
+  gboolean compiled, holding = FALSE;
 
   g_atomic_int_inc (&ctx->stalker->entry_gate_visits);
 
@@ -3220,7 +3220,8 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
   }
   else
   {
-    if (!_gum_code_store_is_holding_departures (store))
+    holding = _gum_code_store_is_holding_departures (store);
+    if (!holding)
       _gum_exec_block_update_patch_point (block);
     compiled = FALSE;
   }
@@ -3241,6 +3242,9 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
 
   if (compiled)
     gum_exec_ctx_maybe_emit_compile_event (ctx, block);
+
+  if (holding)
+    g_thread_yield ();
 
   gum_exec_ctx_maybe_unfollow (ctx, start_address);
 }
