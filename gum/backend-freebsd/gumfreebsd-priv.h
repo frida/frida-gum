@@ -18,6 +18,8 @@ typedef gboolean (* GumFoundVmEntryFunc) (const struct kinfo_vmentry * entry,
 
 G_GNUC_INTERNAL void _gum_freebsd_enumerate_vm_entries (pid_t pid,
     GumFoundVmEntryFunc func, gpointer user_data);
+G_GNUC_INTERNAL gboolean _gum_freebsd_reserve_static_tls (
+    const guint8 * thread_pointer, gsize size, gssize * offset);
 
 G_END_DECLS
 

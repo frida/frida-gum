@@ -229,6 +229,11 @@ if host_os_family == 'freebsd'
     'backend-freebsd' / 'gumprocess-freebsd.c',
     'backend-freebsd' / 'gumthreadregistry-freebsd.c',
     'backend-freebsd' / 'gummodule-freebsd.c',
+  ]
+  if not host_is_prospero
+    gum_sources += 'backend-freebsd' / 'gumstatictls-freebsd.c'
+  endif
+  gum_sources += [
     'backend-posix' / 'gumtls-posix.c',
     'backend-posix' / 'gumexceptor-posix.c',
   ]
