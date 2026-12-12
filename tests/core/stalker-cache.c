@@ -9,7 +9,7 @@
 
 #include "stalker-cache-fixture.c"
 
-#include "gumstalkercache-priv.h"
+#include "gumstalkerbackend-priv.h"
 #ifdef HAVE_DARWIN
 # include "gummachomodule-priv.h"
 
@@ -192,10 +192,8 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_look_up_image_blocks_in_creation_order)
     TESTENTRY (cache_should_not_serve_dead_image_blocks)
     TESTENTRY (cache_should_derive_image_id_from_blocks)
-#ifndef HAVE_ARM
     TESTENTRY (cache_should_keep_unresolved_image_links)
     TESTENTRY (cache_should_take_late_links_through_data_cells)
-#endif
     TESTENTRY (cache_should_leave_image_code_pages_unmodified)
     TESTENTRY (cache_should_only_patch_invalidated_image_blocks)
     TESTENTRY (cache_should_patch_image_page_while_it_executes)
@@ -275,10 +273,8 @@ TESTLIST_BEGIN (stalker_cache)
 #endif
     TESTENTRY (cache_should_serve_blocks_from_image_when_copying)
     TESTENTRY (cache_should_not_serve_dead_image_blocks_when_copying)
-#ifndef HAVE_ARM
     TESTENTRY (cache_should_keep_unresolved_image_links_when_copying)
     TESTENTRY (cache_should_take_late_links_through_data_cells_when_copying)
-#endif
     TESTENTRY (cache_should_only_patch_invalidated_image_blocks_when_copying)
     TESTENTRY (cache_should_split_image_into_spans_when_copying)
     TESTENTRY (cache_should_extend_image_in_steps_when_copying)
@@ -1101,6 +1097,8 @@ static gconstpointer cache_image_view_read_table (CacheImageView * self,
 static void cache_image_view_close (CacheImageView * self);
 static gboolean cache_image_view_find_block (const CacheImageView * self,
     guint64 real_offset, guint * index);
+static guint64 cache_image_late_link_get_real_offset (
+    const CacheImageLateLink * link);
 static gsize find_cache_image_page (const CacheImageView * view,
     gconstpointer function, GumAddress unit_base);
 static guint cache_image_view_count_dead_blocks (const CacheImageView * self);
@@ -2514,9 +2512,9 @@ TESTCASE (cache_should_keep_unresolved_image_links)
     const CacheImageLateLink * link = &view.late_links[i];
 
     g_assert_cmpuint (link->source, <, view.n_blocks);
-    g_assert_false (cache_image_view_find_block (&view, link->target_offset,
-        &index));
-    if (link->target_offset == target_offset)
+    g_assert_false (cache_image_view_find_block (&view,
+        cache_image_late_link_get_real_offset (link), &index));
+    if (cache_image_late_link_get_real_offset (link) == target_offset)
       n_pending++;
   }
   g_assert_cmpuint (n_pending, >, 0);
@@ -2559,11 +2557,10 @@ TESTCASE (cache_should_take_late_links_through_data_cells)
   {
     const CacheImageLateLink * link = &view.late_links[i];
 
-    if (link->target_offset == target_offset)
+    if (cache_image_late_link_get_real_offset (link) == target_offset)
     {
       g_assert_cmpuint (link->target, ==, G_MAXUINT32);
-      g_assert_cmpuint (
-          *((const guint64 *) (view.code + link->cell)), ==, 0);
+      g_assert_cmpuint (*((const gsize *) (view.code + link->cell)), ==, 0);
       n_late++;
     }
   }
@@ -9215,6 +9212,14 @@ cache_image_view_find_block (const CacheImageView * self,
   }
 
   return FALSE;
+}
+
+static guint64
+cache_image_late_link_get_real_offset (const CacheImageLateLink * link)
+{
+  GumExecBlockFlags mode;
+
+  return _gum_stalker_decode_code_address (link->target_offset, &mode);
 }
 
 static gsize
