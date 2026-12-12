@@ -313,6 +313,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (absolute_thumb1_backpatch_should_only_rewrite_a_link_literal)
   TESTENTRY (arm_entry_should_be_rerouted_while_executing)
   TESTENTRY (thumb_entry_should_be_rerouted_while_executing)
+  TESTENTRY (arm_first_route_should_be_seen_while_executing)
+  TESTENTRY (thumb_first_route_should_be_seen_while_executing)
   TESTENTRY (arm_callout_should_be_able_to_write_scratch_registers)
   TESTENTRY (thumb_callout_should_be_able_to_write_scratch_registers)
   TESTENTRY (thumb2_callout_should_be_able_to_write_scratch_registers)
@@ -450,6 +452,7 @@ typedef struct _BlockingCallLoop BlockingCallLoop;
 typedef enum _TestFollowHistory TestFollowHistory;
 typedef struct _CodeSnapshot CodeSnapshot;
 typedef struct _RerouteSpinner RerouteSpinner;
+typedef struct _FirstRouteSpinner FirstRouteSpinner;
 typedef struct _ObservedSwitch ObservedSwitch;
 typedef gint (* RerouteFunc) (void);
 
@@ -542,6 +545,19 @@ struct _RerouteSpinner
   RerouteFunc original;
   RerouteFunc replacement;
   volatile GumThreadId thread_id;
+  volatile gint stop;
+  volatile gint seen_original;
+  volatile gint seen_replacement;
+  volatile gint seen_other;
+};
+
+struct _FirstRouteSpinner
+{
+  GumStalker * stalker;
+  RerouteFunc * originals;
+  RerouteFunc * replacements;
+  volatile GumThreadId thread_id;
+  volatile gint current;
   volatile gint stop;
   volatile gint seen_original;
   volatile gint seen_replacement;
@@ -689,6 +705,12 @@ static void test_entry_rerouting_while_executing (
 static gboolean reroute_and_await_sighting (RerouteSpinner * spinner,
     RerouteFunc target, volatile gint * sightings, gint64 deadline);
 static gpointer run_reroute_spinner (gpointer data);
+static void test_first_routes_while_executing (
+    TestArmStalkerFixture * fixture, const guint32 * code, guint code_size,
+    guint replacement_offset, cs_mode mode);
+static gboolean await_first_route_sighting (volatile gint * sightings,
+    gint previous, gint64 deadline);
+static gpointer run_first_route_spinner (gpointer data);
 static guint count_entries_followed_by_wide_instruction (
     const CodeSnapshot * snapshot);
 static void test_callout_writing_scratch_registers (
@@ -8829,6 +8851,148 @@ run_reroute_spinner (gpointer data)
   while (!g_atomic_int_get (&self->stop))
   {
     switch (self->original ())
+    {
+      case 1:
+        g_atomic_int_inc (&self->seen_original);
+        break;
+      case 2:
+        g_atomic_int_inc (&self->seen_replacement);
+        break;
+      default:
+        g_atomic_int_inc (&self->seen_other);
+        break;
+    }
+  }
+
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
+#define FIRST_ROUTE_FUNCTIONS 256
+
+TESTCASE (arm_first_route_should_be_seen_while_executing)
+{
+  test_first_routes_while_executing (fixture, CODE_START (arm_reroute),
+      CODE_SIZE (arm_reroute), 8, CS_MODE_ARM);
+}
+
+TESTCASE (thumb_first_route_should_be_seen_while_executing)
+{
+  test_first_routes_while_executing (fixture, CODE_START (thumb_reroute),
+      CODE_SIZE (thumb_reroute), 4, CS_MODE_THUMB);
+}
+
+static void
+test_first_routes_while_executing (TestArmStalkerFixture * fixture,
+                                   const guint32 * code,
+                                   guint code_size,
+                                   guint replacement_offset,
+                                   cs_mode mode)
+{
+  FirstRouteSpinner spinner = { 0, };
+  guint8 * copies;
+  GumAddress base, thumb_bit;
+  GThread * thread;
+  guint i;
+  gint64 deadline;
+
+  if (!gum_query_is_rwx_supported ())
+  {
+    g_print ("<skipping, code cannot be written while it runs> ");
+    return;
+  }
+
+  copies = g_malloc (FIRST_ROUTE_FUNCTIONS * code_size);
+  for (i = 0; i != FIRST_ROUTE_FUNCTIONS; i++)
+    memcpy (copies + (i * code_size), code, code_size);
+  base = test_arm_stalker_fixture_dup_code (fixture,
+      (const guint32 *) copies, FIRST_ROUTE_FUNCTIONS * code_size);
+  g_free (copies);
+
+  thumb_bit = (mode == CS_MODE_THUMB) ? 1 : 0;
+  spinner.stalker = fixture->stalker;
+  spinner.originals = g_new (RerouteFunc, FIRST_ROUTE_FUNCTIONS);
+  spinner.replacements = g_new (RerouteFunc, FIRST_ROUTE_FUNCTIONS);
+  for (i = 0; i != FIRST_ROUTE_FUNCTIONS; i++)
+  {
+    GumAddress func = base + (i * code_size) + thumb_bit;
+
+    spinner.originals[i] = GSIZE_TO_POINTER (func);
+    spinner.replacements[i] = GSIZE_TO_POINTER (func + replacement_offset);
+  }
+
+  thread = g_thread_new ("stalker-test-first-route-spinner",
+      run_first_route_spinner, &spinner);
+  while (spinner.thread_id == 0)
+    g_usleep (1000);
+
+  deadline = g_get_monotonic_time () +
+      (REROUTE_DEADLINE_SECONDS * G_USEC_PER_SEC);
+  for (i = 0; i != FIRST_ROUTE_FUNCTIONS; i++)
+  {
+    gint previous;
+
+    previous = g_atomic_int_get (&spinner.seen_original);
+    g_atomic_int_set (&spinner.current, i);
+    if (!await_first_route_sighting (&spinner.seen_original, previous + 1,
+          deadline))
+    {
+      break;
+    }
+
+    previous = g_atomic_int_get (&spinner.seen_replacement);
+    _gum_stalker_route_entry (spinner.stalker, spinner.thread_id,
+        spinner.originals[i], spinner.replacements[i]);
+    if (!await_first_route_sighting (&spinner.seen_replacement, previous,
+          deadline))
+    {
+      break;
+    }
+  }
+
+  g_atomic_int_set (&spinner.stop, TRUE);
+  g_thread_join (thread);
+
+  g_assert_cmpuint (i, ==, FIRST_ROUTE_FUNCTIONS);
+  g_assert_cmpint (spinner.seen_other, ==, 0);
+
+  g_free (spinner.replacements);
+  g_free (spinner.originals);
+}
+
+static gboolean
+await_first_route_sighting (volatile gint * sightings,
+                            gint previous,
+                            gint64 deadline)
+{
+  while (g_atomic_int_get (sightings) <= previous &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_thread_yield ();
+  }
+
+  return g_atomic_int_get (sightings) > previous;
+}
+
+static gpointer
+run_first_route_spinner (gpointer data)
+{
+  FirstRouteSpinner * self = data;
+  guint i;
+
+  gum_stalker_follow_me (self->stalker, NULL, NULL);
+
+  for (i = 0; i != FIRST_ROUTE_FUNCTIONS; i++)
+  {
+    self->originals[i] ();
+    self->replacements[i] ();
+  }
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  while (!g_atomic_int_get (&self->stop))
+  {
+    switch (self->originals[g_atomic_int_get (&self->current)] ())
     {
       case 1:
         g_atomic_int_inc (&self->seen_original);
