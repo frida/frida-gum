@@ -72,7 +72,9 @@
 #define GUM_INSTRUCTION_OFFSET_NONE (-1)
 
 #define GUM_ARM_DMB_ISH 0xf57ff05b
+#define GUM_ARM_CP15_DMB_R3 0xee073fba
 #define GUM_ARM_CODE_ALU_WRITES_INTERWORK (1U << 31)
+#define GUM_HWCAP_TLS (1U << 15)
 
 #define GUM_EXEC_CTX_CELL 0
 #define GUM_THREAD_CELL_OFFSET_LIMIT 4096
@@ -572,6 +574,7 @@ static void gum_exec_ctx_publish_return_target (GumExecCtx * ctx);
 static gpointer gum_stalker_obtain_departure_gate (GumStalker * self);
 static gpointer gum_stalker_create_departure_gate (GumStalker * self);
 static gboolean gum_cpu_implements_armv7 (void);
+static gboolean gum_cpu_has_thread_register (void);
 static void gum_stalker_deinit_departure_gate (void);
 static void gum_exec_ctx_free (GumExecCtx * ctx);
 static void gum_exec_ctx_dispose (GumExecCtx * ctx);
@@ -3980,6 +3983,11 @@ gum_exec_ctx_put_departure_thunk (GumExecCtx * ctx,
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
       gum_scratch_shadow_offset (ARM_REG_R3));
   gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_SP, 0);
+  if (!gum_cpu_implements_armv7 () && gum_cpu_has_thread_register ())
+  {
+    gum_arm_writer_put_instruction (cw, 0xe3a03000); /* mov r3, #0 */
+    gum_arm_writer_put_instruction (cw, GUM_ARM_CP15_DMB_R3);
+  }
   gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R3,
       GUM_ADDRESS (&ctx->departure_mark));
   gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_PC,
@@ -4039,6 +4047,18 @@ gum_cpu_implements_armv7 (void)
   const gchar * platform = (const gchar *) getauxval (AT_PLATFORM);
 
   return platform != NULL && platform[0] == 'v' && atoi (platform + 1) >= 7;
+#else
+  return FALSE;
+#endif
+}
+
+static gboolean
+gum_cpu_has_thread_register (void)
+{
+#if __ARM_ARCH >= 7
+  return TRUE;
+#elif defined (HAVE_SYS_AUXV_H)
+  return (getauxval (AT_HWCAP) & GUM_HWCAP_TLS) != 0;
 #else
   return FALSE;
 #endif
