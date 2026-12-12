@@ -10168,7 +10168,7 @@ static gint invoke_segment_relative_call (TestStalkerFixture * fixture,
 static gint32 set_segment_slot (gpointer value);
 static guint8 segment_prefix (void);
 
-#ifdef HAVE_LINUX
+#if !defined (HAVE_WINDOWS) && !defined (HAVE_DARWIN)
 static __thread gpointer segment_slot;
 #endif
 
