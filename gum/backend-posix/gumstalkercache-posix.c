@@ -19,6 +19,16 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef HAVE_PROSPERO
+# include <ps5/kernel.h>
+#endif
+
+#ifdef HAVE_PROSPERO
+# define GUM_PROTECT_PAGES(address, size, prot) \
+    kernel_mprotect (getpid (), GPOINTER_TO_SIZE (address), size, prot)
+#else
+# define GUM_PROTECT_PAGES mprotect
+#endif
 
 static gboolean gum_system_maps_files_executable (
     GumStalkerCacheFsHandle handle);
@@ -192,7 +202,7 @@ gum_probe_executable_mapping (GumStalkerCacheFsHandle handle)
   if (page == MAP_FAILED)
     return FALSE;
 
-  executable = mprotect (page, page_size, PROT_READ | PROT_EXEC) == 0;
+  executable = GUM_PROTECT_PAGES (page, page_size, PROT_READ | PROT_EXEC) == 0;
 
   munmap (page, page_size);
 
@@ -204,9 +214,10 @@ _gum_stalker_cache_fs_protect (gpointer address,
                                gsize size,
                                GumStalkerCacheFsAccess access)
 {
-  return mprotect (address, size, (access == GUM_STALKER_CACHE_FS_CODE)
-      ? PROT_READ | PROT_EXEC
-      : PROT_READ | PROT_WRITE) == 0;
+  return GUM_PROTECT_PAGES (address, size,
+      (access == GUM_STALKER_CACHE_FS_CODE)
+          ? PROT_READ | PROT_EXEC
+          : PROT_READ | PROT_WRITE) == 0;
 }
 
 void
@@ -234,10 +245,10 @@ _gum_stalker_cache_fs_patch_code (gpointer page,
 
   gum_swap_in_page (copy, page, page_size);
 #else
-  mprotect (page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
+  GUM_PROTECT_PAGES (page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
   for (i = 0; i != n_patches; i++)
     g_atomic_int_set ((gint *) patches[i].location, patches[i].value);
-  mprotect (page, page_size, PROT_READ | PROT_EXEC);
+  GUM_PROTECT_PAGES (page, page_size, PROT_READ | PROT_EXEC);
 #endif
   gum_clear_cache (page, page_size);
 }
