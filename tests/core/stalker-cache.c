@@ -211,14 +211,10 @@ TESTLIST_BEGIN (stalker_cache)
 #ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
     TESTENTRY (cache_should_reach_far_withheld_replacement)
 #endif
-#ifndef HAVE_ARM
     TESTENTRY (cache_should_reach_far_dead_block_diversion)
-#endif
     TESTENTRY (cache_should_split_image_into_spans)
     TESTENTRY (cache_should_extend_image_in_steps)
-#ifndef HAVE_ARM
     TESTENTRY (cache_should_replace_changed_image_blocks)
-#endif
     TESTENTRY (cache_should_link_blocks_across_image_steps)
     TESTENTRY (cache_should_not_rewrite_unchanged_image)
     TESTENTRY (cache_should_empty_journal_after_build)
@@ -252,8 +248,8 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_name_prefetched_block_on_restore)
     TESTENTRY (cache_should_recompile_invalidated_image_blocks)
     TESTENTRY (cache_should_not_change_events_when_serving_from_image)
-#ifndef HAVE_ARM
     TESTENTRY (cache_should_link_blocks_in_image)
+#ifndef HAVE_ARM
     TESTENTRY (cache_should_keep_returns_off_slow_path_in_image)
 #endif
     TESTENTRY (cache_should_widen_branch_target_table_of_shared_store)
@@ -295,16 +291,12 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_keep_residue_across_builds_when_copying)
 #endif
     TESTENTRY (cache_should_recompile_invalidated_image_blocks_when_copying)
-#ifndef HAVE_ARM
     TESTENTRY (cache_should_link_blocks_in_image_when_copying)
-#endif
     TESTENTRY (cache_should_reach_far_invalidated_replacement_when_copying)
 #ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
     TESTENTRY (cache_should_reach_far_withheld_replacement_when_copying)
 #endif
-#ifndef HAVE_ARM
     TESTENTRY (cache_should_reach_far_dead_block_diversion_when_copying)
-#endif
     TESTENTRY (cache_should_serve_image_block_once_accepted_when_copying)
     TESTENTRY (cache_should_keep_asking_about_deferred_image_block_when_copying)
     TESTENTRY (cache_should_transform_rejected_requested_block_when_copying)

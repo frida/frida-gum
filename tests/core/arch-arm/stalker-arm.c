@@ -191,6 +191,15 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (self_modifying_code_should_be_detected_with_threshold_one)
   TESTENTRY (arm_observer_should_see_switches_and_backpatches)
   TESTENTRY (thumb_observer_should_see_switches_and_backpatches)
+  TESTENTRY (arm_call_should_be_linked)
+  TESTENTRY (thumb_call_should_be_linked)
+  TESTENTRY (thumb1_call_should_be_linked)
+  TESTENTRY (arm_blx_to_thumb_should_be_linked)
+  TESTENTRY (thumb_blx_to_arm_should_be_linked)
+  TESTENTRY (thumb1_blx_to_arm_should_be_linked)
+  TESTENTRY (arm_linked_call_events_should_match_unlinked)
+  TESTENTRY (thumb_linked_call_events_should_match_unlinked)
+  TESTENTRY (thumb_it_block_continuation_should_be_linked)
 
   TESTENTRY (call_thumb)
   TESTENTRY (branch_thumb)
@@ -448,6 +457,13 @@ static void test_observer_on_loop (TestArmStalkerFixture * fixture,
 static void assert_observed_switch (GumTestStalkerObserver * observer,
     guint index, GumAddress from, GumAddress start_address,
     GumAddress from_insn, gboolean backpatched);
+static void test_linked_call_loop (TestArmStalkerFixture * fixture,
+    gconstpointer code, guint code_size, GumAddress thumb_bit,
+    GumAddress expected_lr);
+static void test_linked_call_events (TestArmStalkerFixture * fixture,
+    gconstpointer code, guint code_size, GumAddress thumb_bit);
+static GArray * collect_call_events (TestArmStalkerFixture * fixture,
+    guint (* f) (void), gint trust_threshold);
 static void gum_test_stalker_observer_iface_init (gpointer g_iface,
     gpointer iface_data);
 static void gum_test_stalker_observer_finalize (GObject * object);
@@ -4516,6 +4532,259 @@ assert_observed_switch (GumTestStalkerObserver * observer,
   GUM_ASSERT_CMPADDR (GUM_ADDRESS (s->start_address), ==, start_address);
   GUM_ASSERT_CMPADDR (GUM_ADDRESS (s->from_insn), ==, from_insn);
   g_assert_cmpint (s->backpatched, ==, backpatched);
+}
+
+TESTCODE (arm_call_loop,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}       */
+  0x40, 0x40, 0xa0, 0xe3, /* mov r4, #64         */
+  /* again:                                      */
+  0x02, 0x00, 0x00, 0xeb, /* bl func             */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1     */
+  0xfc, 0xff, 0xff, 0x1a, /* bne again           */
+  0x10, 0x80, 0xbd, 0xe8, /* pop {r4, pc}        */
+  /* func:                                       */
+  0x0e, 0x00, 0xa0, 0xe1, /* mov r0, lr          */
+  0x1e, 0xff, 0x2f, 0xe1  /* bx lr               */
+);
+
+TESTCODE (thumb_call_loop,
+  0x10, 0xb5,             /* push {r4, lr}       */
+  0x40, 0x24,             /* movs r4, #64        */
+  /* again:                                      */
+  0x00, 0xf0, 0x03, 0xf8, /* bl func             */
+  0x01, 0x3c,             /* subs r4, #1         */
+  0xfb, 0xd1,             /* bne again           */
+  0x10, 0xbd,             /* pop {r4, pc}        */
+  /* func:                                       */
+  0x70, 0x46,             /* mov r0, lr          */
+  0x70, 0x47              /* bx lr               */
+);
+
+TESTCODE (arm_blx_to_thumb_loop,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}       */
+  0x40, 0x40, 0xa0, 0xe3, /* mov r4, #64         */
+  /* again:                                      */
+  0x02, 0x00, 0x00, 0xfa, /* blx func            */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1     */
+  0xfc, 0xff, 0xff, 0x1a, /* bne again           */
+  0x10, 0x80, 0xbd, 0xe8, /* pop {r4, pc}        */
+  /* func:                                       */
+  0x70, 0x46,             /* mov r0, lr          */
+  0x70, 0x47              /* bx lr               */
+);
+
+TESTCODE (thumb_blx_to_arm_loop,
+  0x10, 0xb5,             /* push {r4, lr}       */
+  0x40, 0x24,             /* movs r4, #64        */
+  /* again:                                      */
+  0x00, 0xf0, 0x04, 0xe8, /* blx func            */
+  0x01, 0x3c,             /* subs r4, #1         */
+  0xfb, 0xd1,             /* bne again           */
+  0x10, 0xbd,             /* pop {r4, pc}        */
+  0xc0, 0x46,             /* mov r8, r8          */
+  /* func:                                       */
+  0x0e, 0x00, 0xa0, 0xe1, /* mov r0, lr          */
+  0x1e, 0xff, 0x2f, 0xe1  /* bx lr               */
+);
+
+TESTCASE (arm_call_should_be_linked)
+{
+  test_linked_call_loop (fixture, arm_call_loop, sizeof (arm_call_loop), 0,
+      12);
+}
+
+TESTCASE (thumb_call_should_be_linked)
+{
+  test_linked_call_loop (fixture, thumb_call_loop, sizeof (thumb_call_loop),
+      1, 8 + 1);
+}
+
+TESTCASE (thumb1_call_should_be_linked)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_linked_call_loop (fixture, thumb_call_loop, sizeof (thumb_call_loop),
+      1, 8 + 1);
+}
+
+TESTCASE (arm_blx_to_thumb_should_be_linked)
+{
+  test_linked_call_loop (fixture, arm_blx_to_thumb_loop,
+      sizeof (arm_blx_to_thumb_loop), 0, 12);
+}
+
+TESTCASE (thumb_blx_to_arm_should_be_linked)
+{
+  test_linked_call_loop (fixture, thumb_blx_to_arm_loop,
+      sizeof (thumb_blx_to_arm_loop), 1, 8 + 1);
+}
+
+TESTCASE (thumb1_blx_to_arm_should_be_linked)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_linked_call_loop (fixture, thumb_blx_to_arm_loop,
+      sizeof (thumb_blx_to_arm_loop), 1, 8 + 1);
+}
+
+static void
+test_linked_call_loop (TestArmStalkerFixture * fixture,
+                       gconstpointer code,
+                       guint code_size,
+                       GumAddress thumb_bit,
+                       GumAddress expected_lr)
+{
+  GumAddress func;
+  guint (* f) (void);
+  GumTestStalkerObserver * observer;
+  guint value;
+
+  func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void), func + thumb_bit);
+
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  gum_stalker_set_observer (fixture->stalker,
+      GUM_STALKER_OBSERVER (observer));
+  value = f ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmphex (value, ==, func + expected_lr);
+  g_assert_cmpuint (observer->n_static_branches, <=, 8);
+  g_assert_cmpuint (observer->num_backpatches, >=, 2);
+
+  g_object_unref (observer);
+}
+
+TESTCASE (arm_linked_call_events_should_match_unlinked)
+{
+  test_linked_call_events (fixture, arm_call_loop, sizeof (arm_call_loop), 0);
+}
+
+TESTCASE (thumb_linked_call_events_should_match_unlinked)
+{
+  test_linked_call_events (fixture, thumb_call_loop, sizeof (thumb_call_loop),
+      1);
+}
+
+static void
+test_linked_call_events (TestArmStalkerFixture * fixture,
+                         gconstpointer code,
+                         guint code_size,
+                         GumAddress thumb_bit)
+{
+  GumAddress func;
+  guint (* f) (void);
+  GArray * linked, * unlinked;
+  guint i;
+
+  func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void), func + thumb_bit);
+
+  unlinked = collect_call_events (fixture, f, -1);
+  linked = collect_call_events (fixture, f, 0);
+
+  g_assert_cmpuint (unlinked->len, >=, 64);
+  g_assert_cmpuint (linked->len, ==, unlinked->len);
+  for (i = 0; i != linked->len; i++)
+  {
+    const GumEvent * a = &g_array_index (linked, GumEvent, i);
+    const GumEvent * b = &g_array_index (unlinked, GumEvent, i);
+
+    g_assert_cmpuint (a->type, ==, b->type);
+    if (a->type == GUM_CALL)
+    {
+      g_assert_true (a->call.location == b->call.location);
+      g_assert_true (a->call.target == b->call.target);
+      g_assert_cmpint (a->call.depth, ==, b->call.depth);
+    }
+    else
+    {
+      g_assert_true (a->ret.location == b->ret.location);
+      g_assert_true (a->ret.target == b->ret.target);
+      g_assert_cmpint (a->ret.depth, ==, b->ret.depth);
+    }
+  }
+
+  g_array_free (linked, TRUE);
+  g_array_free (unlinked, TRUE);
+}
+
+static GArray *
+collect_call_events (TestArmStalkerFixture * fixture,
+                     guint (* f) (void),
+                     gint trust_threshold)
+{
+  GArray * events;
+  GumStalker * stalker;
+  guint i;
+
+  stalker = g_object_new (GUM_TYPE_STALKER, NULL);
+  gum_stalker_set_trust_threshold (stalker, trust_threshold);
+  test_util_exclude_runner_code (stalker);
+
+  gum_fake_event_sink_reset (fixture->sink);
+  fixture->sink->mask = GUM_CALL | GUM_RET;
+  gum_stalker_follow_me (stalker, NULL, GUM_EVENT_SINK (fixture->sink));
+  f ();
+  gum_stalker_unfollow_me (stalker);
+
+  events = g_array_new (FALSE, FALSE, sizeof (GumEvent));
+  for (i = 0; i != fixture->sink->events->length; i++)
+  {
+    g_array_append_vals (events,
+        gum_metal_array_element_at (fixture->sink->events, i), 1);
+  }
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+
+  return events;
+}
+
+TESTCODE (thumb_it_loop,
+  0x10, 0xb5,             /* push {r4, lr}       */
+  0x00, 0x20,             /* movs r0, #0         */
+  0x40, 0x24,             /* movs r4, #64        */
+  /* again:                                      */
+  0x20, 0x2c,             /* cmp r4, #32         */
+  0x88, 0xbf,             /* it hi               */
+  0x01, 0x30,             /* addhi r0, #1        */
+  0x01, 0x3c,             /* subs r4, #1         */
+  0xfa, 0xd1,             /* bne again           */
+  0x10, 0xbd              /* pop {r4, pc}        */
+);
+
+TESTCASE (thumb_it_block_continuation_should_be_linked)
+{
+  GumAddress func;
+  guint (* f) (void);
+  GumTestStalkerObserver * observer;
+  guint value;
+
+  if (!check_thumb2_support ())
+    return;
+
+  func = test_arm_stalker_fixture_dup_code (fixture, CODE_START (thumb_it_loop),
+      CODE_SIZE (thumb_it_loop));
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void), func + 1);
+
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  gum_stalker_set_observer (fixture->stalker,
+      GUM_STALKER_OBSERVER (observer));
+  value = f ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (value, ==, 32);
+  g_assert_cmpuint (observer->total, <=, 12);
+
+  g_object_unref (observer);
 }
 
 static void
