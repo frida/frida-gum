@@ -78,6 +78,7 @@
 
 #define GUM_EXEC_CTX_CELL 0
 #define GUM_THREAD_CELL_OFFSET_LIMIT 4096
+#define GUM_KERNEL_CALL_ERROR_RETURN_OFFSET 4
 
 typedef enum _GumSuccession GumSuccession;
 typedef enum _GumLookupKeyForm GumLookupKeyForm;
@@ -939,6 +940,12 @@ static void gum_exec_block_write_arm_clone_svc (GumExecCtx * ctx,
 #endif
 static void gum_exec_block_virtualize_thumb_svc_insn (GumExecBlock * block,
     GumGeneratorContext * gc);
+#ifdef HAVE_QNX
+static void gum_exec_block_write_arm_kernel_call_return (GumExecBlock * block,
+    GumGeneratorContext * gc);
+static void gum_exec_block_write_thumb_kernel_call_return (
+    GumExecBlock * block, GumGeneratorContext * gc);
+#endif
 #if defined (HAVE_LINUX) && __ARM_ARCH < 7
 static void gum_exec_block_write_thumb_svc_in_arm (GumExecBlock * block,
     GumGeneratorContext * gc);
@@ -10379,6 +10386,19 @@ gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
   }
 
   gum_arm_relocator_skip_one (gc->arm_relocator);
+#elif defined (HAVE_QNX)
+  GumArmWriter * cw = gc->arm_writer;
+  gconstpointer succeeded = cw->code + 1;
+
+  gum_exec_block_dont_virtualize_arm_insn (block, gc);
+  gum_arm_writer_put_b_label (cw, succeeded);
+
+  gum_exec_block_write_arm_kernel_call_return (block, gc);
+  gum_exec_block_write_arm_continuation (block,
+      gc->instruction->end + GUM_KERNEL_CALL_ERROR_RETURN_OFFSET, gc);
+
+  gum_arm_writer_put_label (cw, succeeded);
+  gum_exec_block_write_arm_kernel_call_return (block, gc);
 #else
   gum_exec_block_dont_virtualize_arm_insn (block, gc);
 #endif
@@ -10518,10 +10538,52 @@ gum_exec_block_virtualize_thumb_svc_insn (GumExecBlock * block,
   }
 
   gum_thumb_relocator_skip_one (gc->thumb_relocator);
+#elif defined (HAVE_QNX)
+  GumThumbWriter * cw = gc->thumb_writer;
+  gconstpointer succeeded = cw->code + 1;
+
+  gum_exec_block_dont_virtualize_thumb_insn (block, gc);
+  gum_thumb_writer_put_b_label (cw, succeeded);
+  gum_thumb_writer_put_nop (cw);
+
+  gum_exec_block_write_thumb_kernel_call_return (block, gc);
+  gum_exec_block_write_thumb_continuation (block,
+      gc->instruction->end + GUM_KERNEL_CALL_ERROR_RETURN_OFFSET + 1, gc);
+
+  gum_thumb_writer_put_label (cw, succeeded);
+  gum_exec_block_write_thumb_kernel_call_return (block, gc);
 #else
   gum_exec_block_dont_virtualize_thumb_insn (block, gc);
 #endif
 }
+
+#ifdef HAVE_QNX
+
+static void
+gum_exec_block_write_arm_kernel_call_return (GumExecBlock * block,
+                                             GumGeneratorContext * gc)
+{
+  if (!_gum_code_store_is_shareable (block->store))
+    return;
+
+  gum_exec_block_arm_open_prolog (block, gc);
+  gum_exec_block_write_arm_departure_check (block, gc);
+  gum_exec_block_arm_close_prolog (block, gc);
+}
+
+static void
+gum_exec_block_write_thumb_kernel_call_return (GumExecBlock * block,
+                                               GumGeneratorContext * gc)
+{
+  if (!_gum_code_store_is_shareable (block->store))
+    return;
+
+  gum_exec_block_thumb_open_prolog (block, gc);
+  gum_exec_block_write_thumb_departure_check (block, gc);
+  gum_exec_block_thumb_close_prolog (block, gc);
+}
+
+#endif
 
 #if defined (HAVE_LINUX) && __ARM_ARCH < 7
 

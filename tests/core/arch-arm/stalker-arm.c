@@ -444,6 +444,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (vfork_after_kuser_tls_jump_should_let_child_exec)
 #endif
   TESTENTRY (heap_api)
+#ifdef HAVE_QNX
+  TESTENTRY (arm_failed_kernel_call_should_skip_success_path)
+  TESTENTRY (thumb_failed_kernel_call_should_skip_success_path)
+#endif
 
 #ifdef HAVE_LINUX
   TESTENTRY (prefetch)
@@ -15678,6 +15682,57 @@ TESTCASE (heap_api)
 
   g_assert_cmpuint (fixture->sink->events->length, >, 0);
 }
+
+#ifdef HAVE_QNX
+
+TESTCODE (arm_failed_kernel_call,
+  0x30, 0x40, 0x2d, 0xe9, /* push {r4, r5, lr} */
+  0x00, 0x00, 0xe0, 0xe3, /* mvn r0, #0        */
+  0x00, 0x10, 0xa0, 0xe3, /* mov r1, #0        */
+  0x00, 0x20, 0xa0, 0xe3, /* mov r2, #0        */
+  0x00, 0x30, 0xa0, 0xe3, /* mov r3, #0        */
+  0x00, 0x40, 0xa0, 0xe3, /* mov r4, #0        */
+  0x00, 0x50, 0xa0, 0xe3, /* mov r5, #0        */
+  0x0b, 0xc0, 0xa0, 0xe3, /* mov ip, #11       */
+  0x00, 0x00, 0x00, 0xef, /* svc #0            */
+  0x01, 0x50, 0x85, 0xe2, /* add r5, r5, #1    */
+  0x02, 0x50, 0x85, 0xe2, /* add r5, r5, #2    */
+  0x04, 0x50, 0x85, 0xe2, /* add r5, r5, #4    */
+  0x05, 0x00, 0xa0, 0xe1, /* mov r0, r5        */
+  0x30, 0x80, 0xbd, 0xe8  /* pop {r4, r5, pc}  */
+);
+
+TESTCASE (arm_failed_kernel_call_should_skip_success_path)
+{
+  INVOKE_ARM_EXPECTING (GUM_NOTHING, arm_failed_kernel_call, 2 + 4);
+}
+
+TESTCODE (thumb_failed_kernel_call,
+  0x70, 0xb5,             /* push {r4-r6, lr}  */
+  0x0b, 0x26,             /* movs r6, #11      */
+  0x00, 0x20,             /* movs r0, #0       */
+  0xc0, 0x43,             /* mvns r0, r0       */
+  0x00, 0x21,             /* movs r1, #0       */
+  0x00, 0x22,             /* movs r2, #0       */
+  0x00, 0x23,             /* movs r3, #0       */
+  0x00, 0x24,             /* movs r4, #0       */
+  0x00, 0x25,             /* movs r5, #0       */
+  0xb4, 0x46,             /* mov ip, r6        */
+  0x00, 0xdf,             /* svc #0            */
+  0x01, 0x35,             /* adds r5, #1       */
+  0x02, 0x35,             /* adds r5, #2       */
+  0x04, 0x35,             /* adds r5, #4       */
+  0x08, 0x35,             /* adds r5, #8       */
+  0x28, 0x46,             /* mov r0, r5        */
+  0x70, 0xbd              /* pop {r4-r6, pc}   */
+);
+
+TESTCASE (thumb_failed_kernel_call_should_skip_success_path)
+{
+  INVOKE_THUMB_EXPECTING (GUM_NOTHING, thumb_failed_kernel_call, 4 + 8);
+}
+
+#endif
 
 static void
 code_patcher_start (CodePatcher * self)
