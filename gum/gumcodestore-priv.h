@@ -560,10 +560,10 @@ G_GNUC_INTERNAL void _gum_exec_block_restore_excluded_calls (
     GumExecBlock * block, const GumCachedExcludedCall * calls, guint n_calls);
 G_GNUC_INTERNAL gboolean _gum_exec_block_find_code_part (GumExecBlock * block,
     GumAddress address, GumCodePart * part, gsize * offset);
-G_GNUC_INTERNAL gconstpointer _gum_exec_block_get_real_address (
-    GumExecBlock * block);
 G_GNUC_INTERNAL gpointer _gum_exec_block_get_entry (GumExecBlock * block);
 #endif
+G_GNUC_INTERNAL gconstpointer _gum_exec_block_get_real_address (
+    GumExecBlock * block);
 G_GNUC_INTERNAL GumExecBlock * _gum_exec_block_build (GumExecCtx * ctx,
     gpointer real_address, GumExecBlockFlags flags);
 G_GNUC_INTERNAL GumExecBlock * _gum_exec_block_new (GumExecCtx * ctx,

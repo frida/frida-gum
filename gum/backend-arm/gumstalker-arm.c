@@ -7606,6 +7606,22 @@ _gum_exec_ctx_put_far_link_stub (GumExecCtx * ctx,
   return gum_arm_writer_offset (cw);
 }
 
+GumAddress
+_gum_stalker_decode_code_address (GumAddress address,
+                                  GumExecBlockFlags * mode)
+{
+  *mode = ((address & 1) != 0) ? GUM_EXEC_BLOCK_THUMB : 0;
+
+  return address & ~GUM_ADDRESS (1);
+}
+
+GumAddress
+_gum_stalker_encode_code_address (GumAddress address,
+                                  GumExecBlockFlags mode)
+{
+  return ((mode & GUM_EXEC_BLOCK_THUMB) != 0) ? address | 1 : address;
+}
+
 #ifdef GUM_HAVE_STALKER_CACHE
 
 void
@@ -7630,22 +7646,6 @@ _gum_stalker_has_call_probes_at (GumStalker * self,
   gum_spinlock_release (&self->probe_lock);
 
   return has_probes;
-}
-
-GumAddress
-_gum_stalker_decode_code_address (GumAddress address,
-                                  GumExecBlockFlags * mode)
-{
-  *mode = ((address & 1) != 0) ? GUM_EXEC_BLOCK_THUMB : 0;
-
-  return address & ~GUM_ADDRESS (1);
-}
-
-GumAddress
-_gum_stalker_encode_code_address (GumAddress address,
-                                  GumExecBlockFlags mode)
-{
-  return ((mode & GUM_EXEC_BLOCK_THUMB) != 0) ? address | 1 : address;
 }
 
 guint
