@@ -246,6 +246,7 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_not_change_events_when_serving_from_image)
     TESTENTRY (cache_should_link_blocks_in_image)
     TESTENTRY (cache_should_keep_returns_off_slow_path_in_image)
+    TESTENTRY (cache_should_keep_indirect_branches_off_slow_path_in_image)
     TESTENTRY (cache_should_widen_branch_target_table_of_shared_store)
     TESTENTRY (cache_should_summon_thread_spinning_in_linked_code)
     TESTENTRY (cache_should_refollow_thread_waiting_in_syscall)
@@ -788,7 +789,8 @@ struct _CacheRefollow
 static guint64 run_cached_return_site_workload (const gchar * cache_dir,
     gsize journal_threshold, guint * n_transforms, guint * result);
 static guint64 run_cached_indirect_branch_workload (const gchar * cache_dir,
-    gsize journal_threshold, guint * n_transforms, guint * result);
+    gsize journal_threshold, guint * n_transforms, guint * result,
+    guint64 * n_call_regs, guint64 * n_jmp_regs);
 static void test_cache_events (GumEventType mask,
     CacheWorkloadRunFunc run_first, CacheWorkloadRunFunc run_second);
 static void assert_events_equal (const GumEvent * actual,
@@ -1490,7 +1492,7 @@ TESTCASE (cache_should_keep_indirect_branches_off_slow_path)
 {
   gchar * cache_dir;
   guint expected_result, n_transforms_first, result, n_transforms_second;
-  guint64 n_slow_paths_first, n_slow_paths_second;
+  guint64 n_slow_paths_first, n_slow_paths_second, n_call_regs, n_jmp_regs;
 
   if (skip_if_cache_is_unavailable ())
     return;
@@ -1500,12 +1502,16 @@ TESTCASE (cache_should_keep_indirect_branches_off_slow_path)
 
   n_transforms_first = 0;
   n_slow_paths_first = run_cached_indirect_branch_workload (cache_dir,
-      CACHE_KEEP_JOURNAL, &n_transforms_first, &result);
+      CACHE_KEEP_JOURNAL, &n_transforms_first, &result, &n_call_regs,
+      &n_jmp_regs);
+  g_assert_cmpuint (n_call_regs, >, 0);
+  g_assert_cmpuint (n_jmp_regs, >, 0);
   g_assert_cmpuint (result, ==, expected_result);
 
   n_transforms_second = 0;
   n_slow_paths_second = run_cached_indirect_branch_workload (cache_dir,
-      CACHE_KEEP_JOURNAL, &n_transforms_second, &result);
+      CACHE_KEEP_JOURNAL, &n_transforms_second, &result, &n_call_regs,
+      &n_jmp_regs);
   g_assert_cmpuint (result, ==, expected_result);
 
   g_assert_cmpuint (n_transforms_first, >, 0);
@@ -1520,7 +1526,9 @@ static guint64
 run_cached_indirect_branch_workload (const gchar * cache_dir,
                                      gsize journal_threshold,
                                      guint * n_transforms,
-                                     guint * result)
+                                     guint * result,
+                                     guint64 * n_call_regs,
+                                     guint64 * n_jmp_regs)
 {
   guint64 n_slow_paths[INDIRECT_SITE_SETTLING_ROUNDS];
   GumStalkerTransformer * transformer;
@@ -1549,8 +1557,8 @@ run_cached_indirect_branch_workload (const gchar * cache_dir,
   gum_stalker_set_observer (stalker, NULL);
   gum_stalker_unfollow_me (stalker);
 
-  g_assert_cmpuint (test_observer->n_call_regs, >, 0);
-  g_assert_cmpuint (test_observer->n_jmp_regs, >, 0);
+  *n_call_regs = test_observer->n_call_regs;
+  *n_jmp_regs = test_observer->n_jmp_regs;
 
   while (gum_stalker_garbage_collect (stalker))
     g_usleep (10000);
@@ -4667,6 +4675,37 @@ TESTCASE (cache_should_keep_returns_off_slow_path_in_image)
 
   g_assert_cmpuint (n_transforms, ==, 0);
   g_assert_cmpuint (n_slow_returns, ==, 0);
+
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_keep_indirect_branches_off_slow_path_in_image)
+{
+  gchar * cache_dir;
+  guint expected_result, n_transforms, result;
+  guint64 n_slow_paths, n_call_regs, n_jmp_regs;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+  expected_result = indirect_branch_workload (INDIRECT_SITE_ITERATIONS);
+
+  n_transforms = 0;
+  run_cached_indirect_branch_workload (cache_dir, CACHE_BUILD_IMAGES,
+      &n_transforms, &result, &n_call_regs, &n_jmp_regs);
+  g_assert_cmpuint (n_call_regs, >, 0);
+  g_assert_cmpuint (n_jmp_regs, >, 0);
+  g_assert_cmpuint (result, ==, expected_result);
+  remove_cache_records (cache_dir);
+
+  n_transforms = 0;
+  n_slow_paths = run_cached_indirect_branch_workload (cache_dir,
+      CACHE_BUILD_IMAGES, &n_transforms, &result, &n_call_regs, &n_jmp_regs);
+  g_assert_cmpuint (result, ==, expected_result);
+
+  g_assert_cmpuint (n_transforms, ==, 0);
+  g_assert_cmpuint (n_slow_paths, ==, 0);
 
   remove_cache_dir (cache_dir);
 }
