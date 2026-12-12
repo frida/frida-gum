@@ -426,6 +426,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_vfork_child_should_start_unfollowed)
   TESTENTRY (vfork_child_should_be_able_to_exit)
   TESTENTRY (vfork_child_should_be_able_to_exec)
+  TESTENTRY (vfork_after_kuser_tls_jump_should_let_child_exit)
+  TESTENTRY (vfork_after_kuser_tls_jump_should_let_child_exec)
 #endif
   TESTENTRY (heap_api)
 
@@ -14408,6 +14410,8 @@ static void test_vfork_child (TestArmStalkerFixture * fixture,
 static void test_vfork_from_c (TestArmStalkerFixture * fixture,
     TestVforkAction action);
 static gint issue_vfork (TestVforkAction action, guint * canary);
+static void test_vfork_after_kuser_tls_jump (TestArmStalkerFixture * fixture,
+    const gchar * path);
 
 TESTCODE (arm_vfork_issuer,
   0xf0, 0x4f, 0x2d, 0xe9, /* push {r4-r11, lr}    */
@@ -14592,6 +14596,72 @@ issue_vfork (TestVforkAction action,
   return status;
 }
 
+TESTCODE (arm_kuser_tls_vfork_issuer,
+  0xf0, 0x40, 0x2d, 0xe9, /* push {r4, r5, r6, r7, lr} */
+  0x00, 0x50, 0xa0, 0xe1, /* mov r5, r0                */
+  0x0f, 0x0a, 0xe0, 0xe3, /* mvn r0, #0xf000           */
+  0x0f, 0xe0, 0xa0, 0xe1, /* mov lr, pc                */
+  0x1f, 0xf0, 0x40, 0xe2, /* sub pc, r0, #31           */
+  0x00, 0x40, 0xa0, 0xe1, /* mov r4, r0                */
+  0xbe, 0x70, 0xa0, 0xe3, /* mov r7, #190              */
+  0x00, 0x00, 0x00, 0xef, /* svc #0                    */
+  0x00, 0x00, 0x50, 0xe3, /* cmp r0, #0                */
+  0x09, 0x00, 0x00, 0x1a, /* bne parent                */
+  0x00, 0x00, 0x55, 0xe3, /* cmp r5, #0                */
+  0x04, 0x00, 0x00, 0x0a, /* beq leave                 */
+  0x05, 0x00, 0xa0, 0xe1, /* mov r0, r5                */
+  0x00, 0x10, 0xa0, 0xe3, /* mov r1, #0                */
+  0x00, 0x20, 0xa0, 0xe3, /* mov r2, #0                */
+  0x0b, 0x70, 0xa0, 0xe3, /* mov r7, #11               */
+  0x00, 0x00, 0x00, 0xef, /* svc #0                    */
+                          /* leave:                    */
+  0x2a, 0x00, 0xa0, 0xe3, /* mov r0, #42               */
+  0x01, 0x70, 0xa0, 0xe3, /* mov r7, #1                */
+  0x00, 0x00, 0x00, 0xef, /* svc #0                    */
+                          /* parent:                   */
+  0x04, 0x10, 0xa0, 0xe1, /* mov r1, r4                */
+  0xf0, 0x80, 0xbd, 0xe8  /* pop {r4, r5, r6, r7, pc}  */
+);
+
+TESTCASE (vfork_after_kuser_tls_jump_should_let_child_exit)
+{
+  test_vfork_after_kuser_tls_jump (fixture, NULL);
+}
+
+TESTCASE (vfork_after_kuser_tls_jump_should_let_child_exec)
+{
+  test_vfork_after_kuser_tls_jump (fixture, "/nonexistent");
+}
+
+static void
+test_vfork_after_kuser_tls_jump (TestArmStalkerFixture * fixture,
+                                 const gchar * path)
+{
+  guint64 (* issue) (const gchar * path);
+  gpointer (* get_tls) (void);
+  guint64 result;
+  gint status;
+
+  if (!check_kuser_helpers (1))
+    return;
+
+  issue = GUM_POINTER_TO_FUNCPTR (guint64 (*) (const gchar *),
+      DUP_TESTCODE (arm_kuser_tls_vfork_issuer));
+  get_tls = GUM_POINTER_TO_FUNCPTR (gpointer (*) (void),
+      GSIZE_TO_POINTER (0xffff0fe0));
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  result = issue (path);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint ((pid_t) (result & 0xffffffff), >, 0);
+  g_assert_true (GSIZE_TO_POINTER (result >> 32) == get_tls ());
+  g_assert_cmpint (waitpid ((pid_t) (result & 0xffffffff), &status, 0), ==,
+      (pid_t) (result & 0xffffffff));
+  g_assert_true (WIFEXITED (status));
+  g_assert_cmpint (WEXITSTATUS (status), ==, VFORK_CHILD_EXIT_CODE);
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+}
 #endif
 
 TESTCASE (heap_api)
