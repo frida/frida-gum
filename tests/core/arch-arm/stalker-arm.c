@@ -125,6 +125,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb1_pop_return_should_not_write_below_stack_pointer)
   TESTENTRY (arm_bx_lr_return_should_not_write_below_stack_pointer)
   TESTENTRY (thumb_bx_lr_return_should_not_write_below_stack_pointer)
+  TESTENTRY (thumb_tbb_should_not_write_below_stack_pointer)
   TESTENTRY (arm_excluded_bl_should_not_write_below_stack_pointer)
   TESTENTRY (arm_excluded_bl_should_not_touch_stack_guard_page)
   TESTENTRY (arm_unfollow_should_only_use_eight_bytes_of_stack)
@@ -234,6 +235,25 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_returns_should_survive_signals)
   TESTENTRY (thumb1_returns_should_survive_signals)
 #endif
+  TESTENTRY (arm_bx_reg_should_bypass_slow_path)
+  TESTENTRY (thumb_bx_reg_should_bypass_slow_path)
+  TESTENTRY (thumb1_bx_reg_should_bypass_slow_path)
+  TESTENTRY (arm_alu_pc_offset_should_bypass_slow_path)
+  TESTENTRY (arm_ldr_pc_offset_should_bypass_slow_path)
+  TESTENTRY (thumb_ldr_pc_offset_should_bypass_slow_path)
+  TESTENTRY (arm_ldr_pc_writeback_should_bypass_slow_path)
+  TESTENTRY (thumb_ldr_pc_writeback_should_bypass_slow_path)
+  TESTENTRY (arm_ldr_pc_switch_should_bypass_slow_path)
+  TESTENTRY (thumb_ldr_pc_switch_should_bypass_slow_path)
+  TESTENTRY (arm_add_pc_switch_should_bypass_slow_path)
+  TESTENTRY (thumb_add_pc_switch_should_bypass_slow_path)
+  TESTENTRY (thumb1_add_pc_switch_should_bypass_slow_path)
+  TESTENTRY (thumb_tbb_should_bypass_slow_path)
+  TESTENTRY (thumb_tbh_should_bypass_slow_path)
+  TESTENTRY (thumb_tbb_with_base_register_should_bypass_slow_path)
+  TESTENTRY (arm_jumps_to_many_targets_should_bypass_slow_path)
+  TESTENTRY (thumb_jumps_to_many_targets_should_bypass_slow_path)
+  TESTENTRY (thumb1_jumps_to_many_targets_should_bypass_slow_path)
 
   TESTENTRY (call_thumb)
   TESTENTRY (branch_thumb)
@@ -5746,6 +5766,726 @@ scribble_on_return_signal (int signum)
 }
 
 #endif
+
+#define INDIRECT_LOOP_ITERATIONS 64
+
+typedef struct _IndirectLoop IndirectLoop;
+
+struct _IndirectLoop
+{
+  gconstpointer code;
+  guint code_size;
+  GumAddress thumb_bit;
+  const guint * slots;
+  guint n_slots;
+  guint expected_result;
+  guint64 max_jmp_regs;
+  guint64 max_call_regs;
+};
+
+static void test_indirect_loop (TestArmStalkerFixture * fixture,
+    const IndirectLoop * loop);
+static GumAddress dup_indirect_loop (TestArmStalkerFixture * fixture,
+    const IndirectLoop * loop);
+
+static const guint arm_ldr_pc_offset_slots[] = { 40 };
+static const guint arm_ldr_pc_switch_slots[] = { 24, 28, 32, 36 };
+static const guint thumb_ldr_pc_shift_slots[] = { 44, 48, 52, 56 };
+static const guint thumb_ldr_pc_offset_slots[] = { 20, 36 };
+static const guint arm_ldr_pc_writeback_slots[] = { 64, 68 };
+static const guint thumb_ldr_pc_writeback_slots[] = { 48, 52 };
+
+TESTCODE (arm_bx_reg_loop,
+  0x50, 0x40, 0x2d, 0xe9, /* push {r4, r6, lr} */
+  0x40, 0x40, 0xa0, 0xe3, /* mov r4, #64       */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0        */
+                          /* again:            */
+  0x00, 0x30, 0x8f, 0xe2, /* adr r3, target    */
+  0x13, 0xff, 0x2f, 0xe1, /* bx r3             */
+                          /* target:           */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1    */
+  0x00, 0x60, 0x8f, 0xe2, /* adr r6, back      */
+  0x16, 0xff, 0x2f, 0xe1, /* bx r6             */
+                          /* back:             */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1   */
+  0xf8, 0xff, 0xff, 0x1a, /* bne again         */
+  0x50, 0x80, 0xbd, 0xe8  /* pop {r4, r6, pc}  */
+);
+
+TESTCODE (arm_ldr_pc_offset_loop,
+  0x50, 0x40, 0x2d, 0xe9, /* push {r4, r6, lr} */
+  0x40, 0x40, 0xa0, 0xe3, /* mov r4, #64       */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0        */
+                          /* again:            */
+  0x10, 0x60, 0x8f, 0xe2, /* adr r6, table     */
+  0x04, 0xf0, 0x96, 0xe5, /* ldr pc, [r6, #4]  */
+                          /* target:           */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1    */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1   */
+  0xfa, 0xff, 0xff, 0x1a, /* bne again         */
+  0x50, 0x80, 0xbd, 0xe8, /* pop {r4, r6, pc}  */
+                          /* table:            */
+  0x00, 0x00, 0x00, 0x00, /* .word 0           */
+  0x14, 0x00, 0x00, 0x00  /* .word target      */
+);
+
+TESTCODE (arm_ldr_pc_switch_loop,
+  0x10, 0x42, 0x2d, 0xe9, /* push {r4, r9, lr}        */
+  0x40, 0x40, 0xa0, 0xe3, /* mov r4, #64              */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0               */
+                          /* again:                   */
+  0x03, 0x90, 0x04, 0xe2, /* and r9, r4, #3           */
+  0x09, 0xf1, 0x9f, 0xe7, /* ldr pc, [pc, r9, lsl #2] */
+  0x00, 0x00, 0xa0, 0xe1, /* mov r0, r0               */
+                          /* table:                   */
+  0x28, 0x00, 0x00, 0x00, /* .word case0              */
+  0x30, 0x00, 0x00, 0x00, /* .word case1              */
+  0x38, 0x00, 0x00, 0x00, /* .word case2              */
+  0x40, 0x00, 0x00, 0x00, /* .word case3              */
+                          /* case0:                   */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1           */
+  0x04, 0x00, 0x00, 0xea, /* b next                   */
+                          /* case1:                   */
+  0x02, 0x00, 0x80, 0xe2, /* add r0, r0, #2           */
+  0x02, 0x00, 0x00, 0xea, /* b next                   */
+                          /* case2:                   */
+  0x03, 0x00, 0x80, 0xe2, /* add r0, r0, #3           */
+  0x00, 0x00, 0x00, 0xea, /* b next                   */
+                          /* case3:                   */
+  0x04, 0x00, 0x80, 0xe2, /* add r0, r0, #4           */
+                          /* next:                    */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1          */
+  0xef, 0xff, 0xff, 0x1a, /* bne again                */
+  0x10, 0x82, 0xbd, 0xe8  /* pop {r4, r9, pc}         */
+);
+
+TESTCODE (arm_add_pc_switch_loop,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}          */
+  0x40, 0x40, 0xa0, 0xe3, /* mov r4, #64            */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0             */
+                          /* again:                 */
+  0x03, 0x30, 0x04, 0xe2, /* and r3, r4, #3         */
+  0x03, 0xf1, 0x8f, 0xe0, /* add pc, pc, r3, lsl #2 */
+  0x00, 0x00, 0xa0, 0xe1, /* mov r0, r0             */
+  0x02, 0x00, 0x00, 0xea, /* b case0                */
+  0x03, 0x00, 0x00, 0xea, /* b case1                */
+  0x04, 0x00, 0x00, 0xea, /* b case2                */
+  0x05, 0x00, 0x00, 0xea, /* b case3                */
+                          /* case0:                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x04, 0x00, 0x00, 0xea, /* b next                 */
+                          /* case1:                 */
+  0x02, 0x00, 0x80, 0xe2, /* add r0, r0, #2         */
+  0x02, 0x00, 0x00, 0xea, /* b next                 */
+                          /* case2:                 */
+  0x03, 0x00, 0x80, 0xe2, /* add r0, r0, #3         */
+  0x00, 0x00, 0x00, 0xea, /* b next                 */
+                          /* case3:                 */
+  0x04, 0x00, 0x80, 0xe2, /* add r0, r0, #4         */
+                          /* next:                  */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1        */
+  0xef, 0xff, 0xff, 0x1a, /* bne again              */
+  0x10, 0x80, 0xbd, 0xe8  /* pop {r4, pc}           */
+);
+
+TESTCODE (arm_many_jump_targets_loop,
+  0x50, 0x40, 0x2d, 0xe9, /* push {r4, r6, lr}      */
+  0x80, 0x40, 0xa0, 0xe3, /* mov r4, #128           */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0             */
+                          /* again:                 */
+  0x0f, 0x30, 0x04, 0xe2, /* and r3, r4, #15        */
+  0x04, 0x60, 0x8f, 0xe2, /* adr r6, stubs          */
+  0x83, 0x31, 0x86, 0xe0, /* add r3, r6, r3, lsl #3 */
+  0x13, 0xff, 0x2f, 0xe1, /* bx r3                  */
+                          /* stubs:                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x1d, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x1b, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x19, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x17, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x15, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x13, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x11, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x0f, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x0d, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x0b, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x09, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x07, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x05, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x03, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0x01, 0x00, 0x00, 0xea, /* b next                 */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1         */
+  0xff, 0xff, 0xff, 0xea, /* b next                 */
+                          /* next:                  */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1        */
+  0xd9, 0xff, 0xff, 0x1a, /* bne again              */
+  0x50, 0x80, 0xbd, 0xe8  /* pop {r4, r6, pc}       */
+);
+
+TESTCODE (thumb_bx_reg_loop,
+  0x50, 0xb5,             /* push {r4, r6, lr} */
+  0x40, 0x24,             /* movs r4, #64      */
+  0x00, 0x20,             /* movs r0, #0       */
+                          /* again:            */
+  0x01, 0xa3,             /* adr r3, target    */
+  0x01, 0x33,             /* adds r3, #1       */
+  0x18, 0x47,             /* bx r3             */
+                          /* target:           */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x01, 0xa6,             /* adr r6, back      */
+  0x01, 0x36,             /* adds r6, #1       */
+  0x30, 0x47,             /* bx r6             */
+                          /* back:             */
+  0x01, 0x3c,             /* subs r4, #1       */
+  0xf6, 0xd1,             /* bne again         */
+  0x50, 0xbd              /* pop {r4, r6, pc}  */
+);
+
+TESTCODE (thumb_add_pc_switch_loop,
+  0x10, 0xb5,             /* push {r4, lr}   */
+  0x40, 0x24,             /* movs r4, #64    */
+  0x00, 0x20,             /* movs r0, #0     */
+                          /* again:          */
+  0x03, 0x23,             /* movs r3, #3     */
+  0x23, 0x40,             /* ands r3, r4     */
+  0x9b, 0x00,             /* lsls r3, r3, #2 */
+  0x9f, 0x44,             /* add pc, r3      */
+  0xc0, 0x46,             /* nop             */
+  0x06, 0xe0,             /* b case0         */
+  0xc0, 0x46,             /* nop             */
+  0x06, 0xe0,             /* b case1         */
+  0xc0, 0x46,             /* nop             */
+  0x06, 0xe0,             /* b case2         */
+  0xc0, 0x46,             /* nop             */
+  0x06, 0xe0,             /* b case3         */
+  0xc0, 0x46,             /* nop             */
+                          /* case0:          */
+  0x01, 0x30,             /* adds r0, #1     */
+  0x04, 0xe0,             /* b next          */
+                          /* case1:          */
+  0x02, 0x30,             /* adds r0, #2     */
+  0x02, 0xe0,             /* b next          */
+                          /* case2:          */
+  0x03, 0x30,             /* adds r0, #3     */
+  0x00, 0xe0,             /* b next          */
+                          /* case3:          */
+  0x04, 0x30,             /* adds r0, #4     */
+                          /* next:           */
+  0x01, 0x3c,             /* subs r4, #1     */
+  0xe9, 0xd1,             /* bne again       */
+  0x10, 0xbd              /* pop {r4, pc}    */
+);
+
+TESTCODE (thumb_many_jump_targets_loop,
+  0x50, 0xb5,             /* push {r4, r6, lr} */
+  0x80, 0x24,             /* movs r4, #128     */
+  0x00, 0x20,             /* movs r0, #0       */
+                          /* again:            */
+  0x0f, 0x23,             /* movs r3, #15      */
+  0x23, 0x40,             /* ands r3, r4       */
+  0x9b, 0x00,             /* lsls r3, r3, #2   */
+  0x01, 0xa6,             /* adr r6, stubs     */
+  0xf3, 0x18,             /* adds r3, r6, r3   */
+  0x01, 0x33,             /* adds r3, #1       */
+  0x18, 0x47,             /* bx r3             */
+                          /* stubs:            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x1d, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x1b, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x19, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x17, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x15, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x13, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x11, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x0f, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x0d, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x0b, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x09, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x07, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x05, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x03, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x01, 0xe0,             /* b next            */
+  0x01, 0x30,             /* adds r0, #1       */
+  0xff, 0xe7,             /* b next            */
+                          /* next:             */
+  0x01, 0x3c,             /* subs r4, #1       */
+  0xd6, 0xd1,             /* bne again         */
+  0x50, 0xbd              /* pop {r4, r6, pc}  */
+);
+
+TESTCODE (thumb_tbb_loop,
+  0x10, 0xb5,             /* push {r4, lr}             */
+  0x40, 0x24,             /* movs r4, #64              */
+  0x00, 0x20,             /* movs r0, #0               */
+                          /* again:                    */
+  0x04, 0xf0, 0x03, 0x03, /* and r3, r4, #3            */
+  0xdf, 0xe8, 0x03, 0xf0, /* tbb [pc, r3]              */
+                          /* table:                    */
+  0x02,                   /* .byte (case0 - table) / 2 */
+  0x04,                   /* .byte (case1 - table) / 2 */
+  0x06,                   /* .byte (case2 - table) / 2 */
+  0x08,                   /* .byte (case3 - table) / 2 */
+                          /* case0:                    */
+  0x01, 0x30,             /* adds r0, #1               */
+  0x04, 0xe0,             /* b next                    */
+                          /* case1:                    */
+  0x02, 0x30,             /* adds r0, #2               */
+  0x02, 0xe0,             /* b next                    */
+                          /* case2:                    */
+  0x03, 0x30,             /* adds r0, #3               */
+  0x00, 0xe0,             /* b next                    */
+                          /* case3:                    */
+  0x04, 0x30,             /* adds r0, #4               */
+                          /* next:                     */
+  0x01, 0x3c,             /* subs r4, #1               */
+  0xf0, 0xd1,             /* bne again                 */
+  0x10, 0xbd              /* pop {r4, pc}              */
+);
+
+TESTCODE (thumb_tbh_loop,
+  0x2d, 0xe9, 0x10, 0x42, /* push {r4, r9, lr}          */
+  0x40, 0x24,             /* movs r4, #64               */
+  0x00, 0x20,             /* movs r0, #0                */
+                          /* again:                     */
+  0x04, 0xf0, 0x03, 0x09, /* and r9, r4, #3             */
+  0xdf, 0xe8, 0x19, 0xf0, /* tbh [pc, r9, lsl #1]       */
+                          /* table:                     */
+  0x04, 0x00,             /* .short (case0 - table) / 2 */
+  0x06, 0x00,             /* .short (case1 - table) / 2 */
+  0x08, 0x00,             /* .short (case2 - table) / 2 */
+  0x0a, 0x00,             /* .short (case3 - table) / 2 */
+                          /* case0:                     */
+  0x01, 0x30,             /* adds r0, #1                */
+  0x04, 0xe0,             /* b next                     */
+                          /* case1:                     */
+  0x02, 0x30,             /* adds r0, #2                */
+  0x02, 0xe0,             /* b next                     */
+                          /* case2:                     */
+  0x03, 0x30,             /* adds r0, #3                */
+  0x00, 0xe0,             /* b next                     */
+                          /* case3:                     */
+  0x04, 0x30,             /* adds r0, #4                */
+                          /* next:                      */
+  0x01, 0x3c,             /* subs r4, #1                */
+  0xee, 0xd1,             /* bne again                  */
+  0xbd, 0xe8, 0x10, 0x82  /* pop {r4, r9, pc}           */
+);
+
+TESTCODE (thumb_tbb_base_loop,
+  0x50, 0xb5,             /* push {r4, r6, lr}         */
+  0x40, 0x24,             /* movs r4, #64              */
+  0x00, 0x20,             /* movs r0, #0               */
+                          /* again:                    */
+  0x04, 0xf0, 0x03, 0x03, /* and r3, r4, #3            */
+  0x06, 0xa6,             /* adr r6, table             */
+  0xd6, 0xe8, 0x03, 0xf0, /* tbb [r6, r3]              */
+                          /* case0:                    */
+  0x01, 0x30,             /* adds r0, #1               */
+  0x04, 0xe0,             /* b next                    */
+                          /* case1:                    */
+  0x02, 0x30,             /* adds r0, #2               */
+  0x02, 0xe0,             /* b next                    */
+                          /* case2:                    */
+  0x03, 0x30,             /* adds r0, #3               */
+  0x00, 0xe0,             /* b next                    */
+                          /* case3:                    */
+  0x04, 0x30,             /* adds r0, #4               */
+                          /* next:                     */
+  0x01, 0x3c,             /* subs r4, #1               */
+  0xf1, 0xd1,             /* bne again                 */
+  0x50, 0xbd,             /* pop {r4, r6, pc}          */
+                          /* table:                    */
+  0x00,                   /* .byte (case0 - after) / 2 */
+  0x02,                   /* .byte (case1 - after) / 2 */
+  0x04,                   /* .byte (case2 - after) / 2 */
+  0x06                    /* .byte (case3 - after) / 2 */
+);
+
+TESTCODE (thumb_ldr_pc_shift_loop,
+  0x2d, 0xe9, 0x10, 0x4a, /* push {r4, r9, r11, lr}      */
+  0x40, 0x24,             /* movs r4, #64                */
+  0x00, 0x20,             /* movs r0, #0                 */
+  0x0f, 0xf2, 0x20, 0x0b, /* adr r11, table              */
+                          /* again:                      */
+  0x04, 0xf0, 0x03, 0x09, /* and r9, r4, #3              */
+  0x5b, 0xf8, 0x29, 0xf0, /* ldr.w pc, [r11, r9, lsl #2] */
+                          /* case0:                      */
+  0x01, 0x30,             /* adds r0, #1                 */
+  0x04, 0xe0,             /* b next                      */
+                          /* case1:                      */
+  0x02, 0x30,             /* adds r0, #2                 */
+  0x02, 0xe0,             /* b next                      */
+                          /* case2:                      */
+  0x03, 0x30,             /* adds r0, #3                 */
+  0x00, 0xe0,             /* b next                      */
+                          /* case3:                      */
+  0x04, 0x30,             /* adds r0, #4                 */
+                          /* next:                       */
+  0x01, 0x3c,             /* subs r4, #1                 */
+  0xf2, 0xd1,             /* bne again                   */
+  0xbd, 0xe8, 0x10, 0x8a, /* pop {r4, r9, r11, pc}       */
+  0x00, 0xbf,             /* nop                         */
+                          /* table:                      */
+  0x14, 0x00, 0x00, 0x00, /* .word case0                 */
+  0x18, 0x00, 0x00, 0x00, /* .word case1                 */
+  0x1c, 0x00, 0x00, 0x00, /* .word case2                 */
+  0x20, 0x00, 0x00, 0x00  /* .word case3                 */
+);
+
+TESTCODE (thumb_ldr_pc_offset_loop,
+  0x10, 0xb5,             /* push {r4, lr}      */
+  0x40, 0x24,             /* movs r4, #64       */
+  0x00, 0x20,             /* movs r0, #0        */
+                          /* again:             */
+  0x06, 0xa3,             /* adr r3, table      */
+  0xd3, 0xf8, 0x04, 0xf0, /* ldr.w pc, [r3, #4] */
+                          /* target:            */
+  0x01, 0x30,             /* adds r0, #1        */
+  0xdf, 0xf8, 0x04, 0xf0, /* ldr.w pc, literal  */
+  0x00, 0xbf,             /* nop                */
+                          /* literal:           */
+  0x18, 0x00, 0x00, 0x00, /* .word back         */
+                          /* back:              */
+  0x01, 0x3c,             /* subs r4, #1        */
+  0xf4, 0xd1,             /* bne again          */
+  0x10, 0xbd,             /* pop {r4, pc}       */
+  0x00, 0xbf,             /* nop                */
+                          /* table:             */
+  0x00, 0x00, 0x00, 0x00, /* .word 0            */
+  0x0c, 0x00, 0x00, 0x00  /* .word target       */
+);
+
+TESTCODE (arm_ldr_pc_writeback_loop,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}      */
+  0x40, 0x40, 0xa0, 0xe3, /* mov r4, #64        */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0         */
+                          /* again:             */
+  0x2c, 0xc0, 0x8f, 0xe2, /* adr r12, slots     */
+  0x04, 0xf0, 0xbc, 0xe5, /* ldr pc, [r12, #4]! */
+                          /* pre:               */
+  0x28, 0x30, 0x8f, 0xe2, /* adr r3, slots + 4  */
+  0x0c, 0x00, 0x53, 0xe1, /* cmp r3, r12        */
+  0x01, 0x00, 0x80, 0x02, /* addeq r0, r0, #1   */
+  0x18, 0xc0, 0x8f, 0xe2, /* adr r12, slots     */
+  0x08, 0xf0, 0x9c, 0xe4, /* ldr pc, [r12], #8  */
+                          /* post:              */
+  0x18, 0x30, 0x8f, 0xe2, /* adr r3, slots + 8  */
+  0x0c, 0x00, 0x53, 0xe1, /* cmp r3, r12        */
+  0x01, 0x00, 0x80, 0x02, /* addeq r0, r0, #1   */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1    */
+  0xf3, 0xff, 0xff, 0x1a, /* bne again          */
+  0x10, 0x80, 0xbd, 0xe8, /* pop {r4, pc}       */
+                          /* slots:             */
+  0x28, 0x00, 0x00, 0x00, /* .word post         */
+  0x14, 0x00, 0x00, 0x00  /* .word pre          */
+);
+
+TESTCODE (thumb_ldr_pc_writeback_loop,
+  0x10, 0xb5,             /* push {r4, lr}        */
+  0x40, 0x24,             /* movs r4, #64         */
+  0x00, 0x20,             /* movs r0, #0          */
+                          /* again:               */
+  0x0f, 0xf2, 0x28, 0x0c, /* adr r12, slots       */
+  0x5c, 0xf8, 0x04, 0xff, /* ldr.w pc, [r12, #4]! */
+                          /* pre:                 */
+  0x0f, 0xf2, 0x24, 0x03, /* adr r3, slots + 4    */
+  0x63, 0x45,             /* cmp r3, r12          */
+  0x08, 0xbf,             /* it eq                */
+  0x01, 0x30,             /* addeq r0, #1         */
+  0x0f, 0xf2, 0x14, 0x0c, /* adr r12, slots       */
+  0x5c, 0xf8, 0x08, 0xfb, /* ldr.w pc, [r12], #8  */
+                          /* post:                */
+  0x0f, 0xf2, 0x14, 0x03, /* adr r3, slots + 8    */
+  0x63, 0x45,             /* cmp r3, r12          */
+  0x08, 0xbf,             /* it eq                */
+  0x01, 0x30,             /* addeq r0, #1         */
+  0x01, 0x3c,             /* subs r4, #1          */
+  0xeb, 0xd1,             /* bne again            */
+  0x10, 0xbd,             /* pop {r4, pc}         */
+                          /* slots:               */
+  0x20, 0x00, 0x00, 0x00, /* .word post           */
+  0x0e, 0x00, 0x00, 0x00  /* .word pre            */
+);
+
+TESTCODE (arm_alu_pc_offset_loop,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}       */
+  0x40, 0x40, 0xa0, 0xe3, /* mov r4, #64         */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0          */
+                          /* again:              */
+  0x20, 0x30, 0x8f, 0xe2, /* adr r3, target + 28 */
+  0x1c, 0xf0, 0x43, 0xe2, /* sub pc, r3, #28     */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0          */
+                          /* target:             */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1      */
+  0x08, 0xc0, 0x4f, 0xe2, /* adr r12, back - 12  */
+  0x0c, 0xf0, 0x8c, 0xe2, /* add pc, r12, #12    */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0          */
+                          /* back:               */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1     */
+  0xf6, 0xff, 0xff, 0x1a, /* bne again           */
+  0x10, 0x80, 0xbd, 0xe8  /* pop {r4, pc}        */
+);
+
+TESTCASE (arm_bx_reg_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { arm_bx_reg_loop, sizeof (arm_bx_reg_loop), 0,
+      NULL, 0, INDIRECT_LOOP_ITERATIONS, 2, 1 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb_bx_reg_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_bx_reg_loop, sizeof (thumb_bx_reg_loop),
+      1, NULL, 0, INDIRECT_LOOP_ITERATIONS, 2, 1 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb1_bx_reg_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_bx_reg_loop, sizeof (thumb_bx_reg_loop),
+      1, NULL, 0, INDIRECT_LOOP_ITERATIONS, 2, 1 };
+
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (arm_alu_pc_offset_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { arm_alu_pc_offset_loop,
+      sizeof (arm_alu_pc_offset_loop), 0, NULL, 0, INDIRECT_LOOP_ITERATIONS,
+      2, 1 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (arm_ldr_pc_offset_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { arm_ldr_pc_offset_loop,
+      sizeof (arm_ldr_pc_offset_loop), 0, arm_ldr_pc_offset_slots,
+      G_N_ELEMENTS (arm_ldr_pc_offset_slots), INDIRECT_LOOP_ITERATIONS, 1, 1 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb_ldr_pc_offset_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_ldr_pc_offset_loop,
+      sizeof (thumb_ldr_pc_offset_loop), 1, thumb_ldr_pc_offset_slots,
+      G_N_ELEMENTS (thumb_ldr_pc_offset_slots), INDIRECT_LOOP_ITERATIONS, 2,
+      1 };
+
+  if (!check_thumb2_support ())
+    return;
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (arm_ldr_pc_writeback_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { arm_ldr_pc_writeback_loop,
+      sizeof (arm_ldr_pc_writeback_loop), 0, arm_ldr_pc_writeback_slots,
+      G_N_ELEMENTS (arm_ldr_pc_writeback_slots), 128, 2, 1 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb_ldr_pc_writeback_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_ldr_pc_writeback_loop,
+      sizeof (thumb_ldr_pc_writeback_loop), 1, thumb_ldr_pc_writeback_slots,
+      G_N_ELEMENTS (thumb_ldr_pc_writeback_slots), 128, 2, 1 };
+
+  if (!check_thumb2_support ())
+    return;
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (arm_ldr_pc_switch_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { arm_ldr_pc_switch_loop,
+      sizeof (arm_ldr_pc_switch_loop), 0, arm_ldr_pc_switch_slots,
+      G_N_ELEMENTS (arm_ldr_pc_switch_slots), 160, 4, 1 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb_ldr_pc_switch_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_ldr_pc_shift_loop,
+      sizeof (thumb_ldr_pc_shift_loop), 1, thumb_ldr_pc_shift_slots,
+      G_N_ELEMENTS (thumb_ldr_pc_shift_slots), 160, 4, 1 };
+
+  if (!check_thumb2_support ())
+    return;
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (arm_add_pc_switch_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { arm_add_pc_switch_loop,
+      sizeof (arm_add_pc_switch_loop), 0, NULL, 0, 160, 4, 1 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb_add_pc_switch_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_add_pc_switch_loop,
+      sizeof (thumb_add_pc_switch_loop), 1, NULL, 0, 160, 4, 1 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb1_add_pc_switch_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_add_pc_switch_loop,
+      sizeof (thumb_add_pc_switch_loop), 1, NULL, 0, 160, 4, 1 };
+
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb_tbb_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_tbb_loop, sizeof (thumb_tbb_loop), 1,
+      NULL, 0, 160, 4, 1 };
+
+  if (!check_thumb2_support ())
+    return;
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb_tbh_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_tbh_loop, sizeof (thumb_tbh_loop), 1,
+      NULL, 0, 160, 4, 1 };
+
+  if (!check_thumb2_support ())
+    return;
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb_tbb_with_base_register_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_tbb_base_loop,
+      sizeof (thumb_tbb_base_loop), 1, NULL, 0, 160, 4, 1 };
+
+  if (!check_thumb2_support ())
+    return;
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (arm_jumps_to_many_targets_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { arm_many_jump_targets_loop,
+      sizeof (arm_many_jump_targets_loop), 0, NULL, 0, 128, 16, 1 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb_jumps_to_many_targets_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_many_jump_targets_loop,
+      sizeof (thumb_many_jump_targets_loop), 1, NULL, 0, 128, 16, 1 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb1_jumps_to_many_targets_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_many_jump_targets_loop,
+      sizeof (thumb_many_jump_targets_loop), 1, NULL, 0, 128, 16, 1 };
+
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_indirect_loop (fixture, &loop);
+}
+
+static void
+test_indirect_loop (TestArmStalkerFixture * fixture,
+                    const IndirectLoop * loop)
+{
+  guint (* f) (void);
+  GumTestStalkerObserver * observer;
+  guint value;
+
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void),
+      dup_indirect_loop (fixture, loop) + loop->thumb_bit);
+
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker,
+      GUM_STALKER_OBSERVER (observer));
+  value = f ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (value, ==, loop->expected_result);
+  g_assert_cmpuint (observer->n_jmp_regs, <=, loop->max_jmp_regs);
+  g_assert_cmpuint (observer->n_call_regs, <=, loop->max_call_regs);
+
+  g_object_unref (observer);
+}
+
+static GumAddress
+dup_indirect_loop (TestArmStalkerFixture * fixture,
+                   const IndirectLoop * loop)
+{
+  GumAddress func;
+  guint i;
+
+  func = test_arm_stalker_fixture_dup_code (fixture, loop->code,
+      loop->code_size);
+
+  for (i = 0; i != loop->n_slots; i++)
+  {
+    const guint offset = loop->slots[i];
+    guint32 value;
+
+    memcpy (&value, (const guint8 *) loop->code + offset, sizeof (value));
+    patch_code_pointer (func, offset, func + value + loop->thumb_bit);
+  }
+
+  return func;
+}
 
 TESTCODE (thumb_it_loop,
   0x10, 0xb5,             /* push {r4, lr}       */
@@ -11804,6 +12544,18 @@ TESTCASE (thumb_bx_lr_return_should_not_write_below_stack_pointer)
     0xf000, 0xf801, /* bl func     */
     0xe000,         /* b done      */
     0x4770,         /* func: bx lr */
+  };
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  run_thumb_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
+}
+
+TESTCASE (thumb_tbb_should_not_write_below_stack_pointer)
+{
+  const guint16 insns[] = {
+    0x2300,         /* movs r3, #0  */
+    0xe8df, 0xf003, /* tbb [pc, r3] */
+    0x0001,         /* .byte 1, 0   */
   };
 
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
