@@ -165,8 +165,8 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_serve_each_copy_of_duplicated_module)
     TESTENTRY (cache_should_serve_each_copy_of_duplicated_module_from_image)
     TESTENTRY (cache_should_serve_blocks_to_later_follow)
-#ifndef HAVE_ARM
     TESTENTRY (cache_should_keep_returns_off_slow_path)
+#ifndef HAVE_ARM
     TESTENTRY (cache_should_keep_indirect_branches_off_slow_path)
 #endif
     TESTENTRY (cache_should_ignore_stale_blocks)
@@ -249,9 +249,7 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_recompile_invalidated_image_blocks)
     TESTENTRY (cache_should_not_change_events_when_serving_from_image)
     TESTENTRY (cache_should_link_blocks_in_image)
-#ifndef HAVE_ARM
     TESTENTRY (cache_should_keep_returns_off_slow_path_in_image)
-#endif
     TESTENTRY (cache_should_widen_branch_target_table_of_shared_store)
     TESTENTRY (cache_should_summon_thread_spinning_in_linked_code)
     TESTENTRY (cache_should_refollow_thread_waiting_in_syscall)

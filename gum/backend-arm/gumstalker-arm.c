@@ -73,6 +73,7 @@
 #define GUM_THREAD_CELL_OFFSET_LIMIT 4096
 
 typedef enum _GumSuccession GumSuccession;
+typedef enum _GumLookupKeyForm GumLookupKeyForm;
 typedef struct _GumInfectContext GumInfectContext;
 typedef struct _GumDisinfectContext GumDisinfectContext;
 typedef struct _GumActivation GumActivation;
@@ -101,12 +102,25 @@ typedef gboolean (* GumCheckExcludedFunc) (GumExecCtx * ctx,
 typedef gpointer (* GumExecCtxReplaceCurrentBlockFunc) (GumExecCtx * ctx,
     GumExecBlock * block, gpointer start_address, gpointer from_insn);
 
+enum
+{
+  PROP_0,
+  PROP_IC_ENTRIES,
+};
+
 enum _GumSuccession
 {
   GUM_SUCCESSION_NONE,
   GUM_SUCCESSION_QUEUED,
   GUM_SUCCESSION_AWAITING_UNFOLLOW,
   GUM_SUCCESSION_AWAITING_DEPARTURE
+};
+
+enum _GumLookupKeyForm
+{
+  GUM_LOOKUP_KEY_AS_IS,
+  GUM_LOOKUP_KEY_WORD_ALIGNED,
+  GUM_LOOKUP_KEY_THUMB
 };
 
 struct _GumInfectContext
@@ -258,6 +272,8 @@ struct _GumExecCtxFrame
   GumExecCtx * ctx;
   gpointer prolog_lr;
   gpointer epilog_return;
+  GumIcEntry ** jump_targets;
+  gpointer lookup_key;
 };
 
 enum _GumExecCtxState
@@ -424,6 +440,7 @@ enum _GumBackpatchType
 {
   GUM_BACKPATCH_ARM,
   GUM_BACKPATCH_THUMB,
+  GUM_BACKPATCH_INLINE_CACHE,
 };
 
 struct _GumBackpatch
@@ -447,6 +464,10 @@ static void gum_stalker_unwind_translator_iface_init (gpointer iface,
     gpointer iface_data);
 static void gum_stalker_dispose (GObject * object);
 static void gum_stalker_finalize (GObject * object);
+static void gum_stalker_get_property (GObject * object, guint property_id,
+    GValue * value, GParamSpec * pspec);
+static void gum_stalker_set_property (GObject * object, guint property_id,
+    const GValue * value, GParamSpec * pspec);
 
 G_GNUC_INTERNAL gpointer _gum_stalker_do_follow_me (GumStalker * self,
     GumStalkerTransformer * transformer, GumEventSink * sink,
@@ -509,6 +530,9 @@ static gboolean gum_stalker_install_unwind_resume_context (
 
 static GumExecCtx * gum_exec_ctx_new (GumStalker * self, GumThreadId thread_id,
     GumStalkerTransformer * transformer, GumEventSink * sink);
+static void gum_exec_ctx_select_branch_targets (GumExecCtx * ctx);
+static void gum_exec_ctx_withhold_branch_targets (GumExecCtx * ctx);
+static gboolean gum_exec_ctx_uses_branch_targets (GumExecCtx * ctx);
 static void gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx);
 static gpointer gum_stalker_obtain_departure_gate (GumStalker * self);
 static gpointer gum_stalker_create_departure_gate (GumStalker * self);
@@ -722,6 +746,53 @@ static void gum_exec_block_virtualize_arm_ret_insn (GumExecBlock * block,
 static void gum_exec_block_virtualize_thumb_ret_insn (GumExecBlock * block,
     const GumBranchTarget * target, gboolean pop, guint16 mask,
     GumGeneratorContext * gc);
+static gboolean gum_exec_block_can_look_up_ret (GumExecBlock * block,
+    const GumBranchTarget * target, gboolean pop, guint16 mask,
+    GumGeneratorContext * gc);
+static void gum_exec_block_write_arm_ret_lookup (GumExecBlock * block,
+    const GumBranchTarget * target, gboolean pop, guint16 mask,
+    GumGeneratorContext * gc);
+static void gum_exec_block_write_thumb_ret_lookup (GumExecBlock * block,
+    const GumBranchTarget * target, gboolean pop, guint16 mask,
+    GumGeneratorContext * gc);
+static void gum_exec_block_write_arm_ret_lookup_code (GumExecCtx * ctx,
+    GumExecBlock * block, const GumBranchTarget * target, gboolean pop,
+    guint16 mask, GumLookupKeyForm key_form, GumArmWriter * cw);
+static void gum_exec_block_write_thumb_ret_lookup_code (GumExecCtx * ctx,
+    GumExecBlock * block, const GumBranchTarget * target, gboolean pop,
+    guint16 mask, GumLookupKeyForm key_form, GumThumbWriter * cw);
+static void gum_exec_block_write_arm_lookup_key (
+    const GumBranchTarget * target, GumLookupKeyForm key_form,
+    GumArmWriter * cw);
+static void gum_exec_block_write_thumb_lookup_key (
+    const GumBranchTarget * target, GumLookupKeyForm key_form,
+    GumThumbWriter * cw);
+static void gum_exec_block_write_arm_pop_to_shadow (guint16 mask,
+    GumArmWriter * cw);
+static void gum_exec_block_write_thumb_pop_to_shadow (guint16 mask,
+    GumThumbWriter * cw);
+static void gum_exec_block_write_thumb_pop_run (guint16 run,
+    GumThumbWriter * cw);
+static void gum_exec_block_write_arm_ic_lookup (GumExecBlock * block,
+    GumArmWriter * cw);
+static void gum_exec_block_write_thumb_ic_lookup (GumExecBlock * block,
+    GumThumbWriter * cw);
+static GumIcEntry ** gum_exec_block_new_ic_table (GumExecBlock * block,
+    guint * n);
+static void gum_exec_block_write_arm_ic_compare (gconstpointer miss,
+    GumArmWriter * cw);
+static void gum_exec_block_write_thumb_ic_compare (gconstpointer miss,
+    GumThumbWriter * cw);
+static void gum_exec_block_write_arm_ic_hit (GumArmWriter * cw);
+static void gum_exec_block_write_thumb_ic_hit (GumThumbWriter * cw);
+static void gum_exec_block_write_arm_ret_miss (GumExecBlock * block,
+    GumGeneratorContext * gc);
+static void gum_exec_block_write_thumb_ret_miss (GumExecBlock * block,
+    GumGeneratorContext * gc);
+static void gum_exec_ctx_backpatch_ret_inline_cache (GumExecBlock * block,
+    GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn);
+static void gum_exec_ctx_publish_ret_target (GumExecCtx * ctx,
+    GumExecBlock * block, GumExecBlock * from, gpointer from_insn);
 static void gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
     GumGeneratorContext * gc);
 #if defined (HAVE_LINUX) && __ARM_ARCH < 7
@@ -870,6 +941,7 @@ G_DEFINE_TYPE_WITH_CODE (GumStalker, gum_stalker, G_TYPE_OBJECT,
                              gum_stalker_unwind_translator_iface_init))
 
 static gpointer gum_thread_exit_address;
+static GumIcEntry ** gum_no_branch_targets;
 static gpointer gum_departure_gate;
 
 gboolean
@@ -1581,8 +1653,21 @@ gum_stalker_class_init (GumStalkerClass * klass)
 
   object_class->dispose = gum_stalker_dispose;
   object_class->finalize = gum_stalker_finalize;
+  object_class->get_property = gum_stalker_get_property;
+  object_class->set_property = gum_stalker_set_property;
+
+  g_object_class_install_property (object_class, PROP_IC_ENTRIES,
+      g_param_spec_uint ("ic-entries", "IC Entries", "Inline Cache Entries",
+      2, 32, 2, G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY |
+      G_PARAM_STATIC_STRINGS));
 
   gum_thread_exit_address = gum_find_thread_exit_implementation ();
+  gum_no_branch_targets = gum_memory_allocate (NULL,
+      _gum_code_store_compute_branch_targets_size (
+        GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS),
+      gum_query_page_size (), GUM_PAGE_RW);
+  _gum_code_store_vacate_ic_slots (gum_no_branch_targets,
+      ((gsize) 1 << GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS) + 1);
 
   _gum_exec_ctx_slot_claim (&_gum_stalker_exec_ctx_slot, 1);
 }
@@ -1700,6 +1785,42 @@ gum_stalker_finalize (GObject * object)
   g_mutex_clear (&self->mutex);
 
   G_OBJECT_CLASS (gum_stalker_parent_class)->finalize (object);
+}
+
+static void
+gum_stalker_get_property (GObject * object,
+                          guint property_id,
+                          GValue * value,
+                          GParamSpec * pspec)
+{
+  GumStalker * self = GUM_STALKER (object);
+
+  switch (property_id)
+  {
+    case PROP_IC_ENTRIES:
+      g_value_set_uint (value, self->ic_entries);
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
+  }
+}
+
+static void
+gum_stalker_set_property (GObject * object,
+                          guint property_id,
+                          const GValue * value,
+                          GParamSpec * pspec)
+{
+  GumStalker * self = GUM_STALKER (object);
+
+  switch (property_id)
+  {
+    case PROP_IC_ENTRIES:
+      self->ic_entries = g_value_get_uint (value);
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
+  }
 }
 
 GumStalker *
@@ -2324,6 +2445,8 @@ gum_stalker_set_observer (GumStalker * self,
   if (ctx->observer != NULL)
     g_object_unref (ctx->observer);
   ctx->observer = observer;
+
+  gum_exec_ctx_withhold_branch_targets (ctx);
 }
 
 void
@@ -2375,6 +2498,11 @@ gum_stalker_prefetch_backpatch (GumStalker * self,
     {
       gum_exec_ctx_backpatch_thumb_branch_to_current (block_to, ctx, block_from,
           from_insn, backpatch->code_offset);
+      break;
+    }
+    case GUM_BACKPATCH_INLINE_CACHE:
+    {
+      gum_exec_ctx_publish_ret_target (ctx, block_to, block_from, from_insn);
       break;
     }
     default:
@@ -3051,7 +3179,7 @@ _gum_stalker_snapshot_space_needed_for (GumStalker * self,
 gsize
 _gum_stalker_get_ic_entry_size (GumStalker * self)
 {
-  return 0;
+  return self->ic_entries * sizeof (GumIcEntry *);
 }
 
 void
@@ -3490,10 +3618,33 @@ gum_exec_ctx_new (GumStalker * stalker,
   ctx->transformer = g_object_ref (key.transformer);
   ctx->frame->user_data = key.user_data;
   _gum_code_store_join (stalker, ctx, &key);
+  gum_exec_ctx_select_branch_targets (ctx);
 
   gum_exec_ctx_write_departure_thunk (ctx);
 
   return ctx;
+}
+
+static void
+gum_exec_ctx_select_branch_targets (GumExecCtx * ctx)
+{
+  ctx->frame->jump_targets = gum_exec_ctx_consults_switch_callback (ctx)
+      ? gum_no_branch_targets
+      : ctx->store->branch_targets;
+  ctx->branch_targets_pending = FALSE;
+}
+
+static void
+gum_exec_ctx_withhold_branch_targets (GumExecCtx * ctx)
+{
+  ctx->frame->jump_targets = gum_no_branch_targets;
+  ctx->branch_targets_pending = TRUE;
+}
+
+static gboolean
+gum_exec_ctx_uses_branch_targets (GumExecCtx * ctx)
+{
+  return ctx->frame->jump_targets != gum_no_branch_targets;
 }
 
 static void
@@ -3778,6 +3929,9 @@ gum_exec_ctx_switch_block (GumExecCtx * ctx,
                            gpointer from_insn)
 {
   gpointer * target;
+
+  if (ctx->branch_targets_pending)
+    gum_exec_ctx_select_branch_targets (ctx);
 
   if (ctx->observer != NULL)
     gum_stalker_observer_increment_total (ctx->observer);
@@ -7992,6 +8146,13 @@ gum_exec_block_virtualize_arm_ret_insn (GumExecBlock * block,
 
   gum_exec_block_write_arm_handle_not_taken (block, cc, gc);
 
+  if (gum_exec_block_can_look_up_ret (block, target, pop, mask, gc))
+  {
+    gum_exec_block_write_arm_ret_lookup (block, target, pop, mask, gc);
+    gum_arm_relocator_skip_one (gc->arm_relocator);
+    return;
+  }
+
   gum_exec_block_arm_open_prolog (block, gc);
 
   if ((ec->sink_mask & GUM_EXEC) != 0)
@@ -8028,6 +8189,12 @@ gum_exec_block_virtualize_thumb_ret_insn (GumExecBlock * block,
 {
   GumExecCtx * ec = gc->ctx;
 
+  if (gum_exec_block_can_look_up_ret (block, target, pop, mask, gc))
+  {
+    gum_exec_block_write_thumb_ret_lookup (block, target, pop, mask, gc);
+    return;
+  }
+
   gum_exec_block_thumb_open_prolog (block, gc);
 
   if ((ec->sink_mask & GUM_EXEC) != 0)
@@ -8051,6 +8218,619 @@ gum_exec_block_virtualize_thumb_ret_insn (GumExecBlock * block,
   }
 
   gum_exec_block_thumb_close_prolog_and_resume (block, gc);
+}
+
+static gboolean
+gum_exec_block_can_look_up_ret (GumExecBlock * block,
+                                const GumBranchTarget * target,
+                                gboolean pop,
+                                guint16 mask,
+                                GumGeneratorContext * gc)
+{
+  if (gc->ctx->stalker->trust_threshold < 0)
+    return FALSE;
+
+  if (pop)
+  {
+    const GumBranchIndirectRegOffset * value =
+        &target->value.indirect_reg_offset;
+    const gssize n = gum_count_bits_set (mask);
+
+    return value->reg == ARM_REG_SP &&
+        (mask & (1 << 13)) == 0 &&
+        value->offset == 4 * n &&
+        value->write_back_offset == 4 * (n + 1);
+  }
+
+  return target->type == GUM_TARGET_DIRECT_REG_OFFSET &&
+      target->value.direct_reg_offset.reg != ARM_REG_PC &&
+      target->value.direct_reg_offset.offset == 0;
+}
+
+static void
+gum_exec_block_write_arm_ret_lookup (GumExecBlock * block,
+                                     const GumBranchTarget * target,
+                                     gboolean pop,
+                                     guint16 mask,
+                                     GumGeneratorContext * gc)
+{
+  GumExecCtx * ec = gc->ctx;
+  GumArmWriter * cw = gc->arm_writer;
+  GumLookupKeyForm key_form;
+
+  if ((ec->sink_mask & (GUM_EXEC | GUM_CALL | GUM_RET)) != 0)
+  {
+    gum_exec_block_arm_open_prolog (block, gc);
+
+    if ((ec->sink_mask & GUM_EXEC) != 0)
+      gum_exec_block_write_arm_exec_event_code (block, gc);
+
+    gum_exec_block_write_arm_pop_stack_frame (block, target, gc);
+
+    if ((ec->sink_mask & GUM_RET) != 0)
+      gum_exec_block_write_arm_ret_event_code (block, target, gc);
+
+    gum_exec_block_arm_close_prolog (block, gc);
+  }
+  else
+  {
+    gum_generator_context_release_borrowed_regs (block, gc);
+  }
+
+  if (gum_branch_target_is_alu_write (target) &&
+      (ec->stalker->cpu_features & GUM_ARM_CODE_ALU_WRITES_INTERWORK) == 0)
+  {
+    key_form = GUM_LOOKUP_KEY_WORD_ALIGNED;
+  }
+  else
+  {
+    key_form = GUM_LOOKUP_KEY_AS_IS;
+  }
+
+  gum_exec_block_write_arm_ret_lookup_code (ec, block, target, pop, mask,
+      key_form, cw);
+  gum_exec_block_write_arm_link_site (block, gc);
+
+  gc->arm_writer = gc->arm_slow_writer;
+  gum_exec_block_write_arm_ret_miss (block, gc);
+  gc->arm_writer = cw;
+}
+
+static void
+gum_exec_block_write_thumb_ret_lookup (GumExecBlock * block,
+                                       const GumBranchTarget * target,
+                                       gboolean pop,
+                                       guint16 mask,
+                                       GumGeneratorContext * gc)
+{
+  GumExecCtx * ec = gc->ctx;
+  GumThumbWriter * cw = gc->thumb_writer;
+  GumLookupKeyForm key_form;
+
+  if ((ec->sink_mask & (GUM_EXEC | GUM_CALL | GUM_RET)) != 0)
+  {
+    gum_exec_block_thumb_open_prolog (block, gc);
+
+    if ((ec->sink_mask & GUM_EXEC) != 0)
+      gum_exec_block_write_thumb_exec_event_code (block, gc);
+
+    gum_exec_block_write_thumb_pop_stack_frame (block, target, gc);
+
+    if ((ec->sink_mask & GUM_RET) != 0)
+      gum_exec_block_write_thumb_ret_event_code (block, target, gc);
+
+    gum_exec_block_thumb_close_prolog (block, gc);
+  }
+  else
+  {
+    gum_generator_context_release_borrowed_regs (block, gc);
+  }
+
+  key_form = gum_branch_target_is_alu_write (target)
+      ? GUM_LOOKUP_KEY_THUMB
+      : GUM_LOOKUP_KEY_AS_IS;
+
+  if ((cw->cpu_features & GUM_CPU_THUMB2) != 0)
+  {
+    gum_exec_block_write_thumb_ret_lookup_code (ec, block, target, pop,
+        mask, key_form, cw);
+    gum_exec_block_write_thumb_link_site (block, gc);
+  }
+  else
+  {
+    GumArmWriter aw;
+
+    gum_thumb_writer_commit_literals (cw);
+    gum_thumb_writer_put_arm_veneer_entry (cw);
+
+    gum_arm_writer_init_within_thumb (&aw, cw);
+    gum_exec_block_write_arm_ret_lookup_code (ec, block, target, pop, mask,
+        key_form, &aw);
+    gum_arm_writer_commit_literals (&aw);
+    gum_arm_writer_put_instruction (&aw, 0xe51ff004); /* ldr pc, [pc, #-4] */
+    _gum_arm_writer_put_address (&aw, gc->thumb_slow_writer->pc | 1);
+    gum_arm_writer_flush (&aw);
+
+    gum_thumb_writer_skip (cw, gum_arm_writer_offset (&aw));
+    gum_arm_writer_clear (&aw);
+  }
+
+  gc->thumb_writer = gc->thumb_slow_writer;
+  gum_exec_block_write_thumb_ret_miss (block, gc);
+  gc->thumb_writer = cw;
+}
+
+static void
+gum_exec_block_write_arm_ret_lookup_code (GumExecCtx * ctx,
+                                          GumExecBlock * block,
+                                          const GumBranchTarget * target,
+                                          gboolean pop,
+                                          guint16 mask,
+                                          GumLookupKeyForm key_form,
+                                          GumArmWriter * cw)
+{
+  if (pop)
+  {
+    gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R11);
+    gum_exec_block_write_arm_pop_to_shadow (mask, cw);
+  }
+  else
+  {
+    gum_exec_block_write_arm_lookup_key (target, key_form, cw);
+    gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R11);
+  }
+
+  gum_exec_block_write_arm_ic_lookup (block, cw);
+
+  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R9, ARM_REG_R11,
+      G_STRUCT_OFFSET (GumExecCtxFrame, lookup_key));
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R3));
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R6, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R6));
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R9, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R9));
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R11, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R11));
+}
+
+static void
+gum_exec_block_write_thumb_ret_lookup_code (GumExecCtx * ctx,
+                                            GumExecBlock * block,
+                                            const GumBranchTarget * target,
+                                            gboolean pop,
+                                            guint16 mask,
+                                            GumLookupKeyForm key_form,
+                                            GumThumbWriter * cw)
+{
+  if (pop)
+  {
+    gum_exec_ctx_write_thumb_load_frame (ctx, cw, ARM_REG_R11);
+    gum_exec_block_write_thumb_pop_to_shadow (mask, cw);
+  }
+  else
+  {
+    gum_exec_block_write_thumb_lookup_key (target, key_form, cw);
+    gum_exec_ctx_write_thumb_load_frame (ctx, cw, ARM_REG_R11);
+  }
+
+  gum_exec_block_write_thumb_ic_lookup (block, cw);
+
+  gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_R9, ARM_REG_R11,
+      G_STRUCT_OFFSET (GumExecCtxFrame, lookup_key));
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R3));
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R6, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R6));
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R9, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R9));
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R11, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R11));
+}
+
+static void
+gum_exec_block_write_arm_lookup_key (const GumBranchTarget * target,
+                                     GumLookupKeyForm key_form,
+                                     GumArmWriter * cw)
+{
+  GumArmRegInfo source;
+
+  gum_arm_reg_describe (target->value.direct_reg_offset.reg, &source);
+
+  switch (key_form)
+  {
+    case GUM_LOOKUP_KEY_AS_IS:
+      gum_arm_writer_put_instruction (cw,
+          0xe1a09000 | source.index); /* mov r9, rN */
+      break;
+    case GUM_LOOKUP_KEY_WORD_ALIGNED:
+      gum_arm_writer_put_instruction (cw,
+          0xe3c09003 | (source.index << 16)); /* bic r9, rN, #3 */
+      break;
+    case GUM_LOOKUP_KEY_THUMB:
+      gum_arm_writer_put_instruction (cw,
+          0xe3809001 | (source.index << 16)); /* orr r9, rN, #1 */
+      break;
+  }
+}
+
+static void
+gum_exec_block_write_thumb_lookup_key (const GumBranchTarget * target,
+                                       GumLookupKeyForm key_form,
+                                       GumThumbWriter * cw)
+{
+  const arm_reg source = target->value.direct_reg_offset.reg;
+  GumArmRegInfo ri;
+
+  if (key_form == GUM_LOOKUP_KEY_AS_IS)
+  {
+    gum_thumb_writer_put_mov_reg_reg (cw, ARM_REG_R9, source);
+    return;
+  }
+
+  gum_arm_reg_describe (source, &ri);
+  gum_thumb_writer_put_instruction_wide (cw,
+      0xf040 | ri.index, 0x0901); /* orr r9, rN, #1 */
+}
+
+static void
+gum_exec_block_write_arm_pop_to_shadow (guint16 mask,
+                                        GumArmWriter * cw)
+{
+  guint16 run = 0;
+  guint i;
+
+  for (i = 0; i != 16; i++)
+  {
+    if ((mask & (1 << i)) == 0)
+      continue;
+
+    if (i > 12 || !gum_is_scratch_reg (ARM_REG_R0 + i))
+    {
+      run |= 1 << i;
+      continue;
+    }
+
+    if (run != 0)
+    {
+      gum_arm_writer_put_ldmia_reg_mask_wb (cw, ARM_REG_SP, run);
+      run = 0;
+    }
+
+    gum_arm_writer_put_instruction (cw, 0xe49d6004); /* ldr r6, [sp], #4 */
+    gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R6, ARM_REG_R11,
+        gum_scratch_shadow_offset (ARM_REG_R0 + i));
+  }
+
+  if (run != 0)
+    gum_arm_writer_put_ldmia_reg_mask_wb (cw, ARM_REG_SP, run);
+
+  gum_arm_writer_put_instruction (cw, 0xe49d9004); /* ldr r9, [sp], #4 */
+}
+
+static void
+gum_exec_block_write_thumb_pop_to_shadow (guint16 mask,
+                                          GumThumbWriter * cw)
+{
+  guint16 run = 0;
+  guint i;
+
+  for (i = 0; i != 16; i++)
+  {
+    if ((mask & (1 << i)) == 0)
+      continue;
+
+    if (i > 12 || !gum_is_scratch_reg (ARM_REG_R0 + i))
+    {
+      run |= 1 << i;
+      continue;
+    }
+
+    gum_exec_block_write_thumb_pop_run (run, cw);
+    run = 0;
+
+    gum_thumb_writer_put_instruction_wide (cw,
+        0xf85d, 0x6b04); /* ldr r6, [sp], #4 */
+    gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_R6, ARM_REG_R11,
+        gum_scratch_shadow_offset (ARM_REG_R0 + i));
+  }
+
+  gum_exec_block_write_thumb_pop_run (run, cw);
+
+  gum_thumb_writer_put_instruction_wide (cw,
+      0xf85d, 0x9b04); /* ldr r9, [sp], #4 */
+}
+
+static void
+gum_exec_block_write_thumb_pop_run (guint16 run,
+                                    GumThumbWriter * cw)
+{
+  if (run == 0)
+    return;
+
+  if (gum_count_bits_set (run) == 1)
+  {
+    gum_thumb_writer_put_instruction_wide (cw, 0xf85d,
+        (g_bit_nth_lsf (run, -1) << 12) | 0x0b04); /* ldr rN, [sp], #4 */
+  }
+  else
+  {
+    gum_thumb_writer_put_instruction_wide (cw, 0xe8bd, run); /* pop.w */
+  }
+}
+
+static void
+gum_exec_block_write_arm_ic_lookup (GumExecBlock * block,
+                                    GumArmWriter * cw)
+{
+  GumCodeStore * store = block->store;
+  const guint bits = store->branch_target_index_bits;
+  GumIcEntry ** table;
+  guint n, i;
+
+  table = gum_exec_block_new_ic_table (block, &n);
+
+  for (i = 0; i != n; i++)
+  {
+    gconstpointer next = (guint8 *) &table[i] + 1;
+
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R3,
+        GUM_ADDRESS (&table[i]));
+    gum_arm_writer_put_ldr_reg_reg (cw, ARM_REG_R3, ARM_REG_R3);
+    gum_exec_block_write_arm_ic_compare (next, cw);
+    gum_exec_block_write_arm_ic_hit (cw);
+    gum_arm_writer_put_label (cw, next);
+  }
+
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R6, ARM_REG_R11,
+      G_STRUCT_OFFSET (GumExecCtxFrame, jump_targets));
+  if ((cw->cpu_features & GUM_CPU_THUMB2) != 0)
+  {
+    gum_arm_writer_put_instruction (cw, 0xe7e030d9 |
+        ((bits - 1) << 16)); /* ubfx r3, r9, #1, #bits */
+  }
+  else
+  {
+    gum_arm_writer_put_instruction (cw, 0xe1a03009 |
+        ((31 - bits) << 7)); /* lsl r3, r9, #(31 - bits) */
+    gum_arm_writer_put_instruction (cw, 0xe1a03023 |
+        ((32 - bits) << 7)); /* lsr r3, r3, #(32 - bits) */
+  }
+  gum_arm_writer_put_instruction (cw, 0xe7963103); /* ldr r3, [r6, r3, lsl #2] */
+  gum_exec_block_write_arm_ic_compare ((guint8 *) table + 2, cw);
+  gum_exec_block_write_arm_ic_hit (cw);
+
+  gum_arm_writer_put_label (cw, (guint8 *) table + 2);
+}
+
+static void
+gum_exec_block_write_thumb_ic_lookup (GumExecBlock * block,
+                                      GumThumbWriter * cw)
+{
+  GumCodeStore * store = block->store;
+  const guint bits = store->branch_target_index_bits;
+  GumIcEntry ** table;
+  guint n, i;
+
+  table = gum_exec_block_new_ic_table (block, &n);
+
+  for (i = 0; i != n; i++)
+  {
+    gconstpointer next = (guint8 *) &table[i] + 1;
+
+    gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_R3,
+        GUM_ADDRESS (&table[i]));
+    gum_thumb_writer_put_ldr_reg_reg (cw, ARM_REG_R3, ARM_REG_R3);
+    gum_exec_block_write_thumb_ic_compare (next, cw);
+    gum_exec_block_write_thumb_ic_hit (cw);
+    gum_thumb_writer_put_label (cw, next);
+  }
+
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R6, ARM_REG_R11,
+      G_STRUCT_OFFSET (GumExecCtxFrame, jump_targets));
+  gum_thumb_writer_put_instruction_wide (cw, 0xf3c9,
+      0x0340 | (bits - 1)); /* ubfx r3, r9, #1, #bits */
+  gum_thumb_writer_put_instruction_wide (cw, 0xf856,
+      0x3023); /* ldr r3, [r6, r3, lsl #2] */
+  gum_exec_block_write_thumb_ic_compare ((guint8 *) table + 2, cw);
+  gum_exec_block_write_thumb_ic_hit (cw);
+
+  gum_thumb_writer_put_label (cw, (guint8 *) table + 2);
+}
+
+static GumIcEntry **
+gum_exec_block_new_ic_table (GumExecBlock * block,
+                             guint * n)
+{
+  GumCodeStore * store = block->store;
+  GumIcEntry ** table;
+
+  table = _gum_code_store_new_ic_table (store);
+  block->ic_entries = table;
+#ifdef GUM_HAVE_STALKER_CACHE
+  _gum_block_recorder_note_ic_table (&store->recorder, table);
+#endif
+
+  *n = store->stalker->ic_entries;
+
+  return table;
+}
+
+static void
+gum_exec_block_write_arm_ic_compare (gconstpointer miss,
+                                     GumArmWriter * cw)
+{
+  gum_arm_writer_put_ldr_reg_reg (cw, ARM_REG_R6, ARM_REG_R3);
+  gum_arm_writer_put_instruction (cw, 0xe0266009); /* eor r6, r6, r9 */
+  gum_arm_writer_put_instruction (cw, 0xe16f6f16); /* clz r6, r6 */
+  gum_arm_writer_put_instruction (cw, 0xe1a062a6); /* lsr r6, r6, #5 */
+  gum_arm_writer_put_instruction (cw,
+      0xe08ff106); /* add pc, pc, r6, lsl #2 */
+  gum_arm_writer_put_breakpoint (cw);
+  gum_arm_writer_put_b_label (cw, miss);
+}
+
+static void
+gum_exec_block_write_thumb_ic_compare (gconstpointer miss,
+                                       GumThumbWriter * cw)
+{
+  gum_thumb_writer_put_ldr_reg_reg (cw, ARM_REG_R6, ARM_REG_R3);
+  gum_thumb_writer_put_instruction_wide (cw,
+      0xea86, 0x0609); /* eor r6, r6, r9 */
+  gum_thumb_writer_put_cbnz_reg_label (cw, ARM_REG_R6, miss);
+}
+
+static void
+gum_exec_block_write_arm_ic_hit (GumArmWriter * cw)
+{
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
+      G_STRUCT_OFFSET (GumIcEntry, code_start));
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R6, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R6));
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R9, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R9));
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R11, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R11));
+  gum_arm_writer_put_bx_reg (cw, ARM_REG_R3);
+}
+
+static void
+gum_exec_block_write_thumb_ic_hit (GumThumbWriter * cw)
+{
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
+      G_STRUCT_OFFSET (GumIcEntry, code_start));
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R6, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R6));
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R9, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R9));
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R11, ARM_REG_R11,
+      gum_scratch_shadow_offset (ARM_REG_R11));
+  gum_thumb_writer_put_bx_reg (cw, ARM_REG_R3);
+}
+
+static void
+gum_exec_block_write_arm_ret_miss (GumExecBlock * block,
+                                   GumGeneratorContext * gc)
+{
+  GumArmWriter * cw;
+
+  gum_exec_block_arm_open_prolog (block, gc);
+  cw = gc->arm_writer;
+
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R2, ARM_REG_R10,
+      GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
+      G_STRUCT_OFFSET (GumExecCtxFrame, lookup_key));
+  gum_exec_ctx_write_arm_load_ctx (cw, ARM_REG_R0);
+  gum_arm_writer_put_call_address_with_arguments (cw,
+      GUM_ADDRESS (GUM_ENTRYGATE (ret)), 4,
+      GUM_ARG_REGISTER, ARM_REG_R0,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (block),
+      GUM_ARG_REGISTER, ARM_REG_R2,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
+
+  gum_exec_ctx_write_arm_load_ctx (cw, ARM_REG_R4);
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R5, ARM_REG_R4,
+      G_STRUCT_OFFSET (GumExecCtx, current_block));
+  gum_arm_writer_put_call_address_with_arguments (cw,
+      GUM_ADDRESS (gum_exec_ctx_backpatch_ret_inline_cache), 4,
+      GUM_ARG_REGISTER, ARM_REG_R5,
+      GUM_ARG_REGISTER, ARM_REG_R4,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (block),
+      GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
+
+  gum_exec_block_arm_close_prolog_and_resume (block, gc);
+}
+
+static void
+gum_exec_block_write_thumb_ret_miss (GumExecBlock * block,
+                                     GumGeneratorContext * gc)
+{
+  GumThumbWriter * cw;
+
+  gum_exec_block_thumb_open_prolog (block, gc);
+  cw = gc->thumb_writer;
+
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R2, ARM_REG_R10,
+      GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
+      G_STRUCT_OFFSET (GumExecCtxFrame, lookup_key));
+  gum_exec_ctx_write_thumb_load_ctx (cw, ARM_REG_R0);
+  gum_thumb_writer_put_call_address_with_arguments (cw,
+      GUM_ADDRESS (GUM_ENTRYGATE (ret)), 4,
+      GUM_ARG_REGISTER, ARM_REG_R0,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (block),
+      GUM_ARG_REGISTER, ARM_REG_R2,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start) + 1);
+
+  gum_exec_ctx_write_thumb_load_ctx (cw, ARM_REG_R4);
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R5, ARM_REG_R4,
+      G_STRUCT_OFFSET (GumExecCtx, current_block));
+  gum_thumb_writer_put_call_address_with_arguments (cw,
+      GUM_ADDRESS (gum_exec_ctx_backpatch_ret_inline_cache), 4,
+      GUM_ARG_REGISTER, ARM_REG_R5,
+      GUM_ARG_REGISTER, ARM_REG_R4,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (block),
+      GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start) + 1);
+
+  gum_exec_block_thumb_close_prolog_and_resume (block, gc);
+}
+
+static void
+gum_exec_ctx_backpatch_ret_inline_cache (GumExecBlock * block,
+                                         GumExecCtx * ctx,
+                                         GumExecBlock * from,
+                                         gpointer from_insn)
+{
+  gboolean just_unfollowed;
+
+  just_unfollowed = block == NULL;
+  if (just_unfollowed)
+    return;
+
+  if (ctx->frame->resume_at != _gum_exec_block_get_ic_entry (block)->code_start)
+    return;
+
+  gum_exec_ctx_publish_ret_target (ctx, block, from, from_insn);
+}
+
+static void
+gum_exec_ctx_publish_ret_target (GumExecCtx * ctx,
+                                 GumExecBlock * block,
+                                 GumExecBlock * from,
+                                 gpointer from_insn)
+{
+  GumIcEntry * entry;
+  gboolean published;
+
+  if (!gum_exec_ctx_may_now_backpatch (ctx, block))
+    return;
+
+  entry = _gum_exec_block_get_ic_entry (block);
+
+  published = _gum_code_store_publish_ic_entry (ctx->store, from->ic_entries,
+      entry);
+  if (gum_exec_ctx_uses_branch_targets (ctx) &&
+      _gum_code_store_publish_branch_target (ctx->store,
+          ctx->frame->jump_targets, entry))
+  {
+    published = TRUE;
+  }
+  if (!published)
+    return;
+
+  if (ctx->observer != NULL)
+  {
+    GumBackpatch p;
+
+    p.type = GUM_BACKPATCH_INLINE_CACHE;
+    p.to = entry->real_start;
+    p.from = gum_exec_block_encode_instruction_pointer (from,
+        from->real_start);
+    p.from_insn = from_insn;
+    p.code_offset = 0;
+    p.opened_prolog = GUM_PROLOG_CLOSED;
+
+    gum_stalker_observer_notify_backpatch (ctx->observer, &p, sizeof (p));
+  }
 }
 
 static void
