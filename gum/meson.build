@@ -245,7 +245,12 @@ if host_os_family == 'freebsd'
       'backend-prospero' / 'gummodule-prospero.c',
     ]
   else
-    gum_sources += 'backend-freebsd' / 'gummoduleregistry-freebsd.c'
+    gum_sources += [
+      'gumstalkercache.c',
+      'backend-elf' / 'gumstalkercache-elf.c',
+      'backend-posix' / 'gumstalkercache-posix.c',
+      'backend-freebsd' / 'gummoduleregistry-freebsd.c',
+    ]
   endif
 endif
 

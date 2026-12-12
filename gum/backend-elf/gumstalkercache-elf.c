@@ -6,7 +6,12 @@
 
 #include "gumstalkercache-priv.h"
 
-#include "backend-linux/gumlinux-priv.h"
+#ifdef HAVE_LINUX
+# include "backend-linux/gumlinux-priv.h"
+#endif
+#ifdef HAVE_FREEBSD
+# include "backend-freebsd/gumfreebsd-priv.h"
+#endif
 #include "gummemory-priv.h"
 #include "gummoduleregistry-elf.h"
 
@@ -15,11 +20,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef HAVE_GLIBC
+#include <unistd.h>
+#if !defined (HAVE_GLIBC) && !defined (HAVE_FREEBSD)
 # include <sys/auxv.h>
 #endif
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
+#ifdef HAVE_LINUX
+# include <sys/sysmacros.h>
+#endif
 #include <sys/utsname.h>
 
 #define GUM_ELF_MAX_NOTES_SIZE 1024
@@ -30,6 +38,9 @@
 
 typedef struct _GumElfProgramHeaders GumElfProgramHeaders;
 typedef struct _GumMappedFile GumMappedFile;
+#ifdef HAVE_FREEBSD
+typedef struct _GumMappedModuleSearch GumMappedModuleSearch;
+#endif
 typedef struct _GumFileIdentity GumFileIdentity;
 
 struct _GumElfProgramHeaders
@@ -46,6 +57,15 @@ struct _GumMappedFile
   guint64 inode;
   const gchar * path;
 };
+
+#ifdef HAVE_FREEBSD
+struct _GumMappedModuleSearch
+{
+  GumAddress base;
+  guint8 * id;
+  gboolean identified;
+};
+#endif
 
 struct _GumFileIdentity
 {
@@ -76,7 +96,7 @@ struct _GumStalkerCacheModuleTracker
 
 static void gum_stalker_cache_module_tracker_init_program (
     GumStalkerCacheModuleTracker * self);
-#ifdef HAVE_GLIBC
+#if defined (HAVE_GLIBC) || defined (HAVE_FREEBSD)
 static int gum_store_program_phdrs (struct dl_phdr_info * info, size_t size,
     void * data);
 #endif
@@ -106,7 +126,12 @@ static gboolean gum_find_build_id_note (const guint8 * notes, gsize size,
     gsize alignment, guint8 * id);
 static gboolean gum_r_debug_is_consistent (const struct r_debug * debug);
 static gboolean gum_identify_mapped_module (GumAddress base, guint8 * id);
+#if defined (HAVE_LINUX)
 static void gum_parse_mapped_file (const gchar * line, GumMappedFile * file);
+#elif defined (HAVE_FREEBSD)
+static gboolean gum_identify_vm_entry_if_containing (
+    const struct kinfo_vmentry * entry, gpointer user_data);
+#endif
 static gboolean gum_identify_mapped_file (const GumMappedFile * file,
     guint8 * id);
 
@@ -141,7 +166,7 @@ static void
 gum_stalker_cache_module_tracker_init_program (
     GumStalkerCacheModuleTracker * self)
 {
-#ifdef HAVE_GLIBC
+#if defined (HAVE_GLIBC) || defined (HAVE_FREEBSD)
   struct dl_phdr_info program = { 0, };
 #endif
   const ElfW(Phdr) * phdrs;
@@ -149,7 +174,7 @@ gum_stalker_cache_module_tracker_init_program (
   const ElfW(Phdr) * self_phdr = NULL;
   const ElfW(Phdr) * dynamic_phdr = NULL;
 
-#ifdef HAVE_GLIBC
+#if defined (HAVE_GLIBC) || defined (HAVE_FREEBSD)
   dl_iterate_phdr (gum_store_program_phdrs, &program);
   phdrs = program.dlpi_phdr;
   count = program.dlpi_phnum;
@@ -178,7 +203,7 @@ gum_stalker_cache_module_tracker_init_program (
   self->program_phdrs.count = count;
 }
 
-#ifdef HAVE_GLIBC
+#if defined (HAVE_GLIBC) || defined (HAVE_FREEBSD)
 
 static int
 gum_store_program_phdrs (struct dl_phdr_info * info,
@@ -273,7 +298,7 @@ gum_mix_module_digest (guint64 digest,
                        const struct link_map * lm)
 {
   digest = (digest ^ GUM_ADDRESS (lm)) * GUM_MODULE_DIGEST_PRIME;
-  digest = (digest ^ lm->l_addr) * GUM_MODULE_DIGEST_PRIME;
+  digest = (digest ^ GUM_ADDRESS (lm->l_addr)) * GUM_MODULE_DIGEST_PRIME;
   digest = (digest ^ GUM_ADDRESS (lm->l_ld)) * GUM_MODULE_DIGEST_PRIME;
 
   return digest;
@@ -290,7 +315,7 @@ gum_stalker_cache_module_tracker_describe (GumStalkerCacheModuleTracker * self,
   if (!gum_stalker_cache_module_tracker_read_phdrs (self, lm, &phdrs))
     return FALSE;
 
-  gum_describe_module (lm->l_addr, &phdrs, self->page_size, id,
+  gum_describe_module (GUM_ADDRESS (lm->l_addr), &phdrs, self->page_size, id,
       &self->segments, module);
 
   return module->size != 0;
@@ -374,11 +399,11 @@ gum_stalker_cache_module_tracker_read_phdrs (
     return TRUE;
   }
 
-  if (gum_read_phdrs_at (lm, lm->l_addr, &self->phdrs, phdrs))
+  if (gum_read_phdrs_at (lm, GUM_ADDRESS (lm->l_addr), &self->phdrs, phdrs))
     return TRUE;
 
   return gum_read_phdrs_below (lm, dynamic & ~GUM_ADDRESS (self->page_size - 1),
-      MAX (lm->l_addr, (dynamic > GUM_ELF_HEADER_SCAN_LIMIT)
+      MAX (GUM_ADDRESS (lm->l_addr), (dynamic > GUM_ELF_HEADER_SCAN_LIMIT)
           ? dynamic - GUM_ELF_HEADER_SCAN_LIMIT
           : 0),
       self->page_size, &self->phdrs, phdrs);
@@ -452,7 +477,7 @@ gum_phdrs_describe_dynamic_of (const GumElfProgramHeaders * phdrs,
     const ElfW(Phdr) * phdr = &phdrs->items[i];
 
     if (phdr->p_type == PT_DYNAMIC)
-      return lm->l_addr + phdr->p_vaddr == GUM_ADDRESS (lm->l_ld);
+      return GUM_ADDRESS (lm->l_addr) + phdr->p_vaddr == GUM_ADDRESS (lm->l_ld);
   }
 
   return FALSE;
@@ -544,6 +569,8 @@ _gum_stalker_cache_module_tracker_identify_module (
   return gum_identify_mapped_module (base, id);
 }
 
+#ifdef HAVE_LINUX
+
 gboolean
 _gum_stalker_cache_identify_mapping (const gchar * line,
                                      guint8 * id)
@@ -554,6 +581,10 @@ _gum_stalker_cache_identify_mapping (const gchar * line,
 
   return gum_identify_mapped_file (&file, id);
 }
+
+#endif
+
+#if defined (HAVE_LINUX)
 
 static gboolean
 gum_identify_mapped_module (GumAddress base,
@@ -599,6 +630,53 @@ gum_parse_mapped_file (const gchar * line,
   file->inode = strtoull (cursor, &cursor, 10);
   file->path = cursor + strspn (cursor, " ");
 }
+
+#elif defined (HAVE_FREEBSD)
+
+static gboolean
+gum_identify_mapped_module (GumAddress base,
+                            guint8 * id)
+{
+  GumMappedModuleSearch search;
+
+  search.base = base;
+  search.id = id;
+  search.identified = FALSE;
+
+  _gum_freebsd_enumerate_vm_entries (getpid (),
+      gum_identify_vm_entry_if_containing, &search);
+
+  return search.identified;
+}
+
+static gboolean
+gum_identify_vm_entry_if_containing (const struct kinfo_vmentry * entry,
+                                     gpointer user_data)
+{
+  GumMappedModuleSearch * search = user_data;
+  GumMappedFile file;
+
+  if (search->base < entry->kve_start)
+    return FALSE;
+
+  if (search->base >= entry->kve_end)
+    return TRUE;
+
+  if (entry->kve_type == KVME_TYPE_VNODE)
+  {
+    file.start = entry->kve_start;
+    file.end = entry->kve_end;
+    file.offset = entry->kve_offset;
+    file.inode = entry->kve_vn_fileid;
+    file.path = entry->kve_path;
+
+    search->identified = gum_identify_mapped_file (&file, search->id);
+  }
+
+  return FALSE;
+}
+
+#endif
 
 static gboolean
 gum_identify_mapped_file (const GumMappedFile * file,

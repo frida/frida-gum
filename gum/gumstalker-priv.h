@@ -30,7 +30,8 @@
     defined (HAVE_GLIBC) || defined (HAVE_ANDROID) || defined (HAVE_FREEBSD)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
-# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
+    defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 #  define GUM_HAVE_STALKER_CACHE 1
 # endif
 # define GUM_HAVE_SHARED_CODE_STORES 1
@@ -50,7 +51,9 @@
     (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
-# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
+    defined (HAVE_LINUX) || \
+    (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))
 #  define GUM_HAVE_STALKER_CACHE 1
 # endif
 # define GUM_HAVE_SHARED_CODE_STORES 1
