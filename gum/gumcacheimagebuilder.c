@@ -839,11 +839,11 @@ gum_cache_image_builder_map_regions (GumCacheImageBuilder * self,
 
   for (i = 0; i != cached->header->n_regions; i++)
   {
-    gsize length;
+    const gchar * terminator;
     guint j;
 
-    length = strnlen (name, end - name);
-    if (length == (gsize) (end - name))
+    terminator = memchr (name, '\0', end - name);
+    if (terminator == NULL)
       return FALSE;
 
     for (j = 0; j != self->region_names.length; j++)
@@ -865,7 +865,7 @@ gum_cache_image_builder_map_regions (GumCacheImageBuilder * self,
     plan->regions[i] = j;
     plan->region_mask |= G_GUINT64_CONSTANT (1) << j;
 
-    name += length + 1;
+    name = terminator + 1;
   }
 
   return TRUE;

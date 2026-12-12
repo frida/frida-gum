@@ -429,11 +429,11 @@ gum_cache_load_resolve_regions (GumCacheLoad * self)
 
   for (i = 0; i != header->n_regions; i++)
   {
-    gsize length;
+    const gchar * terminator;
     guint j;
 
-    length = strnlen (name, end - name);
-    if (length == (gsize) (end - name))
+    terminator = memchr (name, '\0', end - name);
+    if (terminator == NULL)
       return FALSE;
 
     self->regions[i] = NULL;
@@ -450,7 +450,7 @@ gum_cache_load_resolve_regions (GumCacheLoad * self)
     if (self->regions[i] == NULL)
       return FALSE;
 
-    name += length + 1;
+    name = terminator + 1;
   }
 
   return TRUE;
