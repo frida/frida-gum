@@ -67,6 +67,7 @@
 #define GUM_INSTRUCTION_OFFSET_NONE (-1)
 
 #define GUM_ARM_DMB_ISH 0xf57ff05b
+#define GUM_ARM_CODE_ALU_WRITES_INTERWORK (1U << 31)
 
 #define GUM_EXEC_CTX_CELL 0
 #define GUM_THREAD_CELL_OFFSET_LIMIT 4096
@@ -511,7 +512,7 @@ static GumExecCtx * gum_exec_ctx_new (GumStalker * self, GumThreadId thread_id,
 static void gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx);
 static gpointer gum_stalker_obtain_departure_gate (GumStalker * self);
 static gpointer gum_stalker_create_departure_gate (GumStalker * self);
-static gboolean gum_cpu_has_dmb (void);
+static gboolean gum_cpu_implements_armv7 (void);
 static void gum_stalker_deinit_departure_gate (void);
 static void gum_exec_ctx_free (GumExecCtx * ctx);
 static void gum_exec_ctx_dispose (GumExecCtx * ctx);
@@ -1629,6 +1630,8 @@ gum_stalker_init (GumStalker * self)
 
   self->page_size = page_size;
   self->cpu_features = gum_query_cpu_features ();
+  if (gum_cpu_implements_armv7 ())
+    self->cpu_features |= GUM_ARM_CODE_ALU_WRITES_INTERWORK;
   if (gum_query_rwx_support () != GUM_RWX_NONE)
     self->code_write_mode = GUM_CODE_WRITE_IN_PLACE;
   else
@@ -3534,7 +3537,7 @@ gum_stalker_create_departure_gate (GumStalker * self)
   _gum_stalker_thaw (self, gate, self->page_size);
   gum_arm_writer_init (&cw, gate);
 
-  if (gum_cpu_has_dmb ())
+  if (gum_cpu_implements_armv7 ())
     gum_arm_writer_put_instruction (&cw, GUM_ARM_DMB_ISH);
   gum_arm_writer_put_str_reg_reg_offset (&cw, ARM_REG_R3, ARM_REG_R3, 0);
   gum_arm_writer_put_pop_regs (&cw, 2, ARM_REG_R3, ARM_REG_PC);
@@ -3547,7 +3550,7 @@ gum_stalker_create_departure_gate (GumStalker * self)
 }
 
 static gboolean
-gum_cpu_has_dmb (void)
+gum_cpu_implements_armv7 (void)
 {
 #if __ARM_ARCH >= 7
   return TRUE;
@@ -6422,6 +6425,21 @@ gum_exec_ctx_write_thumb_invalidator (GumExecCtx * ctx,
   gum_exec_ctx_write_thumb_epilog_and_resume (ctx, cw);
 }
 
+static gboolean
+gum_branch_target_is_alu_write (const GumBranchTarget * target)
+{
+  switch (target->type)
+  {
+    case GUM_TARGET_DIRECT_REG_OFFSET:
+      return target->value.direct_reg_offset.mode == GUM_ARM_MODE_CURRENT;
+    case GUM_TARGET_DIRECT_REG_SHIFT:
+    case GUM_TARGET_DIRECT_ALU:
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
 static void
 gum_exec_ctx_write_arm_mov_branch_target (GumExecCtx * ctx,
                                           const GumBranchTarget * target,
@@ -6628,6 +6646,15 @@ gum_exec_ctx_write_arm_mov_branch_target (GumExecCtx * ctx,
     }
     default:
       g_assert_not_reached ();
+  }
+
+  if (gum_branch_target_is_alu_write (target) &&
+      (ctx->stalker->cpu_features & GUM_ARM_CODE_ALU_WRITES_INTERWORK) == 0)
+  {
+    const guint32 r = reg - ARM_REG_R0;
+
+    gum_arm_writer_put_instruction (cw,
+        0xe3c00003 | (r << 16) | (r << 12)); /* bic r, r, #3 */
   }
 }
 
@@ -7216,7 +7243,7 @@ GumCpuFeatures
 _gum_stalker_query_code_features (GumStalker * self)
 {
   return self->cpu_features & (GUM_CPU_VFP2 | GUM_CPU_VFP3 | GUM_CPU_VFPD32 |
-      GUM_CPU_THUMB2);
+      GUM_CPU_THUMB2 | GUM_ARM_CODE_ALU_WRITES_INTERWORK);
 }
 
 GumAddress

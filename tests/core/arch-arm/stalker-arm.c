@@ -166,6 +166,9 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_it_scratch_regs)
   TESTENTRY (thumb_tbb)
   TESTENTRY (thumb_tbh)
+  TESTENTRY (arm_mov_pc_should_interwork_by_architecture)
+  TESTENTRY (arm_add_pc_should_interwork_by_architecture)
+  TESTENTRY (thumb_mov_pc_should_stay_in_thumb)
   TESTENTRY (thumb_tbb_with_base_register)
   TESTENTRY (thumb_add_pc_reg)
   TESTENTRY (thumb_mov_pc_pc)
@@ -436,6 +439,9 @@ static void patch_code_pointer_on_thread (CodePatcher * patcher,
     GumAddress code, guint offset, GumAddress value);
 static gpointer code_patcher_worker (gpointer data);
 
+static void test_alu_write_to_pc (TestArmStalkerFixture * fixture,
+    gconstpointer code, guint code_size, GumAddress addend);
+static gboolean cpu_implements_armv7 (void);
 static void test_observer_on_loop (TestArmStalkerFixture * fixture,
     const guint32 * code, guint code_size, GumAddress thumb_bit,
     gsize loop_offset, gsize branch_offset, gsize exit_offset);
@@ -4059,6 +4065,97 @@ TESTCASE (thumb_tbh)
   GUM_ASSERT_EVENT_ADDR (ret, 0, location, func + 24 + 1);
 }
 
+TESTCODE (arm_mov_pc_reg,
+  0x01, 0xf0, 0xa0, 0xe1, /* mov pc, r1           */
+  0x06, 0x00, 0xa0, 0xe3, /* mov r0, #6           */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr                */
+  0x07, 0x20,             /* movs r0, #7          */
+  0x70, 0x47              /* bx lr                */
+);
+
+TESTCODE (arm_add_pc_reg,
+  0x08, 0xf0, 0x81, 0xe2, /* add pc, r1, #8       */
+  0x06, 0x00, 0xa0, 0xe3, /* mov r0, #6           */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr                */
+  0x07, 0x20,             /* movs r0, #7          */
+  0x70, 0x47              /* bx lr                */
+);
+
+TESTCODE (thumb_mov_pc_reg,
+  0x8f, 0x46,             /* mov pc, r1           */
+  0xc0, 0x46,             /* mov r8, r8           */
+  0x07, 0x20,             /* movs r0, #7          */
+  0x70, 0x47              /* bx lr                */
+);
+
+TESTCASE (arm_mov_pc_should_interwork_by_architecture)
+{
+  test_alu_write_to_pc (fixture, CODE_START (arm_mov_pc_reg),
+      CODE_SIZE (arm_mov_pc_reg), 0);
+}
+
+TESTCASE (arm_add_pc_should_interwork_by_architecture)
+{
+  test_alu_write_to_pc (fixture, CODE_START (arm_add_pc_reg),
+      CODE_SIZE (arm_add_pc_reg), 8);
+}
+
+static void
+test_alu_write_to_pc (TestArmStalkerFixture * fixture,
+                      gconstpointer code,
+                      guint code_size,
+                      GumAddress addend)
+{
+  GumAddress func, target;
+  guint (* f) (guint a, gsize b);
+  guint expected, value;
+
+  func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (guint, gsize), func);
+
+  if (cpu_implements_armv7 ())
+  {
+    target = func + 12 + 1;
+    expected = 7;
+  }
+  else
+  {
+    target = func + 4 + 1;
+    expected = 6;
+  }
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  value = f (0, target - addend);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (value, ==, expected);
+}
+
+TESTCASE (thumb_mov_pc_should_stay_in_thumb)
+{
+  GumAddress func;
+  guint (* f) (guint a, gsize b);
+  guint value;
+
+  func = test_arm_stalker_fixture_dup_code (fixture,
+      CODE_START (thumb_mov_pc_reg), CODE_SIZE (thumb_mov_pc_reg));
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (guint, gsize), func + 1);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  value = f (0, func + 4);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (value, ==, 7);
+}
+
+static gboolean
+cpu_implements_armv7 (void)
+{
+  return (gum_query_cpu_features () & GUM_CPU_THUMB2) != 0;
+}
+
 TESTCODE (thumb_tbb_with_base_register,
   0x00, 0xb5,             /* push {lr}            */
   0x00, 0x20,             /* movs r0, 0           */
@@ -4561,7 +4658,7 @@ TESTCODE (call_thumb,
 
   /* func_b:                                */
   0x01, 0x00, 0x80, 0xe2, /* add r0, r0, 1  */
-  0x0e, 0xf0, 0xa0, 0xe1, /* mov pc, lr     */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr          */
 
   /* func_c:                                */
   0x00, 0xb5,             /* push {lr}      */
