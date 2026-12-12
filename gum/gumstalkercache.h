@@ -118,6 +118,7 @@ struct _GumStalkerCacheImage
   GumMetalArray tables;
   GumMetalArray function_starts;
   GumMetalArray data_in_code;
+  GumMetalArray thumb_code;
   GumMetalArray live_manifest;
   GumMetalArray dead_manifest;
 };
@@ -130,6 +131,8 @@ G_GNUC_INTERNAL void _gum_stalker_cache_image_add_function_start (
 G_GNUC_INTERNAL void _gum_stalker_cache_image_add_data_in_code (
     GumStalkerCacheImage * self, GumStalkerCacheImageDataKind kind,
     guint32 offset, guint32 size);
+G_GNUC_INTERNAL void _gum_stalker_cache_image_add_thumb_code (
+    GumStalkerCacheImage * self, guint32 offset, guint32 size);
 G_GNUC_INTERNAL void _gum_stalker_cache_image_add_manifest_entry (
     GumStalkerCacheImage * self, guint64 key, guint64 checksum,
     gboolean dead);

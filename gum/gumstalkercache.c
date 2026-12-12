@@ -373,6 +373,7 @@ static void gum_stalker_cache_image_sort_code_markers (
     GumStalkerCacheImage * self);
 static gint gum_compare_function_starts (gconstpointer a, gconstpointer b);
 static gint gum_compare_image_data (gconstpointer a, gconstpointer b);
+static gint gum_compare_image_ranges (gconstpointer a, gconstpointer b);
 static void gum_stalker_cache_image_clear (GumStalkerCacheImage * image);
 
 static gboolean gum_stalker_cache_image_header_is_valid (
@@ -2606,6 +2607,8 @@ gum_stalker_cache_image_init (GumStalkerCacheImage * image)
   gum_metal_array_init (&image->function_starts, sizeof (guint32));
   gum_metal_array_init (&image->data_in_code,
       sizeof (GumStalkerCacheImageData));
+  gum_metal_array_init (&image->thumb_code,
+      sizeof (GumStalkerCacheImageRange));
   gum_metal_array_init (&image->live_manifest,
       sizeof (GumStalkerCacheManifestEntry));
   gum_metal_array_init (&image->dead_manifest,
@@ -2648,6 +2651,21 @@ _gum_stalker_cache_image_add_data_in_code (GumStalkerCacheImage * self,
   data->kind = kind;
   data->range.offset = offset;
   data->range.size = size;
+}
+
+void
+_gum_stalker_cache_image_add_thumb_code (GumStalkerCacheImage * self,
+                                         guint32 offset,
+                                         guint32 size)
+{
+  GumStalkerCacheImageRange * range;
+
+  if (size == 0)
+    return;
+
+  range = gum_metal_array_append (&self->thumb_code);
+  range->offset = offset;
+  range->size = size;
 }
 
 void
@@ -2821,6 +2839,8 @@ gum_stalker_cache_image_sort_code_markers (GumStalkerCacheImage * self)
       sizeof (guint32), gum_compare_function_starts);
   qsort (self->data_in_code.data, self->data_in_code.length,
       sizeof (GumStalkerCacheImageData), gum_compare_image_data);
+  qsort (self->thumb_code.data, self->thumb_code.length,
+      sizeof (GumStalkerCacheImageRange), gum_compare_image_ranges);
 }
 
 static gint
@@ -2851,11 +2871,26 @@ gum_compare_image_data (gconstpointer a,
   return 0;
 }
 
+static gint
+gum_compare_image_ranges (gconstpointer a,
+                          gconstpointer b)
+{
+  const GumStalkerCacheImageRange * range_a = a;
+  const GumStalkerCacheImageRange * range_b = b;
+
+  if (range_a->offset < range_b->offset)
+    return -1;
+  if (range_a->offset > range_b->offset)
+    return 1;
+  return 0;
+}
+
 static void
 gum_stalker_cache_image_clear (GumStalkerCacheImage * image)
 {
   gum_metal_array_free (&image->dead_manifest);
   gum_metal_array_free (&image->live_manifest);
+  gum_metal_array_free (&image->thumb_code);
   gum_metal_array_free (&image->data_in_code);
   gum_metal_array_free (&image->function_starts);
   gum_metal_array_free (&image->tables);

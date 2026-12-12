@@ -18,16 +18,26 @@
 #define GUM_ELF_NOTE_OWNER_GUM "Gum"
 #define GUM_ELF_NOTE_GUM_STALKER_CACHE 0x67616d69
 #define GUM_ELF_TABLE_SECTION_PREFIX ".gum."
-#define GUM_ELF_MAPPING_SYMBOL_NAMES "\0$x\0$d"
+#define GUM_ELF_ARM64_MAPPING_SYMBOL_NAMES "\0$x\0$d"
+#define GUM_ELF_ARM_MAPPING_SYMBOL_NAMES "\0$a\0$d\0$t"
 #define GUM_ELF_MAPPING_SYMBOL_CODE 1
 #define GUM_ELF_MAPPING_SYMBOL_DATA 4
+#define GUM_ELF_MAPPING_SYMBOL_THUMB 7
 
 typedef struct _GumElfSectionTable GumElfSectionTable;
+typedef struct _GumElfModeChange GumElfModeChange;
 
 struct _GumElfSectionTable
 {
   GumMetalArray headers;
   GumMetalArray names;
+};
+
+struct _GumElfModeChange
+{
+  guint64 offset;
+  gint data_delta;
+  gint thumb_delta;
 };
 
 static void gum_elf_wrap_cache_image (const GumStalkerCacheImage * image,
@@ -50,6 +60,15 @@ static void gum_elf_add_mapping_symbols (GumElfSectionTable * sections,
     const GumStalkerCacheImage * image, GumElfClass klass,
     guint64 payload_offset, guint code_section, GumMetalArray * suffix,
     guint64 suffix_offset);
+static void gum_elf_put_arm64_mapping_symbols (
+    const GumStalkerCacheImage * image, GumElfClass klass,
+    guint64 payload_offset, guint code_section, GumMetalArray * suffix);
+static void gum_elf_put_arm_mapping_symbols (const GumStalkerCacheImage * image,
+    GumElfClass klass, guint64 payload_offset, guint code_section,
+    GumMetalArray * suffix);
+static void gum_elf_add_mode_change (GumMetalArray * changes, guint64 offset,
+    gint data_delta, gint thumb_delta);
+static gint gum_elf_compare_mode_changes (gconstpointer a, gconstpointer b);
 static void gum_elf_put_symbol (GumMetalArray * array, GumElfClass klass,
     guint32 name, guint16 section, guint64 value);
 static gsize gum_elf_measure_symbol (GumElfClass klass);
@@ -229,19 +248,66 @@ gum_elf_add_mapping_symbols (GumElfSectionTable * sections,
                              GumMetalArray * suffix,
                              guint64 suffix_offset)
 {
-  const GumStalkerCacheImageData * data = image->data_in_code.data;
-  guint64 code_start, code_end, symbols_offset;
-  guint i;
+  const gchar * names;
+  gsize names_size;
+  guint64 symbols_offset;
   GumElfShdr * symbols;
 
-  if (image->cpu_type != GUM_CPU_ARM64)
-    return;
+  switch (image->cpu_type)
+  {
+    case GUM_CPU_ARM:
+      names = GUM_ELF_ARM_MAPPING_SYMBOL_NAMES;
+      names_size = sizeof (GUM_ELF_ARM_MAPPING_SYMBOL_NAMES);
+      break;
+    case GUM_CPU_ARM64:
+      names = GUM_ELF_ARM64_MAPPING_SYMBOL_NAMES;
+      names_size = sizeof (GUM_ELF_ARM64_MAPPING_SYMBOL_NAMES);
+      break;
+    default:
+      return;
+  }
 
-  code_start = payload_offset + image->code.offset;
-  code_end = code_start + image->code.size;
   symbols_offset = suffix_offset + suffix->length;
 
   gum_elf_put_symbol (suffix, klass, 0, GUM_ELF_SHDR_INDEX_UNDEF, 0);
+  if (image->cpu_type == GUM_CPU_ARM)
+  {
+    gum_elf_put_arm_mapping_symbols (image, klass, payload_offset,
+        code_section, suffix);
+  }
+  else
+  {
+    gum_elf_put_arm64_mapping_symbols (image, klass, payload_offset,
+        code_section, suffix);
+  }
+
+  symbols = gum_elf_section_table_add (sections, "", ".symtab",
+      GUM_ELF_SECTION_SYMTAB, 0, symbols_offset,
+      suffix_offset + suffix->length - symbols_offset,
+      (klass == GUM_ELF_CLASS_32) ? sizeof (guint32) : sizeof (guint64));
+  symbols->link = sections->headers.length;
+  symbols->info = symbols->size / gum_elf_measure_symbol (klass);
+  symbols->entsize = gum_elf_measure_symbol (klass);
+
+  gum_elf_section_table_add (sections, "", ".strtab", GUM_ELF_SECTION_STRTAB,
+      0, suffix_offset + suffix->length, names_size, 1);
+  gum_elf_put_bytes (suffix, names, names_size);
+}
+
+static void
+gum_elf_put_arm64_mapping_symbols (const GumStalkerCacheImage * image,
+                                   GumElfClass klass,
+                                   guint64 payload_offset,
+                                   guint code_section,
+                                   GumMetalArray * suffix)
+{
+  const GumStalkerCacheImageData * data = image->data_in_code.data;
+  guint64 code_start, code_end;
+  guint i;
+
+  code_start = payload_offset + image->code.offset;
+  code_end = code_start + image->code.size;
+
   gum_elf_put_symbol (suffix, klass, GUM_ELF_MAPPING_SYMBOL_CODE, code_section,
       code_start);
 
@@ -264,20 +330,117 @@ gum_elf_add_mapping_symbols (GumElfSectionTable * sections,
           code_section, end);
     }
   }
+}
 
-  symbols = gum_elf_section_table_add (sections, "", ".symtab",
-      GUM_ELF_SECTION_SYMTAB, 0, symbols_offset,
-      suffix_offset + suffix->length - symbols_offset,
-      (klass == GUM_ELF_CLASS_32) ? sizeof (guint32) : sizeof (guint64));
-  symbols->link = sections->headers.length;
-  symbols->info = symbols->size / gum_elf_measure_symbol (klass);
-  symbols->entsize = gum_elf_measure_symbol (klass);
+static void
+gum_elf_put_arm_mapping_symbols (const GumStalkerCacheImage * image,
+                                 GumElfClass klass,
+                                 guint64 payload_offset,
+                                 guint code_section,
+                                 GumMetalArray * suffix)
+{
+  const GumStalkerCacheImageData * data = image->data_in_code.data;
+  const GumStalkerCacheImageRange * thumb = image->thumb_code.data;
+  const GumElfModeChange * changes;
+  GumMetalArray array;
+  guint64 code_start, code_end, offset;
+  gint in_data, in_thumb;
+  guint32 mode, i, n;
 
-  gum_elf_section_table_add (sections, "", ".strtab", GUM_ELF_SECTION_STRTAB,
-      0, suffix_offset + suffix->length, sizeof (GUM_ELF_MAPPING_SYMBOL_NAMES),
-      1);
-  gum_elf_put_bytes (suffix, GUM_ELF_MAPPING_SYMBOL_NAMES,
-      sizeof (GUM_ELF_MAPPING_SYMBOL_NAMES));
+  gum_metal_array_init (&array, sizeof (GumElfModeChange));
+
+  for (i = 0; i != image->data_in_code.length; i++)
+  {
+    const GumStalkerCacheImageData * entry = &data[i];
+    guint64 start;
+
+    if (entry->kind != GUM_STALKER_CACHE_IMAGE_DATA_LITERAL_POOL)
+      continue;
+
+    start = payload_offset + entry->range.offset;
+    gum_elf_add_mode_change (&array, start, 1, 0);
+    gum_elf_add_mode_change (&array, start + entry->range.size, -1, 0);
+  }
+
+  for (i = 0; i != image->thumb_code.length; i++)
+  {
+    guint64 start = payload_offset + thumb[i].offset;
+
+    gum_elf_add_mode_change (&array, start, 0, 1);
+    gum_elf_add_mode_change (&array, start + thumb[i].size, 0, -1);
+  }
+
+  qsort (array.data, array.length, sizeof (GumElfModeChange),
+      gum_elf_compare_mode_changes);
+
+  code_start = payload_offset + image->code.offset;
+  code_end = code_start + image->code.size;
+
+  changes = array.data;
+  n = array.length;
+  in_data = 0;
+  in_thumb = 0;
+  mode = 0;
+  offset = code_start;
+  i = 0;
+
+  while (TRUE)
+  {
+    guint32 current;
+
+    for (; i != n && changes[i].offset == offset; i++)
+    {
+      in_data += changes[i].data_delta;
+      in_thumb += changes[i].thumb_delta;
+    }
+
+    if (in_data != 0)
+      current = GUM_ELF_MAPPING_SYMBOL_DATA;
+    else if (in_thumb != 0)
+      current = GUM_ELF_MAPPING_SYMBOL_THUMB;
+    else
+      current = GUM_ELF_MAPPING_SYMBOL_CODE;
+
+    if (current != mode && offset != code_end)
+    {
+      gum_elf_put_symbol (suffix, klass, current, code_section, offset);
+      mode = current;
+    }
+
+    if (i == n)
+      break;
+
+    offset = changes[i].offset;
+  }
+
+  gum_metal_array_free (&array);
+}
+
+static void
+gum_elf_add_mode_change (GumMetalArray * changes,
+                         guint64 offset,
+                         gint data_delta,
+                         gint thumb_delta)
+{
+  GumElfModeChange * change = gum_metal_array_append (changes);
+
+  change->offset = offset;
+  change->data_delta = data_delta;
+  change->thumb_delta = thumb_delta;
+}
+
+static gint
+gum_elf_compare_mode_changes (gconstpointer a,
+                              gconstpointer b)
+{
+  const GumElfModeChange * change_a = a;
+  const GumElfModeChange * change_b = b;
+
+  if (change_a->offset < change_b->offset)
+    return -1;
+  if (change_a->offset > change_b->offset)
+    return 1;
+  return 0;
 }
 
 static void

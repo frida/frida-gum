@@ -85,6 +85,7 @@
 # define CACHE_IMAGE_SUFFIX ".image"
 # define CACHE_IMAGE_SECTION_CODE 16
 # define CACHE_IMAGE_BLOCK_DEAD (1 << 3)
+# define CACHE_IMAGE_BLOCK_THUMB (1 << 4)
 # define CACHE_IMAGE_SPAN_SIZE (128 * 1024)
 # define CACHE_FAR_ENTRY_REACH 4
 # define CACHE_BASE_PRESET 1
@@ -1116,7 +1117,9 @@ static void assert_cache_image_mapping_symbols (GumElfModule * module,
     const guint8 * file);
 static gboolean collect_mapping_symbol (const GumElfSymbolDetails * details,
     gpointer user_data);
-static gboolean mapping_symbols_mark_code (GArray * symbols,
+static const gchar * cache_image_block_mapping_symbol (
+    const CacheImageBlock * block);
+static const gchar * mapping_symbol_at (GArray * symbols,
     GumAddress address);
 # endif
 static goffset measure_cache_records (const gchar * cache_dir);
@@ -9881,7 +9884,13 @@ assert_cache_image_mapping_symbols (GumElfModule * module,
   const CacheImageBlock * blocks;
   guint n_spans, n_blocks, i, j;
   GArray * symbols;
-  GumElfSymbolDetails * first_data;
+  const GumElfSymbolDetails * first_data;
+#ifdef HAVE_ARM
+  const gchar * helper_kind = "$a";
+  guint n_thumb_symbols = 0, n_thumb_blocks = 0;
+#else
+  const gchar * helper_kind = "$x";
+#endif
 
   g_assert_true (find_cache_image_section (module, ".gum.header",
       &header_section));
@@ -9907,12 +9916,31 @@ assert_cache_image_mapping_symbols (GumElfModule * module,
 #endif
   g_assert_cmpuint (symbols->len, >=, 3);
 
+  first_data = NULL;
   for (i = 0; i != symbols->len; i++)
   {
     const GumElfSymbolDetails * symbol =
         &g_array_index (symbols, GumElfSymbolDetails, i);
 
+#ifdef HAVE_ARM
+    if (i == 0)
+      g_assert_cmpstr (symbol->name, ==, "$a");
+    else
+      g_assert_true (strcmp (symbol->name, "$a") == 0 ||
+          strcmp (symbol->name, "$t") == 0 ||
+          strcmp (symbol->name, "$d") == 0);
+    if (i != 0)
+    {
+      g_assert_cmpstr (symbol->name, !=,
+          g_array_index (symbols, GumElfSymbolDetails, i - 1).name);
+    }
+    if (strcmp (symbol->name, "$t") == 0)
+      n_thumb_symbols++;
+#else
     g_assert_cmpstr (symbol->name, ==, ((i % 2) == 0) ? "$x" : "$d");
+#endif
+    if (first_data == NULL && strcmp (symbol->name, "$d") == 0)
+      first_data = symbol;
     g_assert_cmpint (symbol->type, ==, GUM_ELF_SYMBOL_NOTYPE);
     g_assert_cmpint (symbol->bind, ==, GUM_ELF_BIND_LOCAL);
     g_assert_cmpstr (symbol->section->name, ==, ".text");
@@ -9925,31 +9953,40 @@ assert_cache_image_mapping_symbols (GumElfModule * module,
   g_assert_cmphex (g_array_index (symbols, GumElfSymbolDetails, 0).address,
       ==, text.address);
 
-  first_data = &g_array_index (symbols, GumElfSymbolDetails, 1);
+  g_assert_nonnull (first_data);
   for (i = 0; i != CACHE_IMAGE_N_HELPERS; i++)
     g_assert_cmphex (text.address + header->helpers[i], <, first_data->address);
   for (i = 0; i != n_spans; i++)
   {
     for (j = 0; j != CACHE_IMAGE_N_HELPERS; j++)
     {
-      g_assert_true (mapping_symbols_mark_code (symbols,
-          text.address + spans[i].code_offset + header->helpers[j]));
+      g_assert_cmpstr (mapping_symbol_at (symbols,
+          text.address + spans[i].code_offset + header->helpers[j]), ==,
+          helper_kind);
     }
   }
   for (i = 0; i != n_blocks; i++)
   {
     const CacheImageBlock * block = &blocks[i];
+    const gchar * kind = cache_image_block_mapping_symbol (block);
 
     g_assert_cmphex (text.address + block->code_offset, >,
         first_data->address);
-    g_assert_true (mapping_symbols_mark_code (symbols,
-        text.address + block->code_offset));
+    g_assert_cmpstr (mapping_symbol_at (symbols,
+        text.address + block->code_offset), ==, kind);
     if (block->slow_size != 0)
     {
-      g_assert_true (mapping_symbols_mark_code (symbols,
-          text.address + block->slow_offset));
+      g_assert_cmpstr (mapping_symbol_at (symbols,
+          text.address + block->slow_offset), ==, kind);
     }
+#ifdef HAVE_ARM
+    if ((block->flags & CACHE_IMAGE_BLOCK_THUMB) != 0)
+      n_thumb_blocks++;
+#endif
   }
+#ifdef HAVE_ARM
+  g_assert_cmpuint (n_thumb_symbols != 0, ==, n_thumb_blocks != 0);
+#endif
 
   g_array_free (symbols, TRUE);
 }
@@ -9966,9 +10003,19 @@ collect_mapping_symbol (const GumElfSymbolDetails * details,
   return TRUE;
 }
 
-static gboolean
-mapping_symbols_mark_code (GArray * symbols,
-                           GumAddress address)
+static const gchar *
+cache_image_block_mapping_symbol (const CacheImageBlock * block)
+{
+#ifdef HAVE_ARM
+  return ((block->flags & CACHE_IMAGE_BLOCK_THUMB) != 0) ? "$t" : "$a";
+#else
+  return "$x";
+#endif
+}
+
+static const gchar *
+mapping_symbol_at (GArray * symbols,
+                   GumAddress address)
 {
   const gchar * kind = NULL;
   guint i;
@@ -9984,7 +10031,7 @@ mapping_symbols_mark_code (GArray * symbols,
     kind = symbol->name;
   }
 
-  return kind != NULL && strcmp (kind, "$x") == 0;
+  return kind;
 }
 
 #endif
