@@ -77,6 +77,9 @@
 # include <link.h>
 # include <sys/stat.h>
 #endif
+#ifdef HAVE_PROSPERO
+# define ElfW(type) Elf_##type
+#endif
 
 #if defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO) && \
     ((defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8) || defined (HAVE_ARM64))
