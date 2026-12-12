@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <pthread_np.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -65,6 +66,10 @@ struct _GumEmitRangesContext
 static void gum_deinit_libc_module (void);
 
 static void gum_do_modify_thread (GumModifyThreadContext * ctx);
+static void gum_apply_modified_regs (lwpid_t thread,
+    const struct reg * observed, const struct reg * modified);
+static void gum_merge_regs (struct reg * current, const struct reg * observed,
+    const struct reg * modified);
 static gboolean gum_read_chunk (gint fd, gpointer buffer, gsize length);
 static gboolean gum_write_chunk (gint fd, gconstpointer buffer, gsize length);
 static gboolean gum_wait_for_child_signal (pid_t pid, gint expected_signal);
@@ -286,7 +291,7 @@ gum_do_modify_thread (GumModifyThreadContext * ctx)
 {
   const gint fd = ctx->fd[1];
   gboolean attached;
-  struct reg regs;
+  struct reg observed, modified;
   GumCpuContext cpu_context;
 
   attached = FALSE;
@@ -300,27 +305,28 @@ gum_do_modify_thread (GumModifyThreadContext * ctx)
   if (!gum_wait_for_child_signal (ctx->pid, SIGSTOP))
     goto beach;
 
-  if (gum_ptrace (PT_GETREGS, ctx->target_thread, (caddr_t) &regs, 0) != 0)
+  if (gum_ptrace (PT_GETREGS, ctx->target_thread, (caddr_t) &observed, 0) != 0)
     goto beach;
   if (gum_ptrace (PT_SUSPEND, ctx->target_thread, NULL, 0) != 0)
     goto beach;
   if (gum_ptrace (PT_CONTINUE, ctx->pid, GSIZE_TO_POINTER (1), 0) != 0)
     goto beach;
 
-  gum_freebsd_parse_regs (&regs, &cpu_context);
+  gum_freebsd_parse_regs (&observed, &cpu_context);
   if (!gum_write_chunk (fd, &cpu_context, sizeof (GumCpuContext)))
     goto beach;
 
   if (!gum_read_chunk (fd, &cpu_context, sizeof (GumCpuContext)))
     goto beach;
-  gum_freebsd_unparse_regs (&cpu_context, &regs);
+  modified = observed;
+  gum_freebsd_unparse_regs (&cpu_context, &modified);
 
   if (gum_interrupt_thread (ctx->pid, ctx->interruptible_thread) != 0)
     goto beach;
   if (!gum_wait_for_child_signal (ctx->pid, SIGSTOP))
     goto beach;
-  if (gum_ptrace (PT_SETREGS, ctx->target_thread, (caddr_t) &regs, 0) != 0)
-    goto beach;
+  if (memcmp (&modified, &observed, sizeof (struct reg)) != 0)
+    gum_apply_modified_regs (ctx->target_thread, &observed, &modified);
 
   goto beach;
 
@@ -332,6 +338,37 @@ beach:
     close (fd);
 
     return;
+  }
+}
+
+static void
+gum_apply_modified_regs (lwpid_t thread,
+                         const struct reg * observed,
+                         const struct reg * modified)
+{
+  struct reg regs;
+
+  if (gum_ptrace (PT_GETREGS, thread, (caddr_t) &regs, 0) != 0)
+    return;
+
+  gum_merge_regs (&regs, observed, modified);
+  gum_ptrace (PT_SETREGS, thread, (caddr_t) &regs, 0);
+}
+
+static void
+gum_merge_regs (struct reg * current,
+                const struct reg * observed,
+                const struct reg * modified)
+{
+  guint8 * c = (guint8 *) current;
+  const guint8 * o = (const guint8 *) observed;
+  const guint8 * m = (const guint8 *) modified;
+  gsize i;
+
+  for (i = 0; i != sizeof (struct reg); i++)
+  {
+    if (m[i] != o[i])
+      c[i] = m[i];
   }
 }
 
