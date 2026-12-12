@@ -45,8 +45,8 @@
 #define GUM_STALKER_STUB_ALIGNMENT                 4
 #define GUM_STALKER_TAG_EXCLUDED_CALL(t)           ((guint8 *) (t) + 1)
 #define GUM_STALKER_CPU_TYPE                       GUM_CPU_ARM
-#define GUM_STALKER_CODE_VERSION                   1
-#define GUM_STALKER_N_HELPERS                      5
+#define GUM_STALKER_CODE_VERSION                   2
+#define GUM_STALKER_N_HELPERS                      6
 #define GUM_STALKER_N_INVALIDATORS                 2
 #define GUM_STALKER_FIRST_INVALIDATOR              GUM_HELPER_ARM_INVALIDATOR
 #define GUM_STALKER_TRAMPOLINE_SIZE \
@@ -175,9 +175,6 @@ struct _GumExecCtx
 
   gpointer thunks;
   gpointer departure_thunk;
-#ifdef HAVE_LINUX
-  GumIcEntry * kuser_entries;
-#endif
   gpointer infect_thunk;
 };
 
@@ -208,6 +205,7 @@ enum
   GUM_HELPER_THUMB_EPILOG_AND_RESUME,
   GUM_HELPER_ARM_INVALIDATOR,
   GUM_HELPER_THUMB_INVALIDATOR,
+  GUM_HELPER_KUSER_STUBS,
 };
 
 enum
