@@ -3387,6 +3387,26 @@ _gum_stalker_get_current_branch_target_index_bits (void)
 }
 
 gboolean
+_gum_stalker_is_holding_departures (GumStalker * self)
+{
+  gboolean holding = FALSE;
+  GSList * cur;
+
+  GUM_STALKER_LOCK (self);
+
+  for (cur = self->contexts; cur != NULL && !holding; cur = cur->next)
+  {
+    GumExecCtx * ctx = cur->data;
+
+    holding = _gum_code_store_is_holding_departures (ctx->store);
+  }
+
+  GUM_STALKER_UNLOCK (self);
+
+  return holding;
+}
+
+gboolean
 _gum_stalker_generated_code_is_thread_agnostic (void)
 {
   return _gum_stalker_exec_ctx_slot.has_layout;
