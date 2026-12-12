@@ -3475,6 +3475,21 @@ _gum_stalker_has_call_probes_at (GumStalker * self,
   return has_probes;
 }
 
+GumAddress
+_gum_stalker_decode_code_address (GumAddress address,
+                                  GumExecBlockFlags * mode)
+{
+  *mode = 0;
+  return address;
+}
+
+GumAddress
+_gum_stalker_encode_code_address (GumAddress address,
+                                  GumExecBlockFlags mode)
+{
+  return address;
+}
+
 guint
 _gum_stalker_measure_fixup_form (GumCachedFixupForm form)
 {
@@ -5073,7 +5088,8 @@ void
 _gum_cache_image_put_far_link_stub (const GumCacheImageTemplates * self,
                                     guint8 * code,
                                     GumAddress pc,
-                                    GumAddress literal)
+                                    GumAddress literal,
+                                    GumExecBlockFlags mode)
 {
   const GumCacheImageStubTemplates * stubs = &self->stubs;
   const guint32 reference = stubs->far_link_stub_reference;
@@ -5092,7 +5108,8 @@ _gum_cache_image_put_trampoline (const GumCacheImageTemplates * self,
                                  guint8 * code,
                                  GumAddress pc,
                                  GumAddress literal,
-                                 GumAddress helpers)
+                                 GumAddress helpers,
+                                 GumExecBlockFlags mode)
 {
   guint32 insns[2];
   gboolean encoded;

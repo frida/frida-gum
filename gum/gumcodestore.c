@@ -818,7 +818,7 @@ gum_code_store_find_image_block (GumCodeStore * store,
   if (image == NULL || image->spans == NULL || unit->base != image->unit_base)
     return NULL;
 
-  if (!_gum_store_image_find_block (image, GUM_ADDRESS (address) - unit->base,
+  if (!_gum_store_image_find_code (image, GUM_ADDRESS (address) - unit->base,
       index))
   {
     return NULL;
@@ -838,7 +838,8 @@ _gum_code_store_is_replacing_block (GumCodeStore * store,
 
 #ifdef GUM_HAVE_STALKER_CACHE
   return replaced != NULL &&
-      _gum_code_store_lookup_image_block (store, block->real_start) ==
+      _gum_code_store_lookup_image_block (store,
+          _gum_exec_block_get_real_address (block)) ==
           replaced;
 #else
   return FALSE;
@@ -1050,7 +1051,8 @@ _gum_code_store_link (GumCodeStore * store,
   gum_spinlock_acquire (&store->code_lock);
 
 #ifdef GUM_HAVE_STALKER_CACHE
-  image = gum_code_store_find_image_block (store, from->real_start, &index);
+  image = gum_code_store_find_image_block (store,
+      _gum_exec_block_get_real_address (from), &index);
   if (image != NULL && !image->writable_code &&
       _gum_store_image_get_block (image, index) == from)
   {
@@ -1188,13 +1190,17 @@ _gum_code_store_withhold_block (GumCodeStore * store,
     return;
 
   memset (&header, 0, sizeof (header));
-  header.flags = GUM_CACHED_BLOCK_WITHHELD;
+  header.flags = GUM_CACHED_BLOCK_WITHHELD |
+      _gum_cached_block_flags_from_mode (block->flags);
 
   _gum_stalker_cache_store (store->cache, store->cache_recipe, unit,
       GUM_ADDRESS (block->real_start) - unit->base, &header, sizeof (header));
 
-  if (_gum_code_store_lookup_image_block (store, block->real_start) != NULL)
+  if (_gum_code_store_lookup_image_block (store,
+        _gum_exec_block_get_real_address (block)) != NULL)
+  {
     _gum_stalker_cache_outdate_image (store->cache, store->cache_recipe, unit);
+  }
 }
 #endif
 
@@ -1389,7 +1395,8 @@ _gum_code_store_reconsider_image_block (GumCodeStore * store,
   GumStoreImage * image;
   guint index;
 
-  image = gum_code_store_find_image_block (store, block->real_start, &index);
+  image = gum_code_store_find_image_block (store,
+      _gum_exec_block_get_real_address (block), &index);
   if (image == NULL ||
       _gum_store_image_get_block (image, index) != block ||
       (image->block_flags[index] & GUM_IMAGE_BLOCK_DEFERRED) == 0)
@@ -1499,15 +1506,19 @@ _gum_code_store_find_cache_unit (GumCodeStore * store,
 
   if (store->cache == NULL ||
       ctx->activation_target != NULL ||
-      flags != 0 ||
+      (flags & ~GUM_EXEC_BLOCK_MODE_MASK) != 0 ||
       gum_code_store_key_classify_trust (stalker->trust_threshold) !=
           store->key.trust_class)
   {
     return NULL;
   }
 
-  if (_gum_stalker_has_call_probes_at (stalker, real_start))
+  if (_gum_stalker_has_call_probes_at (stalker,
+      GSIZE_TO_POINTER (_gum_stalker_encode_code_address (
+        GUM_ADDRESS (real_start), flags))))
+  {
     return NULL;
+  }
 
   unit = _gum_stalker_cache_find_unit (store->cache, GUM_ADDRESS (real_start));
   if (unit == NULL || gum_code_store_is_foreign_libgum (store, unit))
@@ -1545,7 +1556,7 @@ _gum_code_store_adopt_image_block (GumCodeStore * store,
 
   _gum_store_image_verify_units (image, store->cache);
 
-  if (!_gum_store_image_find_block (image,
+  if (!_gum_store_image_find_code (image,
       GUM_ADDRESS (real_address) - unit->base, &index))
   {
     return GUM_IMAGE_ADOPTION_UNAVAILABLE;
@@ -1600,7 +1611,8 @@ _gum_code_store_spread_exclusive_access (GumCodeStore * store,
   GumStoreImage * image;
   guint index;
 
-  image = gum_code_store_find_image_block (store, block->real_start, &index);
+  image = gum_code_store_find_image_block (store,
+      _gum_exec_block_get_real_address (block), &index);
   if (image == NULL || _gum_store_image_get_block (image, index) != block)
     return;
 

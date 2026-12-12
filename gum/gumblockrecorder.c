@@ -328,7 +328,7 @@ _gum_block_recorder_finish (GumBlockRecorder * self,
 
   _gum_code_store_stop_logging_references (self->store, &self->references);
 
-  if (!self->cacheable || block->flags != 0)
+  if (!self->cacheable || (block->flags & ~GUM_EXEC_BLOCK_MODE_MASK) != 0)
     return;
 
   self->pool_size =
@@ -744,7 +744,7 @@ gum_block_recorder_serialize (GumBlockRecorder * self,
   header.last_callout_offset = (block->last_callout != NULL)
       ? (guint8 *) block->last_callout - self->pool_start
       : GUM_CACHED_BLOCK_NO_CALLOUT;
-  header.flags = self->flags;
+  header.flags = self->flags | _gum_cached_block_flags_from_mode (block->flags);
   header.n_ic_tables = self->ic_tables.length;
   header.n_units = self->units.length;
   header.n_regions = self->regions.length;

@@ -105,6 +105,7 @@ enum _GumCachedBlockFlags
   GUM_CACHED_BLOCK_CALL_EXCLUDED = 1 << 1,
   GUM_CACHED_BLOCK_WITHHELD      = 1 << 2,
   GUM_CACHED_BLOCK_DEAD          = 1 << 3,
+  GUM_CACHED_BLOCK_THUMB         = 1 << 4,
 };
 
 struct _GumCachedFixup
