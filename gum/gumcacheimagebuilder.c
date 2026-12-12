@@ -2744,6 +2744,7 @@ gum_cache_image_builder_describe (GumCacheImageBuilder * self)
       self->n_link_stubs);
   gum_metal_array_ensure_capacity (&image->data_in_code,
       self->data_runs.length + self->n_blocks);
+  gum_metal_array_ensure_capacity (&image->thumb_code, 2 * self->n_blocks);
 
   _gum_stalker_cache_image_add_table (image, "header", 0,
       sizeof (GumCacheImageHeader));
@@ -2796,6 +2797,15 @@ gum_cache_image_builder_describe (GumCacheImageBuilder * self)
     {
       _gum_stalker_cache_image_add_function_start (image,
           code->offset + block->slow_offset);
+    }
+
+    if ((block->flags & GUM_CACHED_BLOCK_THUMB) != 0)
+    {
+      _gum_stalker_cache_image_add_thumb_code (image,
+          code->offset + block->code_offset - GUM_STALKER_TRAMPOLINE_SIZE,
+          GUM_STALKER_TRAMPOLINE_SIZE + block->code_size);
+      _gum_stalker_cache_image_add_thumb_code (image,
+          code->offset + block->slow_offset, block->slow_size);
     }
   }
 }
