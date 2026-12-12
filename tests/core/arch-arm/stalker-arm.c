@@ -15093,6 +15093,9 @@ static void test_vfork_child (TestArmStalkerFixture * fixture,
     GumAddress issuer, gsize child_start, gsize child_end);
 static void test_vfork_from_c (TestArmStalkerFixture * fixture,
     TestVforkAction action);
+static gboolean check_vfork_preserves_r7 (TestArmStalkerFixture * fixture,
+    TestVforkAction action);
+static void run_vfork_probe_child (TestVforkAction action);
 static gint issue_vfork (TestVforkAction action, guint * canary);
 static void test_vfork_after_kuser_tls_jump (TestArmStalkerFixture * fixture,
     const gchar * path);
@@ -15241,6 +15244,9 @@ test_vfork_from_c (TestArmStalkerFixture * fixture,
   guint canary = 0x1234;
   gint status;
 
+  if (!check_vfork_preserves_r7 (fixture, action))
+    return;
+
   gum_stalker_follow_me (fixture->stalker, NULL, NULL);
   status = issue_vfork (action, &canary);
   g_assert_true (gum_stalker_is_following_me (fixture->stalker));
@@ -15251,6 +15257,65 @@ test_vfork_from_c (TestArmStalkerFixture * fixture,
   g_assert_true (WIFEXITED (status));
   g_assert_cmpint (WEXITSTATUS (status), ==, VFORK_CHILD_EXIT_CODE);
   g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+}
+
+TESTCODE (arm_vfork_r7_probe,
+  0xf0, 0x41, 0x2d, 0xe9, /* push {r4, r5, r6, r7, r8, lr} */
+  0x01, 0x40, 0xa0, 0xe1, /* mov r4, r1                    */
+  0x02, 0x50, 0xa0, 0xe1, /* mov r5, r2                    */
+  0x03, 0x60, 0xa0, 0xe1, /* mov r6, r3                    */
+  0x12, 0x7c, 0xa0, 0xe3, /* mov r7, #0x1200               */
+  0x34, 0x70, 0x87, 0xe2, /* add r7, r7, #0x34             */
+  0x30, 0xff, 0x2f, 0xe1, /* blx r0                        */
+  0x00, 0x00, 0x50, 0xe3, /* cmp r0, #0                    */
+  0x01, 0x00, 0x00, 0x1a, /* bne parent                    */
+  0x05, 0x00, 0xa0, 0xe1, /* mov r0, r5                    */
+  0x34, 0xff, 0x2f, 0xe1, /* blx r4                        */
+                          /* parent:                       */
+  0x00, 0x70, 0x86, 0xe5, /* str r7, [r6]                  */
+  0xf0, 0x81, 0xbd, 0xe8, /* pop {r4, r5, r6, r7, r8, pc}  */
+);
+
+static gboolean
+check_vfork_preserves_r7 (TestArmStalkerFixture * fixture,
+                          TestVforkAction action)
+{
+  pid_t (* probe) (pid_t (* fork_impl) (void),
+      void (* child) (TestVforkAction action), TestVforkAction action,
+      guint * r7);
+  pid_t pid;
+  guint r7 = 0;
+  gint status;
+
+  probe = GUM_POINTER_TO_FUNCPTR (pid_t (*) (pid_t (*) (void),
+      void (*) (TestVforkAction), TestVforkAction, guint *),
+      DUP_TESTCODE (arm_vfork_r7_probe));
+
+  pid = probe (vfork, run_vfork_probe_child, action, &r7);
+  g_assert_cmpint (pid, >, 0);
+  g_assert_cmpint (waitpid (pid, &status, 0), ==, pid);
+
+  if (r7 != 0x1234)
+  {
+    g_test_skip ("This libc's vfork() reloads r7 from below the caller's SP, "
+        "where the child's calls write (glibc 2.5 ARM EABI)");
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+static void
+run_vfork_probe_child (TestVforkAction action)
+{
+  if (action == TEST_VFORK_EXEC)
+  {
+    char * argv[] = { "/nonexistent", NULL };
+
+    execve (argv[0], argv, environ);
+  }
+
+  _exit (VFORK_CHILD_EXIT_CODE);
 }
 
 STALKED_CODE static gint
