@@ -3466,19 +3466,17 @@ _gum_stalker_generated_code_is_thread_agnostic (void)
 gboolean
 _gum_stalker_can_cache_generated_code (GError ** error)
 {
-# ifdef HAVE_QNX
-  return TRUE;
-# else
-#  ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-  if (gum_cpu_has_thread_register ())
-    return TRUE;
-#  endif
-
-  g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
-      "Stalker's code cache needs thread cells, which need the TLS "
-      "register (ARMv6K or newer)");
-  return FALSE;
+# if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && !defined (HAVE_QNX)
+  if (!gum_cpu_has_thread_register ())
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+        "Stalker's code cache needs thread cells, which need the TLS "
+        "register (ARMv6K or newer)");
+    return FALSE;
+  }
 # endif
+
+  return TRUE;
 }
 
 #endif
