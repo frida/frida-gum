@@ -7022,8 +7022,6 @@ _gum_exec_block_route_entry (GumExecBlock * block,
   guint32 * veneer_literal = (guint32 *) block->code_start - 1;
   guint32 entry_word;
 
-  target = _gum_exec_block_resolve_entry (block, target);
-
   if ((block->flags & GUM_EXEC_BLOCK_THUMB) != 0)
   {
     guint16 body_head = GUINT16_FROM_LE (((guint16 *) block->code_start)[1]);
