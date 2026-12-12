@@ -802,8 +802,10 @@ static void workload_thread_init (WorkloadThread * self, GumStalker * stalker,
 static void workload_thread_clear (WorkloadThread * self);
 static gpointer run_workload_following_self (gpointer data);
 static gpointer run_workload_when_released (gpointer data);
-static void assert_compilations_match_sharing (WorkloadThread * threads);
-static void assert_compilations_are_unique (WorkloadThread * threads);
+static void assert_compilations_match_sharing (WorkloadThread * threads,
+    GumStalker * stalker);
+static void assert_only_revived_blocks_are_recompiled (
+    WorkloadThread * threads, GumStalker * stalker);
 static void assert_each_thread_compiled (WorkloadThread * threads);
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
 static void test_store_sharing_of_indirect_site (
@@ -4326,7 +4328,7 @@ TESTCASE (follow_me_on_many_threads)
     g_assert_cmphex (t->checksum, ==, expected_checksum);
   }
 
-  assert_compilations_match_sharing (threads);
+  assert_compilations_match_sharing (threads, fixture->stalker);
 
   for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
     workload_thread_clear (&threads[i]);
@@ -4381,7 +4383,7 @@ TESTCASE (follow_many_threads)
     g_assert_cmphex (t->checksum, ==, expected_checksum);
   }
 
-  assert_compilations_match_sharing (threads);
+  assert_compilations_match_sharing (threads, fixture->stalker);
 
   for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
     workload_thread_clear (&threads[i]);
@@ -4504,21 +4506,24 @@ run_workload_when_released (gpointer data)
 }
 
 static void
-assert_compilations_match_sharing (WorkloadThread * threads)
+assert_compilations_match_sharing (WorkloadThread * threads,
+                                   GumStalker * stalker)
 {
   if (_gum_stalker_generated_code_is_thread_agnostic ())
-    assert_compilations_are_unique (threads);
+    assert_only_revived_blocks_are_recompiled (threads, stalker);
   else
     assert_each_thread_compiled (threads);
 }
 
 static void
-assert_compilations_are_unique (WorkloadThread * threads)
+assert_only_revived_blocks_are_recompiled (WorkloadThread * threads,
+                                           GumStalker * stalker)
 {
   GHashTable * compiled;
-  guint i;
+  guint recompilations, i;
 
   compiled = g_hash_table_new (NULL, NULL);
+  recompilations = 0;
 
   for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
   {
@@ -4529,12 +4534,17 @@ assert_compilations_are_unique (WorkloadThread * threads)
     {
       const GumEvent * ev = gum_metal_array_element_at (events, j);
 
-      if (ev->type == GUM_COMPILE)
-        g_assert_true (g_hash_table_add (compiled, ev->compile.start));
+      if (ev->type == GUM_COMPILE &&
+          !g_hash_table_add (compiled, ev->compile.start))
+      {
+        recompilations++;
+      }
     }
   }
 
   g_assert_cmpuint (g_hash_table_size (compiled), >, 0);
+  g_assert_cmpuint (recompilations, <=,
+      _gum_stalker_get_block_revivals (stalker));
 
   g_hash_table_unref (compiled);
 }

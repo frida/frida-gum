@@ -2348,6 +2348,12 @@ _gum_stalker_get_entry_gate_visits (GumStalker * self)
   return g_atomic_int_get (&self->entry_gate_visits);
 }
 
+guint
+_gum_stalker_get_block_revivals (GumStalker * self)
+{
+  return g_atomic_int_get (&self->block_revivals);
+}
+
 gboolean
 _gum_stalker_is_holding_departures (GumStalker * self)
 {
@@ -3208,6 +3214,8 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
   if (block->invalidated)
   {
     compiled = gum_exec_ctx_revive_block (ctx, block);
+    if (compiled)
+      g_atomic_int_inc (&ctx->stalker->block_revivals);
   }
   else
   {

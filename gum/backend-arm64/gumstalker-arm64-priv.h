@@ -133,6 +133,7 @@ struct _GumStalker
   volatile gboolean any_probes_attached;
   volatile gint last_probe_id;
   volatile gint entry_gate_visits;
+  volatile gint block_revivals;
   GumSpinlock probe_lock;
   GHashTable * probe_target_by_id;
   GHashTable * probe_array_by_address;
