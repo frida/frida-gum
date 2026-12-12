@@ -711,9 +711,9 @@ static GumVirtualizationRequirements gum_exec_block_virtualize_linux_syscall (
     GumExecBlock * block, GumGeneratorContext * gc);
 static void gum_exec_block_write_syscall_departure_check (GumExecBlock * block,
     GumGeneratorContext * gc);
-static void gum_exec_block_put_clone_check (GumExecBlock * block,
-    GumGeneratorContext * gc, gconstpointer is_clone,
-    gconstpointer not_clone);
+static void gum_exec_block_put_syscall_check (GumExecBlock * block,
+    GumGeneratorContext * gc, const gsize * numbers, guint n_numbers,
+    gconstpointer matched, gconstpointer unmatched);
 static void gum_exec_block_put_aligned_syscall (GumExecBlock * block,
     GumGeneratorContext * gc, const guint8 * syscall_insn,
     gsize syscall_size, gconstpointer child_resume_at);
@@ -870,6 +870,14 @@ static const guint8 gum_sysenter_code[] = { 0x0f, 0x34 };
 #endif
 #if defined (GUM_HAVE_SYSENTER_VIRTUALIZATION) && defined (HAVE_LINUX)
 static const guint8 gum_vdso_sysenter_restart_code[] = { 0xcd, 0x80 };
+#endif
+#ifdef HAVE_LINUX
+static const gsize gum_clone_system_calls[] =
+{
+  __NR_clone,
+  __NR_clone3,
+  __NR_vfork,
+};
 #endif
 
 gboolean
@@ -7546,7 +7554,8 @@ gum_exec_block_virtualize_sysenter_insn (GumExecBlock * block,
   {
     GumBranchTarget target = { 0, };
 
-    gum_exec_block_put_clone_check (block, gc, perform_clone_syscall,
+    gum_exec_block_put_syscall_check (block, gc, gum_clone_system_calls,
+        G_N_ELEMENTS (gum_clone_system_calls), perform_clone_syscall,
         perform_sysenter);
     gum_exec_block_put_aligned_syscall (block, gc,
         gum_vdso_sysenter_restart_code,
@@ -7664,7 +7673,8 @@ gum_exec_block_virtualize_linux_syscall (GumExecBlock * block,
 
   g_assert (insn->size == 2);
 
-  gum_exec_block_put_clone_check (block, gc, perform_clone_syscall,
+  gum_exec_block_put_syscall_check (block, gc, gum_clone_system_calls,
+      G_N_ELEMENTS (gum_clone_system_calls), perform_clone_syscall,
       perform_regular_syscall);
   gum_exec_block_put_aligned_syscall (block, gc, insn->bytes, insn->size,
       gc->instruction->end);
@@ -7711,31 +7721,29 @@ gum_exec_block_write_syscall_departure_check (GumExecBlock * block,
 }
 
 static void
-gum_exec_block_put_clone_check (GumExecBlock * block,
-                                GumGeneratorContext * gc,
-                                gconstpointer is_clone,
-                                gconstpointer not_clone)
+gum_exec_block_put_syscall_check (GumExecBlock * block,
+                                  GumGeneratorContext * gc,
+                                  const gsize * numbers,
+                                  guint n_numbers,
+                                  gconstpointer matched,
+                                  gconstpointer unmatched)
 {
   GumExecCtx * ctx = gc->ctx;
   GumX86Writer * cw = gc->code_writer;
+  guint i;
 
   gum_exec_ctx_write_spill (ctx, GUM_X86_XCX, cw);
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XCX, GUM_X86_XAX,
-      -__NR_clone);
-  gum_x86_writer_put_jcc_short_label (cw, GUM_X86_INS_JXCXZ, is_clone,
-      GUM_NO_HINT);
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XCX, GUM_X86_XAX,
-      -__NR_clone3);
-  gum_x86_writer_put_jcc_short_label (cw, GUM_X86_INS_JXCXZ, is_clone,
-      GUM_NO_HINT);
-  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XCX, GUM_X86_XAX,
-      -__NR_vfork);
-  gum_x86_writer_put_jcc_short_label (cw, GUM_X86_INS_JXCXZ, is_clone,
-      GUM_NO_HINT);
+  for (i = 0; i != n_numbers; i++)
+  {
+    gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_XCX, GUM_X86_XAX,
+        -(gssize) numbers[i]);
+    gum_x86_writer_put_jcc_short_label (cw, GUM_X86_INS_JXCXZ, matched,
+        GUM_NO_HINT);
+  }
   gum_exec_ctx_write_unspill (ctx, GUM_X86_XCX, cw);
-  gum_x86_writer_put_jmp_near_label (cw, not_clone);
+  gum_x86_writer_put_jmp_near_label (cw, unmatched);
 
-  gum_x86_writer_put_label (cw, is_clone);
+  gum_x86_writer_put_label (cw, matched);
   gum_exec_ctx_write_unspill (ctx, GUM_X86_XCX, cw);
 }
 
