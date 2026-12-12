@@ -7,7 +7,7 @@
 #include "gumstalker.h"
 
 #include "gumstalker-priv.h"
-#ifdef GUM_HAVE_STALKER_CACHE
+#if defined (GUM_HAVE_SHARED_CODE_STORES) || defined (GUM_HAVE_STALKER_CACHE)
 # include "gumcodestore-priv.h"
 #endif
 
@@ -976,17 +976,6 @@ _gum_stalker_get_cached_block_loads (GumStalker * self)
   return g_atomic_int_get (&self->cached_block_loads);
 }
 
-gboolean
-_gum_stalker_shares_code_stores (GumStalker * self)
-{
-#ifdef GUM_HAVE_SHARED_CODE_STORES
-  return self->uses_thread_cells &&
-      self->code_write_mode != GUM_CODE_WRITE_WHILE_THAWED;
-#else
-  return FALSE;
-#endif
-}
-
 guint
 _gum_stalker_count_summoned_image_blocks (GumStalker * self,
                                           GumThreadId thread_id,
@@ -1070,6 +1059,17 @@ gum_stalker_check_cache_support (GumStalker * self,
 }
 
 #endif
+
+gboolean
+_gum_stalker_shares_code_stores (GumStalker * self)
+{
+#ifdef GUM_HAVE_SHARED_CODE_STORES
+  return self->uses_thread_cells &&
+      self->code_write_mode != GUM_CODE_WRITE_WHILE_THAWED;
+#else
+  return FALSE;
+#endif
+}
 
 static void
 gum_stalker_transformer_default_init (GumStalkerTransformerInterface * iface)
