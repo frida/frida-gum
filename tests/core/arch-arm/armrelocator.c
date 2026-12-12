@@ -13,6 +13,8 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (str_pc_relative_should_use_lent_scratch_regs)
   TESTENTRY (stm_with_pc_should_use_lent_scratch_reg)
   TESTENTRY (stm_of_every_reg_to_sp_with_writeback_should_stay_above_sp)
+  TESTENTRY (add_rotated_imm_to_pc_should_load_pc_from_literal)
+  TESTENTRY (add_reg_to_pc_in_place_should_load_pc_from_literal)
   TESTENTRY (pc_relative_ldr_positive_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_negative_should_be_rewritten)
   TESTENTRY (pc_relative_ldr_reg_should_be_rewritten)
@@ -109,6 +111,7 @@ TESTLIST_BEGIN (armrelocator)
   TESTENTRY (relocated_sub_into_sp_should_match_native)
   TESTENTRY (relocated_ldr_with_rrx_index_should_match_native)
   TESTENTRY (relocated_add_with_rrx_should_match_native)
+  TESTENTRY (relocated_add_rotated_imm_to_pc_should_match_native)
   TESTENTRY (relocated_sub_with_rrx_should_match_native)
   TESTENTRY (relocated_ldr_with_negative_index_should_match_native)
   TESTENTRY (relocated_ldrh_with_negative_index_should_match_native)
@@ -349,6 +352,8 @@ enum _ProofResult
 static void branch_scenario_execute (BranchScenario * bs,
     TestArmRelocatorFixture * fixture);
 static void show_disassembly (const guint32 * input, gsize length);
+static guint count_output_words (TestArmRelocatorFixture * fixture,
+    guint32 mask, guint32 value);
 #ifdef HAVE_ARM
 static void assert_relocated_str_matches_native (
     TestArmRelocatorFixture * fixture, guint32 str_insn, StrIndex index);
@@ -367,6 +372,56 @@ static guint32 arm_proof_run_code (ArmProof * proof, gconstpointer code,
     guint32 r1);
 static void arm_proof_finalize (ArmProof * proof);
 #endif
+
+TESTCASE (add_rotated_imm_to_pc_should_load_pc_from_literal)
+{
+  const guint32 input[] = {
+    GUINT32_TO_LE (0xe28fc600), /* add ip, pc, #0, #12 */
+  };
+  const arm_reg lent[] = { ARM_REG_R3, ARM_REG_R6 };
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_arm_relocator_set_scratch_regs (&fixture->rl, lent,
+      G_N_ELEMENTS (lent));
+
+  gum_arm_relocator_read_one (&fixture->rl, NULL);
+  g_assert_true (gum_arm_relocator_write_one (&fixture->rl));
+  gum_arm_writer_flush (&fixture->aw);
+
+  g_assert_cmpuint (count_output_words (fixture, 0xffffffff, 0xe08cc003), ==,
+      1); /* add ip, ip, r3 */
+  g_assert_cmpuint (count_output_words (fixture, 0xfffff000, 0xe28cc000), ==,
+      0); /* add ip, ip, #x */
+  g_assert_cmpuint (count_output_words (fixture, 0xffffffff, 2048 + 8), ==, 1);
+  g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
+      1 << 3);
+}
+
+TESTCASE (add_reg_to_pc_in_place_should_load_pc_from_literal)
+{
+  const guint32 input[] = {
+    GUINT32_TO_LE (0xe08f3003), /* add r3, pc, r3 */
+  };
+  const arm_reg lent[] = { ARM_REG_R3, ARM_REG_R6 };
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_arm_relocator_set_scratch_regs (&fixture->rl, lent,
+      G_N_ELEMENTS (lent));
+
+  gum_arm_relocator_read_one (&fixture->rl, NULL);
+  g_assert_true (gum_arm_relocator_write_one (&fixture->rl));
+  gum_arm_writer_flush (&fixture->aw);
+
+  g_assert_cmpuint (count_output_words (fixture, 0xffffffff, 0xe0833006), ==,
+      1); /* add r3, r3, r6 */
+  g_assert_cmpuint (count_output_words (fixture, 0xfffff000, 0xe2833000), ==,
+      0); /* add r3, r3, #x */
+  g_assert_cmpuint (count_output_words (fixture, 0xffffffff, 2048 + 8), ==, 1);
+  g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
+      1 << 6);
+}
 
 TESTCASE (pc_relative_ldr_positive_should_be_rewritten)
 {
@@ -1946,6 +2001,15 @@ TESTCASE (relocated_add_with_rrx_should_match_native)
   arm_proof_finalize (&proof);
 }
 
+TESTCASE (relocated_add_rotated_imm_to_pc_should_match_native)
+{
+  ArmProof proof;
+
+  arm_proof_init (&proof, fixture, 0xe28f3210, PROOF_RESULT_R3, 0);
+  g_assert_cmphex (arm_proof_run (&proof, 0x1000), ==, proof.pc + 1);
+  arm_proof_finalize (&proof);
+}
+
 TESTCASE (relocated_sub_with_rrx_should_match_native)
 {
   ArmProof proof;
@@ -2252,6 +2316,24 @@ show_disassembly (const guint32 * input,
 
   cs_free (insn, 1);
   cs_close (&capstone);
+}
+
+static guint
+count_output_words (TestArmRelocatorFixture * fixture,
+                    guint32 mask,
+                    guint32 value)
+{
+  const guint32 * words = (const guint32 *) fixture->output;
+  guint n, i;
+
+  n = 0;
+  for (i = 0; i != gum_arm_writer_offset (&fixture->aw) / 4; i++)
+  {
+    if ((GUINT32_FROM_LE (words[i]) & mask) == value)
+      n++;
+  }
+
+  return n;
 }
 
 #ifdef HAVE_ARM

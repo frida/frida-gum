@@ -36,6 +36,13 @@ static gboolean gum_arm_insn_references_reg (GumArmRelocator * self,
     const cs_insn * insn, arm_reg reg);
 static void gum_arm_relocator_put_scratch_into_dst (GumCodeGenCtx * ctx,
     arm_reg scratch_reg);
+static void gum_arm_relocator_put_add_original_pc (GumArmRelocator * self,
+    GumCodeGenCtx * ctx, arm_reg target, guint16 busy_regs);
+static void gum_arm_relocator_put_sub_original_pc (GumArmRelocator * self,
+    GumCodeGenCtx * ctx, arm_reg target);
+static gboolean gum_arm_relocator_put_original_pc_into_scratch (
+    GumArmRelocator * self, GumCodeGenCtx * ctx, guint16 busy_regs,
+    arm_reg * pc_reg);
 static gconstpointer gum_arm_relocator_put_skip_unless_condition (
     GumArmRelocator * self, GumCodeGenCtx * ctx);
 static gboolean gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
@@ -685,6 +692,72 @@ gum_arm_relocator_put_scratch_into_dst (GumCodeGenCtx * ctx,
     gum_arm_writer_put_mov_reg_reg (ctx->output, dst_reg, scratch_reg);
 }
 
+static void
+gum_arm_relocator_put_add_original_pc (GumArmRelocator * self,
+                                       GumCodeGenCtx * ctx,
+                                       arm_reg target,
+                                       guint16 busy_regs)
+{
+  arm_reg pc_reg;
+
+  if (gum_arm_relocator_put_original_pc_into_scratch (self, ctx,
+      busy_regs | (1 << (target - ARM_REG_R0)), &pc_reg))
+  {
+    gum_arm_writer_put_add_reg_reg_reg (ctx->output, target, target, pc_reg);
+  }
+  else
+  {
+    gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
+  }
+}
+
+static void
+gum_arm_relocator_put_sub_original_pc (GumArmRelocator * self,
+                                       GumCodeGenCtx * ctx,
+                                       arm_reg target)
+{
+  arm_reg pc_reg;
+
+  if (gum_arm_relocator_put_original_pc_into_scratch (self, ctx,
+      1 << (target - ARM_REG_R0), &pc_reg))
+  {
+    gum_arm_writer_put_sub_reg_reg_reg (ctx->output, target, target, pc_reg);
+  }
+  else
+  {
+    gum_arm_writer_put_sub_reg_u32 (ctx->output, target, ctx->pc);
+  }
+}
+
+static gboolean
+gum_arm_relocator_put_original_pc_into_scratch (GumArmRelocator * self,
+                                                GumCodeGenCtx * ctx,
+                                                guint16 busy_regs,
+                                                arm_reg * pc_reg)
+{
+  guint i;
+
+  for (i = 0; i != self->n_scratch_regs; i++)
+  {
+    arm_reg reg = self->scratch_regs[i];
+    guint16 bit = 1 << (reg - ARM_REG_R0);
+
+    if (((busy_regs | self->clobbered_regs) & bit) != 0 ||
+        gum_arm_insn_references_reg (self, ctx->insn, reg))
+    {
+      continue;
+    }
+
+    self->clobbered_regs |= bit;
+    gum_arm_writer_put_ldr_reg_address (ctx->output, reg, ctx->pc);
+    *pc_reg = reg;
+
+    return TRUE;
+  }
+
+  return FALSE;
+}
+
 static gconstpointer
 gum_arm_relocator_put_skip_unless_condition (GumArmRelocator * self,
                                              GumCodeGenCtx * ctx)
@@ -758,7 +831,7 @@ gum_arm_relocator_rewrite_ldr (GumArmRelocator * self,
     if (src->subtracted)
       gum_arm_writer_put_rsb_reg_reg_imm (ctx->output, target, target, 0);
 
-    gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
+    gum_arm_relocator_put_add_original_pc (self, ctx, target, 0);
   }
 
   if (ctx->insn->id == ARM_INS_LDRH)
@@ -877,7 +950,8 @@ gum_arm_relocator_rewrite_str (GumArmRelocator * self,
       gum_arm_writer_put_rsb_reg_reg_imm (ctx->output, address_reg,
           address_reg, 0);
     }
-    gum_arm_writer_put_add_reg_u32 (ctx->output, address_reg, ctx->pc);
+    gum_arm_relocator_put_add_original_pc (self, ctx, address_reg,
+        1 << (value_reg - ARM_REG_R0));
   }
 
   if (value_reg != src->reg)
@@ -1123,7 +1197,7 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
        * we want to add on. This calculation can be simplified to just adding
        * the PC to Rd.
        */
-      gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
+      gum_arm_relocator_put_add_original_pc (self, ctx, target, 0);
     }
     else
     {
@@ -1170,7 +1244,7 @@ gum_arm_relocator_rewrite_add (GumArmRelocator * self,
      * Now the shifted second operand has been calculated, we can simply add the
      * PC value.
      */
-    gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
+    gum_arm_relocator_put_add_original_pc (self, ctx, target, 0);
   }
 
   if (target != dst->reg && pushed_size == 0)
@@ -1250,7 +1324,7 @@ gum_arm_relocator_rewrite_sub (GumArmRelocator * self,
       gum_arm_writer_put_mov_reg_reg_shift (ctx->output, target, target,
           right->shift.type, right->shift.value);
       gum_arm_writer_put_rsb_reg_reg_imm (ctx->output, target, target, 0);
-      gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
+      gum_arm_relocator_put_add_original_pc (self, ctx, target, 0);
     }
   }
   else if (left->reg == right->reg && right->shift.type == ARM_SFT_INVALID)
@@ -1269,7 +1343,7 @@ gum_arm_relocator_rewrite_sub (GumArmRelocator * self,
     /* Handle 'SUB Rd, Rn, PC'. */
     gum_arm_relocator_put_original_value (ctx, target, left->reg,
         ARM_SFT_INVALID, 0, pushed_size);
-    gum_arm_writer_put_sub_reg_u32 (ctx->output, target, ctx->pc);
+    gum_arm_relocator_put_sub_original_pc (self, ctx, target);
   }
   else
   {
@@ -1277,7 +1351,7 @@ gum_arm_relocator_rewrite_sub (GumArmRelocator * self,
     gum_arm_relocator_put_original_value (ctx, target, right->reg,
         right->shift.type, right->shift.value, pushed_size);
     gum_arm_writer_put_rsb_reg_reg_imm (ctx->output, target, target, 0);
-    gum_arm_writer_put_add_reg_u32 (ctx->output, target, ctx->pc);
+    gum_arm_relocator_put_add_original_pc (self, ctx, target, 0);
   }
 
   if (target != dst->reg && pushed_size == 0)
