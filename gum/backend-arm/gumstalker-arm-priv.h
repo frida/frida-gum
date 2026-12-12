@@ -39,7 +39,7 @@
 #define GUM_STALKER_BLOCK_WORST_CASE_CAPACITY      4096
 #define GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY (8 * 1024)
 #define GUM_STALKER_CODE_ALIGNMENT                 2
-#define GUM_STALKER_BRANCH_TARGET_SHIFT            0
+#define GUM_STALKER_BRANCH_TARGET_SHIFT            1
 #define GUM_STALKER_SLOT_ALIGNMENT                 4
 #define GUM_STALKER_FIELD_ALIGNMENT                4
 #define GUM_STALKER_STUB_ALIGNMENT                 4
@@ -56,6 +56,8 @@
 #define GUM_STALKER_ENTRY_FIELD_OFFSET             0
 
 #define GUM_HAVE_SLOTS_IN_CODE 1
+#define GUM_HAVE_VACANT_IC_ENTRY 1
+#define GUM_HAVE_ENCODED_IC_ENTRIES 1
 #define GUM_STALKER_TRAMPOLINE_DATA_WORDS \
     { GUM_INVALIDATE_STUB_SIZE - 4, GUM_STALKER_TRAMPOLINE_SIZE - 4 }
 #define GUM_STALKER_FAR_LINK_STUB_DATA_WORDS { 24 }
@@ -157,6 +159,7 @@ struct _GumExecCtx
   void (* sink_process_impl) (GumEventSink * self, const GumEvent * event,
       GumCpuContext * cpu_context);
   GumStalkerObserver * observer;
+  gboolean branch_targets_pending;
 
   gboolean unfollow_called_while_still_following;
   gpointer pending_return_location;

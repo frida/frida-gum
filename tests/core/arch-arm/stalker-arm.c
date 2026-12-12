@@ -18,6 +18,8 @@
 # include <fcntl.h>
 # include <sched.h>
 # include <linux/futex.h>
+# include <pthread.h>
+# include <signal.h>
 # include <sys/syscall.h>
 # include <sys/wait.h>
 # ifndef __NR_clone3
@@ -118,6 +120,11 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_ldr_literal_should_not_write_below_stack_pointer)
   TESTENTRY (thumb_ldr_sp_literal_should_not_write_below_stack_pointer)
   TESTENTRY (thumb_vldr_literal_should_not_write_below_stack_pointer)
+  TESTENTRY (arm_pop_return_should_not_write_below_stack_pointer)
+  TESTENTRY (thumb_pop_return_should_not_write_below_stack_pointer)
+  TESTENTRY (thumb1_pop_return_should_not_write_below_stack_pointer)
+  TESTENTRY (arm_bx_lr_return_should_not_write_below_stack_pointer)
+  TESTENTRY (thumb_bx_lr_return_should_not_write_below_stack_pointer)
   TESTENTRY (arm_excluded_bl_should_not_write_below_stack_pointer)
   TESTENTRY (arm_excluded_bl_should_not_touch_stack_guard_page)
   TESTENTRY (arm_unfollow_should_only_use_eight_bytes_of_stack)
@@ -200,6 +207,33 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_linked_call_events_should_match_unlinked)
   TESTENTRY (thumb_linked_call_events_should_match_unlinked)
   TESTENTRY (thumb_it_block_continuation_should_be_linked)
+  TESTENTRY (arm_return_should_bypass_slow_path)
+  TESTENTRY (thumb_return_should_bypass_slow_path)
+  TESTENTRY (thumb1_return_should_bypass_slow_path)
+  TESTENTRY (thumb_return_to_arm_should_bypass_slow_path)
+  TESTENTRY (arm_return_to_thumb_should_bypass_slow_path)
+  TESTENTRY (thumb1_arm_return_to_thumb_should_bypass_slow_path)
+  TESTENTRY (arm_mov_pc_lr_should_bypass_slow_path)
+  TESTENTRY (thumb_mov_pc_lr_should_bypass_slow_path)
+  TESTENTRY (thumb1_mov_pc_lr_should_bypass_slow_path)
+  TESTENTRY (arm_pop_return_should_restore_popped_registers)
+  TESTENTRY (thumb_pop_return_should_restore_popped_registers)
+  TESTENTRY (thumb1_pop_return_should_restore_popped_registers)
+  TESTENTRY (arm_returns_to_many_sites_should_bypass_slow_path)
+  TESTENTRY (thumb_returns_to_many_sites_should_bypass_slow_path)
+  TESTENTRY (thumb1_returns_to_many_sites_should_bypass_slow_path)
+  TESTENTRY (arm_deep_recursion_should_return_correctly)
+  TESTENTRY (thumb_deep_recursion_should_return_correctly)
+  TESTENTRY (thumb1_deep_recursion_should_return_correctly)
+  TESTENTRY (arm_return_site_invalidated_before_return_should_be_recompiled)
+  TESTENTRY (thumb_return_site_invalidated_before_return_should_be_recompiled)
+  TESTENTRY (thumb1_return_site_invalidated_before_return_should_be_recompiled)
+  TESTENTRY (thumb1_large_block_should_return_through_lookup)
+#ifdef HAVE_LINUX
+  TESTENTRY (arm_returns_should_survive_signals)
+  TESTENTRY (thumb_returns_should_survive_signals)
+  TESTENTRY (thumb1_returns_should_survive_signals)
+#endif
 
   TESTENTRY (call_thumb)
   TESTENTRY (branch_thumb)
@@ -4866,6 +4900,852 @@ collect_call_events (TestArmStalkerFixture * fixture,
 
   return events;
 }
+
+#define RETURN_LOOP_ITERATIONS 64
+#define RETURN_STORM_ITERATIONS 100000
+#define RETURN_STORM_MIN_HITS 16
+#define MANY_RETURN_SITES 64
+#define MANY_RETURN_SITE_ROUNDS 8
+#define RETURN_RECURSION_DEPTH 1000
+#define LARGE_THUMB1_BLOCK_INSNS 2000
+
+typedef enum _ReturnCodeFlavor ReturnCodeFlavor;
+typedef struct _ReturnSiteInvalidation ReturnSiteInvalidation;
+typedef struct _ReturnSignalStorm ReturnSignalStorm;
+
+enum _ReturnCodeFlavor
+{
+  RETURN_CODE_ARM,
+  RETURN_CODE_THUMB2,
+  RETURN_CODE_THUMB1
+};
+
+struct _ReturnSiteInvalidation
+{
+  GumStalker * stalker;
+  GumAddress func;
+  GumAddress return_site;
+  guint thumb_bit;
+  guint n_calls;
+  guint n_return_site_compilations;
+};
+
+#ifdef HAVE_LINUX
+struct _ReturnSignalStorm
+{
+  pthread_t target;
+  volatile gint running;
+  volatile gint stop;
+};
+#endif
+
+static void test_return_loop (TestArmStalkerFixture * fixture,
+    gconstpointer code, guint code_size, GumAddress thumb_bit,
+    GumAddress expected_lr);
+static void test_pop_return (TestArmStalkerFixture * fixture,
+    ReturnCodeFlavor flavor);
+static GumAddress dup_pop_return_loop (TestArmStalkerFixture * fixture,
+    ReturnCodeFlavor flavor, guint iterations, guint * expected_result);
+static gsize put_arm_pop_return_loop (GumArmWriter * cw, guint iterations);
+static gsize put_thumb2_pop_return_loop (GumThumbWriter * cw,
+    guint iterations);
+static gsize put_thumb1_pop_return_loop (GumThumbWriter * cw,
+    guint iterations);
+static void test_many_return_sites (TestArmStalkerFixture * fixture,
+    ReturnCodeFlavor flavor);
+static gsize put_arm_many_return_sites_loop (GumArmWriter * cw);
+static gsize put_thumb_many_return_sites_loop (GumThumbWriter * cw);
+static void test_deep_recursion (TestArmStalkerFixture * fixture,
+    gconstpointer code, guint code_size, GumAddress thumb_bit);
+static void test_return_site_invalidation (TestArmStalkerFixture * fixture,
+    gconstpointer code, guint code_size, GumAddress thumb_bit,
+    gsize func_offset, gsize return_site_offset);
+static void add_at_invalidated_return_site (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void invalidate_return_site_midway (GumCpuContext * cpu_context,
+    gpointer user_data);
+#ifdef HAVE_LINUX
+static void test_returns_under_signals (TestArmStalkerFixture * fixture,
+    ReturnCodeFlavor flavor);
+static gpointer return_signal_storm_main (gpointer data);
+static void scribble_on_return_signal (int signum);
+#endif
+
+static const guint8 return_loop_again_tag;
+static const guint8 return_loop_func_tag;
+static const guint8 return_loop_done_tag;
+#ifdef HAVE_LINUX
+static volatile gint return_signal_storm_hits;
+#endif
+
+TESTCODE (arm_mov_pc_lr_call_loop,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}       */
+  0x40, 0x40, 0xa0, 0xe3, /* mov r4, #64         */
+  /* again:                                      */
+  0x02, 0x00, 0x00, 0xeb, /* bl func             */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1     */
+  0xfc, 0xff, 0xff, 0x1a, /* bne again           */
+  0x10, 0x80, 0xbd, 0xe8, /* pop {r4, pc}        */
+  /* func:                                       */
+  0x0e, 0x00, 0xa0, 0xe1, /* mov r0, lr          */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr          */
+);
+
+TESTCODE (thumb_mov_pc_lr_call_loop,
+  0x10, 0xb5,             /* push {r4, lr}       */
+  0x40, 0x24,             /* movs r4, #64        */
+  /* again:                                      */
+  0x00, 0xf0, 0x03, 0xf8, /* bl func             */
+  0x01, 0x3c,             /* subs r4, #1         */
+  0xfb, 0xd1,             /* bne again           */
+  0x10, 0xbd,             /* pop {r4, pc}        */
+  /* func:                                       */
+  0x70, 0x46,             /* mov r0, lr          */
+  0xf7, 0x46              /* mov pc, lr          */
+);
+
+TESTCASE (arm_return_should_bypass_slow_path)
+{
+  test_return_loop (fixture, arm_call_loop, sizeof (arm_call_loop), 0, 12);
+}
+
+TESTCASE (thumb_return_should_bypass_slow_path)
+{
+  test_return_loop (fixture, thumb_call_loop, sizeof (thumb_call_loop), 1,
+      8 + 1);
+}
+
+TESTCASE (thumb1_return_should_bypass_slow_path)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_return_loop (fixture, thumb_call_loop, sizeof (thumb_call_loop), 1,
+      8 + 1);
+}
+
+TESTCASE (thumb_return_to_arm_should_bypass_slow_path)
+{
+  test_return_loop (fixture, arm_blx_to_thumb_loop,
+      sizeof (arm_blx_to_thumb_loop), 0, 12);
+}
+
+TESTCASE (arm_return_to_thumb_should_bypass_slow_path)
+{
+  test_return_loop (fixture, thumb_blx_to_arm_loop,
+      sizeof (thumb_blx_to_arm_loop), 1, 8 + 1);
+}
+
+TESTCASE (thumb1_arm_return_to_thumb_should_bypass_slow_path)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_return_loop (fixture, thumb_blx_to_arm_loop,
+      sizeof (thumb_blx_to_arm_loop), 1, 8 + 1);
+}
+
+TESTCASE (arm_mov_pc_lr_should_bypass_slow_path)
+{
+  test_return_loop (fixture, arm_mov_pc_lr_call_loop,
+      sizeof (arm_mov_pc_lr_call_loop), 0, 12);
+}
+
+TESTCASE (thumb_mov_pc_lr_should_bypass_slow_path)
+{
+  test_return_loop (fixture, thumb_mov_pc_lr_call_loop,
+      sizeof (thumb_mov_pc_lr_call_loop), 1, 8 + 1);
+}
+
+TESTCASE (thumb1_mov_pc_lr_should_bypass_slow_path)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_return_loop (fixture, thumb_mov_pc_lr_call_loop,
+      sizeof (thumb_mov_pc_lr_call_loop), 1, 8 + 1);
+}
+
+static void
+test_return_loop (TestArmStalkerFixture * fixture,
+                  gconstpointer code,
+                  guint code_size,
+                  GumAddress thumb_bit,
+                  GumAddress expected_lr)
+{
+  GumAddress func;
+  guint (* f) (void);
+  GumTestStalkerObserver * observer;
+  guint value;
+
+  func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void), func + thumb_bit);
+
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker,
+      GUM_STALKER_OBSERVER (observer));
+  value = f ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmphex (value, ==, func + expected_lr);
+  g_assert_cmpuint (observer->n_rets, <=, 2);
+
+  g_object_unref (observer);
+}
+
+TESTCASE (arm_pop_return_should_restore_popped_registers)
+{
+  test_pop_return (fixture, RETURN_CODE_ARM);
+}
+
+TESTCASE (thumb_pop_return_should_restore_popped_registers)
+{
+  if (!check_thumb2_support ())
+    return;
+
+  test_pop_return (fixture, RETURN_CODE_THUMB2);
+}
+
+TESTCASE (thumb1_pop_return_should_restore_popped_registers)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_pop_return (fixture, RETURN_CODE_THUMB1);
+}
+
+static void
+test_pop_return (TestArmStalkerFixture * fixture,
+                 ReturnCodeFlavor flavor)
+{
+  guint (* f) (void);
+  guint expected_result;
+  GumTestStalkerObserver * observer;
+  guint value;
+
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void), dup_pop_return_loop (fixture,
+      flavor, RETURN_LOOP_ITERATIONS, &expected_result));
+
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker,
+      GUM_STALKER_OBSERVER (observer));
+  value = f ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (value, ==, expected_result);
+  g_assert_cmpuint (observer->n_rets, <=, 2);
+
+  g_object_unref (observer);
+}
+
+static GumAddress
+dup_pop_return_loop (TestArmStalkerFixture * fixture,
+                     ReturnCodeFlavor flavor,
+                     guint iterations,
+                     guint * expected_result)
+{
+  gpointer code;
+  gsize size;
+  GumAddress func;
+
+  code = g_malloc (gum_query_page_size ());
+
+  if (flavor == RETURN_CODE_ARM)
+  {
+    GumArmWriter cw;
+
+    gum_arm_writer_init (&cw, code);
+    size = put_arm_pop_return_loop (&cw, iterations);
+    gum_arm_writer_clear (&cw);
+  }
+  else
+  {
+    GumThumbWriter cw;
+
+    gum_thumb_writer_init (&cw, code);
+    size = (flavor == RETURN_CODE_THUMB2)
+        ? put_thumb2_pop_return_loop (&cw, iterations)
+        : put_thumb1_pop_return_loop (&cw, iterations);
+    gum_thumb_writer_clear (&cw);
+  }
+
+  func = test_arm_stalker_fixture_dup_code (fixture, code, size);
+  g_free (code);
+
+  if (flavor == RETURN_CODE_THUMB1)
+  {
+    *expected_result = (4 + 5 + 6 + 7) * iterations;
+    return func + 1;
+  }
+
+  *expected_result = (3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11) * iterations;
+
+  return (flavor == RETURN_CODE_ARM) ? func : func + 1;
+}
+
+static gsize
+put_arm_pop_return_loop (GumArmWriter * cw,
+                         guint iterations)
+{
+  guint i;
+
+  gum_arm_writer_put_instruction (cw, 0xe92d4ff0); /* push {r4-r11, lr} */
+  gum_arm_writer_put_ldr_reg_u32 (cw, ARM_REG_R0, iterations);
+  gum_arm_writer_put_instruction (cw, 0xe3a02000); /* mov r2, #0 */
+  for (i = 3; i != 12; i++)
+    gum_arm_writer_put_instruction (cw, 0xe3a00000 | (i << 12) | i);
+
+  gum_arm_writer_put_label (cw, &return_loop_again_tag);
+  gum_arm_writer_put_bl_label (cw, &return_loop_func_tag);
+  for (i = 3; i != 12; i++)
+    gum_arm_writer_put_instruction (cw, 0xe0822000 | i); /* add r2, r2, rI */
+  gum_arm_writer_put_instruction (cw, 0xe2500001); /* subs r0, r0, #1 */
+  gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, &return_loop_again_tag);
+  gum_arm_writer_put_instruction (cw, 0xe1a00002); /* mov r0, r2 */
+  gum_arm_writer_put_instruction (cw, 0xe8bd8ff0); /* pop {r4-r11, pc} */
+
+  gum_arm_writer_put_label (cw, &return_loop_func_tag);
+  gum_arm_writer_put_instruction (cw, 0xe92d4ff8); /* push {r3-r11, lr} */
+  for (i = 3; i != 12; i++)
+    gum_arm_writer_put_instruction (cw, 0xe3a00000 | (i << 12));
+  gum_arm_writer_put_instruction (cw, 0xe8bd8ff8); /* pop {r3-r11, pc} */
+
+  gum_arm_writer_flush (cw);
+
+  return gum_arm_writer_offset (cw);
+}
+
+static gsize
+put_thumb2_pop_return_loop (GumThumbWriter * cw,
+                            guint iterations)
+{
+  guint i;
+
+  gum_thumb_writer_put_instruction_wide (cw, 0xe92d, 0x4ff0);
+  gum_thumb_writer_put_ldr_reg_u32 (cw, ARM_REG_R0, iterations);
+  gum_thumb_writer_put_instruction (cw, 0x2200); /* movs r2, #0 */
+  for (i = 3; i != 12; i++)
+    gum_thumb_writer_put_instruction_wide (cw, 0xf04f, (i << 8) | i);
+
+  gum_thumb_writer_put_label (cw, &return_loop_again_tag);
+  gum_thumb_writer_put_bl_label (cw, &return_loop_func_tag);
+  for (i = 3; i != 12; i++)
+    gum_thumb_writer_put_instruction_wide (cw, 0xeb02, 0x0200 | i);
+  gum_thumb_writer_put_instruction (cw, 0x3801); /* subs r0, #1 */
+  gum_thumb_writer_put_bne_label (cw, &return_loop_again_tag);
+  gum_thumb_writer_put_instruction (cw, 0x0010); /* movs r0, r2 */
+  gum_thumb_writer_put_instruction_wide (cw, 0xe8bd, 0x8ff0);
+
+  gum_thumb_writer_put_label (cw, &return_loop_func_tag);
+  gum_thumb_writer_put_instruction_wide (cw, 0xe92d, 0x4ff8);
+  for (i = 3; i != 12; i++)
+    gum_thumb_writer_put_instruction_wide (cw, 0xf04f, i << 8);
+  gum_thumb_writer_put_instruction_wide (cw, 0xe8bd, 0x8ff8);
+
+  gum_thumb_writer_flush (cw);
+
+  return gum_thumb_writer_offset (cw);
+}
+
+static gsize
+put_thumb1_pop_return_loop (GumThumbWriter * cw,
+                            guint iterations)
+{
+  guint i;
+
+  gum_thumb_writer_put_instruction (cw, 0xb5f0); /* push {r4-r7, lr} */
+  gum_thumb_writer_put_ldr_reg_u32 (cw, ARM_REG_R0, iterations);
+  gum_thumb_writer_put_instruction (cw, 0x2200); /* movs r2, #0 */
+  for (i = 4; i != 8; i++)
+    gum_thumb_writer_put_instruction (cw, 0x2000 | (i << 8) | i);
+
+  gum_thumb_writer_put_label (cw, &return_loop_again_tag);
+  gum_thumb_writer_put_bl_label (cw, &return_loop_func_tag);
+  for (i = 4; i != 8; i++)
+    gum_thumb_writer_put_instruction (cw, 0x1812 | (i << 6));
+  gum_thumb_writer_put_instruction (cw, 0x3801); /* subs r0, #1 */
+  gum_thumb_writer_put_bne_label (cw, &return_loop_again_tag);
+  gum_thumb_writer_put_instruction (cw, 0x0010); /* movs r0, r2 */
+  gum_thumb_writer_put_instruction (cw, 0xbdf0); /* pop {r4-r7, pc} */
+
+  gum_thumb_writer_put_label (cw, &return_loop_func_tag);
+  gum_thumb_writer_put_instruction (cw, 0xb5f0); /* push {r4-r7, lr} */
+  for (i = 4; i != 8; i++)
+    gum_thumb_writer_put_instruction (cw, 0x2000 | (i << 8));
+  gum_thumb_writer_put_instruction (cw, 0xbdf0); /* pop {r4-r7, pc} */
+
+  gum_thumb_writer_flush (cw);
+
+  return gum_thumb_writer_offset (cw);
+}
+
+TESTCASE (arm_returns_to_many_sites_should_bypass_slow_path)
+{
+  test_many_return_sites (fixture, RETURN_CODE_ARM);
+}
+
+TESTCASE (thumb_returns_to_many_sites_should_bypass_slow_path)
+{
+  test_many_return_sites (fixture, RETURN_CODE_THUMB2);
+}
+
+TESTCASE (thumb1_returns_to_many_sites_should_bypass_slow_path)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_many_return_sites (fixture, RETURN_CODE_THUMB1);
+}
+
+static void
+test_many_return_sites (TestArmStalkerFixture * fixture,
+                        ReturnCodeFlavor flavor)
+{
+  gpointer code;
+  gsize size;
+  GumAddress func;
+  guint (* f) (void);
+  GumTestStalkerObserver * observer;
+  guint value;
+
+  code = g_malloc (gum_query_page_size ());
+  if (flavor == RETURN_CODE_ARM)
+  {
+    GumArmWriter cw;
+
+    gum_arm_writer_init (&cw, code);
+    size = put_arm_many_return_sites_loop (&cw);
+    gum_arm_writer_clear (&cw);
+  }
+  else
+  {
+    GumThumbWriter cw;
+
+    gum_thumb_writer_init (&cw, code);
+    size = put_thumb_many_return_sites_loop (&cw);
+    gum_thumb_writer_clear (&cw);
+  }
+  func = test_arm_stalker_fixture_dup_code (fixture, code, size);
+  g_free (code);
+
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void),
+      (flavor == RETURN_CODE_ARM) ? func : func + 1);
+
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker,
+      GUM_STALKER_OBSERVER (observer));
+  value = f ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (value, ==, MANY_RETURN_SITES * MANY_RETURN_SITE_ROUNDS);
+  g_assert_cmpuint (observer->n_rets, <=, MANY_RETURN_SITES + 2);
+
+  g_object_unref (observer);
+}
+
+static gsize
+put_arm_many_return_sites_loop (GumArmWriter * cw)
+{
+  guint i;
+
+  gum_arm_writer_put_instruction (cw, 0xe92d4010); /* push {r4, lr} */
+  gum_arm_writer_put_instruction (cw,
+      0xe3a04000 | MANY_RETURN_SITE_ROUNDS); /* mov r4, #rounds */
+  gum_arm_writer_put_instruction (cw, 0xe3a00000); /* mov r0, #0 */
+
+  gum_arm_writer_put_label (cw, &return_loop_again_tag);
+  for (i = 0; i != MANY_RETURN_SITES; i++)
+    gum_arm_writer_put_bl_label (cw, &return_loop_func_tag);
+  gum_arm_writer_put_instruction (cw, 0xe2544001); /* subs r4, r4, #1 */
+  gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, &return_loop_again_tag);
+  gum_arm_writer_put_instruction (cw, 0xe8bd8010); /* pop {r4, pc} */
+
+  gum_arm_writer_put_label (cw, &return_loop_func_tag);
+  gum_arm_writer_put_instruction (cw, 0xe2800001); /* add r0, r0, #1 */
+  gum_arm_writer_put_bx_reg (cw, ARM_REG_LR);
+
+  gum_arm_writer_flush (cw);
+
+  return gum_arm_writer_offset (cw);
+}
+
+static gsize
+put_thumb_many_return_sites_loop (GumThumbWriter * cw)
+{
+  guint i;
+
+  gum_thumb_writer_put_instruction (cw, 0xb510); /* push {r4, lr} */
+  gum_thumb_writer_put_instruction (cw,
+      0x2400 | MANY_RETURN_SITE_ROUNDS); /* movs r4, #rounds */
+  gum_thumb_writer_put_instruction (cw, 0x2000); /* movs r0, #0 */
+
+  gum_thumb_writer_put_label (cw, &return_loop_again_tag);
+  for (i = 0; i != MANY_RETURN_SITES; i++)
+    gum_thumb_writer_put_bl_label (cw, &return_loop_func_tag);
+  gum_thumb_writer_put_instruction (cw, 0x3c01); /* subs r4, #1 */
+  gum_thumb_writer_put_beq_label (cw, &return_loop_done_tag);
+  gum_thumb_writer_put_b_label (cw, &return_loop_again_tag);
+  gum_thumb_writer_put_label (cw, &return_loop_done_tag);
+  gum_thumb_writer_put_instruction (cw, 0xbd10); /* pop {r4, pc} */
+
+  gum_thumb_writer_put_label (cw, &return_loop_func_tag);
+  gum_thumb_writer_put_instruction (cw, 0x3001); /* adds r0, #1 */
+  gum_thumb_writer_put_bx_reg (cw, ARM_REG_LR);
+
+  gum_thumb_writer_flush (cw);
+
+  return gum_thumb_writer_offset (cw);
+}
+
+TESTCODE (arm_recursion,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}       */
+  0x00, 0x40, 0xb0, 0xe1, /* movs r4, r0         */
+  0x02, 0x00, 0x00, 0x0a, /* beq done            */
+  0x01, 0x00, 0x40, 0xe2, /* sub r0, r0, #1      */
+  0xfa, 0xff, 0xff, 0xeb, /* bl recurse          */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1      */
+  /* done:                                       */
+  0x10, 0x80, 0xbd, 0xe8  /* pop {r4, pc}        */
+);
+
+TESTCODE (thumb_recursion,
+  0x10, 0xb5,             /* push {r4, lr}       */
+  0x04, 0x1e,             /* subs r4, r0, #0     */
+  0x03, 0xd0,             /* beq done            */
+  0x01, 0x38,             /* subs r0, #1         */
+  0xff, 0xf7, 0xfa, 0xff, /* bl recurse          */
+  0x01, 0x30,             /* adds r0, #1         */
+  /* done:                                       */
+  0x10, 0xbd              /* pop {r4, pc}        */
+);
+
+TESTCASE (arm_deep_recursion_should_return_correctly)
+{
+  test_deep_recursion (fixture, arm_recursion, sizeof (arm_recursion), 0);
+}
+
+TESTCASE (thumb_deep_recursion_should_return_correctly)
+{
+  test_deep_recursion (fixture, thumb_recursion, sizeof (thumb_recursion), 1);
+}
+
+TESTCASE (thumb1_deep_recursion_should_return_correctly)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_deep_recursion (fixture, thumb_recursion, sizeof (thumb_recursion), 1);
+}
+
+static void
+test_deep_recursion (TestArmStalkerFixture * fixture,
+                     gconstpointer code,
+                     guint code_size,
+                     GumAddress thumb_bit)
+{
+  GumAddress func;
+  guint (* recurse) (guint depth);
+  guint first, second;
+
+  func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
+  recurse = GUM_POINTER_TO_FUNCPTR (guint (*) (guint), func + thumb_bit);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  first = recurse (RETURN_RECURSION_DEPTH);
+  second = recurse (RETURN_RECURSION_DEPTH);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (first, ==, RETURN_RECURSION_DEPTH);
+  g_assert_cmpuint (second, ==, RETURN_RECURSION_DEPTH);
+}
+
+TESTCODE (arm_return_site_loop,
+  0x10, 0x40, 0x2d, 0xe9, /* push {r4, lr}       */
+  0x40, 0x40, 0xa0, 0xe3, /* mov r4, #64         */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0          */
+  /* again:                                      */
+  0x02, 0x00, 0x00, 0xeb, /* bl func             */
+  /* return_site:                                */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1     */
+  0xfc, 0xff, 0xff, 0x1a, /* bne again           */
+  0x10, 0x80, 0xbd, 0xe8, /* pop {r4, pc}        */
+  /* func:                                       */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1      */
+  0x1e, 0xff, 0x2f, 0xe1  /* bx lr               */
+);
+
+TESTCODE (thumb_return_site_loop,
+  0x10, 0xb5,             /* push {r4, lr}       */
+  0x40, 0x24,             /* movs r4, #64        */
+  0x00, 0x20,             /* movs r0, #0         */
+  /* again:                                      */
+  0x00, 0xf0, 0x03, 0xf8, /* bl func             */
+  /* return_site:                                */
+  0x01, 0x3c,             /* subs r4, #1         */
+  0xfb, 0xd1,             /* bne again           */
+  0x10, 0xbd,             /* pop {r4, pc}        */
+  /* func:                                       */
+  0x01, 0x30,             /* adds r0, #1         */
+  0x70, 0x47              /* bx lr               */
+);
+
+TESTCASE (arm_return_site_invalidated_before_return_should_be_recompiled)
+{
+  test_return_site_invalidation (fixture, arm_return_site_loop,
+      sizeof (arm_return_site_loop), 0, 28, 16);
+}
+
+TESTCASE (thumb_return_site_invalidated_before_return_should_be_recompiled)
+{
+  test_return_site_invalidation (fixture, thumb_return_site_loop,
+      sizeof (thumb_return_site_loop), 1, 16, 10);
+}
+
+TESTCASE (thumb1_return_site_invalidated_before_return_should_be_recompiled)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_return_site_invalidation (fixture, thumb_return_site_loop,
+      sizeof (thumb_return_site_loop), 1, 16, 10);
+}
+
+static void
+test_return_site_invalidation (TestArmStalkerFixture * fixture,
+                               gconstpointer code,
+                               guint code_size,
+                               GumAddress thumb_bit,
+                               gsize func_offset,
+                               gsize return_site_offset)
+{
+  GumAddress func;
+  guint (* f) (void);
+  ReturnSiteInvalidation ctx;
+  GumTestStalkerObserver * observer;
+  guint value;
+
+  func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void), func + thumb_bit);
+
+  ctx.stalker = fixture->stalker;
+  ctx.func = func + func_offset;
+  ctx.return_site = func + return_site_offset;
+  ctx.thumb_bit = thumb_bit;
+  ctx.n_calls = 0;
+  ctx.n_return_site_compilations = 0;
+
+  g_clear_object (&fixture->transformer);
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      add_at_invalidated_return_site, &ctx, NULL);
+
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  gum_stalker_set_observer (fixture->stalker,
+      GUM_STALKER_OBSERVER (observer));
+  value = f ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (ctx.n_return_site_compilations, >=, 2);
+  g_assert_cmpuint (value, ==, RETURN_LOOP_ITERATIONS +
+      ((RETURN_LOOP_ITERATIONS / 2) + 1) * 0xff);
+  g_assert_cmpuint (observer->n_rets, <=, 2);
+
+  g_object_unref (observer);
+}
+
+static void
+add_at_invalidated_return_site (GumStalkerIterator * iterator,
+                                GumStalkerOutput * output,
+                                gpointer user_data)
+{
+  ReturnSiteInvalidation * ctx = user_data;
+  const cs_insn * insn;
+  guint i;
+
+  for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
+  {
+    if (i == 0 && insn->address == ctx->func)
+    {
+      gum_stalker_iterator_put_callout (iterator,
+          invalidate_return_site_midway, ctx, NULL);
+    }
+
+    if (i == 0 && insn->address == ctx->return_site &&
+        ++ctx->n_return_site_compilations != 1)
+    {
+      if (output->encoding == GUM_INSTRUCTION_SPECIAL)
+      {
+        gum_thumb_writer_put_instruction (output->writer.thumb,
+            0x30ff); /* adds r0, #0xff */
+      }
+      else
+      {
+        gum_arm_writer_put_instruction (output->writer.arm,
+            0xe28000ff); /* add r0, r0, #0xff */
+      }
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+invalidate_return_site_midway (GumCpuContext * cpu_context,
+                               gpointer user_data)
+{
+  ReturnSiteInvalidation * ctx = user_data;
+
+  if (++ctx->n_calls == RETURN_LOOP_ITERATIONS / 2)
+  {
+    gum_stalker_invalidate (ctx->stalker,
+        GSIZE_TO_POINTER (ctx->return_site + ctx->thumb_bit));
+  }
+}
+
+TESTCASE (thumb1_large_block_should_return_through_lookup)
+{
+  guint16 * code;
+  GumThumbWriter cw;
+  guint i;
+  GumAddress func;
+  guint (* f) (void);
+  guint first, second;
+
+  code = g_malloc ((LARGE_THUMB1_BLOCK_INSNS + 16) * sizeof (guint16));
+  gum_thumb_writer_init (&cw, code);
+  gum_thumb_writer_put_instruction (&cw, 0xb510); /* push {r4, lr} */
+  gum_thumb_writer_put_instruction (&cw, 0x2000); /* movs r0, #0 */
+  for (i = 0; i != LARGE_THUMB1_BLOCK_INSNS; i++)
+    gum_thumb_writer_put_instruction (&cw, 0x3001); /* adds r0, #1 */
+  gum_thumb_writer_put_instruction (&cw, 0xbd10); /* pop {r4, pc} */
+  gum_thumb_writer_flush (&cw);
+
+  func = test_arm_stalker_fixture_dup_code (fixture, (guint32 *) code,
+      gum_thumb_writer_offset (&cw));
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void), func + 1);
+
+  gum_thumb_writer_clear (&cw);
+  g_free (code);
+
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  first = f ();
+  second = f ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (first, ==, LARGE_THUMB1_BLOCK_INSNS);
+  g_assert_cmpuint (second, ==, LARGE_THUMB1_BLOCK_INSNS);
+}
+
+#ifdef HAVE_LINUX
+
+TESTCASE (arm_returns_should_survive_signals)
+{
+  test_returns_under_signals (fixture, RETURN_CODE_ARM);
+}
+
+TESTCASE (thumb_returns_should_survive_signals)
+{
+  if (!check_thumb2_support ())
+    return;
+
+  test_returns_under_signals (fixture, RETURN_CODE_THUMB2);
+}
+
+TESTCASE (thumb1_returns_should_survive_signals)
+{
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_returns_under_signals (fixture, RETURN_CODE_THUMB1);
+}
+
+static void
+test_returns_under_signals (TestArmStalkerFixture * fixture,
+                            ReturnCodeFlavor flavor)
+{
+  guint (* f) (void);
+  guint expected_result;
+  ReturnSignalStorm storm;
+  struct sigaction action, old_action;
+  GThread * thread;
+  guint value;
+
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void), dup_pop_return_loop (fixture,
+      flavor, RETURN_STORM_ITERATIONS, &expected_result));
+
+  memset (&action, 0, sizeof (action));
+  action.sa_handler = scribble_on_return_signal;
+  action.sa_flags = SA_RESTART;
+  sigemptyset (&action.sa_mask);
+  sigaction (SIGUSR2, &action, &old_action);
+
+  storm.target = pthread_self ();
+  storm.running = FALSE;
+  storm.stop = FALSE;
+  return_signal_storm_hits = 0;
+  thread = g_thread_new ("return-signal-storm", return_signal_storm_main,
+      &storm);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  g_atomic_int_set (&storm.running, TRUE);
+  do
+    value = f ();
+  while (value == expected_result &&
+      g_atomic_int_get (&return_signal_storm_hits) < RETURN_STORM_MIN_HITS);
+  g_atomic_int_set (&storm.stop, TRUE);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_thread_join (thread);
+  sigaction (SIGUSR2, &old_action, NULL);
+
+  g_assert_cmpint (g_atomic_int_get (&return_signal_storm_hits), >=,
+      RETURN_STORM_MIN_HITS);
+  g_assert_cmpuint (value, ==, expected_result);
+}
+
+static gpointer
+return_signal_storm_main (gpointer data)
+{
+  ReturnSignalStorm * storm = data;
+
+  while (!g_atomic_int_get (&storm->running))
+    g_thread_yield ();
+
+  while (!g_atomic_int_get (&storm->stop))
+  {
+    gint hits = g_atomic_int_get (&return_signal_storm_hits);
+
+    pthread_kill (storm->target, SIGUSR2);
+
+    while (g_atomic_int_get (&return_signal_storm_hits) == hits &&
+        !g_atomic_int_get (&storm->stop))
+    {
+    }
+  }
+
+  return NULL;
+}
+
+static void
+scribble_on_return_signal (int signum)
+{
+  volatile guint8 scratch[2048];
+  guint i;
+
+  for (i = 0; i != sizeof (scratch); i++)
+    scratch[i] = 0xa5;
+
+  g_atomic_int_inc (&return_signal_storm_hits);
+}
+
+#endif
 
 TESTCODE (thumb_it_loop,
   0x10, 0xb5,             /* push {r4, lr}       */
@@ -10852,6 +11732,80 @@ TESTCASE (thumb_vldr_literal_should_not_write_below_stack_pointer)
     return;
   }
 
+  run_thumb_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
+}
+
+TESTCASE (arm_pop_return_should_not_write_below_stack_pointer)
+{
+  const guint32 insns[] = {
+    0xe28f2014, /* add r2, pc, #20                */
+    0xe58d2010, /* str r2, [sp, #16]              */
+    0xe58d3000, /* str r3, [sp]                   */
+    0xe58d6004, /* str r6, [sp, #4]               */
+    0xe58d9008, /* str r9, [sp, #8]               */
+    0xe58db00c, /* str r11, [sp, #12]             */
+    0xe8bd8a48, /* pop {r3, r6, r9, r11, pc}      */
+    0xe24dd014, /* sub sp, sp, #20                */
+  };
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  run_arm_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
+}
+
+TESTCASE (thumb_pop_return_should_not_write_below_stack_pointer)
+{
+  const guint16 insns[] = {
+    0x467a, /* mov r2, pc         */
+    0x3209, /* adds r2, #9        */
+    0x9202, /* str r2, [sp, #8]   */
+    0x9300, /* str r3, [sp]       */
+    0x9601, /* str r6, [sp, #4]   */
+    0xbd48, /* pop {r3, r6, pc}   */
+    0xb083, /* sub sp, #12        */
+  };
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  run_thumb_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
+}
+
+TESTCASE (thumb1_pop_return_should_not_write_below_stack_pointer)
+{
+  const guint16 insns[] = {
+    0x467a, /* mov r2, pc         */
+    0x3209, /* adds r2, #9        */
+    0x9202, /* str r2, [sp, #8]   */
+    0x9300, /* str r3, [sp]       */
+    0x9601, /* str r6, [sp, #4]   */
+    0xbd48, /* pop {r3, r6, pc}   */
+    0xb083, /* sub sp, #12        */
+  };
+
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  run_thumb_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
+}
+
+TESTCASE (arm_bx_lr_return_should_not_write_below_stack_pointer)
+{
+  const guint32 insns[] = {
+    0xeb000000, /* bl func  */
+    0xea000000, /* b done   */
+    0xe12fff1e, /* func: bx lr */
+  };
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  run_arm_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
+}
+
+TESTCASE (thumb_bx_lr_return_should_not_write_below_stack_pointer)
+{
+  const guint16 insns[] = {
+    0xf000, 0xf801, /* bl func     */
+    0xe000,         /* b done      */
+    0x4770,         /* func: bx lr */
+  };
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
   run_thumb_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
 }
 
