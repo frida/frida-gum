@@ -163,6 +163,13 @@ struct _GumCodeStoreWriters
   GumThumbRelocator thumb_relocator;
 
   GumArmAddressing call_addressing;
+
+#ifdef GUM_HAVE_STALKER_CACHE
+  GumMetalArray code_references;
+  GumMetalArray slow_references;
+  GumMetalArray pending_references;
+  GumMetalArray marked_literals;
+#endif
 };
 
 enum
