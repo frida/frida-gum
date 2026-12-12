@@ -26,6 +26,7 @@
 #define GUM_STALKER_BRANCH_TARGET_SHIFT            2
 #define GUM_STALKER_SLOT_ALIGNMENT                 8
 #define GUM_STALKER_FIELD_ALIGNMENT                4
+#define GUM_STALKER_STUB_ALIGNMENT                 4
 #define GUM_STALKER_TAG_EXCLUDED_CALL(t)           ((guint8 *) (t) + 1)
 #define GUM_STALKER_CPU_TYPE                       GUM_CPU_ARM64
 #define GUM_STALKER_CODE_VERSION                   1
