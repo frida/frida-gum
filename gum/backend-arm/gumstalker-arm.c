@@ -544,7 +544,9 @@ static GumExecCtx * gum_exec_ctx_new (GumStalker * self, GumThreadId thread_id,
 static void gum_exec_ctx_select_branch_targets (GumExecCtx * ctx);
 static void gum_exec_ctx_withhold_branch_targets (GumExecCtx * ctx);
 static gboolean gum_exec_ctx_uses_branch_targets (GumExecCtx * ctx);
-static void gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx);
+static void gum_exec_ctx_write_thunks (GumExecCtx * ctx);
+static void gum_exec_ctx_put_departure_thunk (GumExecCtx * ctx,
+    GumArmWriter * cw);
 static gpointer gum_stalker_obtain_departure_gate (GumStalker * self);
 static gpointer gum_stalker_create_departure_gate (GumStalker * self);
 static gboolean gum_cpu_implements_armv7 (void);
@@ -841,6 +843,8 @@ static void gum_exec_block_end_thumb1_lookup (GumArmWriter * aw,
     GumGeneratorContext * gc);
 static void gum_exec_block_write_arm_ic_lookup (GumExecBlock * block,
     GumIcFallback fallback, GumArmWriter * cw);
+static void gum_write_arm_branch_target_lookup (GumCodeStore * store,
+    GumIcFallback fallback, gconstpointer miss, GumArmWriter * cw);
 static void gum_exec_block_write_thumb_ic_lookup (GumExecBlock * block,
     GumIcFallback fallback, GumThumbWriter * cw);
 static gsize gum_ic_fallback_offset (GumIcFallback fallback);
@@ -3730,9 +3734,8 @@ gum_exec_ctx_new (GumStalker * stalker,
   ctx->transformer = g_object_ref (key.transformer);
   ctx->frame->user_data = key.user_data;
   _gum_code_store_join (stalker, ctx, &key);
+  gum_exec_ctx_write_thunks (ctx);
   gum_exec_ctx_select_branch_targets (ctx);
-
-  gum_exec_ctx_write_departure_thunk (ctx);
 
   return ctx;
 }
@@ -3766,7 +3769,7 @@ gum_exec_ctx_uses_branch_targets (GumExecCtx * ctx)
 }
 
 static void
-gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx)
+gum_exec_ctx_write_thunks (GumExecCtx * ctx)
 {
   GumStalker * stalker = ctx->stalker;
   GumArmWriter * cw = &ctx->store->writers.arm_writer;
@@ -3775,6 +3778,17 @@ gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx)
   gum_arm_writer_reset (cw, ctx->thunks);
 
   ctx->departure_thunk = gum_arm_writer_cur (cw);
+  gum_exec_ctx_put_departure_thunk (ctx, cw);
+
+  ctx->infect_thunk = gum_arm_writer_cur (cw);
+
+  _gum_stalker_freeze (stalker, cw->base, gum_arm_writer_offset (cw));
+}
+
+static void
+gum_exec_ctx_put_departure_thunk (GumExecCtx * ctx,
+                                  GumArmWriter * cw)
+{
   gum_arm_writer_put_sub_reg_u16 (cw, ARM_REG_SP, 8);
   gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R3,
       GUM_ADDRESS (&ctx->departure_target));
@@ -3788,12 +3802,8 @@ gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx)
   gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R3,
       GUM_ADDRESS (&ctx->departure_mark));
   gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_PC,
-      GUM_ADDRESS (gum_stalker_obtain_departure_gate (stalker)));
+      GUM_ADDRESS (gum_stalker_obtain_departure_gate (ctx->stalker)));
   gum_arm_writer_flush (cw);
-
-  ctx->infect_thunk = gum_arm_writer_cur (cw);
-
-  _gum_stalker_freeze (stalker, cw->base, gum_arm_writer_offset (cw));
 }
 
 static gpointer
@@ -9432,8 +9442,6 @@ gum_exec_block_write_arm_ic_lookup (GumExecBlock * block,
                                     GumIcFallback fallback,
                                     GumArmWriter * cw)
 {
-  GumCodeStore * store = block->store;
-  const guint bits = store->branch_target_index_bits;
   GumIcEntry ** table;
   guint n, i;
 
@@ -9451,6 +9459,20 @@ gum_exec_block_write_arm_ic_lookup (GumExecBlock * block,
     gum_arm_writer_put_label (cw, next);
   }
 
+  gum_write_arm_branch_target_lookup (block->store, fallback,
+      (guint8 *) table + 2, cw);
+
+  gum_arm_writer_put_label (cw, (guint8 *) table + 2);
+}
+
+static void
+gum_write_arm_branch_target_lookup (GumCodeStore * store,
+                                    GumIcFallback fallback,
+                                    gconstpointer miss,
+                                    GumArmWriter * cw)
+{
+  const guint bits = store->branch_target_index_bits;
+
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R6, ARM_REG_R11,
       gum_ic_fallback_offset (fallback));
   if ((cw->cpu_features & GUM_CPU_THUMB2) != 0)
@@ -9466,10 +9488,8 @@ gum_exec_block_write_arm_ic_lookup (GumExecBlock * block,
         ((32 - bits) << 7)); /* lsr r3, r3, #(32 - bits) */
   }
   gum_arm_writer_put_instruction (cw, 0xe7963103); /* ldr r3, [r6, r3, lsl #2] */
-  gum_exec_block_write_arm_ic_compare ((guint8 *) table + 2, cw);
+  gum_exec_block_write_arm_ic_compare (miss, cw);
   gum_exec_block_write_arm_ic_hit (cw);
-
-  gum_arm_writer_put_label (cw, (guint8 *) table + 2);
 }
 
 static void
