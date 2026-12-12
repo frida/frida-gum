@@ -8102,12 +8102,48 @@ TESTCASE (follow_with_js_transform_keeps_callout_data_per_script)
 TESTCASE (follow_with_js_transform_rejects_uncacheable_callout_data)
 {
   TestCacheWorkload workload;
+#ifdef HAVE_QNX
+  TestCacheWorkloadFunc compress;
+  guint32 checksum;
+#endif
 
   if (skip_if_cache_is_unavailable ())
     return;
 
   cache_workload_init (&workload);
 
+#ifdef HAVE_QNX
+  COMPILE_AND_LOAD_SCRIPT (
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.cacheDir = '%s';"
+      "const entry = " GUM_PTR_CONST CACHE_JS_STRIP_CODE_POINTER ";"
+      "function onBlock() {}"
+      "Stalker.follow(%" G_GSIZE_FORMAT ", {"
+      "  transform(iterator) {"
+      "    let insn = iterator.next();"
+      "    if (insn.address.equals(entry)) {"
+      "      const buffer = Memory.alloc(8);"
+      "      try {"
+      "        iterator.putCallout(onBlock, { buffer });"
+      "      } catch (e) {"
+      "        send(e.message.replace(buffer.toString(), '$buffer'));"
+      "      }"
+      "      iterator.putCallout(onBlock, { callback() {} });"
+      "    }"
+      "    do {"
+      "      iterator.keep();"
+      "    } while ((insn = iterator.next()) !== null);"
+      "  },"
+      "  cache: { key: 'rejecting', callouts: { onBlock } }"
+      "});",
+      workload.escaped_cache_dir,
+      workload.compress,
+      gum_process_get_current_thread_id ());
+  compress = GUM_POINTER_TO_FUNCPTR (TestCacheWorkloadFunc,
+      gum_sign_code_pointer (workload.compress));
+  compress (workload.input, workload.input_size, 1,
+      test_util_get_workload_allocator (), &checksum);
+#else
   COMPILE_AND_LOAD_SCRIPT (
       EXCLUDE_TEST_RUNNER_CODE
       "Stalker.cacheDir = '%s';"
@@ -8128,6 +8164,7 @@ TESTCASE (follow_with_js_transform_rejects_uncacheable_callout_data)
       workload.escaped_cache_dir,
       gum_process_get_current_thread_id ());
   g_usleep (1);
+#endif
   EXPECT_SEND_MESSAGE_WITH ("\"pointer $buffer in callout data would make "
       "this block uncacheable: declare a region covering it in "
       "cache.regions, or call iterator.markUncacheable() first\"");
