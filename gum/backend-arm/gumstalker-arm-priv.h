@@ -74,6 +74,7 @@ struct _GumStalker
   gsize shared_code_range_size;
   gsize private_code_range_size;
   gsize entry_reach;
+  volatile gint entry_gate_visits;
   gsize range_header_size;
 
   gsize store_header_size;
