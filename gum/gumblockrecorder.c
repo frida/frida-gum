@@ -514,9 +514,6 @@ gum_block_recorder_classify_address (GumBlockRecorder * self,
     return value >= GUM_CACHE_CONSTANT_LIMIT;
   }
 
-  if (address < GUM_CACHE_CONSTANT_LIMIT)
-    return TRUE;
-
   if (gum_block_recorder_find_cache_region (self, address, &index, &offset))
   {
     fixup->target = GUM_CACHED_FIXUP_TARGET_REGION;
@@ -542,6 +539,9 @@ gum_block_recorder_classify_address (GumBlockRecorder * self,
     fixup->value = address - unit->base;
     return TRUE;
   }
+
+  if (address < GUM_CACHE_CONSTANT_LIMIT)
+    return TRUE;
 
   return !is_signed &&
       !gum_memory_query_protection (GSIZE_TO_POINTER (address), &prot);
