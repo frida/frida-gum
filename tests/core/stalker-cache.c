@@ -101,6 +101,7 @@
 # define CACHE_KEEP_JOURNAL G_MAXSIZE
 # define CACHE_FILE_RELEASE_TIMEOUT G_USEC_PER_SEC
 # define CACHE_BUILD_IMAGES 0
+# define KUSER_HELPER_ITERATIONS 100
 # define CACHE_HELPER_RESULT_FORMAT "lzma_transforms=%u transforms=%u " \
     "blocks=%" G_GUINT64_FORMAT " callouts=%" G_GUINT64_FORMAT
 # define CACHE_MODULE_HELPER_RESULT_FORMAT "module_transforms=%u"
@@ -247,6 +248,9 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_link_blocks_in_image)
     TESTENTRY (cache_should_keep_returns_off_slow_path_in_image)
     TESTENTRY (cache_should_keep_indirect_branches_off_slow_path_in_image)
+#if defined (HAVE_ARM) && defined (HAVE_LINUX)
+    TESTENTRY (cache_should_keep_kuser_helpers_off_slow_path_in_image)
+#endif
     TESTENTRY (cache_should_widen_branch_target_table_of_shared_store)
     TESTENTRY (cache_should_summon_thread_spinning_in_linked_code)
     TESTENTRY (cache_should_refollow_thread_waiting_in_syscall)
@@ -791,6 +795,11 @@ static guint64 run_cached_return_site_workload (const gchar * cache_dir,
 static guint64 run_cached_indirect_branch_workload (const gchar * cache_dir,
     gsize journal_threshold, guint * n_transforms, guint * result,
     guint64 * n_call_regs, guint64 * n_jmp_regs);
+#if defined (HAVE_ARM) && defined (HAVE_LINUX)
+static guint64 run_cached_kuser_helper_workload (const gchar * cache_dir,
+    guint * n_transforms, guint * result);
+static gboolean skip_if_kuser_get_tls_is_unavailable (void);
+#endif
 static void test_cache_events (GumEventType mask,
     CacheWorkloadRunFunc run_first, CacheWorkloadRunFunc run_second);
 static void assert_events_equal (const GumEvent * actual,
@@ -958,6 +967,10 @@ static guint indirect_branch_add (guint x);
 static guint indirect_branch_mul (guint x);
 static guint indirect_branch_xor (guint x);
 static guint indirect_branch_rotate (guint x);
+#if defined (HAVE_ARM) && defined (HAVE_LINUX)
+static guint kuser_helper_workload (guint n);
+static gpointer kuser_get_tls_through_tail_jump (void);
+#endif
 static guint run_excluded_call_workload (const gchar * cache_dir,
     guint * n_transforms);
 static guint excluded_call_workload (guint n);
@@ -4710,6 +4723,92 @@ TESTCASE (cache_should_keep_indirect_branches_off_slow_path_in_image)
   remove_cache_dir (cache_dir);
 }
 
+#if defined (HAVE_ARM) && defined (HAVE_LINUX)
+
+TESTCASE (cache_should_keep_kuser_helpers_off_slow_path_in_image)
+{
+  gchar * cache_dir;
+  guint expected_result, n_transforms, result;
+  guint64 n_slow_paths;
+
+  if (skip_if_cache_is_unavailable () ||
+      skip_if_kuser_get_tls_is_unavailable ())
+  {
+    return;
+  }
+
+  cache_dir = make_cache_dir ();
+  expected_result = kuser_helper_workload (KUSER_HELPER_ITERATIONS);
+
+  n_transforms = 0;
+  run_cached_kuser_helper_workload (cache_dir, &n_transforms, &result);
+  g_assert_cmpuint (result, ==, expected_result);
+  remove_cache_records (cache_dir);
+
+  n_transforms = 0;
+  n_slow_paths = run_cached_kuser_helper_workload (cache_dir, &n_transforms,
+      &result);
+  g_assert_cmpuint (result, ==, expected_result);
+
+  g_assert_cmpuint (n_transforms, ==, 0);
+  g_assert_cmpuint (n_slow_paths, ==, 0);
+
+  remove_cache_dir (cache_dir);
+}
+
+static guint64
+run_cached_kuser_helper_workload (const gchar * cache_dir,
+                                  guint * n_transforms,
+                                  guint * result)
+{
+  guint64 n_slow_paths;
+  GumStalkerTransformer * transformer;
+  GumTestStalkerObserver * test_observer;
+  GumStalkerObserver * observer;
+  GumStalker * stalker;
+
+  transformer = make_counting_transformer (n_transforms, TRUE);
+  test_observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+  observer = GUM_STALKER_OBSERVER (test_observer);
+
+  stalker = make_cache_stalker (cache_dir, CACHE_BUILD_IMAGES);
+  gum_stalker_set_trust_threshold (stalker, 0);
+
+  gum_stalker_follow_me (stalker, transformer, NULL);
+  gum_stalker_set_observer (stalker, observer);
+  n_slow_paths = count_slow_paths (kuser_helper_workload,
+      KUSER_HELPER_ITERATIONS, &test_observer->total, result);
+  gum_stalker_set_observer (stalker, NULL);
+  gum_stalker_unfollow_me (stalker);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+  g_object_unref (test_observer);
+  g_object_unref (transformer);
+
+  return n_slow_paths;
+}
+
+static gboolean
+skip_if_kuser_get_tls_is_unavailable (void)
+{
+  const GumAddress kuser_helper_version = 0xffff0ffc;
+
+  if (gum_memory_is_readable (GSIZE_TO_POINTER (kuser_helper_version),
+        sizeof (guint32)) &&
+      *((guint32 *) GSIZE_TO_POINTER (kuser_helper_version)) >= 1)
+  {
+    return FALSE;
+  }
+
+  g_test_skip ("Kernel does not provide __kuser_get_tls");
+
+  return TRUE;
+}
+
+#endif
+
 TESTCASE (cache_should_widen_branch_target_table_of_shared_store)
 {
   guint n_transforms;
@@ -7479,6 +7578,35 @@ indirect_branch_rotate (guint x)
 {
   return (x << 7) | (x >> 25);
 }
+
+#if defined (HAVE_ARM) && defined (HAVE_LINUX)
+
+STALKED_CODE static guint
+kuser_helper_workload (guint n)
+{
+  gpointer (* get_tls) (void) = GSIZE_TO_POINTER (0xffff0fe0);
+  guint acc = 0;
+  guint i;
+
+  for (i = 0; i != n; i++)
+  {
+    acc = (acc * 3) + GPOINTER_TO_UINT (get_tls ());
+    acc ^= GPOINTER_TO_UINT (kuser_get_tls_through_tail_jump ());
+  }
+
+  return acc;
+}
+
+STALKED_CODE __attribute__ ((naked)) static gpointer
+kuser_get_tls_through_tail_jump (void)
+{
+  asm volatile (
+      "mvn r3, #0xf000\n\t"
+      "sub r3, r3, #0x1f\n\t"
+      "bx r3\n\t");
+}
+
+#endif
 
 static void
 count_leaf_call (GumInvocationContext * ic,
