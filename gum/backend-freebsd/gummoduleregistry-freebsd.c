@@ -39,6 +39,8 @@ static gboolean gum_find_text_range (const GumElfSegmentDetails * details,
 static gboolean gum_store_first_match (GumAddress address, gsize size,
     gpointer user_data);
 
+static const gchar * gum_path_from_phdr_info (
+    const struct dl_phdr_info * info);
 static void gum_compute_elf_range_from_phdr_info (
     const struct dl_phdr_info * info, GumMemoryRange * range);
 static GumAddress gum_compute_elf_base_address_from_phdr_info (
@@ -68,7 +70,7 @@ gum_emit_module_from_phdr (struct dl_phdr_info * info,
 
   gum_compute_elf_range_from_phdr_info (info, &range);
 
-  module = _gum_native_module_make (info->dlpi_name, &range,
+  module = _gum_native_module_make (gum_path_from_phdr_info (info), &range,
       gum_create_module_handle, NULL, NULL, (GDestroyNotify) dlclose);
 
   carry_on = ctx->func (GUM_MODULE (module), ctx->user_data);
@@ -122,7 +124,7 @@ gum_find_r_debug (struct dl_phdr_info * info,
   struct r_debug ** dbg = user_data;
   GumElfModule * elf;
 
-  elf = gum_elf_module_new_from_memory (info->dlpi_name,
+  elf = gum_elf_module_new_from_memory (gum_path_from_phdr_info (info),
       gum_compute_elf_base_address_from_phdr_info (info), NULL);
 
   gum_elf_module_enumerate_dynamic_entries (elf, gum_find_debug_entry, dbg);
@@ -224,6 +226,12 @@ _gum_module_registry_handle_rtld_notification (GumSynchronizeModulesFunc sync,
                                                GumInvocationContext * ic)
 {
   sync ();
+}
+
+static const gchar *
+gum_path_from_phdr_info (const struct dl_phdr_info * info)
+{
+  return (info->dlpi_name != NULL) ? info->dlpi_name : "";
 }
 
 static void
