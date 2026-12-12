@@ -396,6 +396,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_system_call_return_should_unfollow_thread_that_escaped_summons)
   TESTENTRY (
       thumb_system_call_return_should_unfollow_thread_that_escaped_summons)
+  TESTENTRY (recompiled_block_should_stay_intact_for_thread_parked_in_it)
 #endif
   TESTENTRY (unfollow_should_handle_terminated_thread)
   TESTENTRY (unfollow_should_take_effect_in_chained_code)
@@ -12691,6 +12692,10 @@ activation_excluded (guint x)
 typedef struct _SummonCode SummonCode;
 typedef struct _SummonSpinner SummonSpinner;
 typedef void (* SummonSpinFunc) (SummonSpinner * spinner);
+typedef struct _ParkedCode ParkedCode;
+typedef struct _ParkedRun ParkedRun;
+typedef struct _Parking Parking;
+typedef guint (* ParkedFunc) (Parking * parking);
 
 struct _SummonCode
 {
@@ -12723,6 +12728,34 @@ struct _SummonSpinner
   volatile guint stalked_iterations;
   volatile gboolean followed_at_end;
   GumThreadId thread_id;
+};
+
+struct _ParkedCode
+{
+  guint8 * code;
+  gsize size;
+  ParkedFunc func;
+  gconstpointer park_call;
+  gconstpointer after_park;
+};
+
+struct _ParkedRun
+{
+  GumStalker * stalker;
+  GumStalkerTransformer * transformer;
+  ParkedFunc func;
+  Parking * parking;
+};
+
+struct _Parking
+{
+  gboolean park;
+  volatile gint parked;
+  volatile gint released;
+  volatile guint n_parks;
+  volatile guint old_marks;
+  volatile guint new_marks;
+  volatile guint returns;
 };
 
 static void test_excluded_call_return_escape (TestArmStalkerFixture * fixture,
@@ -12765,6 +12798,14 @@ static void summon_reader_start (SummonSpinner * self, GumStalker * stalker,
 static void await_thread_blocked (GumThreadId thread_id);
 static gboolean collect_thread_state (const GumThreadDetails * details,
     gpointer user_data);
+static void parked_code_init (ParkedCode * self, GumStalker * stalker);
+static void parked_code_clear (ParkedCode * self);
+static GumStalkerTransformer * make_versioned_park_transformer (
+    ParkedCode * code, volatile guint * version);
+static void mark_park_call (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static gpointer run_parked_func (gpointer data);
+static void park_until_released (Parking * parking);
 
 static guint8 summon_read_buffer;
 
@@ -13030,6 +13071,49 @@ test_system_call_return_escape (TestArmStalkerFixture * fixture,
   close (zero_fd);
   g_object_unref (transformer);
   summon_code_clear (&code);
+}
+
+TESTCASE (recompiled_block_should_stay_intact_for_thread_parked_in_it)
+{
+  ParkedCode code;
+  volatile guint version = 1;
+  GumStalkerTransformer * transformer;
+  Parking parked = { TRUE, }, passing = { FALSE, };
+  ParkedRun run;
+  GThread * thread;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  parked_code_init (&code, fixture->stalker);
+  transformer = make_versioned_park_transformer (&code, &version);
+
+  run.stalker = fixture->stalker;
+  run.transformer = transformer;
+  run.func = code.func;
+  run.parking = &parked;
+  thread = g_thread_new ("stalker-test-parked", run_parked_func, &run);
+  while (!g_atomic_int_get (&parked.parked))
+    g_thread_yield ();
+
+  version = 2;
+  gum_stalker_follow_me (fixture->stalker, transformer, NULL);
+  gum_stalker_invalidate (fixture->stalker, code.func);
+  g_assert_cmpuint (code.func (&passing), ==, 1);
+  gum_stalker_unfollow_me (fixture->stalker);
+  g_assert_cmpuint (passing.old_marks, ==, 0);
+  g_assert_cmpuint (passing.new_marks, ==, 1);
+  g_assert_cmpuint (passing.returns, ==, 1);
+
+  g_atomic_int_set (&parked.released, TRUE);
+  g_assert_cmpuint (GPOINTER_TO_UINT (g_thread_join (thread)), ==, 1);
+  g_assert_cmpuint (parked.n_parks, ==, 1);
+  g_assert_cmpuint (parked.old_marks, ==, 1);
+  g_assert_cmpuint (parked.new_marks, ==, 0);
+  g_assert_cmpuint (parked.returns, ==, 1);
+
+  g_object_unref (transformer);
+  parked_code_clear (&code);
 }
 
 static void
@@ -13535,6 +13619,126 @@ collect_thread_state (const GumThreadDetails * details,
   wanted->state = details->state;
 
   return FALSE;
+}
+
+static void
+parked_code_init (ParkedCode * self,
+                  GumStalker * stalker)
+{
+  gpointer park;
+  GumArmWriter cw;
+
+  self->size = 2 * gum_query_page_size ();
+  self->code = gum_memory_allocate (NULL, self->size, self->size,
+      GUM_PAGE_RW);
+
+  park = write_excluded_trampoline (self->code + (self->size / 2),
+      GUM_FUNCPTR_TO_POINTER (park_until_released), stalker);
+
+  gum_arm_writer_init (&cw, self->code);
+
+  self->func = GUM_POINTER_TO_FUNCPTR (ParkedFunc, cw.code);
+  gum_arm_writer_put_push_regs (&cw, 2, ARM_REG_R4, ARM_REG_LR);
+  gum_arm_writer_put_mov_reg_reg (&cw, ARM_REG_R4, ARM_REG_R0);
+  self->park_call = cw.code;
+  gum_arm_writer_put_mov_reg_reg (&cw, ARM_REG_R0, ARM_REG_R4);
+  gum_arm_writer_put_bl_imm (&cw, GUM_ADDRESS (park));
+  self->after_park = cw.code;
+  gum_arm_writer_put_ldr_reg_u32 (&cw, ARM_REG_R0, 1);
+  gum_arm_writer_put_pop_regs (&cw, 2, ARM_REG_R4, ARM_REG_PC);
+
+  gum_arm_writer_flush (&cw);
+  gum_memory_mark_code (self->code, self->size);
+  gum_arm_writer_clear (&cw);
+}
+
+static void
+parked_code_clear (ParkedCode * self)
+{
+  gum_memory_free (self->code, self->size);
+}
+
+static GumStalkerTransformer *
+make_versioned_park_transformer (ParkedCode * code,
+                                 volatile guint * version)
+{
+  GumStalkerTransformer * inner, * transformer;
+  gpointer * data;
+
+  data = g_new (gpointer, 2);
+  data[0] = code;
+  data[1] = (gpointer) version;
+
+  inner = gum_stalker_transformer_make_from_callback (mark_park_call, data,
+      g_free);
+  transformer = gum_stalker_transformer_make_cacheable (inner, "parking",
+      NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL, NULL);
+  g_object_unref (inner);
+
+  return transformer;
+}
+
+static void
+mark_park_call (GumStalkerIterator * iterator,
+                GumStalkerOutput * output,
+                gpointer user_data)
+{
+  gpointer * data = user_data;
+  ParkedCode * code = data[0];
+  volatile guint * version = data[1];
+  GumArmWriter * cw = output->writer.arm;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->address == GUM_ADDRESS (code->park_call))
+    {
+      if (*version == 1)
+      {
+        guint i;
+
+        put_arm_counter_increment (cw, G_STRUCT_OFFSET (Parking, old_marks));
+        for (i = 0; i != 4; i++)
+          gum_arm_writer_put_nop (cw);
+      }
+      else
+      {
+        put_arm_counter_increment (cw, G_STRUCT_OFFSET (Parking, new_marks));
+      }
+    }
+    else if (insn->address == GUM_ADDRESS (code->after_park))
+    {
+      put_arm_counter_increment (cw, G_STRUCT_OFFSET (Parking, returns));
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static gpointer
+run_parked_func (gpointer data)
+{
+  ParkedRun * run = data;
+  guint result;
+
+  gum_stalker_follow_me (run->stalker, run->transformer, NULL);
+  result = run->func (run->parking);
+  gum_stalker_unfollow_me (run->stalker);
+
+  return GUINT_TO_POINTER (result);
+}
+
+static void
+park_until_released (Parking * parking)
+{
+  parking->n_parks++;
+
+  if (!parking->park)
+    return;
+
+  g_atomic_int_set (&parking->parked, TRUE);
+  while (!g_atomic_int_get (&parking->released))
+    g_usleep (1000);
 }
 
 #endif
