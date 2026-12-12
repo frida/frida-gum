@@ -354,6 +354,9 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (follow_thread)
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
   TESTENTRY (shared_store_should_serve_blocks_compiled_by_other_thread)
+  TESTENTRY (shared_store_should_share_return_targets)
+  TESTENTRY (shared_store_should_share_jump_targets)
+  TESTENTRY (shared_store_should_share_call_targets)
   TESTENTRY (keyless_transformer_should_not_share_store)
   TESTENTRY (equal_cache_keys_should_share_store)
   TESTENTRY (different_cache_keys_should_not_share_store)
@@ -10767,6 +10770,7 @@ typedef struct _SharingLoop SharingLoop;
 typedef struct _VersioningState VersioningState;
 typedef struct _VersionedCallout VersionedCallout;
 typedef struct _UserDataSession UserDataSession;
+typedef enum _SharedTargetKind SharedTargetKind;
 
 struct _SharingThread
 {
@@ -10782,6 +10786,13 @@ struct _SharingThread
   guint late_result;
   guint events_before;
   guint events_after;
+};
+
+enum _SharedTargetKind
+{
+  SHARED_TARGET_RETURNS,
+  SHARED_TARGET_JUMPS,
+  SHARED_TARGET_CALLS,
 };
 
 struct _SharingLoop
@@ -10825,6 +10836,8 @@ static void test_store_sharing (TestArmStalkerFixture * fixture,
     GumStalkerTransformer * transformer_a, GumEventType mask_a,
     GumStalkerTransformer * transformer_b, GumEventType mask_b,
     gboolean expect_shared);
+static void test_target_sharing (TestArmStalkerFixture * fixture,
+    GumAddress func, SharedTargetKind kind, guint64 max_slow_paths);
 static void sharing_thread_start (SharingThread * self, GumStalker * stalker,
     GumStalkerTransformer * transformer, GumEventType mask,
     SharingWorkloadFunc workload, SharingWorkloadFunc late_workload);
@@ -10866,6 +10879,48 @@ TESTCASE (shared_store_should_serve_blocks_compiled_by_other_thread)
     return;
 
   test_store_sharing (fixture, NULL, GUM_COMPILE, NULL, GUM_COMPILE, TRUE);
+}
+
+TESTCASE (shared_store_should_share_return_targets)
+{
+  gpointer code;
+  GumArmWriter cw;
+  gsize size;
+  GumAddress func;
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  code = g_malloc (gum_query_page_size ());
+  gum_arm_writer_init (&cw, code);
+  size = put_arm_many_return_sites_loop (&cw);
+  gum_arm_writer_clear (&cw);
+  func = test_arm_stalker_fixture_dup_code (fixture, code, size);
+  g_free (code);
+
+  test_target_sharing (fixture, func, SHARED_TARGET_RETURNS, 1);
+}
+
+TESTCASE (shared_store_should_share_jump_targets)
+{
+  const IndirectLoop loop = { arm_ldr_pc_switch_loop,
+      sizeof (arm_ldr_pc_switch_loop), 0, arm_ldr_pc_switch_slots,
+      G_N_ELEMENTS (arm_ldr_pc_switch_slots), 160, 0, 0 };
+
+  if (skip_if_stores_are_private ())
+    return;
+
+  test_target_sharing (fixture, dup_indirect_loop (fixture, &loop),
+      SHARED_TARGET_JUMPS, 0);
+}
+
+TESTCASE (shared_store_should_share_call_targets)
+{
+  if (skip_if_stores_are_private ())
+    return;
+
+  test_target_sharing (fixture, test_arm_stalker_fixture_dup_code (fixture,
+      arm_blx_reg_loop, sizeof (arm_blx_reg_loop)), SHARED_TARGET_CALLS, 0);
 }
 
 TESTCASE (keyless_transformer_should_not_share_store)
@@ -11135,6 +11190,53 @@ test_store_sharing (TestArmStalkerFixture * fixture,
   sharing_thread_finish (&a);
   while (gum_stalker_garbage_collect (fixture->stalker))
     g_usleep (10000);
+}
+
+static void
+test_target_sharing (TestArmStalkerFixture * fixture,
+                     GumAddress func,
+                     SharedTargetKind kind,
+                     guint64 max_slow_paths)
+{
+  SharingWorkloadFunc f;
+  guint expected_result, result;
+  GumTestStalkerObserver * observer;
+  SharingThread creator;
+  const volatile guint64 * counter;
+  guint64 n_slow_paths;
+
+  f = GUM_POINTER_TO_FUNCPTR (SharingWorkloadFunc, func);
+  expected_result = f (0);
+
+  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+  if (kind == SHARED_TARGET_RETURNS)
+    counter = &observer->n_rets;
+  else if (kind == SHARED_TARGET_JUMPS)
+    counter = &observer->n_jmp_regs;
+  else
+    counter = &observer->n_call_regs;
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  sharing_thread_start (&creator, fixture->stalker, NULL, GUM_NOTHING, f,
+      NULL);
+  sdc_await_run_confirmation (&creator.channel);
+
+  fixture->sink->mask = GUM_NOTHING;
+  gum_stalker_follow_me (fixture->stalker, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  gum_stalker_set_observer (fixture->stalker,
+      GUM_STALKER_OBSERVER (observer));
+  n_slow_paths = count_round_slow_paths (f, 0, counter, &result);
+  gum_stalker_set_observer (fixture->stalker, NULL);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  sharing_thread_finish (&creator);
+
+  g_assert_cmpuint (creator.result, ==, expected_result);
+  g_assert_cmpuint (result, ==, expected_result);
+  g_assert_cmpuint (n_slow_paths, <=, max_slow_paths);
+
+  g_object_unref (observer);
 }
 
 static void
