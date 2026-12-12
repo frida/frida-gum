@@ -9,7 +9,7 @@
 
 #include "stalker-arm64-fixture.c"
 
-#include "gumstalker-priv.h"
+#include "gumstalkerbackend-priv.h"
 #include "gumstalkercache-priv.h"
 #ifdef HAVE_DARWIN
 # include "gummachomodule-priv.h"
@@ -11140,12 +11140,13 @@ gum_test_stalker_observer_notify_backpatch (GumStalkerObserver * observer,
     self->n_backpatches_to_target++;
 
   if (self->backpatch_range != NULL &&
+      _gum_stalker_backpatch_links_blocks (backpatch) &&
       GUM_MEMORY_RANGE_INCLUDES (self->backpatch_range,
         GUM_ADDRESS (gum_stalker_backpatch_get_from (backpatch))) &&
       GUM_MEMORY_RANGE_INCLUDES (self->backpatch_range,
         GUM_ADDRESS (gum_stalker_backpatch_get_to (backpatch))))
   {
-    self->n_backpatches_within_range++;
+    self->n_links_within_range++;
   }
 
   if (self->recorded_backpatches == NULL)
