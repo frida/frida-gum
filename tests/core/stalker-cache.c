@@ -3024,7 +3024,7 @@ TESTCASE (cache_should_split_image_into_spans)
   GumModule * workload;
   GumTestStalkerObserver * observer;
   GArray * starts;
-  guint n_spanned_backpatches;
+  guint n_spanned_links;
 
   if (skip_if_cache_is_unavailable ())
     return;
@@ -3086,9 +3086,9 @@ TESTCASE (cache_should_split_image_into_spans)
   g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
       CACHE_BASE_PRESET, transformer, GUM_STALKER_OBSERVER (observer), &input),
       ==, expected_checksum);
-  n_spanned_backpatches = observer->n_backpatches_within_range;
+  n_spanned_links = observer->n_links_within_range;
 
-  observer->n_backpatches_within_range = 0;
+  observer->n_links_within_range = 0;
   g_assert_cmpuint (run_workload_in_spans (single_span_cache_dir,
       TINY_CODE_RANGE_SIZE, CACHE_BASE_PRESET, transformer,
       GUM_STALKER_OBSERVER (observer), &input), ==, expected_checksum);
@@ -3101,8 +3101,7 @@ TESTCASE (cache_should_split_image_into_spans)
     g_assert_false (GUM_MEMORY_RANGE_INCLUDES (observer->backpatch_range,
         start));
   }
-  g_assert_cmpuint (n_spanned_backpatches, ==,
-      observer->n_backpatches_within_range);
+  g_assert_cmpuint (n_spanned_links, ==, observer->n_links_within_range);
 
   g_object_unref (observer);
   g_object_unref (workload);
@@ -3289,7 +3288,7 @@ TESTCASE (cache_should_link_blocks_across_image_steps)
   GumTestStalkerObserver * observer;
   guint n_transforms;
   GumStalkerTransformer * transformer;
-  guint n_stepped_backpatches, n_whole_backpatches;
+  guint n_stepped_links, n_whole_links;
 
   if (skip_if_cache_is_unavailable ())
     return;
@@ -3341,15 +3340,15 @@ TESTCASE (cache_should_link_blocks_across_image_steps)
 
   n_transforms = 0;
   transformer = make_counting_transformer (&n_transforms, TRUE);
-  n_stepped_backpatches = run_workload_presets_in_spans (stepped_dir,
+  n_stepped_links = run_workload_presets_in_spans (stepped_dir,
       TINY_CODE_RANGE_SIZE, transformer, GUM_STALKER_OBSERVER (observer),
       &input);
-  n_whole_backpatches = run_workload_presets_in_spans (whole_dir,
+  n_whole_links = run_workload_presets_in_spans (whole_dir,
       TINY_CODE_RANGE_SIZE, transformer, GUM_STALKER_OBSERVER (observer),
       &input);
   g_object_unref (transformer);
 
-  g_assert_cmpuint (n_stepped_backpatches, ==, n_whole_backpatches);
+  g_assert_cmpuint (n_stepped_links, ==, n_whole_links);
 
   g_object_unref (observer);
   g_object_unref (workload);
@@ -6698,7 +6697,7 @@ run_workload_presets_in_spans (const gchar * cache_dir,
 {
   GumTestStalkerObserver * test_observer = GUM_TEST_STALKER_OBSERVER (observer);
 
-  test_observer->n_backpatches_within_range = 0;
+  test_observer->n_links_within_range = 0;
   g_assert_cmpuint (run_workload_in_spans (cache_dir, span_size,
       CACHE_BASE_PRESET, transformer, observer, input), ==,
       compress_with_preset (input, CACHE_BASE_PRESET));
@@ -6706,7 +6705,7 @@ run_workload_presets_in_spans (const gchar * cache_dir,
       CACHE_DELTA_PRESET, transformer, observer, input), ==,
       compress_with_preset (input, CACHE_DELTA_PRESET));
 
-  return test_observer->n_backpatches_within_range;
+  return test_observer->n_links_within_range;
 }
 
 static void

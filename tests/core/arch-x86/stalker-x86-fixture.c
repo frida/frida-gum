@@ -325,7 +325,7 @@ struct _GumTestStalkerObserver
   guint n_backpatches_to_target;
 
   const GumMemoryRange * backpatch_range;
-  guint n_backpatches_within_range;
+  guint n_links_within_range;
 
   guint64 n_call_regs;
   guint64 n_rets;

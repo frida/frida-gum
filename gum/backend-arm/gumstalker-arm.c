@@ -2540,6 +2540,13 @@ gum_stalker_backpatch_get_to (const GumBackpatch * backpatch)
   return backpatch->to;
 }
 
+gboolean
+_gum_stalker_backpatch_links_blocks (const GumBackpatch * backpatch)
+{
+  return backpatch->type == GUM_BACKPATCH_ARM ||
+      backpatch->type == GUM_BACKPATCH_THUMB;
+}
+
 void
 gum_stalker_invalidate (GumStalker * self,
                         gconstpointer address)
