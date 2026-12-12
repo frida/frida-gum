@@ -4629,11 +4629,20 @@ gum_stalker_iterator_arm_keep (GumStalkerIterator * self)
     {
       case ARM_INS_LDR:
         gum_stalker_get_writeback (insn, &writeback);
+        gum_exec_block_virtualize_arm_branch_insn (block, &target, arm->cc,
+            &writeback, gc);
+        break;
+      case ARM_INS_BX:
+        if (target.value.direct_reg_offset.reg == ARM_REG_LR)
+        {
+          gum_exec_block_virtualize_arm_ret_insn (block, &target, arm->cc,
+              FALSE, 0, gc);
+          break;
+        }
         /* Deliberate fall-through */
       case ARM_INS_SUB:
       case ARM_INS_ADD:
       case ARM_INS_B:
-      case ARM_INS_BX:
         gum_exec_block_virtualize_arm_branch_insn (block, &target, arm->cc,
             &writeback, gc);
         break;
@@ -4720,11 +4729,23 @@ gum_stalker_iterator_handle_thumb_branch_insn (GumStalkerIterator * self,
 
   switch (insn->id)
   {
+    case ARM_INS_BX:
+      gum_stalker_get_target_address (insn, TRUE, &target, &mask);
+      if (target.value.direct_reg_offset.reg == ARM_REG_LR &&
+          arm->cc == ARM_CC_AL)
+      {
+        gum_exec_block_virtualize_thumb_ret_insn (block, &target, FALSE, 0,
+            gc);
+        gum_thumb_relocator_skip_one (gc->thumb_relocator);
+        break;
+      }
+      gum_exec_block_virtualize_thumb_branch_insn (block, &target, arm->cc,
+          ARM_REG_INVALID, &writeback, gc);
+      break;
     case ARM_INS_LDR:
       gum_stalker_get_writeback (insn, &writeback);
       /* Deliberate fall-through */
     case ARM_INS_B:
-    case ARM_INS_BX:
     case ARM_INS_TBB:
     case ARM_INS_TBH:
       gum_stalker_get_target_address (insn, TRUE, &target, &mask);
