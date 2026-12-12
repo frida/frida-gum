@@ -347,6 +347,10 @@ gum_store_image_place_data_group (GumCodeStore * store,
   group->first_ic_table = entry->first_ic_table;
   group->exec_blocks = (GumExecBlock *) data;
   group->ic_tables = data + (entry->n_blocks * sizeof (GumExecBlock));
+#ifdef GUM_HAVE_VACANT_IC_ENTRY
+  _gum_code_store_vacate_ic_slots ((GumIcEntry **) group->ic_tables,
+      (gsize) entry->n_ic_tables * store->stalker->ic_entries);
+#endif
 }
 
 static GumStoreRange *
@@ -818,6 +822,9 @@ gum_store_image_prepare_block (GumStoreImage * self,
       ? (GumCalloutEntry *) (span->origin + entry->last_callout_offset)
       : NULL;
   block->flags = _gum_cached_block_flags_to_mode (entry->flags);
+#ifdef GUM_HAVE_ENCODED_IC_ENTRIES
+  _gum_exec_block_encode_ic_entry (block);
+#endif
   block->recycle_count = 0;
   block->invalidated = FALSE;
   block->ic_entries = (entry->n_ic_tables != 0)
@@ -1103,7 +1110,7 @@ gum_store_image_publish_branch_target (GumStoreImage * self,
       _gum_exec_block_get_ic_entry (_gum_store_image_get_block (self, index));
   slot = &store->branch_targets[_gum_code_store_branch_target_index (store,
       entry->real_start)];
-  if (g_atomic_pointer_get (slot) == NULL)
+  if (g_atomic_pointer_get (slot) == GUM_VACANT_IC_ENTRY)
     g_atomic_pointer_set (slot, entry);
 }
 

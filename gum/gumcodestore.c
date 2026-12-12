@@ -120,6 +120,10 @@ static void gum_code_write_batch_queue (GumCodeWriteBatch * self,
     gconstpointer location, guint32 value);
 #endif
 
+#ifdef GUM_HAVE_VACANT_IC_ENTRY
+GumIcEntry _gum_vacant_ic_entry = { GSIZE_TO_POINTER (G_MAXSIZE), NULL };
+#endif
+
 void
 _gum_code_store_join (GumStalker * stalker,
                       GumExecCtx * ctx,
@@ -246,6 +250,8 @@ gum_code_store_new (GumStalker * stalker,
       _gum_code_store_compute_branch_targets_size (
         store->branch_target_index_bits),
       stalker->page_size, GUM_PAGE_RW);
+  _gum_code_store_vacate_ic_slots (store->branch_targets,
+      ((gsize) 1 << store->branch_target_index_bits) + 1);
   gum_address_map_init (&store->excluded_call_targets, store);
 #ifdef GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS
   store->excluded_call_returns = gum_memory_allocate (NULL,
@@ -941,15 +947,23 @@ _gum_code_store_new_ic_table (GumCodeStore * store)
 {
   GumStalker * stalker = store->stalker;
   GumIcEntry ** table;
-  guint i;
 
   table = _gum_slab_reserve (&store->data_slab->slab,
       _gum_stalker_get_ic_entry_size (stalker));
 
-  for (i = 0; i != stalker->ic_entries; i++)
-    table[i] = NULL;
+  _gum_code_store_vacate_ic_slots (table, stalker->ic_entries);
 
   return table;
+}
+
+void
+_gum_code_store_vacate_ic_slots (GumIcEntry ** slots,
+                                 gsize n)
+{
+  gsize i;
+
+  for (i = 0; i != n; i++)
+    slots[i] = GUM_VACANT_IC_ENTRY;
 }
 
 gboolean
@@ -979,7 +993,7 @@ gum_code_store_ic_table_contains (GumCodeStore * store,
   const guint n = store->stalker->ic_entries;
   guint i;
 
-  for (i = 0; i != n && table[i] != NULL; i++)
+  for (i = 0; i != n && table[i] != GUM_VACANT_IC_ENTRY; i++)
   {
     if (table[i]->real_start == real_start)
       return TRUE;
@@ -997,7 +1011,7 @@ gum_code_store_insert_ic_entry (GumCodeStore * store,
 
   for (i = store->stalker->ic_entries - 1; i != 0; i--)
   {
-    if (table[i - 1] != NULL)
+    if (table[i - 1] != GUM_VACANT_IC_ENTRY)
       g_atomic_pointer_set (&table[i], table[i - 1]);
   }
 
@@ -1015,7 +1029,8 @@ _gum_code_store_publish_new_ic_entry (GumCodeStore * store,
 
   gum_spinlock_acquire (&store->code_lock);
 
-  table_has_room = table[store->stalker->ic_entries - 1] == NULL;
+  table_has_room =
+      table[store->stalker->ic_entries - 1] == GUM_VACANT_IC_ENTRY;
   if (table_has_room &&
       !gum_code_store_ic_table_contains (store, table, real_start))
   {
