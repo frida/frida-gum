@@ -93,7 +93,8 @@ if host_os_family != 'windows'
     '-Wl,-Ttext-segment=' + nonzero_vaddr,
     '-Wl,--image-base=' + nonzero_vaddr,
   )
-  if host_os in ['linux', 'freebsd'] and nonzero_vaddr_link_args.length() > 0
+  if ((host_os in ['linux', 'freebsd'] or host_os_family == 'qnx') and
+      nonzero_vaddr_link_args.length() > 0)
     shared_module('module-registry-target-nonzero-vaddr',
       'module-registry-target.c',
       name_prefix: '',
@@ -130,13 +131,13 @@ if host_os_family == 'windows'
   if cc.get_argument_syntax() == 'msvc'
     stalker_cache_target_link_args += '/DEBUG:NONE'
   endif
-elif host_os_family in ['linux', 'freebsd']
+elif host_os_family in ['linux', 'freebsd', 'qnx']
   stalker_cache_target_link_args = '-Wl,--build-id=none'
 endif
 shared_module('stalker-cache-target', 'stalker-cache-target.c',
   name_prefix: '',
 )
-if host_os_family in ['windows', 'linux', 'freebsd']
+if host_os_family in ['windows', 'linux', 'freebsd', 'qnx']
   shared_module('stalker-cache-target-without-build-id',
     'stalker-cache-target.c',
     name_prefix: '',

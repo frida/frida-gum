@@ -38,6 +38,11 @@
 #if defined (HAVE_ARM) && __ARM_ARCH < 7 && defined (HAVE_GETAUXVAL)
 # include <sys/auxv.h>
 #endif
+#ifdef HAVE_QNX
+# include <errno.h>
+# include <utime.h>
+# include <sys/stat.h>
+#endif
 #ifdef HAVE_LINUX
 # include <errno.h>
 # include <link.h>
@@ -143,9 +148,12 @@
 # define PAGEMAP_FILE (G_GUINT64_CONSTANT (1) << 61)
 # define CACHE_DOOR_STRESS_PASSES 50
 # define CACHE_DOOR_STRESS_INVALIDATIONS 1000
-# ifdef HAVE_WINDOWS
+# if defined (HAVE_WINDOWS)
 #  define CACHE_TARGET_FILENAME "stalker-cache-target-without-build-id.dll"
 #  define MODIFICATION_TIME_UNITS_PER_SECOND G_GUINT64_CONSTANT (10000000)
+# elif defined (HAVE_QNX)
+#  define CACHE_TARGET_FILENAME "stalker-cache-target-without-build-id.so"
+#  define MODIFICATION_TIME_UNITS_PER_SECOND G_GUINT64_CONSTANT (1)
 # else
 #  define CACHE_TARGET_FILENAME "stalker-cache-target-without-build-id.so"
 #  define MODIFICATION_TIME_UNITS_PER_SECOND G_GUINT64_CONSTANT (1000000000)
@@ -173,6 +181,12 @@
 # else
 #  define CACHE_INVALIDATION_DATA_WORDS 0
 # endif
+# if defined (HAVE_ARM) && defined (__GNUC__) && !defined (__clang__) && \
+    __GNUC__ < 5
+#  define COMPILER_EMITS_INDIRECT_SIBLING_CALLS 0
+# else
+#  define COMPILER_EMITS_INDIRECT_SIBLING_CALLS 1
+# endif
 
 #endif
 
@@ -191,6 +205,7 @@ TESTLIST_BEGIN (stalker_cache)
 #endif
     TESTENTRY (cache_dir_should_be_refused_without_own_unit)
     TESTENTRY (cache_dir_should_be_refused_when_uncreatable)
+    TESTENTRY (cache_dir_should_be_created_when_missing)
     TESTENTRY (cache_should_serve_each_copy_of_duplicated_module)
     TESTENTRY (cache_should_serve_each_copy_of_duplicated_module_from_image)
     TESTENTRY (cache_should_serve_blocks_to_later_follow)
@@ -290,13 +305,14 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_records)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_stale_image)
 #endif
-#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
+    defined (HAVE_FREEBSD) || defined (HAVE_QNX)
     TESTENTRY (cache_should_serve_module_without_build_id_to_other_process)
     TESTENTRY (cache_should_not_serve_module_replaced_by_other_file)
     TESTENTRY (cache_should_not_serve_module_rewritten_with_other_size)
     TESTENTRY (cache_should_not_serve_module_rewritten_with_other_mtime)
 #endif
-#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX)
     TESTENTRY (cache_should_leave_out_module_deleted_after_loading)
 #endif
 #ifdef HAVE_LINUX
@@ -306,7 +322,8 @@ TESTLIST_BEGIN (stalker_cache)
     (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))
     TESTENTRY (cache_should_leave_out_module_in_memfd)
 #endif
-#if (defined (HAVE_LINUX) && !defined (HAVE_ANDROID)) || defined (HAVE_FREEBSD)
+#if (defined (HAVE_LINUX) && !defined (HAVE_ANDROID)) || \
+    defined (HAVE_FREEBSD) || defined (HAVE_QNX)
     TESTENTRY (cache_should_serve_module_with_nonzero_vaddr)
 #endif
     TESTENTRY (cache_should_serve_blocks_from_image_when_copying)
@@ -335,7 +352,8 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_preset_helper)
     TESTENTRY (cache_map_helper)
     TESTENTRY (cache_duplicate_helper)
-#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
+    defined (HAVE_FREEBSD) || defined (HAVE_QNX)
     TESTENTRY (cache_module_helper)
 #endif
 #ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
@@ -411,7 +429,8 @@ typedef void (* CacheTestFunc) (TestCacheFixture * fixture,
     gconstpointer data);
 typedef void (* CacheHeadDamageFunc) (const gchar * prefix);
 typedef gint * (* CounterFunc) (void);
-# if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+# if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
+    defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 typedef void (* ModuleChangeFunc) (const gchar * path);
 typedef gint (* DataModuleFunc) (void);
 # endif
@@ -1124,6 +1143,8 @@ static gchar * make_cache_file_key (const gchar * name);
 static gchar * get_cache_file_prefix (const gchar * path);
 static gchar * make_cache_file_path (const gchar * prefix, guint64 generation,
     const gchar * suffix);
+static void make_blocker_dir (const gchar * path);
+static void remove_blocker_dir (const gchar * path);
 static guint read_cache_head (const gchar * path, CacheHeadSlot * current);
 static void set_cache_head (const gchar * path, guint64 generation,
     const guint8 * image_id);
@@ -1339,10 +1360,11 @@ static gboolean skip_if_threads_cannot_be_modified (void);
 static gpointer park_until_released (gpointer data);
 static void leave_thread_unmodified (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
-# if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+# if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
+    defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 static void test_cache_of_module_copy (ModuleChangeFunc change);
 static gchar * copy_module_without_build_id (const gchar * directory);
-#  if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#  if defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 static gboolean skip_if_file_identity_is_unavailable (const gchar * path);
 #  endif
 static void test_cache_of_module_file (const gchar * module_path,
@@ -1366,7 +1388,7 @@ static guint run_module_helper_workload (const gchar * cache_dir,
 static gint create_anonymous_file (const gchar * name);
 static GumModule * load_module_from_fd (gint fd);
 # endif
-# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 static void test_cache_of_module (GumModule * module,
     const gchar * function_name, gboolean expect_cached);
 static GArray * run_data_module_workload (const gchar * cache_dir,
@@ -1549,7 +1571,7 @@ TESTCASE (cache_dir_should_be_refused_when_uncreatable)
 
   cache_dir = make_cache_dir ();
   blocker = g_build_filename (cache_dir, "blocker", NULL);
-  g_assert_true (g_file_set_contents (blocker, "", 0, NULL));
+  test_util_set_file_contents (blocker, "", 0);
   path = g_build_filename (blocker, "cache", NULL);
 
   stalker = gum_stalker_new ();
@@ -1567,6 +1589,38 @@ TESTCASE (cache_dir_should_be_refused_when_uncreatable)
   g_assert_cmpint (g_unlink (blocker), ==, 0);
   g_free (blocker);
   remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_dir_should_be_created_when_missing)
+{
+  gchar * parent_dir, * cache_dir;
+  guint expected_result, n_transforms_first, n_transforms_second;
+  GumStalkerTransformer * transformer;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  parent_dir = make_cache_dir ();
+  cache_dir = g_build_filename (parent_dir, "missing", NULL);
+  expected_result = cache_workload (CACHE_WORKLOAD_ITERATIONS);
+
+  n_transforms_first = 0;
+  transformer = make_counting_transformer (&n_transforms_first, TRUE);
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
+      ==, expected_result);
+  g_object_unref (transformer);
+
+  n_transforms_second = 0;
+  transformer = make_counting_transformer (&n_transforms_second, TRUE);
+  g_assert_cmpuint (run_cached_cache_workload (cache_dir, transformer, NULL),
+      ==, expected_result);
+  g_object_unref (transformer);
+
+  g_assert_cmpuint (n_transforms_first, >, 0);
+  g_assert_cmpuint (n_transforms_second, <, n_transforms_first);
+
+  remove_cache_dir (cache_dir);
+  remove_cache_dir (parent_dir);
 }
 
 TESTCASE (cache_should_serve_each_copy_of_duplicated_module)
@@ -1706,7 +1760,11 @@ TESTCASE (cache_should_keep_indirect_branches_off_slow_path)
       CACHE_KEEP_JOURNAL, &n_transforms_first, &result, &n_call_regs,
       &n_jmp_regs);
   g_assert_cmpuint (n_call_regs, >, 0);
+#if COMPILER_EMITS_INDIRECT_SIBLING_CALLS
   g_assert_cmpuint (n_jmp_regs, >, 0);
+#else
+  g_assert_cmpuint (n_jmp_regs, ==, 0);
+#endif
   g_assert_cmpuint (result, ==, expected_result);
 
   n_transforms_second = 0;
@@ -3744,7 +3802,7 @@ TESTCASE (cache_should_retry_failed_generation_removal)
   g_assert_cmpuint (first, >, 0);
 
   blocker_path = make_cache_file_path (prefix, first - 1, CACHE_IMAGE_SUFFIX);
-  g_assert_cmpint (g_mkdir (blocker_path, 0700), ==, 0);
+  make_blocker_dir (blocker_path);
   current_index = read_cache_head (head_path, &slot);
   slot.seq++;
   slot.oldest_generation = first - 1;
@@ -3760,7 +3818,7 @@ TESTCASE (cache_should_retry_failed_generation_removal)
   assert_cache_generation_exists (prefix, first, FALSE);
   assert_cache_generation_exists (prefix, first + 1, TRUE);
 
-  g_assert_cmpint (g_rmdir (blocker_path), ==, 0);
+  remove_blocker_dir (blocker_path);
   pad_current_cache_journal (prefix);
   g_assert_cmpuint (run_workload_in_spans (cache_dir, CACHE_IMAGE_SPAN_SIZE,
       CACHE_EXTRA_PRESET, transformer, NULL, &input), ==,
@@ -3897,9 +3955,8 @@ TESTCASE (cache_should_overwrite_orphaned_generation)
       CACHE_IMAGE_SUFFIX);
   orphan_journal_path = make_cache_file_path (prefix, published + 1,
       CACHE_RECORDS_SUFFIX);
-  g_assert_true (g_file_set_contents (orphan_image_path, "orphan", -1, NULL));
-  g_assert_true (g_file_set_contents (orphan_journal_path, "orphan", -1,
-      NULL));
+  test_util_set_file_contents (orphan_image_path, "orphan", -1);
+  test_util_set_file_contents (orphan_journal_path, "orphan", -1);
 
   pad_current_cache_journal (prefix);
   g_assert_cmpuint (run_workload_keeping_images (cache_dir, transformer, NULL,
@@ -3962,9 +4019,8 @@ TESTCASE (cache_should_fall_back_to_older_head_slot)
       CACHE_IMAGE_SUFFIX);
   orphan_journal_path = make_cache_file_path (prefix, published + 1,
       CACHE_RECORDS_SUFFIX);
-  g_assert_true (g_file_set_contents (orphan_image_path, "orphan", -1, NULL));
-  g_assert_true (g_file_set_contents (orphan_journal_path, "orphan", -1,
-      NULL));
+  test_util_set_file_contents (orphan_image_path, "orphan", -1);
+  test_util_set_file_contents (orphan_journal_path, "orphan", -1);
   torn = slot;
   torn.seq++;
   torn.generation = published + 1;
@@ -4318,8 +4374,7 @@ TESTCASE (cache_should_sign_image_for_the_kernel)
       hashes + ((signature.code_offset / page_size) * sizeof (digest)),
       sizeof (digest)), !=, 0);
   damaged_path = g_build_filename (cache_dir, "damaged", NULL);
-  g_assert_true (g_file_set_contents (damaged_path, (const gchar *) file, size,
-      NULL));
+  test_util_set_file_contents (damaged_path, (const gchar *) file, size);
   g_assert_cmpuint (attach_cache_image_signature (damaged_path, &signature),
       >=, signature.text_end);
   g_assert_cmpint (g_unlink (damaged_path), ==, 0);
@@ -4900,7 +4955,11 @@ TESTCASE (cache_should_keep_indirect_branches_off_slow_path_in_image)
   run_cached_indirect_branch_workload (cache_dir, CACHE_BUILD_IMAGES,
       &n_transforms, &result, &n_call_regs, &n_jmp_regs);
   g_assert_cmpuint (n_call_regs, >, 0);
+#if COMPILER_EMITS_INDIRECT_SIBLING_CALLS
   g_assert_cmpuint (n_jmp_regs, >, 0);
+#else
+  g_assert_cmpuint (n_jmp_regs, ==, 0);
+#endif
   g_assert_cmpuint (result, ==, expected_result);
   remove_cache_records (cache_dir);
 
@@ -5237,7 +5296,8 @@ TESTCASE (cache_should_not_instrument_exclusive_access_from_stale_image)
 
 #endif
 
-#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
+    defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 
 TESTCASE (cache_should_serve_module_without_build_id_to_other_process)
 {
@@ -5273,7 +5333,7 @@ TESTCASE (cache_should_not_serve_module_rewritten_with_other_mtime)
 
 #endif
 
-#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 
 TESTCASE (cache_should_leave_out_module_deleted_after_loading)
 {
@@ -5376,7 +5436,8 @@ TESTCASE (cache_should_leave_out_module_in_memfd)
 
 #endif
 
-#if (defined (HAVE_LINUX) && !defined (HAVE_ANDROID)) || defined (HAVE_FREEBSD)
+#if (defined (HAVE_LINUX) && !defined (HAVE_ANDROID)) || \
+    defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 
 TESTCASE (cache_should_serve_module_with_nonzero_vaddr)
 {
@@ -5638,7 +5699,8 @@ TESTCASE (cache_duplicate_helper)
       n_transforms[1]);
 }
 
-#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
+    defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 
 TESTCASE (cache_module_helper)
 {
@@ -7028,7 +7090,7 @@ build_image_in_two_steps (const gchar * cache_dir,
       GUM_FUNCPTR_TO_POINTER (get_workload_compress_func ()), &real_offset);
   base_path = g_strconcat (path, ".base", NULL);
   g_assert_true (g_file_get_contents (path, &content, &size, NULL));
-  g_assert_true (g_file_set_contents (base_path, content, size, NULL));
+  test_util_set_file_contents (base_path, content, size);
   g_free (content);
   g_free (path);
 
@@ -7880,12 +7942,7 @@ assert_cache_growth (goffset size_before,
 static gchar *
 make_cache_dir (void)
 {
-  gchar * cache_dir;
-
-  cache_dir = g_dir_make_tmp ("gum-stalker-cache-XXXXXX", NULL);
-  g_assert_nonnull (cache_dir);
-
-  return cache_dir;
+  return test_util_make_temp_dir ("gum-stalker-cache-XXXXXX");
 }
 
 static GumStalker *
@@ -7919,7 +7976,7 @@ remove_cache_dir (gchar * cache_dir)
   }
   g_dir_close (dir);
 
-  g_assert_cmpint (g_rmdir (cache_dir), ==, 0);
+  test_util_remove_temp_dir (cache_dir);
   g_free (cache_dir);
 }
 
@@ -7972,7 +8029,7 @@ copy_cache_dir (const gchar * cache_dir)
     source_path = g_build_filename (cache_dir, name, NULL);
     target_path = g_build_filename (copy, name, NULL);
     g_assert_true (g_file_get_contents (source_path, &content, &size, NULL));
-    g_assert_true (g_file_set_contents (target_path, content, size, NULL));
+    test_util_set_file_contents (target_path, content, size);
     g_free (content);
     g_free (target_path);
     g_free (source_path);
@@ -8085,8 +8142,8 @@ reverse_cache_journal (const gchar * path)
   g_byte_array_append (journal, (const guint8 *) index->data,
       index->len * sizeof (CacheIndexEntry));
 
-  g_assert_true (g_file_set_contents (path, (const gchar *) journal->data,
-      journal->len, NULL));
+  test_util_set_file_contents (path, (const gchar *) journal->data,
+      journal->len);
 
   g_array_unref (index);
   g_byte_array_unref (journal);
@@ -8202,6 +8259,35 @@ make_cache_file_path (const gchar * prefix,
 {
   return g_strdup_printf ("%s.%" G_GUINT64_FORMAT "%s", prefix, generation,
       suffix);
+}
+
+static void
+make_blocker_dir (const gchar * path)
+{
+  gchar * entry;
+
+#ifdef HAVE_QNX
+  if (g_mkdir (path, 0700) != 0)
+    g_assert_cmpint (errno, ==, ENOSYS);
+#else
+  g_assert_cmpint (g_mkdir (path, 0700), ==, 0);
+#endif
+
+  entry = g_build_filename (path, "entry", NULL);
+  test_util_set_file_contents (entry, "", 0);
+  g_free (entry);
+}
+
+static void
+remove_blocker_dir (const gchar * path)
+{
+  gchar * entry;
+
+  entry = g_build_filename (path, "entry", NULL);
+  g_assert_cmpint (g_unlink (entry), ==, 0);
+  g_free (entry);
+
+  test_util_remove_temp_dir (path);
 }
 
 static guint
@@ -9194,7 +9280,7 @@ probe_private_executable_mapping (const gchar * cache_dir)
 
   path = g_build_filename (cache_dir, "probe", NULL);
   content = g_malloc0 (size);
-  g_assert_true (g_file_set_contents (path, content, size, NULL));
+  test_util_set_file_contents (path, content, size);
   g_free (content);
 
   wide_path = g_utf8_to_utf16 (path, -1, NULL, NULL, NULL);
@@ -9261,7 +9347,7 @@ probe_private_executable_mapping (const gchar * cache_dir)
 
   path = g_build_filename (cache_dir, "probe", NULL);
   content = g_malloc0 (size);
-  g_assert_true (g_file_set_contents (path, content, size, NULL));
+  test_util_set_file_contents (path, content, size);
   g_free (content);
 
   fd = open (path, O_RDONLY);
@@ -11418,7 +11504,7 @@ copy_duplicated_module (const gchar * directory)
   {
     gchar * path = make_duplicate_path (directory, i);
 
-    g_assert_true (g_file_set_contents (path, contents, size, NULL));
+    test_util_set_file_contents (path, contents, size);
     g_free (path);
   }
 
@@ -11787,7 +11873,8 @@ leave_thread_unmodified (GumThreadId thread_id,
 {
 }
 
-#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
+    defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 
 static void
 test_cache_of_module_copy (ModuleChangeFunc change)
@@ -11797,7 +11884,7 @@ test_cache_of_module_copy (ModuleChangeFunc change)
   module_dir = make_cache_dir ();
   module_path = copy_module_without_build_id (module_dir);
 
-#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX)
   if (!skip_if_file_identity_is_unavailable (module_path))
 #endif
     test_cache_of_module_file (module_path, change);
@@ -11817,7 +11904,7 @@ copy_module_without_build_id (const gchar * directory)
   g_assert_true (g_file_get_contents (source_path, &contents, &size, NULL));
 
   path = g_build_filename (directory, CACHE_TARGET_FILENAME, NULL);
-  g_assert_true (g_file_set_contents (path, contents, size, NULL));
+  test_util_set_file_contents (path, contents, size);
 
   g_free (contents);
   g_free (source_path);
@@ -11845,6 +11932,19 @@ skip_if_file_identity_is_unavailable (const gchar * path)
 
   g_test_skip ("File system reports other device numbers in maps than in "
       "stat");
+
+  return TRUE;
+}
+
+#elif defined (HAVE_QNX)
+
+static gboolean
+skip_if_file_identity_is_unavailable (const gchar * path)
+{
+  if (test_util_loader_keeps_file_identity (path))
+    return FALSE;
+
+  g_test_skip ("Loader maps files without their identity");
 
   return TRUE;
 }
@@ -11901,22 +12001,35 @@ static void
 replace_module_with_copy (const gchar * path)
 {
   guint64 mtime;
-  gchar * contents, * copy_path;
+  gchar * contents;
   gsize size;
+#ifdef HAVE_QNX
+  gint old_fd;
+#else
+  gchar * copy_path;
+#endif
 
   mtime = query_modification_time (path);
   g_assert_true (g_file_get_contents (path, &contents, &size, NULL));
 
+#ifdef HAVE_QNX
+  old_fd = open (path, O_RDONLY);
+  g_assert_cmpint (old_fd, !=, -1);
+  test_util_set_file_contents (path, contents, size);
+  set_modification_time (path, mtime);
+  close (old_fd);
+#else
   copy_path = g_strconcat (path, ".copy", NULL);
-  g_assert_true (g_file_set_contents (copy_path, contents, size, NULL));
+  test_util_set_file_contents (copy_path, contents, size);
   set_modification_time (copy_path, mtime);
   g_assert_cmpint (g_rename (copy_path, path), ==, 0);
-
   g_free (copy_path);
+#endif
+
   g_free (contents);
 }
 
-#ifdef HAVE_WINDOWS
+#if defined (HAVE_WINDOWS)
 
 static guint64
 query_modification_time (const gchar * path)
@@ -11961,6 +12074,32 @@ set_modification_time (const gchar * path,
   file = open_file_attributes (path, FILE_WRITE_ATTRIBUTES);
   g_assert_true (SetFileTime (file, NULL, NULL, &time));
   CloseHandle (file);
+}
+
+#elif defined (HAVE_QNX)
+
+static guint64
+query_modification_time (const gchar * path)
+{
+  struct stat st;
+
+  g_assert_cmpint (stat (path, &st), ==, 0);
+
+  return st.st_mtime;
+}
+
+static void
+set_modification_time (const gchar * path,
+                       guint64 mtime)
+{
+  struct stat st;
+  struct utimbuf times;
+
+  g_assert_cmpint (stat (path, &st), ==, 0);
+  times.actime = st.st_atime;
+  times.modtime = mtime;
+
+  g_assert_cmpint (utime (path, &times), ==, 0);
 }
 
 #else
@@ -12147,7 +12286,7 @@ load_module_from_fd (gint fd)
 
 #endif
 
-#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 
 static void
 test_cache_of_module (GumModule * module,

@@ -25,6 +25,15 @@
 #endif
 #ifdef HAVE_QNX
 # include "gum/gumqnx.h"
+
+# include <devctl.h>
+# include <dlfcn.h>
+# include <errno.h>
+# include <fcntl.h>
+# include <limits.h>
+# include <unistd.h>
+# include <sys/procfs.h>
+# include <sys/stat.h>
 #endif
 
 #if defined (HAVE_WINDOWS) && defined (_DEBUG)
@@ -52,6 +61,7 @@
 #  include <sys/syscall.h>
 # endif
 #endif
+#include <glib/gstdio.h>
 #include <lzma.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +71,7 @@
 #define TEST_UTIL_LINUX_ERESTARTSYS 512
 #define TEST_UTIL_WORKLOAD_ARENA_SIZE (32 * 1024 * 1024)
 #define TEST_UTIL_WORKLOAD_ARENA_ALIGNMENT 64
+#define TEST_UTIL_TEMP_DIR_ANCHOR ".anchor"
 
 struct _TestUtilWorkloadArena
 {
@@ -83,6 +94,9 @@ TESTLIST_BEGIN (testutil)
 TESTLIST_END ()
 
 static gchar * find_data_dir_from_executable_path (const gchar * path);
+#ifdef HAVE_QNX
+static gchar * make_implicit_temp_dir (const gchar * tmpl);
+#endif
 static gboolean exclude_runner_code_section (const GumSectionDetails * details,
     gpointer user_data);
 static void * workload_alloc (void * opaque, size_t nmemb, size_t size);
@@ -405,6 +419,139 @@ find_data_dir_from_executable_path (const gchar * path)
 
   return result;
 }
+
+gchar *
+test_util_make_temp_dir (const gchar * tmpl)
+{
+  gchar * path;
+  GError * error = NULL;
+
+  path = g_dir_make_tmp (tmpl, &error);
+#ifdef HAVE_QNX
+  if (g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOSYS))
+  {
+    g_clear_error (&error);
+    path = make_implicit_temp_dir (tmpl);
+  }
+#endif
+  g_assert_no_error (error);
+
+  return path;
+}
+
+#ifdef HAVE_QNX
+
+static gchar *
+make_implicit_temp_dir (const gchar * tmpl)
+{
+  gchar * name, * path, * anchor;
+
+  name = g_strdup_printf ("%.*s%u-%08x",
+      (gint) (strlen (tmpl) - strlen ("XXXXXX")), tmpl, getpid (),
+      g_random_int ());
+  path = g_build_filename (g_get_tmp_dir (), name, NULL);
+  g_free (name);
+
+  g_assert_false (g_file_test (path, G_FILE_TEST_EXISTS));
+
+  anchor = g_build_filename (path, TEST_UTIL_TEMP_DIR_ANCHOR, NULL);
+  test_util_set_file_contents (anchor, "", 0);
+  g_free (anchor);
+
+  return path;
+}
+
+#endif
+
+void
+test_util_remove_temp_dir (const gchar * path)
+{
+#ifdef HAVE_QNX
+  gchar * anchor;
+
+  anchor = g_build_filename (path, TEST_UTIL_TEMP_DIR_ANCHOR, NULL);
+  if (g_unlink (anchor) != 0)
+    g_assert_cmpint (errno, ==, ENOENT);
+  g_free (anchor);
+
+  if (g_rmdir (path) != 0)
+    g_assert_cmpint (errno, ==, ENOENT);
+#else
+  g_assert_cmpint (g_rmdir (path), ==, 0);
+#endif
+}
+
+void
+test_util_set_file_contents (const gchar * path,
+                             const gchar * contents,
+                             gssize length)
+{
+  GError * error = NULL;
+
+#ifdef HAVE_QNX
+  if (g_unlink (path) != 0)
+    g_assert_cmpint (errno, ==, ENOENT);
+  g_file_set_contents_full (path, contents, length, G_FILE_SET_CONTENTS_NONE,
+      0666, &error);
+#else
+  g_file_set_contents (path, contents, length, &error);
+#endif
+  g_assert_no_error (error);
+}
+
+#ifdef HAVE_QNX
+
+gboolean
+test_util_loader_keeps_file_identity (const gchar * path)
+{
+  gboolean keeps_identity = FALSE;
+  gpointer module;
+  gchar real_path[PATH_MAX];
+  struct stat st;
+  gint fd, capacity, count, i;
+  procfs_mapinfo * mappings;
+  struct
+  {
+    procfs_debuginfo info;
+    gchar path[PATH_MAX];
+  } debug;
+
+  module = dlopen (path, RTLD_NOW | RTLD_LOCAL);
+  g_assert_nonnull (module);
+
+  g_assert_nonnull (realpath (path, real_path));
+  g_assert_cmpint (stat (real_path, &st), ==, 0);
+
+  fd = open ("/proc/self/as", O_RDONLY);
+  g_assert_cmpint (fd, !=, -1);
+
+  g_assert_cmpint (devctl (fd, DCMD_PROC_MAPINFO, NULL, 0, &capacity), ==,
+      EOK);
+  mappings = g_new (procfs_mapinfo, capacity);
+  g_assert_cmpint (devctl (fd, DCMD_PROC_MAPINFO, mappings,
+      capacity * sizeof (procfs_mapinfo), &count), ==, EOK);
+
+  for (i = 0; i != MIN (count, capacity); i++)
+  {
+    debug.info.vaddr = mappings[i].vaddr;
+    if (devctl (fd, DCMD_PROC_MAPDEBUG, &debug, sizeof (debug), NULL) != EOK)
+      continue;
+
+    if (strcmp (debug.info.path, real_path + 1) != 0)
+      continue;
+
+    keeps_identity = mappings[i].ino == st.st_ino;
+    break;
+  }
+
+  g_free (mappings);
+  close (fd);
+  dlclose (module);
+
+  return keeps_identity;
+}
+
+#endif
 
 const gchar *
 test_util_get_system_module_name (void)

@@ -7634,7 +7634,7 @@ TESTCASE (follow_with_js_transform_tracks_modules_in_callout_data)
     return;
 
   cache_workload_init (&workload);
-  module_dir = g_dir_make_tmp ("gum-callout-data-XXXXXX", NULL);
+  module_dir = test_util_make_temp_dir ("gum-callout-data-XXXXXX");
   module_path = g_build_filename (module_dir,
       "callout-data-target" CACHE_DATA_MODULE_SUFFIX, NULL);
 
@@ -7672,7 +7672,7 @@ TESTCASE (follow_with_js_transform_tracks_modules_in_callout_data)
   g_assert_cmpuint (runs[1].callouts, ==, 1);
   g_assert_cmphex (runs[1].counter, ==, GPOINTER_TO_SIZE (targets[1]));
 
-  g_assert_cmpint (g_rmdir (module_dir), ==, 0);
+  test_util_remove_temp_dir (module_dir);
   g_free (module_path);
   g_free (module_dir);
   cache_workload_finalize (&workload);
@@ -8218,8 +8218,7 @@ cache_workload_init (TestCacheWorkload * self)
   gsize i;
   gint ret;
 
-  self->cache_dir = g_dir_make_tmp ("gum-stalker-cache-XXXXXX", NULL);
-  g_assert_nonnull (self->cache_dir);
+  self->cache_dir = test_util_make_temp_dir ("gum-stalker-cache-XXXXXX");
   self->escaped_cache_dir = g_strescape (self->cache_dir, NULL);
 
   data_dir = test_util_get_data_dir ();
@@ -8262,7 +8261,7 @@ cache_workload_finalize (TestCacheWorkload * self)
     g_free (path);
   }
   g_dir_close (dir);
-  g_assert_cmpint (g_rmdir (self->cache_dir), ==, 0);
+  test_util_remove_temp_dir (self->cache_dir);
 
   test_util_workload_arena_free (self->arena);
   g_free (self->input);
@@ -8284,7 +8283,7 @@ load_data_module_copy (const gchar * name,
   filename = g_strconcat (name, CACHE_DATA_MODULE_SUFFIX, NULL);
   source_path = g_build_filename (data_dir, filename, NULL);
   g_assert_true (g_file_get_contents (source_path, &contents, &size, NULL));
-  g_assert_true (g_file_set_contents (path, contents, size, NULL));
+  test_util_set_file_contents (path, contents, size);
 
 #ifdef HAVE_WINDOWS
   {
@@ -8861,8 +8860,7 @@ assert_cache_dir_refused (TestScriptFixture * fixture,
   if (skip_if_cache_is_unavailable ())
     return;
 
-  cache_dir = g_dir_make_tmp ("gum-stalker-cache-XXXXXX", NULL);
-  g_assert_nonnull (cache_dir);
+  cache_dir = test_util_make_temp_dir ("gum-stalker-cache-XXXXXX");
   escaped_cache_dir = g_strescape (cache_dir, NULL);
 
   COMPILE_AND_LOAD_SCRIPT (
@@ -8897,7 +8895,7 @@ assert_cache_dir_refused (TestScriptFixture * fixture,
   EXPECT_NO_MESSAGES ();
 
   UNLOAD_SCRIPT ();
-  g_assert_cmpint (g_rmdir (cache_dir), ==, 0);
+  test_util_remove_temp_dir (cache_dir);
   g_free (escaped_cache_dir);
   g_free (cache_dir);
 }
@@ -8915,8 +8913,7 @@ TESTCASE (cache_dir_can_be_set)
   supported = gum_stalker_check_cache_support (stalker, &error);
   g_object_unref (stalker);
 
-  cache_dir = g_dir_make_tmp ("gum-stalker-cache-XXXXXX", NULL);
-  g_assert_nonnull (cache_dir);
+  cache_dir = test_util_make_temp_dir ("gum-stalker-cache-XXXXXX");
   escaped_cache_dir = g_strescape (cache_dir, NULL);
 
   if (supported)
@@ -8954,7 +8951,7 @@ TESTCASE (cache_dir_can_be_set)
   EXPECT_NO_MESSAGES ();
 
   UNLOAD_SCRIPT ();
-  g_assert_cmpint (g_rmdir (cache_dir), ==, 0);
+  test_util_remove_temp_dir (cache_dir);
   g_free (escaped_cache_dir);
   g_free (cache_dir);
 }

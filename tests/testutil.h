@@ -150,6 +150,13 @@ gchar * test_util_diff_xml (const gchar * expected_xml,
     const gchar * actual_xml);
 
 gchar * test_util_get_data_dir (void);
+gchar * test_util_make_temp_dir (const gchar * tmpl);
+void test_util_remove_temp_dir (const gchar * path);
+void test_util_set_file_contents (const gchar * path, const gchar * contents,
+    gssize length);
+#ifdef HAVE_QNX
+gboolean test_util_loader_keeps_file_identity (const gchar * path);
+#endif
 const gchar * test_util_get_system_module_name (void);
 #ifdef HAVE_ANDROID
 const gchar * test_util_get_android_java_vm_module_name (void);
