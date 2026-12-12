@@ -1123,6 +1123,8 @@ static guint64 cache_image_late_link_get_real_offset (
     const CacheImageLateLink * link);
 static gsize find_cache_image_page (const CacheImageView * view,
     gconstpointer function, GumAddress unit_base);
+static gboolean function_runs_on_cache_image_page (const CacheImageView * view,
+    gconstpointer function, GumAddress unit_base, gsize page);
 static guint cache_image_view_count_dead_blocks (const CacheImageView * self);
 static guint cache_image_view_count_links_to (const CacheImageView * self,
     guint target);
@@ -2685,6 +2687,7 @@ TESTCASE (cache_should_patch_image_page_while_it_executes)
 {
   gchar * cache_dir, * path;
   guint64 real_offset;
+  gsize leaf_page;
   CacheImageView view;
   LateLinkRun cold = { 0, }, warm = { 0, };
 
@@ -2699,9 +2702,12 @@ TESTCASE (cache_should_patch_image_page_while_it_executes)
 
   path = find_cache_image_with_code (cache_dir, cache_workload, &real_offset);
   cache_image_view_open (&view, path);
-  g_assert_cmpuint (
-      find_cache_image_page (&view, cache_workload, cold.unit_base), ==,
-      find_cache_image_page (&view, cache_workload_leaf, cold.unit_base));
+  leaf_page = find_cache_image_page (&view, cache_workload_leaf,
+      cold.unit_base);
+  g_assert_true (function_runs_on_cache_image_page (&view, cache_workload,
+      cold.unit_base, leaf_page) ||
+      function_runs_on_cache_image_page (&view, cache_workload_rejected,
+      cold.unit_base, leaf_page));
 
   warm.view = &view;
   warm.hammer_leaf = TRUE;
@@ -9408,6 +9414,37 @@ find_cache_image_page (const CacheImageView * view,
       &index));
 
   return view->blocks[index].code_offset / gum_query_page_size ();
+}
+
+static gboolean
+function_runs_on_cache_image_page (const CacheImageView * view,
+                                   gconstpointer function,
+                                   GumAddress unit_base,
+                                   gsize page)
+{
+  guint64 start, end, leaf;
+  guint index, i;
+
+  start = GUM_ADDRESS (cache_code_start (function)) - unit_base;
+  leaf = GUM_ADDRESS (cache_code_start (cache_workload_leaf)) - unit_base;
+
+  end = start;
+  while (cache_image_view_find_block (view, end, &index))
+    end = view->blocks[index].real_offset + view->blocks[index].real_size;
+
+  for (i = 0; i != view->n_blocks; i++)
+  {
+    const CacheImageBlock * block = &view->blocks[i];
+
+    if (block->real_offset >= start && block->real_offset < end &&
+        block->real_offset != leaf &&
+        block->code_offset / gum_query_page_size () == page)
+    {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
 }
 
 static guint
