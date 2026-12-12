@@ -166,9 +166,7 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_serve_each_copy_of_duplicated_module_from_image)
     TESTENTRY (cache_should_serve_blocks_to_later_follow)
     TESTENTRY (cache_should_keep_returns_off_slow_path)
-#ifndef HAVE_ARM
     TESTENTRY (cache_should_keep_indirect_branches_off_slow_path)
-#endif
     TESTENTRY (cache_should_ignore_stale_blocks)
     TESTENTRY (cache_should_not_change_events)
     TESTENTRY (cache_should_not_serve_blocks_across_event_masks)

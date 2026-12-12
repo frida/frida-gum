@@ -125,6 +125,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb1_pop_return_should_not_write_below_stack_pointer)
   TESTENTRY (arm_bx_lr_return_should_not_write_below_stack_pointer)
   TESTENTRY (thumb_bx_lr_return_should_not_write_below_stack_pointer)
+  TESTENTRY (arm_blx_reg_should_not_write_below_stack_pointer)
+  TESTENTRY (thumb_blx_reg_should_not_write_below_stack_pointer)
   TESTENTRY (thumb_tbb_should_not_write_below_stack_pointer)
   TESTENTRY (arm_excluded_bl_should_not_write_below_stack_pointer)
   TESTENTRY (arm_excluded_bl_should_not_touch_stack_guard_page)
@@ -254,6 +256,13 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_jumps_to_many_targets_should_bypass_slow_path)
   TESTENTRY (thumb_jumps_to_many_targets_should_bypass_slow_path)
   TESTENTRY (thumb1_jumps_to_many_targets_should_bypass_slow_path)
+  TESTENTRY (arm_blx_reg_should_bypass_slow_path)
+  TESTENTRY (thumb_blx_reg_should_bypass_slow_path)
+  TESTENTRY (thumb1_blx_reg_should_bypass_slow_path)
+  TESTENTRY (arm_linked_indirect_call_events_should_match_unlinked)
+  TESTENTRY (thumb_linked_indirect_call_events_should_match_unlinked)
+  TESTENTRY (arm_blx_reg_to_excluded_should_run_natively)
+  TESTENTRY (thumb_blx_reg_to_excluded_should_run_natively)
 
   TESTENTRY (call_thumb)
   TESTENTRY (branch_thumb)
@@ -5770,6 +5779,7 @@ scribble_on_return_signal (int signum)
 #define INDIRECT_LOOP_ITERATIONS 64
 
 typedef struct _IndirectLoop IndirectLoop;
+typedef struct _ExcludedCallCount ExcludedCallCount;
 
 struct _IndirectLoop
 {
@@ -5783,10 +5793,23 @@ struct _IndirectLoop
   guint64 max_call_regs;
 };
 
+struct _ExcludedCallCount
+{
+  GumAddress func;
+  guint n_executions;
+};
+
 static void test_indirect_loop (TestArmStalkerFixture * fixture,
     const IndirectLoop * loop);
 static GumAddress dup_indirect_loop (TestArmStalkerFixture * fixture,
     const IndirectLoop * loop);
+static void test_indirect_call_to_excluded (TestArmStalkerFixture * fixture,
+    gconstpointer code, guint code_size, GumAddress thumb_bit,
+    gsize func_offset);
+static void count_excluded_call_target (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void count_excluded_call_execution (GumCpuContext * cpu_context,
+    gpointer user_data);
 
 static const guint arm_ldr_pc_offset_slots[] = { 40 };
 static const guint arm_ldr_pc_switch_slots[] = { 24, 28, 32, 36 };
@@ -5936,6 +5959,39 @@ TESTCODE (arm_many_jump_targets_loop,
   0x50, 0x80, 0xbd, 0xe8  /* pop {r4, r6, pc}       */
 );
 
+TESTCODE (arm_blx_reg_loop,
+  0x50, 0x40, 0x2d, 0xe9, /* push {r4, r6, lr} */
+  0x40, 0x40, 0xa0, 0xe3, /* mov r4, #64       */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0        */
+                          /* again:            */
+  0x0c, 0x60, 0x8f, 0xe2, /* adr r6, func      */
+  0x36, 0xff, 0x2f, 0xe1, /* blx r6            */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1   */
+  0xfb, 0xff, 0xff, 0x1a, /* bne again         */
+  0x50, 0x80, 0xbd, 0xe8, /* pop {r4, r6, pc}  */
+                          /* func:             */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1    */
+  0x1e, 0xff, 0x2f, 0xe1  /* bx lr             */
+);
+
+TESTCODE (arm_blx_reg_to_excluded_loop,
+  0x30, 0x40, 0x2d, 0xe9, /* push {r4, r5, lr} */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0        */
+  0x18, 0x50, 0x8f, 0xe2, /* adr r5, func      */
+  0x00, 0xe0, 0x8f, 0xe2, /* adr lr, jumped    */
+  0x15, 0xff, 0x2f, 0xe1, /* bx r5             */
+                          /* jumped:           */
+  0x08, 0x40, 0xa0, 0xe3, /* mov r4, #8        */
+                          /* again:            */
+  0x35, 0xff, 0x2f, 0xe1, /* blx r5            */
+  0x01, 0x40, 0x54, 0xe2, /* subs r4, r4, #1   */
+  0xfc, 0xff, 0xff, 0x1a, /* bne again         */
+  0x30, 0x80, 0xbd, 0xe8, /* pop {r4, r5, pc}  */
+                          /* func:             */
+  0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1    */
+  0x1e, 0xff, 0x2f, 0xe1  /* bx lr             */
+);
+
 TESTCODE (thumb_bx_reg_loop,
   0x50, 0xb5,             /* push {r4, r6, lr} */
   0x40, 0x24,             /* movs r4, #64      */
@@ -6039,6 +6095,45 @@ TESTCODE (thumb_many_jump_targets_loop,
   0x01, 0x3c,             /* subs r4, #1       */
   0xd6, 0xd1,             /* bne again         */
   0x50, 0xbd              /* pop {r4, r6, pc}  */
+);
+
+TESTCODE (thumb_blx_reg_loop,
+  0x50, 0xb5,             /* push {r4, r6, lr} */
+  0x40, 0x24,             /* movs r4, #64      */
+  0x00, 0x20,             /* movs r0, #0       */
+                          /* again:            */
+  0x03, 0xa6,             /* adr r6, func      */
+  0x01, 0x36,             /* adds r6, #1       */
+  0xb0, 0x47,             /* blx r6            */
+  0x01, 0x3c,             /* subs r4, #1       */
+  0xfa, 0xd1,             /* bne again         */
+  0x50, 0xbd,             /* pop {r4, r6, pc}  */
+  0xc0, 0x46,             /* nop               */
+                          /* func:             */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x70, 0x47              /* bx lr             */
+);
+
+TESTCODE (thumb_blx_reg_to_excluded_loop,
+  0x30, 0xb5,             /* push {r4, r5, lr} */
+  0x00, 0x20,             /* movs r0, #0       */
+  0x05, 0xa5,             /* adr r5, func      */
+  0x01, 0x35,             /* adds r5, #1       */
+  0x01, 0xa3,             /* adr r3, jumped    */
+  0x01, 0x33,             /* adds r3, #1       */
+  0x9e, 0x46,             /* mov lr, r3        */
+  0x28, 0x47,             /* bx r5             */
+                          /* jumped:           */
+  0x08, 0x24,             /* movs r4, #8       */
+                          /* again:            */
+  0xa8, 0x47,             /* blx r5            */
+  0x01, 0x3c,             /* subs r4, #1       */
+  0xfc, 0xd1,             /* bne again         */
+  0x30, 0xbd,             /* pop {r4, r5, pc}  */
+  0xc0, 0x46,             /* nop               */
+                          /* func:             */
+  0x01, 0x30,             /* adds r0, #1       */
+  0x70, 0x47              /* bx lr             */
 );
 
 TESTCODE (thumb_tbb_loop,
@@ -6438,6 +6533,32 @@ TESTCASE (thumb1_jumps_to_many_targets_should_bypass_slow_path)
   test_indirect_loop (fixture, &loop);
 }
 
+TESTCASE (arm_blx_reg_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { arm_blx_reg_loop, sizeof (arm_blx_reg_loop), 0,
+      NULL, 0, INDIRECT_LOOP_ITERATIONS, 0, 2 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb_blx_reg_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_blx_reg_loop, sizeof (thumb_blx_reg_loop),
+      1, NULL, 0, INDIRECT_LOOP_ITERATIONS, 0, 2 };
+
+  test_indirect_loop (fixture, &loop);
+}
+
+TESTCASE (thumb1_blx_reg_should_bypass_slow_path)
+{
+  const IndirectLoop loop = { thumb_blx_reg_loop, sizeof (thumb_blx_reg_loop),
+      1, NULL, 0, INDIRECT_LOOP_ITERATIONS, 0, 2 };
+
+  _gum_stalker_force_thumb1_code (fixture->stalker);
+
+  test_indirect_loop (fixture, &loop);
+}
+
 static void
 test_indirect_loop (TestArmStalkerFixture * fixture,
                     const IndirectLoop * loop)
@@ -6485,6 +6606,95 @@ dup_indirect_loop (TestArmStalkerFixture * fixture,
   }
 
   return func;
+}
+
+TESTCASE (arm_linked_indirect_call_events_should_match_unlinked)
+{
+  test_linked_call_events (fixture, arm_blx_reg_loop,
+      sizeof (arm_blx_reg_loop), 0);
+}
+
+TESTCASE (thumb_linked_indirect_call_events_should_match_unlinked)
+{
+  test_linked_call_events (fixture, thumb_blx_reg_loop,
+      sizeof (thumb_blx_reg_loop), 1);
+}
+
+TESTCASE (arm_blx_reg_to_excluded_should_run_natively)
+{
+  test_indirect_call_to_excluded (fixture, arm_blx_reg_to_excluded_loop,
+      sizeof (arm_blx_reg_to_excluded_loop), 0, 40);
+}
+
+TESTCASE (thumb_blx_reg_to_excluded_should_run_natively)
+{
+  test_indirect_call_to_excluded (fixture, thumb_blx_reg_to_excluded_loop,
+      sizeof (thumb_blx_reg_to_excluded_loop), 1, 28);
+}
+
+static void
+test_indirect_call_to_excluded (TestArmStalkerFixture * fixture,
+                                gconstpointer code,
+                                guint code_size,
+                                GumAddress thumb_bit,
+                                gsize func_offset)
+{
+  GumAddress func;
+  guint (* f) (void);
+  ExcludedCallCount count;
+  GumMemoryRange excluded;
+  guint value;
+
+  func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
+  f = GUM_POINTER_TO_FUNCPTR (guint (*) (void), func + thumb_bit);
+
+  count.func = func + func_offset;
+  count.n_executions = 0;
+
+  g_clear_object (&fixture->transformer);
+  fixture->transformer = gum_stalker_transformer_make_from_callback (
+      count_excluded_call_target, &count, NULL);
+
+  excluded.base_address = count.func;
+  excluded.size = code_size - func_offset;
+  gum_stalker_exclude (fixture->stalker, &excluded);
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
+  value = f ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpuint (value, ==, 9);
+  g_assert_cmpuint (count.n_executions, ==, 1);
+}
+
+static void
+count_excluded_call_target (GumStalkerIterator * iterator,
+                            GumStalkerOutput * output,
+                            gpointer user_data)
+{
+  ExcludedCallCount * count = user_data;
+  const cs_insn * insn;
+
+  while (gum_stalker_iterator_next (iterator, &insn))
+  {
+    if (insn->address == count->func)
+    {
+      gum_stalker_iterator_put_callout (iterator,
+          count_excluded_call_execution, count, NULL);
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+count_excluded_call_execution (GumCpuContext * cpu_context,
+                               gpointer user_data)
+{
+  ExcludedCallCount * count = user_data;
+
+  count->n_executions++;
 }
 
 TESTCODE (thumb_it_loop,
@@ -12544,6 +12754,34 @@ TESTCASE (thumb_bx_lr_return_should_not_write_below_stack_pointer)
     0xf000, 0xf801, /* bl func     */
     0xe000,         /* b done      */
     0x4770,         /* func: bx lr */
+  };
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  run_thumb_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
+}
+
+TESTCASE (arm_blx_reg_should_not_write_below_stack_pointer)
+{
+  const guint32 insns[] = {
+    0xe28f3004, /* add r3, pc, #4 */
+    0xe12fff33, /* blx r3         */
+    0xea000000, /* b done         */
+    0xe12fff1e, /* func: bx lr    */
+  };
+
+  gum_stalker_set_trust_threshold (fixture->stalker, 0);
+  run_arm_stack_page_probe (fixture, insns, G_N_ELEMENTS (insns));
+}
+
+TESTCASE (thumb_blx_reg_should_not_write_below_stack_pointer)
+{
+  const guint16 insns[] = {
+    0x467b, /* mov r3, pc      */
+    0x3307, /* adds r3, #7     */
+    0x4798, /* blx r3          */
+    0xe001, /* b done          */
+    0xbf00, /* nop             */
+    0x4770, /* func: bx lr     */
   };
 
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
