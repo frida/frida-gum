@@ -169,6 +169,7 @@ static void gum_cache_image_builder_plan_block (GumCacheImageBuilder * self,
     const GumStalkerCacheEntry * entry);
 static gboolean gum_cache_image_builder_accepts_fixups (
     GumCacheImageBuilder * self, const GumCachedBlock * cached);
+static gboolean gum_cache_image_part_holds_slots (GumCodePart part);
 static gboolean gum_cache_image_builder_map_units (GumCacheImageBuilder * self,
     GumCacheImagePlan * plan);
 static gboolean gum_cache_image_builder_map_regions (
@@ -760,7 +761,7 @@ gum_cache_image_builder_accepts_fixups (GumCacheImageBuilder * self,
     }
     if (!valid || !_gum_cached_fixup_form_suits_target (fixup) ||
         fixup->part >= GUM_N_CODE_PARTS ||
-        (is_slot && fixup->part != GUM_CODE_PART_POOL))
+        (is_slot && !gum_cache_image_part_holds_slots (fixup->part)))
     {
       return FALSE;
     }
@@ -780,6 +781,16 @@ gum_cache_image_builder_accepts_fixups (GumCacheImageBuilder * self,
   }
 
   return TRUE;
+}
+
+static gboolean
+gum_cache_image_part_holds_slots (GumCodePart part)
+{
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+  return TRUE;
+#else
+  return part == GUM_CODE_PART_POOL;
+#endif
 }
 
 static gboolean
