@@ -32,6 +32,9 @@
 #if defined (HAVE_DARWIN) && defined (HAVE_I386)
 # include <sys/sysctl.h>
 #endif
+#if defined (HAVE_ARM) && __ARM_ARCH < 7 && defined (HAVE_SYS_AUXV_H)
+# include <sys/auxv.h>
+#endif
 #ifdef HAVE_LINUX
 # include <errno.h>
 # include <link.h>
@@ -1224,6 +1227,9 @@ static gboolean mapping_has_file_identity (GumAddress address);
 # endif
 static gboolean skip_if_cache_is_unsupported (void);
 static void assert_cache_refusal_is_explained (const GError * error);
+#if defined (HAVE_ARM) && __ARM_ARCH < 7
+static gboolean cpu_has_thread_register (void);
+#endif
 static gboolean skip_if_threads_cannot_be_modified (void);
 static gpointer park_until_released (gpointer data);
 static void leave_thread_unmodified (GumThreadId thread_id,
@@ -11210,7 +11216,10 @@ assert_cache_refusal_is_explained (const GError * error)
 #if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
   g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
 #elif defined (HAVE_ARM) && __ARM_ARCH < 7
-  g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
+  if (cpu_has_thread_register ())
+    g_assert_no_error (error);
+  else
+    g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
 #elif defined (HAVE_ARM)
   g_assert_no_error (error);
 #elif defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
@@ -11221,6 +11230,20 @@ assert_cache_refusal_is_explained (const GError * error)
   g_assert_false (_gum_stalker_generated_code_is_thread_agnostic ());
 #endif
 }
+
+#if defined (HAVE_ARM) && __ARM_ARCH < 7
+
+static gboolean
+cpu_has_thread_register (void)
+{
+# ifdef HAVE_SYS_AUXV_H
+  return (getauxval (AT_HWCAP) & (1U << 15)) != 0;
+# else
+  return FALSE;
+# endif
+}
+
+#endif
 
 static gboolean
 skip_if_threads_cannot_be_modified (void)

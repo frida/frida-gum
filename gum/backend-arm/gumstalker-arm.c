@@ -3188,6 +3188,9 @@ _gum_stalker_get_thread_pointer (void)
 # ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
   const guint8 * thread_pointer;
 
+  if (!gum_cpu_has_thread_register ())
+    return __builtin_thread_pointer ();
+
   asm volatile ("mrc p15, 0, %0, c13, c0, 3" : "=r" (thread_pointer));
 
   return thread_pointer;
@@ -3204,7 +3207,7 @@ _gum_stalker_can_use_thread_cell (const GumThreadCellLayout * layout)
   gint32 offset = gum_thread_cell_get_frame_offset (layout);
 
 # if defined (HAVE_GLIBC)
-  return gum_thread_exit_address != NULL &&
+  return gum_cpu_has_thread_register () && gum_thread_exit_address != NULL &&
       offset < 0 && offset > -GUM_THREAD_CELL_OFFSET_LIMIT && offset % 4 == 0;
 # else
   return gum_thread_exit_address != NULL &&
@@ -3437,13 +3440,15 @@ _gum_stalker_generated_code_is_thread_agnostic (void)
 gboolean
 _gum_stalker_can_cache_generated_code (GError ** error)
 {
-# if __ARM_ARCH >= 7
-  return TRUE;
-# else
-  g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
-      "Stalker's code cache is not supported before ARMv7");
-  return FALSE;
+# ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+  if (gum_cpu_has_thread_register ())
+    return TRUE;
 # endif
+
+  g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+      "Stalker's code cache needs thread cells, which need the TLS "
+      "register (ARMv6K or newer)");
+  return FALSE;
 }
 
 #endif
