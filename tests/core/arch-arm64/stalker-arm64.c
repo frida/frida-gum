@@ -8063,6 +8063,8 @@ static void guarded_stack_probe_init (GuardedStackProbe * self,
 static void guarded_stack_probe_clear (GuardedStackProbe * self);
 static gboolean guarded_stack_probe_skip_if_thread_modification_writes (
     GuardedStackProbe * self);
+static gboolean guarded_stack_probe_departs_through_stack_gate (
+    GuardedStackProbe * self);
 static void guarded_stack_probe_run (GuardedStackProbe * self,
     GumPageProtection guard_protection, gboolean embedded_cells,
     gsize budget_start, gsize budget_end);
@@ -8123,14 +8125,6 @@ TESTCASE (excluded_blr_should_not_write_below_stack_pointer)
 
 TESTCASE (departure_should_not_write_below_stack_pointer)
 {
-  if (!_gum_stalker_generated_code_is_thread_agnostic ())
-  {
-    g_test_skip ("No thread cells: departure takes the stack gate, whose "
-        "budget departure_without_thread_cells_should_stay_within_budget "
-        "pins");
-    return;
-  }
-
   run_guarded_stack_probe (STACK_PROBE_DEPARTURE);
 }
 
@@ -8153,8 +8147,16 @@ run_guarded_stack_probe (StackProbeKind kind)
   guarded_stack_probe_init (&probe, kind);
   if (!guarded_stack_probe_skip_if_thread_modification_writes (&probe))
   {
-    guarded_stack_probe_run (&probe, GUM_PAGE_RW, FALSE, 0, 0);
-    guarded_stack_probe_run (&probe, GUM_PAGE_READ, FALSE, 0, 0);
+    if (guarded_stack_probe_departs_through_stack_gate (&probe))
+    {
+      guarded_stack_probe_run (&probe, GUM_PAGE_RW, FALSE, GUM_RED_ZONE_SIZE,
+          GUM_RED_ZONE_SIZE + 16);
+    }
+    else
+    {
+      guarded_stack_probe_run (&probe, GUM_PAGE_RW, FALSE, 0, 0);
+      guarded_stack_probe_run (&probe, GUM_PAGE_READ, FALSE, 0, 0);
+    }
   }
   guarded_stack_probe_clear (&probe);
 }
@@ -8239,6 +8241,13 @@ guarded_stack_probe_skip_if_thread_modification_writes (
   g_string_free (writes, TRUE);
 
   return TRUE;
+}
+
+static gboolean
+guarded_stack_probe_departs_through_stack_gate (GuardedStackProbe * self)
+{
+  return guarded_stack_probe_runs_on_thread (self) &&
+      !_gum_stalker_generated_code_is_thread_agnostic ();
 }
 
 static void

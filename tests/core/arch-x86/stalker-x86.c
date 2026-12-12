@@ -13711,6 +13711,8 @@ static void guarded_stack_probe_init (GuardedStackProbe * self,
 static void guarded_stack_probe_clear (GuardedStackProbe * self);
 static gboolean guarded_stack_probe_skip_if_thread_modification_writes (
     GuardedStackProbe * self);
+static gboolean guarded_stack_probe_departs_through_stack_gate (
+    GuardedStackProbe * self);
 static void guarded_stack_probe_run (GuardedStackProbe * self,
     GumPageProtection guard_protection, gboolean embedded_cells,
     gsize budget_start, gsize budget_end);
@@ -13857,8 +13859,19 @@ run_guarded_stack_probe (StackProbeKind kind)
   guarded_stack_probe_init (&probe, kind);
   if (!guarded_stack_probe_skip_if_thread_modification_writes (&probe))
   {
-    guarded_stack_probe_run (&probe, GUM_PAGE_RW, FALSE, 0, 0);
-    guarded_stack_probe_run (&probe, GUM_PAGE_READ, FALSE, 0, 0);
+    if (guarded_stack_probe_departs_through_stack_gate (&probe))
+    {
+      gsize gate_start;
+
+      gate_start = GUM_RED_ZONE_SIZE - stack_probe_kind_get_stack_use (kind);
+      guarded_stack_probe_run (&probe, GUM_PAGE_RW, FALSE, gate_start,
+          gate_start + (2 * sizeof (gsize)));
+    }
+    else
+    {
+      guarded_stack_probe_run (&probe, GUM_PAGE_RW, FALSE, 0, 0);
+      guarded_stack_probe_run (&probe, GUM_PAGE_READ, FALSE, 0, 0);
+    }
   }
   guarded_stack_probe_clear (&probe);
 }
@@ -13942,6 +13955,13 @@ guarded_stack_probe_skip_if_thread_modification_writes (
   g_string_free (writes, TRUE);
 
   return TRUE;
+}
+
+static gboolean
+guarded_stack_probe_departs_through_stack_gate (GuardedStackProbe * self)
+{
+  return guarded_stack_probe_modifies_thread (self) &&
+      !_gum_stalker_generated_code_is_thread_agnostic ();
 }
 
 static void
