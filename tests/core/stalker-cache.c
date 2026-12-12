@@ -78,6 +78,11 @@
 # include <sys/stat.h>
 #endif
 
+#if defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO) && \
+    ((defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8) || defined (HAVE_ARM64))
+# define CACHE_HAVE_RESERVED_THREAD_CELLS 1
+#endif
+
 #ifdef GUM_HAVE_STALKER_CACHE
 
 # define CACHE_WORKLOAD_ITERATIONS 100
@@ -92,6 +97,7 @@
 # define CACHE_HELPER_MAP_ENV "GUM_STALKER_CACHE_TEST_MAP"
 # define CACHE_HELPER_DUPLICATE_ENV "GUM_STALKER_CACHE_TEST_DUPLICATE"
 # define CACHE_HELPER_THRESHOLD_ENV "GUM_STALKER_CACHE_TEST_THRESHOLD"
+# define CACHE_HELPER_STATIC_TLS_ENV "GUM_STALKER_CACHE_TEST_STATIC_TLS"
 # define CACHE_RECORDS_SUFFIX ".journal"
 # define CACHE_HEAD_SUFFIX ".head"
 # define CACHE_HEAD_MAGIC 0x64616568
@@ -116,6 +122,9 @@
 # define CACHE_HELPER_RESULT_FORMAT "lzma_transforms=%u transforms=%u " \
     "blocks=%" G_GUINT64_FORMAT " callouts=%" G_GUINT64_FORMAT
 # define CACHE_MODULE_HELPER_RESULT_FORMAT "module_transforms=%u"
+# define CACHE_STATIC_TLS_HELPER_RESULT "private_stores"
+# define STATIC_TLS_N_THREADS 4
+# define STATIC_TLS_GARBAGE G_GUINT64_CONSTANT (0xa5a5a5a5a5a5a5a5)
 # define CACHE_MAP_HELPER_RESULT_FORMAT "result=%u spans=%u mapped_spans=%u"
 # define CACHE_DUPLICATE_HELPER_RESULT_FORMAT "copy_transforms=%u,%u"
 # if defined (HAVE_WINDOWS)
@@ -172,6 +181,11 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_own_unit_should_match_module_tracker)
     TESTENTRY (cache_support_should_be_reported)
     TESTENTRY (cache_dir_should_be_refused_without_exec_ctx_slot_layout)
+#ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
+    TESTENTRY (cache_dir_should_be_refused_without_spare_static_tls)
+    TESTENTRY (reserved_cells_should_stay_clear_of_late_static_tls)
+    TESTENTRY (reserved_cells_should_ignore_recycled_thread_blocks)
+#endif
     TESTENTRY (cache_dir_should_be_refused_without_own_unit)
     TESTENTRY (cache_dir_should_be_refused_when_uncreatable)
     TESTENTRY (cache_should_serve_each_copy_of_duplicated_module)
@@ -321,6 +335,10 @@ TESTLIST_BEGIN (stalker_cache)
 #if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
     TESTENTRY (cache_module_helper)
 #endif
+#ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
+    TESTENTRY_SIMPLE ("Core/Stalker", test_stalker_cache,
+        static_tls_exhaustion_helper)
+#endif
   TESTGROUP_END ()
 #endif
 TESTLIST_END ()
@@ -352,6 +370,12 @@ typedef struct _KernelTimespec KernelTimespec;
 # ifdef HAVE_FREEBSD
 typedef struct _FileIdentityCheck FileIdentityCheck;
 typedef struct _PrivatePageCount PrivatePageCount;
+# endif
+# ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
+typedef struct _LateStaticTlsThread LateStaticTlsThread;
+typedef struct _RecycledTlsThread RecycledTlsThread;
+typedef guint8 * (* StaticTlsBlockFunc) (void);
+typedef guint (* StaticTlsSizeFunc) (void);
 # endif
 typedef struct _CacheHeadSlot CacheHeadSlot;
 typedef struct _CacheRecordsHeader CacheRecordsHeader;
@@ -542,6 +566,30 @@ struct _PrivatePageCount
   GumAddress end;
   gsize page_size;
   guint n;
+};
+# endif
+
+# ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
+struct _LateStaticTlsThread
+{
+  GumStalker * stalker;
+  StaticTlsBlockFunc get_block;
+  guint size;
+  guint8 pattern;
+  gssize block_offset;
+  gboolean followed;
+  gboolean intact;
+  guint result;
+};
+
+struct _RecycledTlsThread
+{
+  GumStalker * stalker;
+  guint n_stale_cells;
+  gboolean followed_before;
+  gboolean followed_during;
+  gboolean followed_after;
+  guint result;
 };
 # endif
 
@@ -1038,6 +1086,15 @@ static void check_own_unit_match (const GumStalkerCacheModule * module,
     gpointer user_data);
 static void assert_cache_dir_refused (GumStalkerCacheObstacle obstacle,
     const gchar * reason);
+# ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
+static void get_reserved_cell_range (gssize * start, gssize * end);
+static gssize load_late_static_tls (GumStalker * stalker, gssize cells_start,
+    gssize cells_end);
+static gpointer fill_late_static_tls_while_followed (gpointer data);
+static gpointer scribble_on_reserved_cells (gpointer data);
+static gpointer follow_on_recycled_block (gpointer data);
+static guint static_tls_workload (void);
+# endif
 static void test_cache_of_duplicated_module (gsize journal_threshold);
 static void copy_duplicated_module (const gchar * directory);
 static gchar * make_duplicate_path (const gchar * directory, guint index);
@@ -1408,6 +1465,69 @@ TESTCASE (cache_dir_should_be_refused_without_exec_ctx_slot_layout)
   assert_cache_dir_refused (GUM_STALKER_CACHE_OBSTACLE_EXEC_CTX_SLOT_LAYOUT,
       "unable to discover the thread-local storage layout");
 }
+
+#ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
+
+TESTCASE (cache_dir_should_be_refused_without_spare_static_tls)
+{
+  gchar ** envp;
+  gchar * output;
+
+  envp = g_environ_setenv (g_get_environ (), CACHE_HELPER_STATIC_TLS_ENV, "1",
+      TRUE);
+
+  output = run_test_helper ("/Core/Stalker/Cache/static_tls_exhaustion_helper",
+      envp);
+  g_assert_nonnull (strstr (output, "<" CACHE_STATIC_TLS_HELPER_RESULT ">"));
+
+  g_free (output);
+  g_strfreev (envp);
+}
+
+TESTCASE (reserved_cells_should_stay_clear_of_late_static_tls)
+{
+  gssize cells_start, cells_end, first_offset, second_offset;
+
+  g_assert_true (_gum_stalker_exec_ctx_slot.has_layout);
+  get_reserved_cell_range (&cells_start, &cells_end);
+
+  first_offset = load_late_static_tls (fixture->stalker, cells_start,
+      cells_end);
+  second_offset = load_late_static_tls (fixture->stalker, cells_start,
+      cells_end);
+
+  g_assert_cmpint (second_offset, ==, first_offset);
+}
+
+TESTCASE (reserved_cells_should_ignore_recycled_thread_blocks)
+{
+  guint expected_result, i, n_stale_cells;
+
+  g_assert_true (_gum_stalker_exec_ctx_slot.has_layout);
+  expected_result = static_tls_workload ();
+
+  n_stale_cells = 0;
+  for (i = 0; i != STATIC_TLS_N_THREADS; i++)
+  {
+    RecycledTlsThread thread;
+
+    g_thread_join (g_thread_new ("stalker-scribbler",
+        scribble_on_reserved_cells, NULL));
+
+    thread.stalker = fixture->stalker;
+    g_thread_join (g_thread_new ("stalker-recycler", follow_on_recycled_block,
+        &thread));
+
+    n_stale_cells += thread.n_stale_cells;
+    g_assert_false (thread.followed_before);
+    g_assert_true (thread.followed_during);
+    g_assert_false (thread.followed_after);
+    g_assert_cmpuint (thread.result, ==, expected_result);
+  }
+  g_assert_cmpuint (n_stale_cells, >, 0);
+}
+
+#endif
 
 TESTCASE (cache_dir_should_be_refused_without_own_unit)
 {
@@ -5533,6 +5653,57 @@ TESTCASE (cache_module_helper)
       run_module_helper_workload (cache_dir, module));
 
   g_object_unref (module);
+}
+
+#endif
+
+#ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
+
+void
+test_stalker_cache_static_tls_exhaustion_helper (void)
+{
+  gchar * data_dir, * filler_path;
+  gpointer filler;
+  GumStalker * stalker;
+  GError * error = NULL;
+  guint result;
+  gboolean followed;
+
+  if (g_getenv (CACHE_HELPER_STATIC_TLS_ENV) == NULL)
+    return;
+
+  data_dir = test_util_get_data_dir ();
+  filler_path = g_build_filename (data_dir, "stalker-static-tls-filler.so",
+      NULL);
+  filler = dlopen (filler_path, RTLD_NOW);
+  g_assert_nonnull (filler);
+
+  stalker = gum_stalker_new ();
+
+  g_assert_false (_gum_stalker_exec_ctx_slot.has_layout);
+  g_assert_false (_gum_stalker_generated_code_is_thread_agnostic ());
+  g_assert_false (gum_stalker_check_cache_support (stalker, &error));
+  g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
+  g_assert_nonnull (strstr (error->message,
+      "unable to discover the thread-local storage layout"));
+  g_clear_error (&error);
+
+  gum_stalker_follow_me (stalker, NULL, NULL);
+  result = static_tls_workload ();
+  followed = gum_stalker_is_following_me (stalker);
+  gum_stalker_unfollow_me (stalker);
+
+  g_assert_true (followed);
+  g_assert_cmpuint (result, ==, static_tls_workload ());
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+
+  g_free (filler_path);
+  g_free (data_dir);
+
+  g_print ("<" CACHE_STATIC_TLS_HELPER_RESULT "> ");
 }
 
 #endif
@@ -11027,6 +11198,186 @@ assert_cache_dir_refused (GumStalkerCacheObstacle obstacle,
 
   remove_cache_dir (cache_dir);
 }
+
+#ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
+
+static void
+get_reserved_cell_range (gssize * start,
+                         gssize * end)
+{
+  const GumExecCtxSlot * slot = &_gum_stalker_exec_ctx_slot;
+  guint i;
+
+  *start = G_MAXSSIZE;
+  *end = G_MINSSIZE;
+
+  for (i = 0; i != slot->n_cells; i++)
+  {
+    const GumThreadCellLayout * layout = &slot->cells[i].layout;
+    gssize offset = (gssize) layout->thread_pointer_bias +
+        (gssize) layout->value_offset;
+
+    *start = MIN (*start, offset);
+    *end = MAX (*end, offset + (gssize) sizeof (gpointer));
+  }
+}
+
+static gssize
+load_late_static_tls (GumStalker * stalker,
+                      gssize cells_start,
+                      gssize cells_end)
+{
+  gssize block_offset;
+  gchar * data_dir, * path;
+  gpointer module;
+  StaticTlsBlockFunc get_block;
+  StaticTlsSizeFunc get_size;
+  LateStaticTlsThread threads[STATIC_TLS_N_THREADS];
+  GThread * handles[STATIC_TLS_N_THREADS];
+  guint expected_result, size, i;
+
+  data_dir = test_util_get_data_dir ();
+  path = g_build_filename (data_dir, "stalker-static-tls.so", NULL);
+  module = dlopen (path, RTLD_NOW);
+  g_assert_nonnull (module);
+
+  get_block = (StaticTlsBlockFunc) dlsym (module,
+      "stalker_static_tls_get_block");
+  get_size = (StaticTlsSizeFunc) dlsym (module, "stalker_static_tls_get_size");
+  g_assert_nonnull (get_block);
+  g_assert_nonnull (get_size);
+  size = get_size ();
+  expected_result = static_tls_workload ();
+
+  for (i = 0; i != STATIC_TLS_N_THREADS; i++)
+  {
+    LateStaticTlsThread * t = &threads[i];
+
+    t->stalker = stalker;
+    t->get_block = get_block;
+    t->size = size;
+    t->pattern = 0x5a ^ i;
+    handles[i] = g_thread_new ("stalker-late-tls",
+        fill_late_static_tls_while_followed, t);
+  }
+  for (i = 0; i != STATIC_TLS_N_THREADS; i++)
+    g_thread_join (handles[i]);
+
+  block_offset = threads[0].block_offset;
+  for (i = 0; i != STATIC_TLS_N_THREADS; i++)
+  {
+    LateStaticTlsThread * t = &threads[i];
+
+    g_assert_cmpint (t->block_offset, ==, block_offset);
+    g_assert_true (t->followed);
+    g_assert_true (t->intact);
+    g_assert_cmpuint (t->result, ==, expected_result);
+  }
+  g_assert_true (block_offset + (gssize) size <= cells_start ||
+      block_offset >= cells_end);
+
+  g_assert_cmpint (dlclose (module), ==, 0);
+
+  g_free (path);
+  g_free (data_dir);
+
+  return block_offset;
+}
+
+static gpointer
+fill_late_static_tls_while_followed (gpointer data)
+{
+  LateStaticTlsThread * t = data;
+  guint8 * block;
+  guint i;
+
+  gum_stalker_follow_me (t->stalker, NULL, NULL);
+
+  block = t->get_block ();
+  memset (block, t->pattern, t->size);
+  t->result = static_tls_workload ();
+  t->intact = TRUE;
+  for (i = 0; i != t->size; i++)
+  {
+    if (block[i] != t->pattern)
+      t->intact = FALSE;
+  }
+  t->followed = gum_stalker_is_following_me (t->stalker);
+
+  gum_stalker_unfollow_me (t->stalker);
+
+  t->block_offset = block - _gum_stalker_get_thread_pointer ();
+
+  return NULL;
+}
+
+static gpointer
+scribble_on_reserved_cells (gpointer data)
+{
+  const GumExecCtxSlot * slot = &_gum_stalker_exec_ctx_slot;
+  const guint8 * thread_pointer;
+  guint i;
+
+  thread_pointer = _gum_stalker_get_thread_pointer ();
+
+  for (i = 0; i != slot->n_cells; i++)
+  {
+    const GumThreadCellLayout * layout = &slot->cells[i].layout;
+
+    *((guint64 *) (thread_pointer + layout->thread_pointer_bias +
+        layout->value_offset)) = STATIC_TLS_GARBAGE;
+  }
+
+  return NULL;
+}
+
+static gpointer
+follow_on_recycled_block (gpointer data)
+{
+  RecycledTlsThread * t = data;
+  const GumExecCtxSlot * slot = &_gum_stalker_exec_ctx_slot;
+  const guint8 * thread_pointer;
+  guint i;
+
+  thread_pointer = _gum_stalker_get_thread_pointer ();
+  t->n_stale_cells = 0;
+  for (i = 0; i != slot->n_cells; i++)
+  {
+    const GumThreadCellLayout * layout = &slot->cells[i].layout;
+
+    if (*((const guint64 *) (thread_pointer + layout->thread_pointer_bias +
+        layout->value_offset)) == STATIC_TLS_GARBAGE)
+    {
+      t->n_stale_cells++;
+    }
+  }
+
+  t->followed_before = gum_stalker_is_following_me (t->stalker);
+
+  gum_stalker_follow_me (t->stalker, NULL, NULL);
+  t->result = static_tls_workload ();
+  t->followed_during = gum_stalker_is_following_me (t->stalker);
+  gum_stalker_unfollow_me (t->stalker);
+
+  t->followed_after = gum_stalker_is_following_me (t->stalker);
+
+  return NULL;
+}
+
+static guint
+static_tls_workload (void)
+{
+  volatile guint n = 1000;
+  guint acc = 0;
+  guint i;
+
+  for (i = 0; i != n; i++)
+    acc = (acc * 31) ^ (i * 7919);
+
+  return acc;
+}
+
+#endif
 
 static void
 test_cache_of_duplicated_module (gsize journal_threshold)

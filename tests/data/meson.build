@@ -144,6 +144,17 @@ if host_os_family in ['windows', 'linux', 'freebsd']
   )
 endif
 
+if host_os_family == 'freebsd' and not host_is_prospero
+  shared_module('stalker-static-tls', 'stalker-static-tls.c',
+    name_prefix: '',
+    c_args: '-DSTALKER_STATIC_TLS_SIZE=64',
+  )
+  shared_module('stalker-static-tls-filler', 'stalker-static-tls.c',
+    name_prefix: '',
+    c_args: '-DSTALKER_STATIC_TLS_SIZE=112',
+  )
+endif
+
 shared_module('module-observer-target', 'module-observer-target.c',
   name_prefix: '',
 )
