@@ -21,6 +21,22 @@
 #include <ucontext.h>
 
 #define GUM_PSR_THUMB 0x20
+#define GUM_THREAD_ID_LIMIT 32768
+#define GUM_BRIDGES_PER_PAGE 512
+#define GUM_BRIDGE_SIZE 8
+#define GUM_BRIDGE_THUMB_ENTRY 0
+#define GUM_BRIDGE_ARM_ENTRY 4
+#define GUM_ARM_PC_OFFSET 8
+
+#ifdef HAVE_ARM
+typedef struct _GumInstructionSetBridge GumInstructionSetBridge;
+
+struct _GumInstructionSetBridge
+{
+  guint8 * code;
+  guint32 * target;
+};
+#endif
 
 static void gum_deinit_libc_module (void);
 
@@ -34,6 +50,16 @@ static void gum_cpu_context_from_qnx (const debug_greg_t * gregs,
 static void gum_cpu_context_to_qnx (const GumCpuContext * ctx,
     debug_greg_t * gregs);
 
+#ifdef HAVE_ARM
+static void gum_obtain_instruction_set_bridge (GumThreadId thread_id,
+    GumInstructionSetBridge * bridge);
+static guint8 * gum_make_instruction_set_bridges (void);
+static void gum_resolve_bridged_pc (const GumInstructionSetBridge * bridge,
+    GumCpuContext * ctx);
+static void gum_bridge_instruction_set_change (
+    const GumInstructionSetBridge * bridge, guint32 psr, GumCpuContext * ctx);
+static void gum_deinit_instruction_set_bridges (void);
+#endif
 static gboolean gum_transfer_thread_gregs (GumThreadId thread_id,
     procfs_greg * gregs, gboolean write_back);
 static gboolean gum_collect_thread_details (GumThreadDetails * details,
@@ -41,6 +67,11 @@ static gboolean gum_collect_thread_details (GumThreadDetails * details,
 static GumThreadState gum_thread_state_from_system_thread_state (int state);
 
 static GumModule * gum_libc_module;
+#ifdef HAVE_ARM
+static guint8 * gum_instruction_set_bridges[
+    GUM_THREAD_ID_LIMIT / GUM_BRIDGES_PER_PAGE];
+static gint gum_instruction_set_bridge_pages = 0;
+#endif
 
 GumModule *
 gum_process_get_libc_module (void)
@@ -160,6 +191,11 @@ gum_process_modify_thread (GumThreadId thread_id,
   gboolean holding = FALSE;
   procfs_greg gregs;
   GumCpuContext cpu_context;
+#ifdef HAVE_ARM
+  GumInstructionSetBridge bridge;
+
+  gum_obtain_instruction_set_bridge (thread_id, &bridge);
+#endif
 
   if (ThreadCtl (_NTO_TCTL_ONE_THREAD_HOLD, GSIZE_TO_POINTER (thread_id)) == -1)
     goto beach;
@@ -169,7 +205,13 @@ gum_process_modify_thread (GumThreadId thread_id,
     goto beach;
 
   gum_cpu_context_from_qnx (&gregs, &cpu_context);
+#ifdef HAVE_ARM
+  gum_resolve_bridged_pc (&bridge, &cpu_context);
+#endif
   func (thread_id, &cpu_context, user_data);
+#ifdef HAVE_ARM
+  gum_bridge_instruction_set_change (&bridge, gregs.arm.spsr, &cpu_context);
+#endif
   gum_cpu_context_to_qnx (&cpu_context, &gregs);
 
   success = gum_transfer_thread_gregs (thread_id, &gregs, TRUE);
@@ -180,6 +222,131 @@ beach:
 
   return success;
 }
+
+#ifdef HAVE_ARM
+
+static void
+gum_obtain_instruction_set_bridge (GumThreadId thread_id,
+                                   GumInstructionSetBridge * bridge)
+{
+  guint8 ** page = &gum_instruction_set_bridges[
+      thread_id / GUM_BRIDGES_PER_PAGE];
+  const guint index = thread_id % GUM_BRIDGES_PER_PAGE;
+  guint8 * bridges;
+
+  bridges = g_atomic_pointer_get (page);
+  if (bridges == NULL)
+  {
+    guint8 * fresh = gum_make_instruction_set_bridges ();
+
+    if (g_atomic_pointer_compare_and_exchange (page, NULL, fresh))
+    {
+      if (g_atomic_int_add (&gum_instruction_set_bridge_pages, 1) == 0)
+        _gum_register_destructor (gum_deinit_instruction_set_bridges);
+    }
+    else
+    {
+      gum_memory_free (fresh, 2 * gum_query_page_size ());
+    }
+
+    bridges = g_atomic_pointer_get (page);
+  }
+
+  bridge->code = bridges + (index * GUM_BRIDGE_SIZE);
+  bridge->target = (guint32 *) (bridges + gum_query_page_size ()) + index;
+}
+
+static guint8 *
+gum_make_instruction_set_bridges (void)
+{
+  const gsize page_size = gum_query_page_size ();
+  guint8 * bridges;
+  guint i;
+
+  bridges = gum_memory_allocate (NULL, 2 * page_size, page_size, GUM_PAGE_RW);
+
+  for (i = 0; i != GUM_BRIDGES_PER_PAGE; i++)
+  {
+    guint32 * code = (guint32 *) (bridges + (i * GUM_BRIDGE_SIZE));
+    const gsize distance = (page_size + (i * 4)) -
+        ((i * GUM_BRIDGE_SIZE) + GUM_BRIDGE_ARM_ENTRY + GUM_ARM_PC_OFFSET);
+
+    code[0] = GUINT32_TO_LE (0x46c04778); /* bx pc; nop */
+    code[1] = GUINT32_TO_LE (0xe59ff000 | distance); /* ldr pc, [pc, #d] */
+  }
+
+  gum_mprotect (bridges, page_size, GUM_PAGE_RX);
+  gum_clear_cache (bridges, page_size);
+
+  return bridges;
+}
+
+static void
+gum_resolve_bridged_pc (const GumInstructionSetBridge * bridge,
+                        GumCpuContext * ctx)
+{
+  const gboolean is_thumb = (ctx->cpsr & GUM_PSR_THUMB) != 0;
+  guint32 target;
+
+  if (ctx->pc != GPOINTER_TO_SIZE (bridge->code) +
+      (is_thumb ? GUM_BRIDGE_THUMB_ENTRY : GUM_BRIDGE_ARM_ENTRY))
+  {
+    return;
+  }
+
+  target = *bridge->target;
+
+  ctx->pc = target & ~1U;
+  if ((target & 1) != 0)
+    ctx->cpsr |= GUM_PSR_THUMB;
+  else
+    ctx->cpsr &= ~GUM_PSR_THUMB;
+}
+
+static void
+gum_bridge_instruction_set_change (const GumInstructionSetBridge * bridge,
+                                   guint32 psr,
+                                   GumCpuContext * ctx)
+{
+  const gboolean is_thumb = (psr & GUM_PSR_THUMB) != 0;
+  const gboolean wants_thumb =
+      (ctx->cpsr & GUM_PSR_THUMB) != 0 || (ctx->pc & 1) != 0;
+  const guint32 target = ctx->pc & ~1U;
+
+  ctx->cpsr = (ctx->cpsr & ~GUM_PSR_THUMB) | (psr & GUM_PSR_THUMB);
+
+  if (wants_thumb == is_thumb)
+  {
+    ctx->pc = target;
+    return;
+  }
+
+  *bridge->target = target | (wants_thumb ? 1 : 0);
+
+  ctx->pc = GPOINTER_TO_SIZE (bridge->code) +
+      (is_thumb ? GUM_BRIDGE_THUMB_ENTRY : GUM_BRIDGE_ARM_ENTRY);
+}
+
+static void
+gum_deinit_instruction_set_bridges (void)
+{
+  guint i;
+
+  for (i = 0; i != G_N_ELEMENTS (gum_instruction_set_bridges); i++)
+  {
+    guint8 * bridges = gum_instruction_set_bridges[i];
+
+    if (bridges != NULL)
+    {
+      gum_memory_free (bridges, 2 * gum_query_page_size ());
+      gum_instruction_set_bridges[i] = NULL;
+    }
+  }
+
+  gum_instruction_set_bridge_pages = 0;
+}
+
+#endif
 
 static gboolean
 gum_transfer_thread_gregs (GumThreadId thread_id, procfs_greg * gregs,

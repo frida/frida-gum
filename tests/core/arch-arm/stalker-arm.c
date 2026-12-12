@@ -26,6 +26,9 @@
 #  define __NR_clone3 435
 # endif
 #endif
+#ifdef HAVE_QNX
+# include <sys/neutrino.h>
+#endif
 #if __ARM_ARCH < 7 && defined (HAVE_SYS_AUXV_H)
 # include <sys/auxv.h>
 #endif
@@ -416,6 +419,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_follow_should_take_over_followed_thread)
   TESTENTRY (arm_follow_should_take_over_refollowed_thread)
   TESTENTRY (thumb_follow_should_take_over_refollowed_thread)
+  TESTENTRY (thread_modification_should_switch_instruction_set_off_stack)
   TESTENTRY (unfollow_should_take_effect_after_call_from_transform)
   TESTENTRY (garbage_collection_should_wait_for_departing_thread)
   TESTENTRY (unfollow_should_not_recompile_summoned_blocks)
@@ -14267,6 +14271,213 @@ run_wait_loop_body (gpointer data)
   self->body (self, wait_loop_wait);
 
   return NULL;
+}
+
+#define SPINNER_STACK_MARK_SIZE 64
+#define SPINNER_STACK_MARK 0xa5
+
+typedef struct _IsaSpinner IsaSpinner;
+
+struct _IsaSpinner
+{
+  GumAddress code;
+  volatile GumThreadId thread_id;
+  GumAddress target;
+  GumAddress seen_pc;
+  GumAddress seen_lr;
+  guint32 seen_r0;
+  guint32 sp;
+  gboolean stack_marked;
+  gboolean stack_intact;
+};
+
+static gpointer run_isa_spinner (gpointer data);
+static void hold_isa_spinner (IsaSpinner * self);
+static void release_isa_spinner (IsaSpinner * self);
+static GumAddress redirect_isa_spinner (IsaSpinner * self, GumAddress target);
+static void await_isa_spinner_in (IsaSpinner * self, GumAddress loop);
+static gboolean isa_spinner_is_in (IsaSpinner * self, GumAddress loop);
+static void observe_isa_spinner (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
+
+TESTCODE (isa_spins,
+  0x01, 0x30,             /* thumb1: adds r0, #1  */
+  0xfd, 0xe7,             /* b thumb1             */
+  0x01, 0x30,             /* thumb2: adds r0, #1  */
+  0xfd, 0xe7,             /* b thumb2             */
+  0x01, 0x00, 0x80, 0xe2, /* arm1: add r0, r0, #1 */
+  0xfd, 0xff, 0xff, 0xea, /* b arm1               */
+  0x01, 0x00, 0x80, 0xe2, /* arm2: add r0, r0, #1 */
+  0xfd, 0xff, 0xff, 0xea  /* b arm2               */
+);
+
+TESTCASE (thread_modification_should_switch_instruction_set_off_stack)
+{
+  IsaSpinner spinner = { 0, };
+  GumAddress thumb1, thumb2, arm1, arm2;
+  GThread * thread;
+
+  if (!check_thread_modification_support ())
+    return;
+
+  spinner.code = DUP_TESTCODE (isa_spins);
+  spinner.stack_intact = TRUE;
+  thumb1 = spinner.code + 1;
+  thumb2 = spinner.code + 4 + 1;
+  arm1 = spinner.code + 8;
+  arm2 = spinner.code + 16;
+
+  thread = g_thread_new ("stalker-test-isa-spinner", run_isa_spinner,
+      &spinner);
+  while (spinner.thread_id == 0)
+    g_thread_yield ();
+  await_isa_spinner_in (&spinner, thumb1);
+
+  hold_isa_spinner (&spinner);
+  redirect_isa_spinner (&spinner, arm1);
+  g_assert_cmphex (redirect_isa_spinner (&spinner, 0), ==, arm1);
+  release_isa_spinner (&spinner);
+  await_isa_spinner_in (&spinner, arm1);
+
+  hold_isa_spinner (&spinner);
+  redirect_isa_spinner (&spinner, thumb1);
+  g_assert_cmphex (redirect_isa_spinner (&spinner, arm2), ==, thumb1);
+  release_isa_spinner (&spinner);
+  await_isa_spinner_in (&spinner, arm2);
+
+  hold_isa_spinner (&spinner);
+  redirect_isa_spinner (&spinner, thumb1);
+  g_assert_cmphex (redirect_isa_spinner (&spinner, thumb2), ==, thumb1);
+  release_isa_spinner (&spinner);
+  await_isa_spinner_in (&spinner, thumb2);
+
+  g_assert_true (spinner.stack_intact);
+
+  redirect_isa_spinner (&spinner, spinner.seen_lr);
+  g_thread_join (thread);
+}
+
+static gpointer
+run_isa_spinner (gpointer data)
+{
+  IsaSpinner * self = data;
+  void (* spin) (void) = GSIZE_TO_POINTER (self->code + 1);
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  spin ();
+
+  return NULL;
+}
+
+static void
+hold_isa_spinner (IsaSpinner * self)
+{
+#ifdef HAVE_QNX
+  g_assert_cmpint (ThreadCtl (_NTO_TCTL_ONE_THREAD_HOLD,
+      GSIZE_TO_POINTER (self->thread_id)), ==, 0);
+#endif
+}
+
+static void
+release_isa_spinner (IsaSpinner * self)
+{
+#ifdef HAVE_QNX
+  g_assert_cmpint (ThreadCtl (_NTO_TCTL_ONE_THREAD_CONT,
+      GSIZE_TO_POINTER (self->thread_id)), ==, 0);
+#endif
+}
+
+static GumAddress
+redirect_isa_spinner (IsaSpinner * self,
+                      GumAddress target)
+{
+  self->target = target;
+  g_assert_true (gum_process_modify_thread (self->thread_id,
+      observe_isa_spinner, self, GUM_MODIFY_THREAD_FLAGS_NONE));
+
+  return self->seen_pc;
+}
+
+static void
+await_isa_spinner_in (IsaSpinner * self,
+                      GumAddress loop)
+{
+  gboolean progressed = FALSE;
+  gboolean was_in_loop = FALSE;
+  guint32 r0 = 0;
+  gint64 deadline;
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (!progressed && g_get_monotonic_time () < deadline)
+  {
+    redirect_isa_spinner (self, 0);
+
+    if (isa_spinner_is_in (self, loop))
+    {
+      progressed = was_in_loop && self->seen_r0 != r0;
+      was_in_loop = TRUE;
+      r0 = self->seen_r0;
+    }
+    else
+    {
+      was_in_loop = FALSE;
+    }
+
+    g_usleep (1000);
+  }
+  g_assert_true (progressed);
+}
+
+static gboolean
+isa_spinner_is_in (IsaSpinner * self,
+                   GumAddress loop)
+{
+  const gsize size = ((loop & 1) != 0) ? 4 : 8;
+
+  return self->seen_pc >= loop && self->seen_pc < loop + size;
+}
+
+static void
+observe_isa_spinner (GumThreadId thread_id,
+                     GumCpuContext * cpu_context,
+                     gpointer user_data)
+{
+  IsaSpinner * self = user_data;
+  guint8 * below_sp;
+  guint i;
+
+  self->seen_pc = cpu_context->pc |
+      (((cpu_context->cpsr & GUM_PSR_T_BIT) != 0) ? 1 : 0);
+  self->seen_lr = cpu_context->lr;
+  self->seen_r0 = cpu_context->r[0];
+
+  below_sp = GSIZE_TO_POINTER (cpu_context->sp - SPINNER_STACK_MARK_SIZE);
+  if (!self->stack_marked && self->seen_pc - self->code < sizeof (isa_spins))
+  {
+    self->sp = cpu_context->sp;
+    memset (below_sp, SPINNER_STACK_MARK, SPINNER_STACK_MARK_SIZE);
+    self->stack_marked = TRUE;
+  }
+  else if (self->stack_marked)
+  {
+    if (cpu_context->sp != self->sp)
+      self->stack_intact = FALSE;
+    for (i = 0; i != SPINNER_STACK_MARK_SIZE; i++)
+    {
+      if (below_sp[i] != SPINNER_STACK_MARK)
+        self->stack_intact = FALSE;
+    }
+  }
+
+  if (self->target == 0)
+    return;
+
+  cpu_context->pc = self->target & ~1U;
+  if ((self->target & 1) != 0)
+    cpu_context->cpsr |= GUM_PSR_T_BIT;
+  else
+    cpu_context->cpsr &= ~GUM_PSR_T_BIT;
 }
 
 TESTCASE (unfollow_should_not_recompile_summoned_blocks)
