@@ -15,10 +15,13 @@
 #endif
 
 #define GUM_STALKER_CACHE_IMAGE_ID_SIZE 16
-#ifdef HAVE_WINDOWS
+#if defined (HAVE_WINDOWS)
 # define GUM_STALKER_CACHE_FS_INVALID_HANDLE GSIZE_TO_POINTER (G_MAXSIZE)
 # define GUM_STALKER_CACHE_FS_UTF16_PATH_MAX 260
 # define GUM_STALKER_CACHE_FS_PATH_MAX (3 * GUM_STALKER_CACHE_FS_UTF16_PATH_MAX)
+#elif defined (G_OS_NONE)
+# define GUM_STALKER_CACHE_FS_INVALID_HANDLE NULL
+# define GUM_STALKER_CACHE_FS_PATH_MAX PATH_MAX
 #else
 # define GUM_STALKER_CACHE_FS_INVALID_HANDLE -1
 # define GUM_STALKER_CACHE_FS_PATH_MAX PATH_MAX
@@ -34,7 +37,7 @@ typedef struct _GumStalkerCacheTarget GumStalkerCacheTarget;
 typedef struct _GumStalkerCacheImageHeader GumStalkerCacheImageHeader;
 typedef struct _GumStalkerCacheContainer GumStalkerCacheContainer;
 typedef struct _GumStalkerCacheCodePatch GumStalkerCacheCodePatch;
-#ifdef HAVE_WINDOWS
+#if defined (HAVE_WINDOWS) || defined (G_OS_NONE)
 typedef gpointer GumStalkerCacheFsHandle;
 #else
 typedef gint GumStalkerCacheFsHandle;

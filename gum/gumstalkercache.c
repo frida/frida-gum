@@ -455,8 +455,10 @@ _gum_stalker_cache_new (const gchar * directory,
 static gboolean
 gum_directories_are_implicit (gint mkdir_error)
 {
-#ifdef HAVE_QNX
+#if defined (HAVE_QNX)
   return mkdir_error == ENOSYS;
+#elif defined (G_OS_NONE)
+  return TRUE;
 #else
   return FALSE;
 #endif

@@ -17,6 +17,13 @@
 G_BEGIN_DECLS
 
 typedef struct _GumBareboneStreamOps GumBareboneStreamOps;
+typedef struct _GumBareboneFileOps GumBareboneFileOps;
+
+typedef enum {
+  GUM_BAREBONE_FILE_READ,
+  GUM_BAREBONE_FILE_UPDATE,
+  GUM_BAREBONE_FILE_REPLACE
+} GumBareboneFileMode;
 
 struct _GumBareboneStreamOps
 {
@@ -26,6 +33,21 @@ struct _GumBareboneStreamOps
   gssize (* write) (gpointer handle, gconstpointer buffer, gsize count,
       GError ** error);
   gboolean (* close) (gpointer handle, GError ** error);
+};
+
+struct _GumBareboneFileOps
+{
+  gpointer (* open) (const gchar * path, GumBareboneFileMode mode);
+  void (* close) (gpointer handle);
+  void (* lock) (gpointer handle);
+  void (* unlock) (gpointer handle);
+  gboolean (* read) (gpointer handle, gpointer buffer, gsize size,
+      guint64 offset);
+  gboolean (* write) (gpointer handle, gconstpointer buffer, gsize size,
+      guint64 offset);
+  gboolean (* query_size) (gpointer handle, guint64 * size);
+  gboolean (* sync) (gpointer handle);
+  gboolean (* remove) (const gchar * path);
 };
 
 GUM_API const gchar * gum_barebone_query_platform (void);
@@ -44,6 +66,7 @@ GUM_API void gum_barebone_register_module (GumModuleRegistry * registry,
     GumModule * module);
 GUM_API void gum_barebone_unregister_module (GumModuleRegistry * registry,
     GumAddress base_address);
+GUM_API GBytes * gum_barebone_query_module_identity (GumModule * module);
 
 GUM_API GumThreadDetails * gum_barebone_find_thread_by_id (
     GumThreadId thread_id, GumThreadFlags flags);
@@ -72,6 +95,8 @@ GUM_API GInputStream * gum_barebone_input_stream_new (gpointer handle,
 GUM_API GOutputStream * gum_barebone_output_stream_new (gpointer handle,
     gboolean close_handle);
 GUM_API const GumBareboneStreamOps * gum_barebone_query_stream_ops (void);
+
+GUM_API const GumBareboneFileOps * gum_barebone_query_file_ops (void);
 
 G_END_DECLS
 
