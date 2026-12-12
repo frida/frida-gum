@@ -77,6 +77,9 @@ struct _GumThreadCellLayout
 {
   gint32 thread_pointer_bias;
   guint32 value_offset;
+#ifdef HAVE_QNX
+  guint32 cpupage;
+#endif
 };
 
 struct _GumThreadCell

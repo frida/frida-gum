@@ -27,6 +27,9 @@
 # endif
 #endif
 #ifdef HAVE_QNX
+# include <fcntl.h>
+# include <sys/iomsg.h>
+# include <sys/kercalls.h>
 # include <sys/neutrino.h>
 #endif
 #if __ARM_ARCH < 7 && defined (HAVE_SYS_AUXV_H)
@@ -12903,6 +12906,8 @@ static void summon_code_init (SummonCode * self, GumStalker * stalker,
 static void summon_code_clear (SummonCode * self);
 static void write_arm_summon_code (SummonCode * self, gpointer park);
 static void write_thumb_summon_code (SummonCode * self, gpointer park);
+static void put_arm_read_system_call (GumArmWriter * cw);
+static void put_thumb_read_system_call (GumThumbWriter * cw);
 static gpointer write_excluded_trampoline (gpointer page, gpointer target,
     GumStalker * stalker);
 static void put_arm_counter_increment (GumArmWriter * cw, guint offset);
@@ -12944,6 +12949,14 @@ static gpointer run_parked_func (gpointer data);
 static void park_until_released (Parking * parking);
 
 static guint8 summon_read_buffer;
+#ifdef HAVE_QNX
+static const struct _io_read summon_read_request = {
+  .type = _IO_READ,
+  .combine_len = sizeof (struct _io_read),
+  .nbytes = sizeof (summon_read_buffer),
+  .xtype = _IO_XTYPE_NONE,
+};
+#endif
 
 TESTCASE (summons_should_unfollow_thread_spinning_in_linked_code)
 {
@@ -13348,11 +13361,7 @@ write_arm_summon_code (SummonCode * self,
       G_STRUCT_OFFSET (SummonSpinner, stopped));
   gum_arm_writer_put_ldr_reg_reg_offset (&cw, ARM_REG_R0, ARM_REG_R4,
       G_STRUCT_OFFSET (SummonSpinner, read_source));
-  gum_arm_writer_put_ldr_reg_address (&cw, ARM_REG_R1,
-      GUM_ADDRESS (&summon_read_buffer));
-  gum_arm_writer_put_ldr_reg_u32 (&cw, ARM_REG_R2, 1);
-  gum_arm_writer_put_ldr_reg_u32 (&cw, ARM_REG_R7, __NR_read);
-  gum_arm_writer_put_instruction (&cw, 0xef000000); /* svc #0 */
+  put_arm_read_system_call (&cw);
   gum_arm_writer_put_ldr_reg_reg_offset (&cw, ARM_REG_R3, ARM_REG_R4,
       G_STRUCT_OFFSET (SummonSpinner, stopped));
   gum_arm_writer_put_cmp_reg_imm (&cw, ARM_REG_R3, 0);
@@ -13435,11 +13444,7 @@ write_thumb_summon_code (SummonCode * self,
       G_STRUCT_OFFSET (SummonSpinner, stopped));
   gum_thumb_writer_put_ldr_reg_reg_offset (&cw, ARM_REG_R0, ARM_REG_R4,
       G_STRUCT_OFFSET (SummonSpinner, read_source));
-  gum_thumb_writer_put_ldr_reg_address (&cw, ARM_REG_R1,
-      GUM_ADDRESS (&summon_read_buffer));
-  gum_thumb_writer_put_mov_reg_u8 (&cw, ARM_REG_R2, 1);
-  gum_thumb_writer_put_mov_reg_u8 (&cw, ARM_REG_R7, __NR_read);
-  gum_thumb_writer_put_instruction (&cw, 0xdf00); /* svc #0 */
+  put_thumb_read_system_call (&cw);
   gum_thumb_writer_put_ldr_reg_reg_offset (&cw, ARM_REG_R3, ARM_REG_R4,
       G_STRUCT_OFFSET (SummonSpinner, stopped));
   gum_thumb_writer_put_cmp_reg_imm (&cw, ARM_REG_R3, 0);
@@ -13449,6 +13454,61 @@ write_thumb_summon_code (SummonCode * self,
 
   gum_thumb_writer_flush (&cw);
   gum_thumb_writer_clear (&cw);
+}
+
+static void
+put_arm_read_system_call (GumArmWriter * cw)
+{
+#ifdef HAVE_QNX
+  gum_arm_writer_put_mov_reg_reg (cw, ARM_REG_R5, ARM_REG_R4);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R1,
+      GUM_ADDRESS (&summon_read_request));
+  gum_arm_writer_put_ldr_reg_u32 (cw, ARM_REG_R2,
+      -(gint) sizeof (summon_read_request));
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R3,
+      GUM_ADDRESS (&summon_read_buffer));
+  gum_arm_writer_put_ldr_reg_u32 (cw, ARM_REG_R4,
+      -(gint) sizeof (summon_read_buffer));
+  gum_arm_writer_put_ldr_reg_u32 (cw, ARM_REG_R12, __KER_MSG_SENDV);
+  gum_arm_writer_put_instruction (cw, 0xef000000); /* svc #0 */
+  gum_arm_writer_put_nop (cw);
+  gum_arm_writer_put_mov_reg_reg (cw, ARM_REG_R4, ARM_REG_R5);
+#else
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R1,
+      GUM_ADDRESS (&summon_read_buffer));
+  gum_arm_writer_put_ldr_reg_u32 (cw, ARM_REG_R2, 1);
+  gum_arm_writer_put_ldr_reg_u32 (cw, ARM_REG_R7, __NR_read);
+  gum_arm_writer_put_instruction (cw, 0xef000000); /* svc #0 */
+#endif
+}
+
+static void
+put_thumb_read_system_call (GumThumbWriter * cw)
+{
+#ifdef HAVE_QNX
+  gum_thumb_writer_put_mov_reg_reg (cw, ARM_REG_R5, ARM_REG_R4);
+  gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_R1,
+      GUM_ADDRESS (&summon_read_request));
+  gum_thumb_writer_put_ldr_reg_u32 (cw, ARM_REG_R2,
+      -(gint) sizeof (summon_read_request));
+  gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_R3,
+      GUM_ADDRESS (&summon_read_buffer));
+  gum_thumb_writer_put_ldr_reg_u32 (cw, ARM_REG_R4,
+      -(gint) sizeof (summon_read_buffer));
+  gum_thumb_writer_put_mov_reg_u8 (cw, ARM_REG_R7, __KER_MSG_SENDV);
+  gum_thumb_writer_put_mov_reg_reg (cw, ARM_REG_R12, ARM_REG_R7);
+  gum_thumb_writer_put_instruction (cw, 0xdf00); /* svc #0 */
+  gum_thumb_writer_put_nop (cw);
+  gum_thumb_writer_put_nop (cw);
+  gum_thumb_writer_put_nop (cw);
+  gum_thumb_writer_put_mov_reg_reg (cw, ARM_REG_R4, ARM_REG_R5);
+#else
+  gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_R1,
+      GUM_ADDRESS (&summon_read_buffer));
+  gum_thumb_writer_put_mov_reg_u8 (cw, ARM_REG_R2, 1);
+  gum_thumb_writer_put_mov_reg_u8 (cw, ARM_REG_R7, __NR_read);
+  gum_thumb_writer_put_instruction (cw, 0xdf00); /* svc #0 */
+#endif
 }
 
 static gpointer

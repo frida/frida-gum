@@ -18,7 +18,12 @@
 # define GUM_HAVE_UNWIND_PC_TRANSLATION 1
 #endif
 
-#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && \
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (HAVE_QNX) && \
+    __ARM_ARCH_ISA_THUMB < 2
+# define GUM_INVALIDATE_STUB_SIZE 44
+#elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (HAVE_QNX)
+# define GUM_INVALIDATE_STUB_SIZE 40
+#elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && \
     (defined (HAVE_ANDROID) || __ARM_ARCH_ISA_THUMB < 2)
 # define GUM_INVALIDATE_STUB_SIZE 28
 #else

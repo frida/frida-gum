@@ -14,8 +14,12 @@
 #ifdef HAVE_WINDOWS
 # include <windows.h>
 #endif
-#if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+#if defined (HAVE_DARWIN) || defined (HAVE_LINUX) || defined (HAVE_QNX)
 # include <pthread.h>
+#endif
+#ifdef HAVE_QNX
+# include <limits.h>
+# include <sys/syspage.h>
 #endif
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
 # include <string.h>
@@ -51,10 +55,17 @@
 #elif defined (HAVE_ANDROID)
 # define GUM_PREFERRED_EXEC_CTX_KEY  128
 # define GUM_EXEC_CTX_KEY_LIMIT      G_MAXUINT
+#elif defined (HAVE_QNX)
+# define GUM_PREFERRED_EXEC_CTX_KEY  31
+# define GUM_EXEC_CTX_KEY_LIMIT      32
+# define GUM_LAST_TLS_KEY            (PTHREAD_KEYS_MAX - 1)
 #endif
 #if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && \
     (defined (HAVE_GLIBC) || defined (HAVE_ANDROID))
 # define GUM_HAVE_TLS_KEY_SEARCH 1
+#endif
+#if defined (GUM_HAVE_TLS_KEY_CELLS) && defined (HAVE_QNX)
+# define GUM_HAVE_PINNED_TLS_KEY_ARRAYS 1
 #endif
 #ifdef HAVE_ANDROID
 # define GUM_TLS_KEY_INDEX(k)        ((guint) ((k) & 0x7fffffff))
@@ -123,6 +134,9 @@ static void gum_thread_cell_claim_key (GumThreadCell * self,
 static gboolean gum_try_create_tls_key (GumTlsKey * key);
 static gboolean gum_thread_cell_locate (GumThreadCell * self);
 #endif
+#ifdef GUM_HAVE_PINNED_TLS_KEY_ARRAYS
+static gboolean gum_claim_last_tls_key (void);
+#endif
 #ifdef GUM_HAVE_TLS_KEY_SEARCH
 static gboolean gum_thread_cell_find_layout (GumThreadCell * self,
     GumTlsKey helper);
@@ -130,6 +144,9 @@ static const guint8 * gum_find_tls_key_value (const guint8 * start,
     gsize size, GumTlsKey key, GumTlsKey helper);
 static const GumTlsKeyData * gum_thread_cell_get_data (
     const GumThreadCell * self);
+#endif
+#ifdef GUM_HAVE_PINNED_TLS_KEY_ARRAYS
+static void gum_pin_tls_key_array (void);
 #endif
 static gpointer gum_exec_ctx_slot_get_masked_value (const GumExecCtxSlot * self,
     const GumThreadCell * cell);
@@ -145,6 +162,9 @@ static gboolean gum_segment_base_usable;
 #ifdef GUM_HAVE_RESERVED_THREAD_CELLS
 static gboolean gum_thread_cells_reserved;
 static gssize gum_thread_cells_offset;
+#endif
+#ifdef GUM_HAVE_PINNED_TLS_KEY_ARRAYS
+static gboolean gum_last_tls_key_claimed = FALSE;
 #endif
 
 void
@@ -539,6 +559,46 @@ gum_thread_cell_locate (GumThreadCell * self)
   return found;
 }
 
+#elif defined (GUM_HAVE_PINNED_TLS_KEY_ARRAYS)
+
+static gboolean
+gum_thread_cell_locate (GumThreadCell * self)
+{
+  if (!gum_claim_last_tls_key ())
+    return FALSE;
+
+  self->layout.thread_pointer_bias = 0;
+  self->layout.value_offset = self->key * sizeof (gpointer);
+  self->layout.cpupage = GPOINTER_TO_SIZE (_cpupage_ptr);
+
+  return TRUE;
+}
+
+static gboolean
+gum_claim_last_tls_key (void)
+{
+  GArray * skipped;
+  GumTlsKey candidate;
+  guint i;
+
+  if (gum_last_tls_key_claimed)
+    return TRUE;
+
+  skipped = g_array_new (FALSE, FALSE, sizeof (GumTlsKey));
+
+  while ((gum_last_tls_key_claimed = gum_try_create_tls_key (&candidate)) &&
+      candidate != GUM_LAST_TLS_KEY)
+  {
+    g_array_append_val (skipped, candidate);
+  }
+
+  for (i = 0; i != skipped->len; i++)
+    gum_tls_key_free (g_array_index (skipped, GumTlsKey, i));
+  g_array_free (skipped, TRUE);
+
+  return gum_last_tls_key_claimed;
+}
+
 #endif
 
 #if defined (GUM_HAVE_TLS_KEY_SEARCH) && defined (HAVE_GLIBC)
@@ -678,9 +738,22 @@ _gum_exec_ctx_slot_set_value (const GumExecCtxSlot * self,
 #elif defined (GUM_HAVE_RESERVED_THREAD_CELLS)
   if (self->has_layout)
     *gum_thread_cell_get_location (&self->cells[cell]) = masked_value;
+#elif defined (GUM_HAVE_PINNED_TLS_KEY_ARRAYS)
+  if (self->has_layout)
+    gum_pin_tls_key_array ();
 #endif
   gum_tls_key_set_value (self->cells[cell].key, masked_value);
 }
+
+#ifdef GUM_HAVE_PINNED_TLS_KEY_ARRAYS
+
+static void
+gum_pin_tls_key_array (void)
+{
+  gum_tls_key_set_value (GUM_LAST_TLS_KEY, NULL);
+}
+
+#endif
 
 gpointer
 _gum_exec_ctx_slot_get_value (const GumExecCtxSlot * self,
