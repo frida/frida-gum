@@ -22,6 +22,8 @@ static gchar * gum_resolve_path (const gchar * path);
 
 static void * gum_ldd_handler;
 
+extern struct r_debug _r_debug;
+
 void
 _gum_module_registry_activate (GumModuleRegistry * self)
 {
@@ -33,6 +35,12 @@ void
 _gum_module_registry_deactivate (GumModuleRegistry * self)
 {
   __ldd_deregister_eh (gum_ldd_handler);
+}
+
+struct r_debug *
+_gum_module_registry_find_r_debug (void)
+{
+  return &_r_debug;
 }
 
 static int

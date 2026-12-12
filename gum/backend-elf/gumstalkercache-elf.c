@@ -15,13 +15,21 @@
 #include "gummemory-priv.h"
 #include "gummoduleregistry-elf.h"
 
-#include <elf.h>
-#include <link.h>
+#ifdef HAVE_QNX
+# include <devctl.h>
+# include <fcntl.h>
+# include <sys/elf.h>
+# include <sys/link.h>
+# include <sys/procfs.h>
+#else
+# include <elf.h>
+# include <link.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#if !defined (HAVE_GLIBC) && !defined (HAVE_FREEBSD)
+#if defined (HAVE_LINUX) && !defined (HAVE_GLIBC)
 # include <sys/auxv.h>
 #endif
 #include <sys/stat.h>
@@ -29,6 +37,13 @@
 # include <sys/sysmacros.h>
 #endif
 #include <sys/utsname.h>
+
+#ifdef HAVE_QNX
+# define ElfW(type) Elf32_##type
+# define ELF_NOTE_GNU "GNU"
+# define NT_GNU_BUILD_ID 3
+# define PN_XNUM 0xffff
+#endif
 
 #define GUM_ELF_MAX_NOTES_SIZE 1024
 #define GUM_ELF_HEADER_SCAN_LIMIT (64 * 1024 * 1024)
@@ -94,8 +109,10 @@ struct _GumStalkerCacheModuleTracker
   guint64 module_digest;
 };
 
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 static void gum_stalker_cache_module_tracker_init_program (
     GumStalkerCacheModuleTracker * self);
+#endif
 #if defined (HAVE_GLIBC) || defined (HAVE_FREEBSD)
 static int gum_store_program_phdrs (struct dl_phdr_info * info, size_t size,
     void * data);
@@ -120,6 +137,8 @@ static gboolean gum_read_phdrs_at (const struct link_map * lm,
     GumAddress header, GumMetalArray * buffer, GumElfProgramHeaders * phdrs);
 static gboolean gum_phdrs_describe_dynamic_of (
     const GumElfProgramHeaders * phdrs, const struct link_map * lm);
+static GumAddress gum_link_map_get_bias (const struct link_map * lm,
+    const GumElfProgramHeaders * phdrs);
 static gboolean gum_read_build_id (GumAddress bias,
     const GumElfProgramHeaders * phdrs, guint8 * id);
 static gboolean gum_find_build_id_note (const guint8 * notes, gsize size,
@@ -148,7 +167,9 @@ _gum_stalker_cache_module_tracker_new (void)
   gum_metal_array_init (&self->phdrs, sizeof (ElfW(Phdr)));
   gum_metal_array_init (&self->segments, sizeof (GumStalkerCacheSegment));
 
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
   gum_stalker_cache_module_tracker_init_program (self);
+#endif
 
   return self;
 }
@@ -161,6 +182,8 @@ _gum_stalker_cache_module_tracker_free (GumStalkerCacheModuleTracker * self)
 
   g_free (self);
 }
+
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 
 static void
 gum_stalker_cache_module_tracker_init_program (
@@ -202,6 +225,8 @@ gum_stalker_cache_module_tracker_init_program (
   self->program_phdrs.items = phdrs;
   self->program_phdrs.count = count;
 }
+
+#endif
 
 #if defined (HAVE_GLIBC) || defined (HAVE_FREEBSD)
 
@@ -315,8 +340,8 @@ gum_stalker_cache_module_tracker_describe (GumStalkerCacheModuleTracker * self,
   if (!gum_stalker_cache_module_tracker_read_phdrs (self, lm, &phdrs))
     return FALSE;
 
-  gum_describe_module (GUM_ADDRESS (lm->l_addr), &phdrs, self->page_size, id,
-      &self->segments, module);
+  gum_describe_module (gum_link_map_get_bias (lm, &phdrs), &phdrs,
+      self->page_size, id, &self->segments, module);
 
   return module->size != 0;
 }
@@ -477,10 +502,30 @@ gum_phdrs_describe_dynamic_of (const GumElfProgramHeaders * phdrs,
     const ElfW(Phdr) * phdr = &phdrs->items[i];
 
     if (phdr->p_type == PT_DYNAMIC)
-      return GUM_ADDRESS (lm->l_addr) + phdr->p_vaddr == GUM_ADDRESS (lm->l_ld);
+      return gum_link_map_get_bias (lm, phdrs) + phdr->p_vaddr ==
+          GUM_ADDRESS (lm->l_ld);
   }
 
   return FALSE;
+}
+
+static GumAddress
+gum_link_map_get_bias (const struct link_map * lm,
+                       const GumElfProgramHeaders * phdrs)
+{
+#ifdef HAVE_QNX
+  guint i;
+
+  for (i = 0; i != phdrs->count; i++)
+  {
+    const ElfW(Phdr) * phdr = &phdrs->items[i];
+
+    if (phdr->p_type == PT_LOAD && phdr->p_offset == 0)
+      return lm->l_addr - phdr->p_vaddr;
+  }
+#endif
+
+  return lm->l_addr;
 }
 
 static gboolean
@@ -676,6 +721,69 @@ gum_identify_vm_entry_if_containing (const struct kinfo_vmentry * entry,
   return FALSE;
 }
 
+#elif defined (HAVE_QNX)
+
+static gboolean
+gum_identify_mapped_module (GumAddress base,
+                            guint8 * id)
+{
+  gboolean identified = FALSE;
+  gint fd, count, i;
+  procfs_mapinfo * mappings;
+  struct
+  {
+    procfs_debuginfo info;
+    gchar path[PATH_MAX];
+  } debug;
+
+  fd = open ("/proc/self/as", O_RDONLY | O_CLOEXEC);
+  if (fd == -1)
+    return FALSE;
+
+  if (devctl (fd, DCMD_PROC_MAPINFO, NULL, 0, &count) != EOK)
+    goto beach;
+
+  mappings = g_new (procfs_mapinfo, count);
+
+  if (devctl (fd, DCMD_PROC_MAPINFO, mappings,
+      count * sizeof (procfs_mapinfo), &count) == EOK)
+  {
+    for (i = 0; i != count; i++)
+    {
+      const procfs_mapinfo * mapping = &mappings[i];
+      GumMappedFile file;
+      gchar * path;
+
+      if (base < mapping->vaddr || base >= mapping->vaddr + mapping->size)
+        continue;
+
+      debug.info.vaddr = mapping->vaddr;
+      if (devctl (fd, DCMD_PROC_MAPDEBUG, &debug, sizeof (debug), NULL) != EOK)
+        break;
+
+      path = g_strconcat ("/", debug.info.path, NULL);
+
+      file.start = mapping->vaddr;
+      file.end = mapping->vaddr + mapping->size;
+      file.offset = mapping->offset;
+      file.inode = mapping->ino;
+      file.path = path;
+
+      identified = gum_identify_mapped_file (&file, id);
+
+      g_free (path);
+      break;
+    }
+  }
+
+  g_free (mappings);
+
+beach:
+  close (fd);
+
+  return identified;
+}
+
 #endif
 
 static gboolean
@@ -693,8 +801,13 @@ gum_identify_mapped_file (const GumMappedFile * file,
   identity.minor = minor (st.st_dev);
   identity.inode = st.st_ino;
   identity.size = st.st_size;
+#ifdef HAVE_QNX
+  identity.mtime_sec = st.st_mtime;
+  identity.mtime_nsec = 0;
+#else
   identity.mtime_sec = st.st_mtim.tv_sec;
   identity.mtime_nsec = st.st_mtim.tv_nsec;
+#endif
   identity.offset = file->offset;
 
   _gum_stalker_cache_hash_identity (&identity, sizeof (identity), id);

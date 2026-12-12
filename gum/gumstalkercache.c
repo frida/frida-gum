@@ -212,6 +212,7 @@ struct _GumStalkerCacheImageIdentity
 
 static void gum_ignore_module (const GumStalkerCacheModule * module,
     gpointer user_data);
+static gboolean gum_directories_are_implicit (gint mkdir_error);
 static void gum_stalker_cache_unit_free_copies (GumStalkerCacheUnit * unit);
 static guint gum_hash_unit_id (gconstpointer id);
 static gboolean gum_unit_ids_equal (gconstpointer a, gconstpointer b);
@@ -405,7 +406,8 @@ _gum_stalker_cache_new (const gchar * directory,
 {
   GumStalkerCache * self;
 
-  if (g_mkdir_with_parents (directory, 0700) != 0)
+  if (g_mkdir_with_parents (directory, 0700) != 0 &&
+      !gum_directories_are_implicit (errno))
   {
     g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
         "Unable to create cache directory: %s", g_strerror (errno));
@@ -446,6 +448,16 @@ _gum_stalker_cache_new (const gchar * directory,
   gum_metal_array_init (&self->recipes, sizeof (GumStalkerCacheRecipe *));
 
   return self;
+}
+
+static gboolean
+gum_directories_are_implicit (gint mkdir_error)
+{
+#ifdef HAVE_QNX
+  return mkdir_error == ENOSYS;
+#else
+  return FALSE;
+#endif
 }
 
 GumStalkerCache *

@@ -3465,15 +3465,19 @@ _gum_stalker_generated_code_is_thread_agnostic (void)
 gboolean
 _gum_stalker_can_cache_generated_code (GError ** error)
 {
-# ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+# ifdef HAVE_QNX
+  return TRUE;
+# else
+#  ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
   if (gum_cpu_has_thread_register ())
     return TRUE;
-# endif
+#  endif
 
   g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
       "Stalker's code cache needs thread cells, which need the TLS "
       "register (ARMv6K or newer)");
   return FALSE;
+# endif
 }
 
 #endif
@@ -8236,6 +8240,7 @@ gum_cache_image_write_trampolines (const GumCacheRecipe * recipe,
 
   gum_arm_writer_init (&aw, stubs->arm_trampoline);
   aw.pc = 0;
+  aw.cpu_features = recipe->code_features;
   gum_exec_ctx_write_arm_load_frame_from_cell (layout, &aw, ARM_REG_R3);
   gum_arm_writer_put_str_reg_reg_offset (&aw, ARM_REG_LR, ARM_REG_R3,
       G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));

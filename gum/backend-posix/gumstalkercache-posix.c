@@ -6,6 +6,10 @@
 
 #include "gumstalkercache-priv.h"
 
+#ifdef HAVE_QNX
+# include "gummemory-priv.h"
+# include "gummetalhash.h"
+#endif
 #if defined (HAVE_DARWIN)
 # include "gum/gumdarwin.h"
 #elif defined (HAVE_LINUX)
@@ -14,6 +18,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#ifdef HAVE_QNX
+# include <signal.h>
+#endif
 #include <string.h>
 #include <unistd.h>
 #include <sys/file.h>
@@ -30,6 +37,26 @@
 # define GUM_PROTECT_PAGES mprotect
 #endif
 
+#ifdef HAVE_QNX
+# define GUM_LOCK_COMPANION_SUFFIX ".lock"
+
+typedef struct _GumLockCompanion GumLockCompanion;
+
+struct _GumLockCompanion
+{
+  gint * owner_word;
+  gchar path[GUM_STALKER_CACHE_FS_PATH_MAX];
+};
+
+static void gum_remember_lock_companion (GumStalkerCacheFsHandle handle,
+    const gchar * guarded_path);
+static void gum_forget_lock_companion (GumStalkerCacheFsHandle handle);
+static void gum_lock_owner_word (gint * owner_word);
+static void gum_unlock_owner_word (gint * owner_word);
+static gint * gum_obtain_owner_word (GumStalkerCacheFsHandle handle);
+static gint * gum_map_owner_word (const gchar * path);
+static gboolean gum_process_is_gone (gint pid);
+#endif
 static gboolean gum_system_maps_files_executable (
     GumStalkerCacheFsHandle handle);
 static gboolean gum_probe_executable_mapping (GumStalkerCacheFsHandle handle);
@@ -42,6 +69,7 @@ _gum_stalker_cache_fs_open (const gchar * path,
                             GumStalkerCacheFsMode mode)
 {
   gint flags;
+  GumStalkerCacheFsHandle handle;
 
   switch (mode)
   {
@@ -60,26 +88,173 @@ _gum_stalker_cache_fs_open (const gchar * path,
       break;
   }
 
-  return open (path, flags | O_CLOEXEC, 0600);
+  handle = open (path, flags | O_CLOEXEC, 0600);
+#ifdef HAVE_QNX
+  if (handle != GUM_STALKER_CACHE_FS_INVALID_HANDLE &&
+      mode == GUM_STALKER_CACHE_FS_UPDATE)
+  {
+    gum_remember_lock_companion (handle, path);
+  }
+#endif
+
+  return handle;
 }
 
 void
 _gum_stalker_cache_fs_close (GumStalkerCacheFsHandle handle)
 {
+#ifdef HAVE_QNX
+  gum_forget_lock_companion (handle);
+#endif
   close (handle);
 }
 
 void
 _gum_stalker_cache_fs_lock (GumStalkerCacheFsHandle handle)
 {
+#ifdef HAVE_QNX
+  if (flock (handle, LOCK_EX) != 0 && errno == ENOSYS)
+    gum_lock_owner_word (gum_obtain_owner_word (handle));
+#else
   flock (handle, LOCK_EX);
+#endif
 }
 
 void
 _gum_stalker_cache_fs_unlock (GumStalkerCacheFsHandle handle)
 {
+#ifdef HAVE_QNX
+  if (flock (handle, LOCK_UN) != 0 && errno == ENOSYS)
+    gum_unlock_owner_word (gum_obtain_owner_word (handle));
+#else
   flock (handle, LOCK_UN);
+#endif
 }
+
+#ifdef HAVE_QNX
+
+static GMutex gum_lock_companions_mutex;
+static GumMetalHashTable * gum_lock_companions = NULL;
+
+static void
+gum_remember_lock_companion (GumStalkerCacheFsHandle handle,
+                             const gchar * guarded_path)
+{
+  GumLockCompanion * companion;
+  gsize stem_length;
+
+  companion = gum_internal_calloc (1, sizeof (GumLockCompanion));
+  stem_length = strrchr (guarded_path, '.') - guarded_path;
+  memcpy (companion->path, guarded_path, stem_length);
+  strcpy (companion->path + stem_length, GUM_LOCK_COMPANION_SUFFIX);
+
+  g_mutex_lock (&gum_lock_companions_mutex);
+  if (gum_lock_companions == NULL)
+    gum_lock_companions = gum_metal_hash_table_new (NULL, NULL);
+  gum_metal_hash_table_insert (gum_lock_companions, GINT_TO_POINTER (handle),
+      companion);
+  g_mutex_unlock (&gum_lock_companions_mutex);
+}
+
+static void
+gum_forget_lock_companion (GumStalkerCacheFsHandle handle)
+{
+  GumLockCompanion * companion = NULL;
+
+  g_mutex_lock (&gum_lock_companions_mutex);
+  if (gum_lock_companions != NULL)
+  {
+    companion = gum_metal_hash_table_lookup (gum_lock_companions,
+        GINT_TO_POINTER (handle));
+    gum_metal_hash_table_remove (gum_lock_companions,
+        GINT_TO_POINTER (handle));
+    if (gum_metal_hash_table_size (gum_lock_companions) == 0)
+    {
+      gum_metal_hash_table_unref (gum_lock_companions);
+      gum_lock_companions = NULL;
+    }
+  }
+  g_mutex_unlock (&gum_lock_companions_mutex);
+
+  if (companion == NULL)
+    return;
+
+  if (companion->owner_word != NULL)
+    munmap (companion->owner_word, sizeof (gint));
+  gum_internal_free (companion);
+}
+
+static void
+gum_lock_owner_word (gint * owner_word)
+{
+  const gint self = getpid ();
+
+  while (TRUE)
+  {
+    gint owner = 0;
+
+    if (__atomic_compare_exchange_n (owner_word, &owner, self, FALSE,
+        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    {
+      break;
+    }
+
+    if (gum_process_is_gone (owner) &&
+        __atomic_compare_exchange_n (owner_word, &owner, self, FALSE,
+            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    {
+      break;
+    }
+
+    g_usleep (1000);
+  }
+}
+
+static void
+gum_unlock_owner_word (gint * owner_word)
+{
+  __atomic_store_n (owner_word, 0, __ATOMIC_RELEASE);
+}
+
+static gint *
+gum_obtain_owner_word (GumStalkerCacheFsHandle handle)
+{
+  GumLockCompanion * companion;
+  gint * owner_word;
+
+  g_mutex_lock (&gum_lock_companions_mutex);
+  companion = gum_metal_hash_table_lookup (gum_lock_companions,
+      GINT_TO_POINTER (handle));
+  if (companion->owner_word == NULL)
+    companion->owner_word = gum_map_owner_word (companion->path);
+  owner_word = companion->owner_word;
+  g_mutex_unlock (&gum_lock_companions_mutex);
+
+  return owner_word;
+}
+
+static gint *
+gum_map_owner_word (const gchar * path)
+{
+  gint fd;
+  gint * owner_word;
+
+  fd = open (path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  ftruncate (fd, sizeof (gint));
+  owner_word = mmap (NULL, sizeof (gint), PROT_READ | PROT_WRITE, MAP_SHARED,
+      fd, 0);
+  close (fd);
+
+  return owner_word;
+}
+
+static gboolean
+gum_process_is_gone (gint pid)
+{
+  return kill (pid, 0) != 0 && errno == ESRCH;
+}
+
+#endif
 
 gboolean
 _gum_stalker_cache_fs_read (GumStalkerCacheFsHandle handle,
@@ -264,6 +439,8 @@ _gum_stalker_cache_fs_sync (GumStalkerCacheFsHandle handle)
   if (fcntl (handle, F_FULLFSYNC) == 0)
     return TRUE;
   return fsync (handle) == 0;
+#elif defined (HAVE_QNX)
+  return fdatasync (handle) == 0 || errno == ENOSYS;
 #else
   return fdatasync (handle) == 0;
 #endif
