@@ -687,6 +687,10 @@ static void gum_exec_ctx_write_arm_load_frame_from_cell (
     const GumThreadCellLayout * layout, GumArmWriter * cw, arm_reg reg);
 static void gum_exec_ctx_write_thumb_load_frame_from_cell (
     const GumThreadCellLayout * layout, GumThumbWriter * cw, arm_reg reg);
+static void gum_exec_ctx_write_thumb_load_frame_from_cell_in_arm (
+    const GumThreadCellLayout * layout, GumThumbWriter * cw, arm_reg reg);
+static void gum_exec_ctx_write_thumb2_load_frame_from_cell (
+    const GumThreadCellLayout * layout, GumThumbWriter * cw, arm_reg reg);
 #endif
 static void gum_exec_ctx_write_arm_embed_frame (GumExecCtx * ctx,
     GumArmWriter * cw, arm_reg reg);
@@ -731,6 +735,12 @@ static void gum_exec_ctx_thumb_load_real_register_into (GumExecCtx * ctx,
 
 static void gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
     GumThumbWriter * cw);
+#if (defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) || \
+    defined (GUM_HAVE_STALKER_CACHE)) && __ARM_ARCH_ISA_THUMB < 2
+static void gum_write_thumb_cell_invalidate_stub_in_arm (
+    const GumThreadCellLayout * layout, GumThumbWriter * cw,
+    GumAddress invalidator);
+#endif
 static void gum_exec_block_write_thumb_invalidate_stub_in_arm (
     GumExecBlock * block, GumThumbWriter * cw);
 static void gum_exec_block_write_arm_invalidate_stub (GumExecBlock * block,
@@ -751,6 +761,8 @@ static void gum_cache_image_write_invalidator (GumExecCtx * ctx,
 static void gum_cache_image_write_trampolines (const GumCacheRecipe * recipe,
     GumCacheImageTemplates * templates);
 static gboolean gum_encode_arm_bl (guint32 * insn, GumAddress pc,
+    GumAddress target);
+static gboolean gum_encode_arm_blx (guint32 * insn, GumAddress pc,
     GumAddress target);
 static gboolean gum_encode_thumb_bl (guint32 * insn, GumAddress pc,
     GumAddress target);
@@ -6650,6 +6662,42 @@ gum_exec_ctx_write_thumb_load_frame_from_cell (
     GumThumbWriter * cw,
     arm_reg reg)
 {
+  if ((cw->cpu_features & GUM_CPU_THUMB2) == 0)
+  {
+    gum_thumb_writer_put_arm_veneer_entry (cw);
+    gum_exec_ctx_write_thumb_load_frame_from_cell_in_arm (layout, cw, reg);
+    gum_thumb_writer_put_arm_instruction (cw,
+        0xe51ff004); /* ldr pc, [pc, #-4] */
+    _gum_thumb_writer_put_address (cw, (cw->pc + 4) | 1);
+    return;
+  }
+
+  gum_exec_ctx_write_thumb2_load_frame_from_cell (layout, cw, reg);
+}
+
+static void
+gum_exec_ctx_write_thumb_load_frame_from_cell_in_arm (
+    const GumThreadCellLayout * layout,
+    GumThumbWriter * cw,
+    arm_reg reg)
+{
+  GumArmWriter aw;
+
+  gum_arm_writer_init (&aw, cw->code);
+  aw.pc = cw->pc;
+  aw.cpu_features = cw->cpu_features;
+  gum_exec_ctx_write_arm_load_frame_from_cell (layout, &aw, reg);
+  gum_arm_writer_flush (&aw);
+  gum_thumb_writer_skip (cw, gum_arm_writer_offset (&aw));
+  gum_arm_writer_clear (&aw);
+}
+
+static void
+gum_exec_ctx_write_thumb2_load_frame_from_cell (
+    const GumThreadCellLayout * layout,
+    GumThumbWriter * cw,
+    arm_reg reg)
+{
   gum_thumb_writer_put_mrc (cw, 15, 0, reg, 13, 0, 3);
 # if defined (HAVE_GLIBC)
   gum_thumb_writer_put_subw_reg_reg_imm (cw, reg, reg,
@@ -7510,9 +7558,20 @@ gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
   const GumExecCtxSlot * slot = block->store->ctx_slot;
 
+# if __ARM_ARCH_ISA_THUMB < 2
+  if (slot->has_layout && (cw->cpu_features & GUM_CPU_THUMB2) == 0)
+  {
+    gum_write_thumb_cell_invalidate_stub_in_arm (
+        &slot->cells[GUM_EXEC_CTX_CELL].layout, cw, GUM_ADDRESS (
+            block->code_slab->invalidators[GUM_INVALIDATOR_THUMB]));
+    gum_thumb_writer_put_bytes (cw, (guint8 *) &block, sizeof (GumExecBlock *));
+    return;
+  }
+# endif
+
   if (slot->has_layout)
   {
-    gum_exec_ctx_write_thumb_load_frame_from_cell (
+    gum_exec_ctx_write_thumb2_load_frame_from_cell (
         &slot->cells[GUM_EXEC_CTX_CELL].layout, cw, ARM_REG_R3);
     gum_thumb_writer_put_instruction_wide (cw, 0xf8c3,
         0xe000 | G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr)); /* str.w lr */
@@ -7543,6 +7602,37 @@ gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
   while (gum_thumb_writer_offset (cw) != GUM_INVALIDATE_STUB_SIZE)
     gum_thumb_writer_put_nop (cw);
 }
+
+#if (defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) || \
+    defined (GUM_HAVE_STALKER_CACHE)) && __ARM_ARCH_ISA_THUMB < 2
+
+static void
+gum_write_thumb_cell_invalidate_stub_in_arm (const GumThreadCellLayout * layout,
+                                             GumThumbWriter * cw,
+                                             GumAddress invalidator)
+{
+  GumArmWriter aw;
+
+  g_assert ((cw->pc & 3) == 0);
+
+  gum_thumb_writer_put_instruction (cw, 0x4778); /* bx pc      */
+  gum_thumb_writer_put_instruction (cw, 0x46c0); /* mov r8, r8 */
+
+  gum_arm_writer_init (&aw, cw->code);
+  aw.pc = cw->pc;
+  aw.cpu_features = cw->cpu_features;
+  gum_exec_ctx_write_arm_load_frame_from_cell (layout, &aw, ARM_REG_R3);
+  gum_arm_writer_put_str_reg_reg_offset (&aw, ARM_REG_LR, ARM_REG_R3,
+      G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
+  while (gum_arm_writer_offset (&aw) + 4 != GUM_INVALIDATE_STUB_SIZE - 8)
+    gum_arm_writer_put_nop (&aw);
+  gum_arm_writer_put_blx_imm (&aw, invalidator & ~1);
+  gum_arm_writer_flush (&aw);
+  gum_thumb_writer_skip (cw, gum_arm_writer_offset (&aw));
+  gum_arm_writer_clear (&aw);
+}
+
+#endif
 
 static void
 gum_exec_block_write_thumb_invalidate_stub_in_arm (GumExecBlock * block,
@@ -7996,12 +8086,37 @@ gum_cache_image_write_trampolines (const GumCacheRecipe * recipe,
   gum_thumb_writer_init (&tw, stubs->thumb_trampoline);
   tw.pc = 0;
   tw.cpu_features = recipe->code_features;
-  gum_exec_ctx_write_thumb_load_frame_from_cell (layout, &tw, ARM_REG_R3);
+#if __ARM_ARCH_ISA_THUMB >= 2
+  stubs->thumb_stub_state = GUM_THUMB_STUB_IN_THUMB;
+  gum_exec_ctx_write_thumb2_load_frame_from_cell (layout, &tw, ARM_REG_R3);
   gum_thumb_writer_put_instruction_wide (&tw, 0xf8c3,
       0xe000 | G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr)); /* str.w lr */
+#else
+  if ((recipe->code_features & GUM_CPU_THUMB2) == 0)
+  {
+    stubs->thumb_stub_state = GUM_THUMB_STUB_IN_ARM;
+    gum_write_thumb_cell_invalidate_stub_in_arm (layout, &tw, 0);
+    gum_thumb_writer_put_instruction_wide (&tw, 0, 0);
+  }
+  else
+  {
+    stubs->thumb_stub_state = GUM_THUMB_STUB_IN_THUMB;
+    gum_exec_ctx_write_thumb2_load_frame_from_cell (layout, &tw, ARM_REG_R3);
+    gum_thumb_writer_put_instruction_wide (&tw, 0xf8c3,
+        0xe000 | G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr)); /* str.w lr */
+  }
+#endif
+#if __ARM_ARCH_ISA_THUMB >= 2
   while (gum_thumb_writer_offset (&tw) != GUM_STALKER_TRAMPOLINE_SIZE - 8)
     gum_thumb_writer_put_nop (&tw);
   gum_thumb_writer_put_instruction_wide (&tw, 0xf8df, 0xf000); /* ldr pc */
+#else
+  while (gum_thumb_writer_offset (&tw) != GUM_INVALIDATE_STUB_SIZE)
+    gum_thumb_writer_put_nop (&tw);
+  gum_thumb_writer_put_arm_veneer_entry (&tw);
+  gum_thumb_writer_put_arm_instruction (&tw,
+      0xe51ff004); /* ldr pc, [pc, #-4] */
+#endif
   gum_thumb_writer_put_instruction_wide (&tw, 0, 0);
   gum_thumb_writer_flush (&tw);
   g_assert (gum_thumb_writer_offset (&tw) == GUM_STALKER_TRAMPOLINE_SIZE);
@@ -8056,7 +8171,17 @@ _gum_cache_image_put_trampoline (const GumCacheImageTemplates * self,
   guint8 trampoline[GUM_STALKER_TRAMPOLINE_SIZE];
   guint32 bl;
 
-  if ((mode & GUM_EXEC_BLOCK_THUMB) != 0)
+  if ((mode & GUM_EXEC_BLOCK_THUMB) != 0 &&
+      stubs->thumb_stub_state == GUM_THUMB_STUB_IN_ARM)
+  {
+    memcpy (trampoline, stubs->thumb_trampoline, sizeof (trampoline));
+    if (!gum_encode_arm_blx (&bl, pc + call,
+        helpers + self->helpers[GUM_HELPER_THUMB_INVALIDATOR]))
+    {
+      return FALSE;
+    }
+  }
+  else if ((mode & GUM_EXEC_BLOCK_THUMB) != 0)
   {
     memcpy (trampoline, stubs->thumb_trampoline, sizeof (trampoline));
     if (!gum_encode_thumb_bl (&bl, pc + call,
@@ -8093,6 +8218,22 @@ gum_encode_arm_bl (guint32 * insn,
     return FALSE;
 
   *insn = GUINT32_TO_LE (0xeb000000 | ((distance >> 2) & 0x00ffffff));
+
+  return TRUE;
+}
+
+static gboolean
+gum_encode_arm_blx (guint32 * insn,
+                    GumAddress pc,
+                    GumAddress target)
+{
+  const gint64 distance = (gint64) target - (gint64) (pc + 8);
+
+  if (!GUM_IS_WITHIN_INT26_RANGE (distance))
+    return FALSE;
+
+  *insn = GUINT32_TO_LE (0xfa000000 | (((distance >> 1) & 1) << 24) |
+      ((distance >> 2) & 0x00ffffff));
 
   return TRUE;
 }
