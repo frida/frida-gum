@@ -47,6 +47,7 @@ static void gum_code_store_summon_blocks (GumCodeStore * store);
 static void gum_code_store_summon_blocks_on_thread (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 static void gum_code_store_patch_summons (GumCodeStore * store);
+static void gum_code_store_start_departure_hold_clock (GumCodeStore * store);
 static void gum_code_store_ensure_data_capacity (GumCodeStore * store,
     gsize size);
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -633,6 +634,22 @@ gum_code_store_patch_summons (GumCodeStore * store)
 
   for (slab = &store->code_slab->slab; slab != NULL; slab = slab->next)
     _gum_stalker_freeze (store->stalker, gum_slab_start (slab), slab->offset);
+
+  gum_code_store_start_departure_hold_clock (store);
+}
+
+static void
+gum_code_store_start_departure_hold_clock (GumCodeStore * store)
+{
+  gint unsummoned;
+
+  unsummoned = g_atomic_int_get (&store->unsummoned_departure_holds);
+  if (unsummoned == 0)
+    return;
+
+  g_atomic_int_set (&store->departure_hold_expiry,
+      (guint) (g_get_monotonic_time () / 1000) + GUM_DEPARTURE_HOLD_MSEC);
+  g_atomic_int_add (&store->unsummoned_departure_holds, -unsummoned);
 }
 
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -688,8 +705,7 @@ _gum_code_store_hold_departure (GumCodeStore * store)
 void
 _gum_code_store_renew_departure_hold (GumCodeStore * store)
 {
-  g_atomic_int_set (&store->departure_hold_expiry,
-      (guint) (g_get_monotonic_time () / 1000) + GUM_DEPARTURE_HOLD_MSEC);
+  g_atomic_int_inc (&store->unsummoned_departure_holds);
 }
 
 void
@@ -705,6 +721,9 @@ _gum_code_store_is_holding_departures (GumCodeStore * store)
 
   if (g_atomic_int_get (&store->held_departures) == 0)
     return FALSE;
+
+  if (g_atomic_int_get (&store->unsummoned_departure_holds) != 0)
+    return TRUE;
 
   expiry = g_atomic_int_get (&store->departure_hold_expiry);
   now = g_get_monotonic_time () / 1000;

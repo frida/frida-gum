@@ -134,6 +134,7 @@ struct _GumCodeStore
   GumSpinlock code_lock;
   volatile gint summon_requested;
   volatile gint held_departures;
+  volatile gint unsummoned_departure_holds;
   volatile gint departure_hold_expiry;
   GumStoreRange * range;
   gsize unit_size;

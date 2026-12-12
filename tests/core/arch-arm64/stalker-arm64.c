@@ -5571,6 +5571,7 @@ TESTCASE (departure_hold_should_expire_while_thread_is_suspended)
   while (_gum_stalker_is_holding_departures (fixture->stalker) &&
       g_get_monotonic_time () < deadline)
   {
+    gum_stalker_garbage_collect (fixture->stalker);
     g_usleep (1000);
   }
   g_assert_false (_gum_stalker_is_holding_departures (fixture->stalker));
