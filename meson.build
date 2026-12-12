@@ -244,6 +244,7 @@ if cc.compiles('#include <asm/prctl.h>', name: 'asm/prctl.h is available')
 endif
 
 functions = [
+  ['getauxval', ['sys/auxv.h']],
   ['madvise', []],
   ['posix_madvise', []],
   ['posix_spawnattr_init', ['spawn.h']]

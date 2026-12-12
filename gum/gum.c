@@ -45,9 +45,12 @@
 # include <sys/auxv.h>
 # include <machine/elf.h>
 #endif
-#if defined (HAVE_ARM) && __ARM_ARCH_ISA_THUMB < 2 && \
-    defined (HAVE_SYS_AUXV_H)
-# include <sys/auxv.h>
+#if defined (HAVE_ARM) && __ARM_ARCH_ISA_THUMB < 2
+# if defined (HAVE_GETAUXVAL)
+#  include <sys/auxv.h>
+# elif defined (HAVE_QNX)
+#  include <sys/syspage.h>
+# endif
 #endif
 
 #define DEBUG_HEAP_LEAKS 0
@@ -876,13 +879,16 @@ gum_do_query_cpu_features (void)
 
 #if __ARM_ARCH_ISA_THUMB >= 2
   features |= GUM_CPU_THUMB2;
-#elif defined (HAVE_SYS_AUXV_H)
+#elif defined (HAVE_GETAUXVAL)
   {
     const gchar * platform = (const gchar *) getauxval (AT_PLATFORM);
 
     if (platform != NULL && platform[0] == 'v' && atoi (platform + 1) >= 7)
       features |= GUM_CPU_THUMB2;
   }
+#elif defined (HAVE_QNX)
+  if ((SYSPAGE_ENTRY (cpuinfo)->flags & ARM_CPU_FLAG_V7) != 0)
+    features |= GUM_CPU_THUMB2;
 #endif
 
 #ifdef __ARM_VFPV2__

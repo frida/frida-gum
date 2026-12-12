@@ -32,7 +32,7 @@
 # include <sys/kercalls.h>
 # include <sys/neutrino.h>
 #endif
-#if __ARM_ARCH < 7 && defined (HAVE_SYS_AUXV_H)
+#if __ARM_ARCH < 7 && defined (HAVE_GETAUXVAL)
 # include <sys/auxv.h>
 #endif
 
@@ -1843,7 +1843,7 @@ TESTCASE (generated_code_should_only_rely_on_cells_outliving_follow)
 static gboolean
 cpu_has_thread_register (void)
 {
-# ifdef HAVE_SYS_AUXV_H
+# ifdef HAVE_GETAUXVAL
   return (getauxval (AT_HWCAP) & (1U << 15)) != 0;
 # else
   return FALSE;

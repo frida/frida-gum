@@ -35,7 +35,7 @@
 #if defined (HAVE_DARWIN) && defined (HAVE_I386)
 # include <sys/sysctl.h>
 #endif
-#if defined (HAVE_ARM) && __ARM_ARCH < 7 && defined (HAVE_SYS_AUXV_H)
+#if defined (HAVE_ARM) && __ARM_ARCH < 7 && defined (HAVE_GETAUXVAL)
 # include <sys/auxv.h>
 #endif
 #ifdef HAVE_LINUX
@@ -11722,7 +11722,7 @@ assert_cache_refusal_is_explained (const GError * error)
 static gboolean
 cpu_has_thread_register (void)
 {
-# ifdef HAVE_SYS_AUXV_H
+# ifdef HAVE_GETAUXVAL
   return (getauxval (AT_HWCAP) & (1U << 15)) != 0;
 # else
   return FALSE;

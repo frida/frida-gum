@@ -4080,10 +4080,12 @@ gum_cpu_implements_armv7 (void)
 {
 #if __ARM_ARCH >= 7
   return TRUE;
-#elif defined (HAVE_SYS_AUXV_H)
+#elif defined (HAVE_GETAUXVAL)
   const gchar * platform = (const gchar *) getauxval (AT_PLATFORM);
 
   return platform != NULL && platform[0] == 'v' && atoi (platform + 1) >= 7;
+#elif defined (HAVE_QNX)
+  return (SYSPAGE_ENTRY (cpuinfo)->flags & ARM_CPU_FLAG_V7) != 0;
 #else
   return FALSE;
 #endif
@@ -4094,7 +4096,7 @@ gum_cpu_has_thread_register (void)
 {
 #if __ARM_ARCH >= 7
   return TRUE;
-#elif defined (HAVE_SYS_AUXV_H)
+#elif defined (HAVE_GETAUXVAL)
   return (getauxval (AT_HWCAP) & GUM_HWCAP_TLS) != 0;
 #else
   return FALSE;
