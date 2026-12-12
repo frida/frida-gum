@@ -54,6 +54,7 @@
 #else
 # define GUM_ARM_ENTRY_NOP 0xe1a00000
 #endif
+#define GUM_ARM_ENTRY_TO_BODY     0xeaffffff
 #define GUM_ARM_ENTRY_TO_VENEER   0xeafffffc
 #define GUM_CACHE_IMAGE_SPAN_SIZE (16 * 1024 * 1024)
 #if __ARM_ARCH_ISA_THUMB >= 2
@@ -61,6 +62,7 @@
 #else
 # define GUM_THUMB_ENTRY_NOP      0x46c0
 #endif
+#define GUM_THUMB_ENTRY_TO_BODY   0xe7ff
 #define GUM_THUMB_ENTRY_TO_VENEER \
     (0xe000 | (0x800 - ((GUM_ENTRY_VENEER_SIZE + 4) / 2)))
 
@@ -720,6 +722,10 @@ static void gum_exec_block_write_thumb_invalidate_stub_in_arm (
     GumExecBlock * block, GumThumbWriter * cw);
 static void gum_exec_block_write_arm_invalidate_stub (GumExecBlock * block,
     GumArmWriter * cw);
+static guint32 gum_exec_block_compute_arm_resting_entry (
+    GumExecBlock * block);
+static guint16 gum_exec_block_compute_thumb_resting_entry (
+    GumExecBlock * block);
 static gpointer gum_exec_block_encode_instruction_pointer (
     const GumExecBlock * block, gpointer ptr);
 
@@ -4503,7 +4509,8 @@ gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
   output.writer.arm = cw;
   output.encoding = GUM_INSTRUCTION_DEFAULT;
 
-  gum_arm_writer_put_instruction (cw, GUM_ARM_ENTRY_NOP);
+  gum_arm_writer_put_instruction (cw,
+      gum_exec_block_compute_arm_resting_entry (block));
 
   gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R3);
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
@@ -4591,7 +4598,8 @@ gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
   output.writer.thumb = cw;
   output.encoding = GUM_INSTRUCTION_SPECIAL;
 
-  gum_thumb_writer_put_instruction (cw, GUM_THUMB_ENTRY_NOP);
+  gum_thumb_writer_put_instruction (cw,
+      gum_exec_block_compute_thumb_resting_entry (block));
 
   gum_exec_ctx_write_thumb_load_frame (ctx, cw, ARM_REG_R3);
   gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
@@ -7415,13 +7423,13 @@ _gum_exec_block_route_entry (GumExecBlock * block,
 
     entry_word = (body_head << 16) | ((target != NULL)
         ? GUM_THUMB_ENTRY_TO_VENEER
-        : GUM_THUMB_ENTRY_NOP);
+        : gum_exec_block_compute_thumb_resting_entry (block));
   }
   else
   {
     entry_word = (target != NULL)
         ? GUM_ARM_ENTRY_TO_VENEER
-        : GUM_ARM_ENTRY_NOP;
+        : gum_exec_block_compute_arm_resting_entry (block);
   }
 
   if (target != NULL)
@@ -7433,6 +7441,22 @@ _gum_exec_block_route_entry (GumExecBlock * block,
   _gum_code_store_update_field (store, slab,
       _gum_exec_block_get_patch_point (block), GUINT32_TO_LE (entry_word),
       mode, batch);
+}
+
+static guint32
+gum_exec_block_compute_arm_resting_entry (GumExecBlock * block)
+{
+  return _gum_code_store_is_shareable (block->store)
+      ? GUM_ARM_ENTRY_TO_BODY
+      : GUM_ARM_ENTRY_NOP;
+}
+
+static guint16
+gum_exec_block_compute_thumb_resting_entry (GumExecBlock * block)
+{
+  return _gum_code_store_is_shareable (block->store)
+      ? GUM_THUMB_ENTRY_TO_BODY
+      : GUM_THUMB_ENTRY_NOP;
 }
 
 static gpointer
