@@ -233,6 +233,7 @@ static void gum_exec_ctx_seed_scratch_shadow_from_cpu_context (
     GumExecCtx * ctx, const GumCpuContext * cpu_context);
 static void gum_exec_ctx_seed_scratch_shadow (GumExecCtx * ctx,
     const guint32 * scratch_values);
+static void gum_exec_ctx_complete_activation (GumExecCtx * ctx);
 static gboolean gum_mask_has_all_scratch_regs (guint16 mask);
 
 static const arm_reg gum_scratch_regs[GUM_SCRATCH_REG_COUNT] = {
@@ -333,6 +334,7 @@ struct _GumGeneratorContext
   GumThumbWriter * thumb_writer;
   GumThumbWriter * thumb_slow_writer;
 
+  gconstpointer activation_target;
   gpointer continuation_real_address;
   arm_reg user_data_reg;
   guint16 borrowed_regs;
@@ -600,14 +602,18 @@ static void gum_exec_ctx_rewrite_block (GumExecCtx * ctx,
 static void gum_exec_ctx_write_scratch_slab (GumExecCtx * ctx,
     GumExecBlock * block, guint * input_size, guint * output_size);
 static void gum_exec_ctx_compile_block (GumExecCtx * ctx, GumExecBlock * block,
-    gconstpointer input_code, gpointer output_code, GumAddress output_pc,
-    guint * input_size, guint * output_size);
+    GumExecBlock * replaced, gconstpointer input_code, gpointer output_code,
+    GumAddress output_pc, guint * input_size, guint * output_size);
+static gconstpointer gum_exec_ctx_query_activation_target (GumExecCtx * ctx,
+    GumExecBlock * block, GumExecBlock * replaced);
 static void gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
-    GumExecBlock * block, gconstpointer input_code, gpointer output_code,
-    GumAddress output_pc, guint * input_size, guint * output_size);
+    GumExecBlock * block, GumExecBlock * replaced, gconstpointer input_code,
+    gpointer output_code, GumAddress output_pc, guint * input_size,
+    guint * output_size);
 static void gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
-    GumExecBlock * block, gconstpointer input_code, gpointer output_code,
-    GumAddress output_pc, guint * input_size, guint * output_size);
+    GumExecBlock * block, GumExecBlock * replaced, gconstpointer input_code,
+    gpointer output_code, GumAddress output_pc, guint * input_size,
+    guint * output_size);
 static void gum_pad_thumb_code_to_word (GumThumbWriter * cw);
 static void gum_exec_ctx_maybe_emit_compile_event (GumExecCtx * ctx,
     GumExecBlock * block);
@@ -810,6 +816,8 @@ static void gum_exec_block_write_thumb_linked_call (GumExecBlock * block,
     GumGeneratorContext * gc);
 static gboolean gum_exec_block_can_link_call (GumExecBlock * block,
     const GumBranchTarget * target, GumGeneratorContext * gc);
+static gboolean gum_exec_block_excludes_call (GumExecBlock * block,
+    gconstpointer address, GumGeneratorContext * gc);
 static gboolean gum_exec_block_can_look_up_call (GumExecBlock * block,
     const GumBranchTarget * target, GumGeneratorContext * gc);
 static void gum_exec_block_write_arm_call_lookup (GumExecBlock * block,
@@ -2557,6 +2565,10 @@ _gum_stalker_do_activate (GumStalker * self,
   ctx->unfollow_called_while_still_following = FALSE;
   ctx->activation_target = target;
 
+  gum_spinlock_acquire (&ctx->store->code_lock);
+  _gum_code_store_await_activation (ctx->store, ctx, target);
+  _gum_code_store_unlock (ctx->store);
+
   if (!_gum_code_store_contains (ctx->store, ret_addr))
   {
     gpointer code_address;
@@ -2595,7 +2607,7 @@ _gum_stalker_do_deactivate (GumStalker * self,
     return ret_addr;
 
   ctx->unfollow_called_while_still_following = TRUE;
-  ctx->activation_target = NULL;
+  gum_exec_ctx_complete_activation (ctx);
 
   if (_gum_code_store_contains (ctx->store, ret_addr))
   {
@@ -2605,6 +2617,17 @@ _gum_stalker_do_deactivate (GumStalker * self,
   }
 
   return ret_addr;
+}
+
+static void
+gum_exec_ctx_complete_activation (GumExecCtx * ctx)
+{
+  GumCodeStore * store = ctx->store;
+
+  gum_spinlock_acquire (&store->code_lock);
+  ctx->activation_target = NULL;
+  _gum_code_store_forget_activation (store, ctx);
+  _gum_code_store_unlock (store);
 }
 
 static void
@@ -2826,6 +2849,7 @@ gum_stalker_do_invalidate (GumExecCtx * ctx,
   block = _gum_address_map_lookup (&store->mappings, address);
   if (block != NULL)
     gum_stalker_invalidate_block (ctx, block, activation);
+  _gum_code_store_forget_detached_block (store, address);
 
 #ifdef GUM_HAVE_STALKER_CACHE
   image_block = _gum_code_store_lookup_image_block (store, address);
@@ -4123,10 +4147,13 @@ static gboolean
 gum_exec_ctx_may_now_backpatch (GumExecCtx * ctx,
                                 GumExecBlock * target_block)
 {
+  const GumExecBlockFlags unlinkable_flags =
+      GUM_EXEC_BLOCK_ACTIVATION_TARGET | GUM_EXEC_BLOCK_DETACHED;
+
   if (g_atomic_int_get (&ctx->state) != GUM_EXEC_CTX_ACTIVE)
     return FALSE;
 
-  if ((target_block->flags & GUM_EXEC_BLOCK_ACTIVATION_TARGET) != 0)
+  if ((g_atomic_int_get (&target_block->flags) & unlinkable_flags) != 0)
     return FALSE;
 
   if (target_block->recycle_count < ctx->stalker->trust_threshold)
@@ -4210,13 +4237,19 @@ gum_exec_ctx_switch_block (GumExecCtx * ctx,
   }
   else
   {
+    const gboolean reached_activation_target =
+        start_address == ctx->activation_target;
+
+    if (reached_activation_target)
+      gum_exec_ctx_complete_activation (ctx);
+
     ctx->current_block = gum_exec_ctx_obtain_block_for (ctx, start_address,
         &ctx->frame->resume_at);
 
-    if (start_address == ctx->activation_target)
+    if (reached_activation_target)
     {
-      ctx->activation_target = NULL;
-      ctx->current_block->flags |= GUM_EXEC_BLOCK_ACTIVATION_TARGET;
+      _gum_exec_block_add_flags (ctx->current_block,
+          GUM_EXEC_BLOCK_ACTIVATION_TARGET);
     }
 
     gum_exec_ctx_maybe_unfollow (ctx, start_address);
@@ -4291,6 +4324,7 @@ gum_exec_ctx_recompile_and_switch_block (GumExecCtx * ctx,
   {
     ctx->activation_target = NULL;
     _gum_exec_block_add_flags (block, GUM_EXEC_BLOCK_ACTIVATION_TARGET);
+    _gum_code_store_forget_activation (ctx->store, ctx);
   }
 
   _gum_code_store_unlock (ctx->store);
@@ -4345,6 +4379,8 @@ gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
   gum_spinlock_acquire (&store->code_lock);
 
   block = _gum_address_map_lookup (&store->mappings, real_address);
+  if (block == NULL && ctx->activation_target != NULL)
+    block = _gum_code_store_lookup_detached_block (store, real_address);
   if (block != NULL)
   {
     const gint trust_threshold = ctx->stalker->trust_threshold;
@@ -4370,6 +4406,9 @@ gum_exec_ctx_obtain_block_for (GumExecCtx * ctx,
   {
     block = gum_exec_ctx_build_block (ctx, real_address);
 
+    if (_gum_code_store_awaits_activation_at (store, real_address))
+      _gum_exec_block_update_patch_point (block);
+
     _gum_code_store_unlock (store);
 
     gum_exec_ctx_maybe_emit_compile_event (ctx, block);
@@ -4389,7 +4428,16 @@ gum_exec_ctx_build_block (GumExecCtx * ctx,
 
   block = _gum_exec_block_build (ctx, gum_strip_thumb_bit (real_address),
       gum_is_thumb (real_address) ? GUM_EXEC_BLOCK_THUMB : 0);
-  _gum_address_map_insert (&ctx->store->mappings, real_address, block);
+
+  if ((block->flags & GUM_EXEC_BLOCK_FOLLOWS_EXCLUDED_CALL) != 0)
+  {
+    _gum_exec_block_add_flags (block, GUM_EXEC_BLOCK_DETACHED);
+    _gum_code_store_add_detached_block (ctx->store, block);
+  }
+  else
+  {
+    _gum_address_map_insert (&ctx->store->mappings, real_address, block);
+  }
 
 #ifdef GUM_HAVE_STALKER_CACHE
   _gum_block_recorder_maybe_store (&ctx->store->recorder, block);
@@ -4425,7 +4473,7 @@ void
 _gum_exec_ctx_compile_new_block (GumExecCtx * ctx,
                                  GumExecBlock * block)
 {
-  gum_exec_ctx_compile_block (ctx, block, block->real_start,
+  gum_exec_ctx_compile_block (ctx, block, NULL, block->real_start,
       block->code_start, GUM_ADDRESS (block->code_start), &block->real_size,
       &block->code_size);
 }
@@ -4438,7 +4486,7 @@ _gum_exec_ctx_compile_storage_block (GumExecCtx * ctx,
 
   storage_block = _gum_exec_block_new (ctx, block->real_start, block->flags &
       (GUM_EXEC_BLOCK_THUMB | GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS));
-  gum_exec_ctx_compile_block (ctx, storage_block, block->real_start,
+  gum_exec_ctx_compile_block (ctx, storage_block, block, block->real_start,
       storage_block->code_start, GUM_ADDRESS (storage_block->code_start),
       &storage_block->real_size, &storage_block->code_size);
   _gum_exec_block_commit (storage_block);
@@ -4523,7 +4571,7 @@ gum_exec_ctx_write_scratch_slab (GumExecCtx * ctx,
   memcpy (store->scratch_slab->invalidators, prev_code_slab->invalidators,
       sizeof (prev_code_slab->invalidators));
 
-  gum_exec_ctx_compile_block (ctx, block, block->real_start,
+  gum_exec_ctx_compile_block (ctx, block, NULL, block->real_start,
       store->scratch_slab->slab.data, GUM_ADDRESS (block->code_start),
       input_size, output_size);
   _gum_slab_reserve (&slow_slab->slab, block->slow_size);
@@ -4536,6 +4584,7 @@ gum_exec_ctx_write_scratch_slab (GumExecCtx * ctx,
 static void
 gum_exec_ctx_compile_block (GumExecCtx * ctx,
                             GumExecBlock * block,
+                            GumExecBlock * replaced,
                             gconstpointer input_code,
                             gpointer output_code,
                             GumAddress output_pc,
@@ -4544,19 +4593,38 @@ gum_exec_ctx_compile_block (GumExecCtx * ctx,
 {
   if ((block->flags & GUM_EXEC_BLOCK_THUMB) != 0)
   {
-    gum_exec_ctx_compile_thumb_block (ctx, block, input_code, output_code,
-        output_pc, input_size, output_size);
+    gum_exec_ctx_compile_thumb_block (ctx, block, replaced, input_code,
+        output_code, output_pc, input_size, output_size);
   }
   else
   {
-    gum_exec_ctx_compile_arm_block (ctx, block, input_code, output_code,
-        output_pc, input_size, output_size);
+    gum_exec_ctx_compile_arm_block (ctx, block, replaced, input_code,
+        output_code, output_pc, input_size, output_size);
   }
+}
+
+static gconstpointer
+gum_exec_ctx_query_activation_target (GumExecCtx * ctx,
+                                      GumExecBlock * block,
+                                      GumExecBlock * replaced)
+{
+  gboolean compiling_replacement;
+
+  if (ctx->activation_target == NULL)
+    return NULL;
+
+  compiling_replacement =
+      _gum_code_store_is_replacing_block (block->store, block, replaced);
+  if (compiling_replacement)
+    return NULL;
+
+  return ctx->activation_target;
 }
 
 static void
 gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
                                 GumExecBlock * block,
+                                GumExecBlock * replaced,
                                 gconstpointer input_code,
                                 gpointer output_code,
                                 GumAddress output_pc,
@@ -4584,6 +4652,8 @@ gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
   gc.arm_relocator = rl;
   gc.arm_writer = cw;
   gc.arm_slow_writer = cws;
+  gc.activation_target =
+      gum_exec_ctx_query_activation_target (ctx, block, replaced);
   gc.continuation_real_address = NULL;
   gc.user_data_reg = ARM_REG_INVALID;
   gc.borrowed_regs = 0;
@@ -4646,6 +4716,7 @@ gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
 static void
 gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
                                   GumExecBlock * block,
+                                  GumExecBlock * replaced,
                                   gconstpointer input_code,
                                   gpointer output_code,
                                   GumAddress output_pc,
@@ -4673,6 +4744,8 @@ gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
   gc.thumb_relocator = rl;
   gc.thumb_writer = cw;
   gc.thumb_slow_writer = cws;
+  gc.activation_target =
+      gum_exec_ctx_query_activation_target (ctx, block, replaced);
   gc.continuation_real_address = NULL;
   gc.user_data_reg = ARM_REG_INVALID;
   gc.borrowed_regs = 0;
@@ -8969,8 +9042,26 @@ gum_exec_block_can_link_call (GumExecBlock * block,
   if (target->type != GUM_TARGET_DIRECT_ADDRESS)
     return FALSE;
 
-  return !gum_stalker_is_call_excluding (gc->ctx,
-      target->value.direct_address.address);
+  return !gum_exec_block_excludes_call (block,
+      target->value.direct_address.address, gc);
+}
+
+static gboolean
+gum_exec_block_excludes_call (GumExecBlock * block,
+                              gconstpointer address,
+                              GumGeneratorContext * gc)
+{
+  gboolean excluded;
+
+  excluded = gum_is_kuser_helper (address) ||
+      _gum_code_store_is_excluding_call (block->store, address);
+  if (gc->activation_target == NULL)
+    return excluded;
+
+  if (excluded)
+    block->flags |= GUM_EXEC_BLOCK_FOLLOWS_EXCLUDED_CALL;
+
+  return FALSE;
 }
 
 static gboolean
@@ -10731,7 +10822,10 @@ gum_exec_block_write_arm_handle_excluded (GumExecBlock * block,
    */
   if (target->type == GUM_TARGET_DIRECT_ADDRESS)
   {
-    if (!check (gc->ctx, target->value.direct_address.address))
+    gconstpointer address = target->value.direct_address.address;
+
+    if (call ? !gum_exec_block_excludes_call (block, address, gc)
+        : !check (gc->ctx, address))
     {
       gum_arm_relocator_skip_one (gc->arm_relocator);
       return;
@@ -10859,8 +10953,13 @@ gum_exec_block_write_thumb_handle_excluded (GumExecBlock * block,
 
   if (target->type == GUM_TARGET_DIRECT_ADDRESS)
   {
-    if (!check (gc->ctx, target->value.direct_address.address))
+    gconstpointer address = target->value.direct_address.address;
+
+    if (call ? !gum_exec_block_excludes_call (block, address, gc)
+        : !check (gc->ctx, address))
+    {
       return;
+    }
   }
 
   if (target->type != GUM_TARGET_DIRECT_ADDRESS)
