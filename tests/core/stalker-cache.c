@@ -9778,7 +9778,8 @@ assert_cache_image_is_elf_shared_object (const gchar * path)
   g_assert_cmpint (gum_elf_module_get_etype (module), ==, GUM_ELF_DYN);
   g_assert_cmpint (gum_elf_module_get_machine (module), ==,
       CACHE_IMAGE_ELF_MACHINE);
-  g_assert_cmpuint (gum_elf_module_get_pointer_size (module), ==, 8);
+  g_assert_cmpuint (gum_elf_module_get_pointer_size (module), ==,
+      sizeof (gpointer));
   g_assert_cmpint (gum_elf_module_get_byte_order (module), ==,
       G_LITTLE_ENDIAN);
 

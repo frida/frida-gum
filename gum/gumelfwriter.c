@@ -47,12 +47,16 @@ static guint gum_elf_add_payload_sections (GumElfSectionTable * sections,
 static void gum_elf_add_table_section (GumElfSectionTable * sections,
     const GumStalkerCacheImageTable * table, guint64 payload_offset);
 static void gum_elf_add_mapping_symbols (GumElfSectionTable * sections,
-    const GumStalkerCacheImage * image, guint64 payload_offset,
-    guint code_section, GumMetalArray * suffix, guint64 suffix_offset);
-static void gum_elf_put_symbol (GumMetalArray * array, guint32 name,
-    guint16 section, guint64 value);
+    const GumStalkerCacheImage * image, GumElfClass klass,
+    guint64 payload_offset, guint code_section, GumMetalArray * suffix,
+    guint64 suffix_offset);
+static void gum_elf_put_symbol (GumMetalArray * array, GumElfClass klass,
+    guint32 name, guint16 section, guint64 value);
+static gsize gum_elf_measure_symbol (GumElfClass klass);
 static void gum_elf_put_section_headers (GumElfSectionTable * sections,
-    GumMetalArray * prefix, GumElfEhdr * ehdr);
+    GumElfClass klass, GumMetalArray * prefix, GumElfEhdr * ehdr);
+static void gum_elf_put_section_header (GumMetalArray * array,
+    GumElfClass klass, const GumElfShdr * shdr);
 static void gum_elf_section_table_init (GumElfSectionTable * self);
 static void gum_elf_section_table_free (GumElfSectionTable * self);
 static GumElfShdr * gum_elf_section_table_add (GumElfSectionTable * self,
@@ -61,13 +65,20 @@ static GumElfShdr * gum_elf_section_table_add (GumElfSectionTable * self,
 static void gum_elf_put_bytes (GumMetalArray * array, gconstpointer data,
     gsize size);
 static void gum_elf_put_padding (GumMetalArray * array, gsize alignment);
-static void gum_elf_header_init (GumElfEhdr * ehdr, GumCpuType cpu_type);
+static gsize gum_elf_measure_headers (GumElfClass klass);
+static void gum_elf_header_init (GumElfEhdr * ehdr, GumElfClass klass,
+    GumCpuType cpu_type);
 static void gum_elf_segment_init (GumElfPhdr * segment, GumElfPhdrType type,
     guint64 offset, guint64 size, GumElfPhdrFlags flags, guint64 alignment);
+static void gum_elf_put_headers (const GumElfEhdr * ehdr,
+    const GumElfPhdr * segments, GumElfClass klass, guint8 * data);
+static GumElfClass gum_elf_class_from_cpu_type (GumCpuType cpu_type);
 static GumElfMachine gum_elf_machine_from_cpu_type (GumCpuType cpu_type);
 
 static gboolean gum_elf_find_cache_header (gconstpointer file, gsize size,
     GumStalkerCacheImageHeader * header);
+static void gum_elf_read_segment (const guint8 * data, GumElfClass klass,
+    GumElfPhdr * segment);
 static gboolean gum_elf_notes_find_cache_header (const guint8 * notes,
     gsize size, GumStalkerCacheImageHeader * header);
 static gboolean gum_elf_prepare_mapping (GumStalkerCacheFsHandle handle,
@@ -89,19 +100,18 @@ gum_elf_wrap_cache_image (const GumStalkerCacheImage * image,
                           GumMetalArray * suffix,
                           guint64 * suffix_offset)
 {
-  GumElfEhdr * ehdr;
-  GumElfPhdr * segments;
+  const GumElfClass klass = gum_elf_class_from_cpu_type (image->cpu_type);
+  GumElfEhdr ehdr;
+  GumElfPhdr segments[GUM_ELF_N_SEGMENTS];
   GumElfSectionTable sections;
   guint code_section;
   guint64 code_end, payload_end;
 
   gum_metal_array_ensure_capacity (prefix, header->payload_offset);
   memset (prefix->data, 0, header->payload_offset);
-  prefix->length =
-      sizeof (GumElfEhdr) + (GUM_ELF_N_SEGMENTS * sizeof (GumElfPhdr));
+  prefix->length = gum_elf_measure_headers (klass);
 
-  ehdr = prefix->data;
-  segments = (GumElfPhdr *) (ehdr + 1);
+  memset (&ehdr, 0, sizeof (ehdr));
 
   gum_elf_section_table_init (&sections);
   gum_elf_add_notes (&sections, header, id, prefix, &segments[2]);
@@ -111,18 +121,19 @@ gum_elf_wrap_cache_image (const GumStalkerCacheImage * image,
   payload_end = header->payload_offset + header->payload_size;
   *suffix_offset = GUM_ALIGN_SIZE (payload_end, sizeof (guint64));
 
-  gum_elf_add_mapping_symbols (&sections, image, header->payload_offset,
+  gum_elf_add_mapping_symbols (&sections, image, klass, header->payload_offset,
       code_section, suffix, *suffix_offset);
-  gum_elf_put_section_headers (&sections, prefix, ehdr);
+  gum_elf_put_section_headers (&sections, klass, prefix, &ehdr);
   gum_elf_section_table_free (&sections);
 
   prefix->length = header->payload_offset;
 
-  gum_elf_header_init (ehdr, image->cpu_type);
+  gum_elf_header_init (&ehdr, klass, image->cpu_type);
   gum_elf_segment_init (&segments[0], GUM_ELF_PHDR_LOAD, 0, code_end,
       GUM_ELF_PHDR_R | GUM_ELF_PHDR_X, GUM_ELF_SEGMENT_ALIGNMENT);
   gum_elf_segment_init (&segments[1], GUM_ELF_PHDR_LOAD, code_end,
       payload_end - code_end, GUM_ELF_PHDR_R, GUM_ELF_SEGMENT_ALIGNMENT);
+  gum_elf_put_headers (&ehdr, segments, klass, prefix->data);
 }
 
 static void
@@ -212,6 +223,7 @@ gum_elf_add_table_section (GumElfSectionTable * sections,
 static void
 gum_elf_add_mapping_symbols (GumElfSectionTable * sections,
                              const GumStalkerCacheImage * image,
+                             GumElfClass klass,
                              guint64 payload_offset,
                              guint code_section,
                              GumMetalArray * suffix,
@@ -229,8 +241,8 @@ gum_elf_add_mapping_symbols (GumElfSectionTable * sections,
   code_end = code_start + image->code.size;
   symbols_offset = suffix_offset + suffix->length;
 
-  gum_elf_put_symbol (suffix, 0, GUM_ELF_SHDR_INDEX_UNDEF, 0);
-  gum_elf_put_symbol (suffix, GUM_ELF_MAPPING_SYMBOL_CODE, code_section,
+  gum_elf_put_symbol (suffix, klass, 0, GUM_ELF_SHDR_INDEX_UNDEF, 0);
+  gum_elf_put_symbol (suffix, klass, GUM_ELF_MAPPING_SYMBOL_CODE, code_section,
       code_start);
 
   for (i = 0; i != image->data_in_code.length; i++)
@@ -244,21 +256,22 @@ gum_elf_add_mapping_symbols (GumElfSectionTable * sections,
     start = payload_offset + entry->range.offset;
     end = start + entry->range.size;
 
-    gum_elf_put_symbol (suffix, GUM_ELF_MAPPING_SYMBOL_DATA, code_section,
-        start);
+    gum_elf_put_symbol (suffix, klass, GUM_ELF_MAPPING_SYMBOL_DATA,
+        code_section, start);
     if (end != code_end)
     {
-      gum_elf_put_symbol (suffix, GUM_ELF_MAPPING_SYMBOL_CODE, code_section,
-          end);
+      gum_elf_put_symbol (suffix, klass, GUM_ELF_MAPPING_SYMBOL_CODE,
+          code_section, end);
     }
   }
 
   symbols = gum_elf_section_table_add (sections, "", ".symtab",
       GUM_ELF_SECTION_SYMTAB, 0, symbols_offset,
-      suffix_offset + suffix->length - symbols_offset, sizeof (guint64));
+      suffix_offset + suffix->length - symbols_offset,
+      (klass == GUM_ELF_CLASS_32) ? sizeof (guint32) : sizeof (guint64));
   symbols->link = sections->headers.length;
-  symbols->info = symbols->size / sizeof (GumElfSym);
-  symbols->entsize = sizeof (GumElfSym);
+  symbols->info = symbols->size / gum_elf_measure_symbol (klass);
+  symbols->entsize = gum_elf_measure_symbol (klass);
 
   gum_elf_section_table_add (sections, "", ".strtab", GUM_ELF_SECTION_STRTAB,
       0, suffix_offset + suffix->length, sizeof (GUM_ELF_MAPPING_SYMBOL_NAMES),
@@ -269,28 +282,58 @@ gum_elf_add_mapping_symbols (GumElfSectionTable * sections,
 
 static void
 gum_elf_put_symbol (GumMetalArray * array,
+                    GumElfClass klass,
                     guint32 name,
                     guint16 section,
                     guint64 value)
 {
-  GumElfSym symbol;
+  const guint8 info =
+      GUM_ELF_ST_INFO (GUM_ELF_BIND_LOCAL, GUM_ELF_SYMBOL_NOTYPE);
 
-  symbol.name = name;
-  symbol.info = GUM_ELF_ST_INFO (GUM_ELF_BIND_LOCAL, GUM_ELF_SYMBOL_NOTYPE);
-  symbol.other = 0;
-  symbol.shndx = section;
-  symbol.value = value;
-  symbol.size = 0;
+  if (klass == GUM_ELF_CLASS_32)
+  {
+    GumElfSym32 symbol;
 
-  gum_elf_put_bytes (array, &symbol, sizeof (symbol));
+    symbol.name = name;
+    symbol.value = value;
+    symbol.size = 0;
+    symbol.info = info;
+    symbol.other = 0;
+    symbol.shndx = section;
+
+    gum_elf_put_bytes (array, &symbol, sizeof (symbol));
+  }
+  else
+  {
+    GumElfSym symbol;
+
+    symbol.name = name;
+    symbol.info = info;
+    symbol.other = 0;
+    symbol.shndx = section;
+    symbol.value = value;
+    symbol.size = 0;
+
+    gum_elf_put_bytes (array, &symbol, sizeof (symbol));
+  }
+}
+
+static gsize
+gum_elf_measure_symbol (GumElfClass klass)
+{
+  return (klass == GUM_ELF_CLASS_32)
+      ? sizeof (GumElfSym32)
+      : sizeof (GumElfSym);
 }
 
 static void
 gum_elf_put_section_headers (GumElfSectionTable * sections,
+                             GumElfClass klass,
                              GumMetalArray * prefix,
                              GumElfEhdr * ehdr)
 {
   GumElfShdr * names_section;
+  guint i;
 
   names_section = gum_elf_section_table_add (sections, "", ".shstrtab",
       GUM_ELF_SECTION_STRTAB, 0, prefix->length, 0, 1);
@@ -301,8 +344,38 @@ gum_elf_put_section_headers (GumElfSectionTable * sections,
   ehdr->shoff = prefix->length;
   ehdr->shnum = sections->headers.length;
   ehdr->shstrndx = sections->headers.length - 1;
-  gum_elf_put_bytes (prefix, sections->headers.data,
-      sections->headers.length * sizeof (GumElfShdr));
+  for (i = 0; i != sections->headers.length; i++)
+  {
+    gum_elf_put_section_header (prefix, klass,
+        gum_metal_array_element_at (&sections->headers, i));
+  }
+}
+
+static void
+gum_elf_put_section_header (GumMetalArray * array,
+                            GumElfClass klass,
+                            const GumElfShdr * shdr)
+{
+  GumElfShdr32 shdr32;
+
+  if (klass == GUM_ELF_CLASS_64)
+  {
+    gum_elf_put_bytes (array, shdr, sizeof (GumElfShdr));
+    return;
+  }
+
+  shdr32.name = shdr->name;
+  shdr32.type = shdr->type;
+  shdr32.flags = shdr->flags;
+  shdr32.addr = shdr->addr;
+  shdr32.offset = shdr->offset;
+  shdr32.size = shdr->size;
+  shdr32.link = shdr->link;
+  shdr32.info = shdr->info;
+  shdr32.addralign = shdr->addralign;
+  shdr32.entsize = shdr->entsize;
+
+  gum_elf_put_bytes (array, &shdr32, sizeof (shdr32));
 }
 
 static void
@@ -370,12 +443,23 @@ gum_elf_put_padding (GumMetalArray * array,
   array->length += padding;
 }
 
+static gsize
+gum_elf_measure_headers (GumElfClass klass)
+{
+  return (klass == GUM_ELF_CLASS_32)
+      ? sizeof (GumElfEhdr32) + (GUM_ELF_N_SEGMENTS * sizeof (GumElfPhdr32))
+      : sizeof (GumElfEhdr) + (GUM_ELF_N_SEGMENTS * sizeof (GumElfPhdr));
+}
+
 static void
 gum_elf_header_init (GumElfEhdr * ehdr,
+                     GumElfClass klass,
                      GumCpuType cpu_type)
 {
+  const gboolean is_32 = klass == GUM_ELF_CLASS_32;
+
   memcpy (&ehdr->identity.magic, GUM_ELF_MAGIC, sizeof (ehdr->identity.magic));
-  ehdr->identity.klass = GUM_ELF_CLASS_64;
+  ehdr->identity.klass = klass;
   ehdr->identity.data_encoding = (G_BYTE_ORDER == G_LITTLE_ENDIAN)
       ? GUM_ELF_DATA_ENCODING_LSB
       : GUM_ELF_DATA_ENCODING_MSB;
@@ -383,11 +467,11 @@ gum_elf_header_init (GumElfEhdr * ehdr,
   ehdr->type = GUM_ELF_DYN;
   ehdr->machine = gum_elf_machine_from_cpu_type (cpu_type);
   ehdr->version = GUM_ELF_VERSION_CURRENT;
-  ehdr->phoff = sizeof (GumElfEhdr);
-  ehdr->ehsize = sizeof (GumElfEhdr);
-  ehdr->phentsize = sizeof (GumElfPhdr);
+  ehdr->phoff = is_32 ? sizeof (GumElfEhdr32) : sizeof (GumElfEhdr);
+  ehdr->ehsize = ehdr->phoff;
+  ehdr->phentsize = is_32 ? sizeof (GumElfPhdr32) : sizeof (GumElfPhdr);
   ehdr->phnum = GUM_ELF_N_SEGMENTS;
-  ehdr->shentsize = sizeof (GumElfShdr);
+  ehdr->shentsize = is_32 ? sizeof (GumElfShdr32) : sizeof (GumElfShdr);
 }
 
 static void
@@ -406,6 +490,71 @@ gum_elf_segment_init (GumElfPhdr * segment,
   segment->filesz = size;
   segment->memsz = size;
   segment->align = alignment;
+}
+
+static void
+gum_elf_put_headers (const GumElfEhdr * ehdr,
+                     const GumElfPhdr * segments,
+                     GumElfClass klass,
+                     guint8 * data)
+{
+  GumElfEhdr32 ehdr32;
+  guint i;
+
+  if (klass == GUM_ELF_CLASS_64)
+  {
+    memcpy (data, ehdr, sizeof (GumElfEhdr));
+    memcpy (data + sizeof (GumElfEhdr), segments,
+        GUM_ELF_N_SEGMENTS * sizeof (GumElfPhdr));
+    return;
+  }
+
+  ehdr32.identity = ehdr->identity;
+  ehdr32.type = ehdr->type;
+  ehdr32.machine = ehdr->machine;
+  ehdr32.version = ehdr->version;
+  ehdr32.entry = ehdr->entry;
+  ehdr32.phoff = ehdr->phoff;
+  ehdr32.shoff = ehdr->shoff;
+  ehdr32.flags = ehdr->flags;
+  ehdr32.ehsize = ehdr->ehsize;
+  ehdr32.phentsize = ehdr->phentsize;
+  ehdr32.phnum = ehdr->phnum;
+  ehdr32.shentsize = ehdr->shentsize;
+  ehdr32.shnum = ehdr->shnum;
+  ehdr32.shstrndx = ehdr->shstrndx;
+  memcpy (data, &ehdr32, sizeof (ehdr32));
+
+  for (i = 0; i != GUM_ELF_N_SEGMENTS; i++)
+  {
+    const GumElfPhdr * segment = &segments[i];
+    GumElfPhdr32 segment32;
+
+    segment32.type = segment->type;
+    segment32.offset = segment->offset;
+    segment32.vaddr = segment->vaddr;
+    segment32.paddr = segment->paddr;
+    segment32.filesz = segment->filesz;
+    segment32.memsz = segment->memsz;
+    segment32.flags = segment->flags;
+    segment32.align = segment->align;
+    memcpy (data + sizeof (ehdr32) + (i * sizeof (segment32)), &segment32,
+        sizeof (segment32));
+  }
+}
+
+static GumElfClass
+gum_elf_class_from_cpu_type (GumCpuType cpu_type)
+{
+  switch (cpu_type)
+  {
+    case GUM_CPU_IA32:
+    case GUM_CPU_ARM:
+    case GUM_CPU_MIPS:
+      return GUM_ELF_CLASS_32;
+    default:
+      return GUM_ELF_CLASS_64;
+  }
 }
 
 static GumElfMachine
@@ -433,38 +582,97 @@ gum_elf_find_cache_header (gconstpointer file,
                            gsize size,
                            GumStalkerCacheImageHeader * header)
 {
-  const GumElfEhdr * ehdr = file;
-  const GumElfPhdr * segments;
-  guint i;
+  const GumElfIdentity * identity = file;
+  GumElfClass klass;
+  guint64 phoff;
+  guint phnum, i;
+  gsize phentsize;
 
-  if (size < sizeof (GumElfEhdr) ||
-      memcmp (&ehdr->identity.magic, GUM_ELF_MAGIC,
-          sizeof (ehdr->identity.magic)) != 0 ||
-      ehdr->identity.klass != GUM_ELF_CLASS_64 ||
-      ehdr->phentsize != sizeof (GumElfPhdr) ||
-      ehdr->phoff > size ||
-      ehdr->phnum > (size - ehdr->phoff) / sizeof (GumElfPhdr))
+  if (size < sizeof (GumElfEhdr32) ||
+      memcmp (&identity->magic, GUM_ELF_MAGIC, sizeof (identity->magic)) != 0)
   {
     return FALSE;
   }
 
-  segments = (const GumElfPhdr *) ((const guint8 *) file + ehdr->phoff);
-
-  for (i = 0; i != ehdr->phnum; i++)
+  klass = identity->klass;
+  switch (klass)
   {
-    const GumElfPhdr * segment = &segments[i];
+    case GUM_ELF_CLASS_32:
+    {
+      const GumElfEhdr32 * ehdr = file;
 
-    if (segment->type == GUM_ELF_PHDR_NOTE &&
-        segment->offset <= size &&
-        segment->filesz <= size - segment->offset &&
+      phoff = ehdr->phoff;
+      phnum = ehdr->phnum;
+      phentsize = sizeof (GumElfPhdr32);
+      if (ehdr->phentsize != phentsize)
+        return FALSE;
+
+      break;
+    }
+    case GUM_ELF_CLASS_64:
+    {
+      const GumElfEhdr * ehdr = file;
+
+      if (size < sizeof (GumElfEhdr))
+        return FALSE;
+
+      phoff = ehdr->phoff;
+      phnum = ehdr->phnum;
+      phentsize = sizeof (GumElfPhdr);
+      if (ehdr->phentsize != phentsize)
+        return FALSE;
+
+      break;
+    }
+    default:
+      return FALSE;
+  }
+
+  if (phoff > size || phnum > (size - phoff) / phentsize)
+    return FALSE;
+
+  for (i = 0; i != phnum; i++)
+  {
+    GumElfPhdr segment;
+
+    gum_elf_read_segment ((const guint8 *) file + phoff + (i * phentsize),
+        klass, &segment);
+
+    if (segment.type == GUM_ELF_PHDR_NOTE &&
+        segment.offset <= size &&
+        segment.filesz <= size - segment.offset &&
         gum_elf_notes_find_cache_header (
-          (const guint8 *) file + segment->offset, segment->filesz, header))
+          (const guint8 *) file + segment.offset, segment.filesz, header))
     {
       return TRUE;
     }
   }
 
   return FALSE;
+}
+
+static void
+gum_elf_read_segment (const guint8 * data,
+                      GumElfClass klass,
+                      GumElfPhdr * segment)
+{
+  GumElfPhdr32 segment32;
+
+  if (klass == GUM_ELF_CLASS_64)
+  {
+    memcpy (segment, data, sizeof (GumElfPhdr));
+    return;
+  }
+
+  memcpy (&segment32, data, sizeof (segment32));
+  segment->type = segment32.type;
+  segment->flags = segment32.flags;
+  segment->offset = segment32.offset;
+  segment->vaddr = segment32.vaddr;
+  segment->paddr = segment32.paddr;
+  segment->filesz = segment32.filesz;
+  segment->memsz = segment32.memsz;
+  segment->align = segment32.align;
 }
 
 static gboolean
