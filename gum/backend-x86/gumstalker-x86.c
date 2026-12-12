@@ -105,7 +105,9 @@
 #endif
 
 #if (defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 4) || \
-    (defined (HAVE_GLIBC) && GLIB_SIZEOF_VOID_P == 8)
+    ((defined (HAVE_GLIBC) || \
+      (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))) && \
+     GLIB_SIZEOF_VOID_P == 8)
 # define GUM_THREAD_SEGMENT_IS_FS 1
 # define GUM_THREAD_SEGMENT X86_REG_FS
 #else
@@ -2482,7 +2484,8 @@ gum_stalker_get_exec_ctx (void)
   return frame[1];
 }
 
-#ifdef HAVE_GLIBC
+#if defined (HAVE_GLIBC) || \
+    (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))
 const guint8 *
 _gum_stalker_get_thread_pointer (void)
 {

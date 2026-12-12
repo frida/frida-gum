@@ -163,7 +163,8 @@ G_GNUC_INTERNAL gboolean _gum_stalker_is_excluding (GumStalker * self,
 G_GNUC_INTERNAL gpointer _gum_stalker_resolve_indirect_jump (
     gconstpointer code);
 
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
+#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID) || \
+    (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))
 G_GNUC_INTERNAL const guint8 * _gum_stalker_get_thread_pointer (void);
 #endif
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE

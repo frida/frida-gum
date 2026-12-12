@@ -2241,7 +2241,7 @@ gum_stalker_get_exec_ctx (void)
       GUM_EXEC_CTX_CELL);
 }
 
-#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
+#if defined (HAVE_GLIBC) || defined (HAVE_ANDROID) || defined (HAVE_FREEBSD)
 const guint8 *
 _gum_stalker_get_thread_pointer (void)
 {

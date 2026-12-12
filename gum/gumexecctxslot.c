@@ -15,6 +15,16 @@
 # include <pthread.h>
 #endif
 
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (HAVE_FREEBSD)
+# define GUM_HAVE_RESERVED_THREAD_CELLS 1
+#elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE)
+# define GUM_HAVE_TLS_KEY_CELLS 1
+#endif
+
+#ifdef GUM_HAVE_RESERVED_THREAD_CELLS
+# include "backend-freebsd/gumfreebsd-priv.h"
+#endif
+
 #if defined (HAVE_WINDOWS)
 # define GUM_PREFERRED_EXEC_CTX_KEY  63
 # define GUM_EXEC_CTX_KEY_LIMIT      TLS_MINIMUM_AVAILABLE
@@ -61,7 +71,11 @@ struct _GumTlsKeyData
 #endif
 
 static gboolean gum_thread_cell_claim (GumThreadCell * self, guint rank);
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+#ifdef GUM_HAVE_RESERVED_THREAD_CELLS
+static void gum_thread_cell_place (GumThreadCell * self, guint rank);
+static gpointer * gum_thread_cell_get_location (const GumThreadCell * self);
+#endif
+#ifdef GUM_HAVE_TLS_KEY_CELLS
 static void gum_thread_cell_claim_key (GumThreadCell * self,
     guint preferred_key);
 static gboolean gum_try_create_tls_key (GumTlsKey * key);
@@ -80,6 +94,11 @@ static gpointer gum_exec_ctx_slot_get_masked_value (const GumExecCtxSlot * self,
 
 GumExecCtxSlot _gum_stalker_exec_ctx_slot;
 
+#ifdef GUM_HAVE_RESERVED_THREAD_CELLS
+static gboolean gum_thread_cells_reserved;
+static gssize gum_thread_cells_offset;
+#endif
+
 void
 _gum_exec_ctx_slot_claim (GumExecCtxSlot * self,
                           guint n_cells)
@@ -88,6 +107,12 @@ _gum_exec_ctx_slot_claim (GumExecCtxSlot * self,
 
   self->n_cells = n_cells;
   self->has_layout = TRUE;
+
+#ifdef GUM_HAVE_RESERVED_THREAD_CELLS
+  gum_thread_cells_reserved = _gum_freebsd_reserve_static_tls (
+      _gum_stalker_get_thread_pointer (), n_cells * sizeof (gpointer),
+      &gum_thread_cells_offset);
+#endif
 
   for (i = 0; i != n_cells; i++)
   {
@@ -100,7 +125,16 @@ static gboolean
 gum_thread_cell_claim (GumThreadCell * self,
                        guint rank)
 {
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+#if defined (GUM_HAVE_RESERVED_THREAD_CELLS)
+  self->key = gum_tls_key_new ();
+
+  if (!gum_thread_cells_reserved)
+    return FALSE;
+
+  gum_thread_cell_place (self, rank);
+
+  return _gum_stalker_can_use_thread_cell (&self->layout);
+#elif defined (GUM_HAVE_TLS_KEY_CELLS)
   gum_thread_cell_claim_key (self, GUM_PREFERRED_EXEC_CTX_KEY - rank);
 
   return GUM_TLS_KEY_INDEX (self->key) < GUM_EXEC_CTX_KEY_LIMIT &&
@@ -113,7 +147,30 @@ gum_thread_cell_claim (GumThreadCell * self,
 #endif
 }
 
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+#ifdef GUM_HAVE_RESERVED_THREAD_CELLS
+
+static void
+gum_thread_cell_place (GumThreadCell * self,
+                       guint rank)
+{
+  gssize offset;
+
+  offset = gum_thread_cells_offset + (gssize) (rank * sizeof (gpointer));
+
+  self->layout.thread_pointer_bias = MIN (offset, 0);
+  self->layout.value_offset = MAX (offset, 0);
+}
+
+static gpointer *
+gum_thread_cell_get_location (const GumThreadCell * self)
+{
+  return (gpointer *) (_gum_stalker_get_thread_pointer () +
+      self->layout.thread_pointer_bias + self->layout.value_offset);
+}
+
+#endif
+
+#ifdef GUM_HAVE_TLS_KEY_CELLS
 
 static void
 gum_thread_cell_claim_key (GumThreadCell * self,
@@ -349,6 +406,10 @@ _gum_exec_ctx_slot_set_value (const GumExecCtxSlot * self,
       ? _gum_stalker_toggle_thread_cell_mask (value)
       : NULL;
 
+#ifdef GUM_HAVE_RESERVED_THREAD_CELLS
+  if (self->has_layout)
+    *gum_thread_cell_get_location (&self->cells[cell]) = masked_value;
+#endif
   gum_tls_key_set_value (self->cells[cell].key, masked_value);
 }
 

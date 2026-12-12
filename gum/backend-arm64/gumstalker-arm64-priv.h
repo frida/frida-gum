@@ -47,7 +47,8 @@
 
 #if defined (HAVE_WINDOWS)
 # define GUM_LOAD_CURRENT_CTX_SIZE         8
-#elif defined (HAVE_DARWIN) || defined (HAVE_GLIBC) || defined (HAVE_ANDROID)
+#elif defined (HAVE_DARWIN) || defined (HAVE_GLIBC) || \
+    defined (HAVE_ANDROID) || defined (HAVE_FREEBSD)
 # define GUM_LOAD_CURRENT_CTX_SIZE         16
 #else
 # define GUM_LOAD_CURRENT_CTX_SIZE         4
