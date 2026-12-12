@@ -394,6 +394,13 @@ struct _GumBackpatch
   GumPrologState opened_prolog;
 };
 
+#ifdef GUM_HAVE_STALKER_CACHE
+enum _GumArmFixupForm
+{
+  GUM_ARM_FIXUP_FORM_UNRELOCATABLE = GUM_CACHED_FIXUP_FORM_BACKEND_FIRST,
+};
+#endif
+
 static void gum_stalker_unwind_translator_iface_init (gpointer iface,
     gpointer iface_data);
 static void gum_stalker_dispose (GObject * object);
@@ -441,6 +448,14 @@ static GumExecCtx * gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
 
 static GumArmAddressing gum_stalker_choose_call_addressing (
     GumStalker * self, const GumCodeStoreKey * key);
+#ifdef GUM_HAVE_STALKER_CACHE
+static void gum_copy_arm_references (GumMetalArray * references,
+    GumMetalArray * log, guint start);
+static void gum_remove_matching_arm_reference (GumMetalArray * references,
+    const GumArmReference * reference);
+static void gum_append_code_references (GumMetalArray * references,
+    GumMetalArray * log, guint start);
+#endif
 
 static GumAddress gum_stalker_translate_unwind_pc (
     GumUnwindPcTranslator * translator, GumAddress code_address);
@@ -3012,6 +3027,201 @@ gum_stalker_choose_call_addressing (GumStalker * self,
   return GUM_ARM_ADDRESSING_RELATIVE;
 }
 
+#ifdef GUM_HAVE_STALKER_CACHE
+
+void
+_gum_code_store_writers_init_logs (GumCodeStoreWriters * self)
+{
+  gum_metal_array_init (&self->code_references, sizeof (GumArmReference));
+  gum_metal_array_init (&self->slow_references, sizeof (GumArmReference));
+  gum_metal_array_init (&self->pending_references, sizeof (GumArmReference));
+  gum_metal_array_init (&self->marked_literals, sizeof (GumArmReference));
+}
+
+void
+_gum_code_store_writers_clear_logs (GumCodeStoreWriters * self)
+{
+  gum_metal_array_free (&self->marked_literals);
+  gum_metal_array_free (&self->pending_references);
+  gum_metal_array_free (&self->slow_references);
+  gum_metal_array_free (&self->code_references);
+}
+
+void
+_gum_code_store_start_logging_references (GumCodeStore * self)
+{
+  GumCodeStoreWriters * writers = &self->writers;
+
+  gum_metal_array_remove_all (&writers->code_references);
+  gum_metal_array_remove_all (&writers->slow_references);
+
+  writers->arm_writer.reference_log = &writers->code_references;
+  writers->thumb_writer.reference_log = &writers->code_references;
+  writers->arm_slow_writer.reference_log = &writers->slow_references;
+  writers->thumb_slow_writer.reference_log = &writers->slow_references;
+}
+
+void
+_gum_code_store_stop_logging_references (GumCodeStore * self,
+                                         GumMetalArray * references)
+{
+  GumCodeStoreWriters * writers = &self->writers;
+
+  writers->arm_writer.reference_log = NULL;
+  writers->thumb_writer.reference_log = NULL;
+  writers->arm_slow_writer.reference_log = NULL;
+  writers->thumb_slow_writer.reference_log = NULL;
+
+  gum_metal_array_remove_all (references);
+  gum_append_code_references (references, &writers->code_references, 0);
+  gum_append_code_references (references, &writers->slow_references, 0);
+}
+
+void
+_gum_code_store_peek_references (GumCodeStore * self,
+                                 GumMetalArray * references)
+{
+  GumCodeReferenceMark start = { 0, };
+
+  gum_metal_array_remove_all (references);
+  _gum_code_store_collect_references_since (self, &start, references);
+}
+
+void
+_gum_code_store_mark_references (GumCodeStore * self,
+                                 GumCodeReferenceMark * mark)
+{
+  GumCodeStoreWriters * writers = &self->writers;
+  GumMetalArray * marked = &writers->marked_literals;
+
+  mark->code_references = writers->code_references.length;
+  mark->slow_references = writers->slow_references.length;
+
+  gum_metal_array_remove_all (marked);
+  _gum_arm_writer_log_pending_literals (&writers->arm_writer, marked);
+  _gum_thumb_writer_log_pending_literals (&writers->thumb_writer, marked);
+  mark->code_literals = marked->length;
+  _gum_arm_writer_log_pending_literals (&writers->arm_slow_writer, marked);
+  _gum_thumb_writer_log_pending_literals (&writers->thumb_slow_writer, marked);
+  mark->slow_literals = marked->length - mark->code_literals;
+}
+
+void
+_gum_code_store_collect_references_since (GumCodeStore * self,
+                                          const GumCodeReferenceMark * mark,
+                                          GumMetalArray * references)
+{
+  GumCodeStoreWriters * writers = &self->writers;
+  GumMetalArray * collected = &writers->pending_references;
+  guint n_marked, i;
+
+  gum_metal_array_remove_all (collected);
+  gum_copy_arm_references (collected, &writers->code_references,
+      mark->code_references);
+  gum_copy_arm_references (collected, &writers->slow_references,
+      mark->slow_references);
+  _gum_arm_writer_log_pending_literals (&writers->arm_writer, collected);
+  _gum_thumb_writer_log_pending_literals (&writers->thumb_writer, collected);
+  _gum_arm_writer_log_pending_literals (&writers->arm_slow_writer, collected);
+  _gum_thumb_writer_log_pending_literals (&writers->thumb_slow_writer,
+      collected);
+
+  n_marked = mark->code_literals + mark->slow_literals;
+  for (i = 0; i != n_marked; i++)
+  {
+    gum_remove_matching_arm_reference (collected,
+        gum_metal_array_element_at (&writers->marked_literals, i));
+  }
+
+  gum_append_code_references (references, collected, 0);
+}
+
+static void
+gum_copy_arm_references (GumMetalArray * references,
+                         GumMetalArray * log,
+                         guint start)
+{
+  guint i;
+
+  for (i = start; i != log->length; i++)
+  {
+    GumArmReference * reference = gum_metal_array_append (references);
+
+    *reference = *(const GumArmReference *) gum_metal_array_element_at (log,
+        i);
+  }
+}
+
+static void
+gum_remove_matching_arm_reference (GumMetalArray * references,
+                                   const GumArmReference * reference)
+{
+  guint i;
+
+  for (i = 0; i != references->length; i++)
+  {
+    const GumArmReference * candidate =
+        gum_metal_array_element_at (references, i);
+
+    if (candidate->kind == reference->kind &&
+        candidate->target == reference->target)
+    {
+      gum_metal_array_remove_at (references, i);
+      return;
+    }
+  }
+}
+
+static void
+gum_append_code_references (GumMetalArray * references,
+                            GumMetalArray * log,
+                            guint start)
+{
+  guint i;
+
+  gum_metal_array_ensure_capacity (references,
+      references->length + log->length - start);
+
+  for (i = start; i != log->length; i++)
+  {
+    const GumArmReference * entry = gum_metal_array_element_at (log, i);
+    GumCodeReference * reference = gum_metal_array_append (references);
+
+    switch (entry->kind)
+    {
+      case GUM_ARM_REFERENCE_ADDRESS_LITERAL:
+        reference->kind = GUM_CODE_REFERENCE_ADDRESS;
+        reference->form = GUM_CACHED_FIXUP_FORM_SLOT;
+        break;
+      case GUM_ARM_REFERENCE_INTEGER_LITERAL:
+        reference->kind = GUM_CODE_REFERENCE_INTEGER;
+        reference->form = GUM_CACHED_FIXUP_FORM_SLOT;
+        break;
+      case GUM_ARM_REFERENCE_PC_RELATIVE:
+        reference->kind = GUM_CODE_REFERENCE_PC_RELATIVE;
+        reference->form = GUM_ARM_FIXUP_FORM_UNRELOCATABLE;
+        break;
+    }
+    reference->field = entry->pc;
+    reference->target = entry->target;
+  }
+}
+
+void
+_gum_code_store_log_address (GumCodeStore * self,
+                             GumAddress field,
+                             GumAddress target)
+{
+  GumArmReference * reference;
+
+  reference = gum_metal_array_append (&self->writers.code_references);
+  reference->kind = GUM_ARM_REFERENCE_ADDRESS_LITERAL;
+  reference->pc = field;
+  reference->target = target;
+}
+
+#endif
+
 static GumAddress
 gum_stalker_translate_unwind_pc (GumUnwindPcTranslator * translator,
                                  GumAddress code_address)
@@ -4130,10 +4340,19 @@ gum_stalker_iterator_keep (GumStalkerIterator * self)
   else if (gum_is_exclusive_store_insn (insn))
     self->exec_block->flags |= GUM_EXEC_BLOCK_HAS_EXCLUSIVE_STORE;
 
+#ifdef GUM_HAVE_STALKER_CACHE
+  _gum_block_recorder_begin_kept_instruction (
+      &self->exec_block->store->recorder);
+#endif
+
   if (gc->is_thumb)
     gum_stalker_iterator_thumb_keep (self);
   else
     gum_stalker_iterator_arm_keep (self);
+
+#ifdef GUM_HAVE_STALKER_CACHE
+  _gum_block_recorder_end_kept_instruction (&self->exec_block->store->recorder);
+#endif
 }
 
 GumMemoryAccess
@@ -4143,6 +4362,16 @@ gum_stalker_iterator_get_memory_access (GumStalkerIterator * self)
       ? GUM_MEMORY_ACCESS_EXCLUSIVE
       : GUM_MEMORY_ACCESS_OPEN;
 }
+
+#ifdef GUM_HAVE_STALKER_CACHE
+gboolean
+_gum_stalker_iterator_find_uncacheable_address (GumStalkerIterator * self,
+                                                GumAddress * address)
+{
+  return _gum_block_recorder_find_uncacheable_address (
+      &self->exec_block->store->recorder, address);
+}
+#endif
 
 static void
 gum_stalker_iterator_arm_keep (GumStalkerIterator * self)
@@ -4919,6 +5148,10 @@ gum_stalker_iterator_put_callout (GumStalkerIterator * self,
   entry->data_destroy = data_destroy;
   entry->pc = gc->instruction->start;
   entry->next = block->last_callout;
+#ifdef GUM_HAVE_STALKER_CACHE
+  _gum_block_recorder_note_callout (&block->store->recorder,
+      GUM_ADDRESS (entry), entry);
+#endif
 
   block->last_callout = entry;
 
@@ -4994,7 +5227,13 @@ gboolean
 _gum_stalker_iterator_note_address (GumStalkerIterator * self,
                                     gconstpointer * field)
 {
+#ifdef GUM_HAVE_STALKER_CACHE
+  return _gum_block_recorder_note_address (
+      &self->exec_block->store->recorder, GUM_ADDRESS (field),
+      GUM_ADDRESS (*field));
+#else
   return TRUE;
+#endif
 }
 
 void
