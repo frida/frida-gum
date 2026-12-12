@@ -270,14 +270,10 @@ if host_os_family == 'qnx'
     'backend-posix' / 'gummemory-posix.c',
     'backend-posix' / 'gumtls-posix.c',
     'backend-posix' / 'gumexceptor-posix.c',
+    'gumstalkercache.c',
+    'backend-elf' / 'gumstalkercache-elf.c',
+    'backend-posix' / 'gumstalkercache-posix.c',
   ]
-  if host_arch == 'arm'
-    gum_sources += [
-      'gumstalkercache.c',
-      'backend-elf' / 'gumstalkercache-elf.c',
-      'backend-posix' / 'gumstalkercache-posix.c',
-    ]
-  endif
 endif
 
 if host_os_family == 'none'
