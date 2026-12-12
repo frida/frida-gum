@@ -38,7 +38,7 @@
       gssize __result; \
       \
       do __result = (gssize) (expression); \
-      while (__result == -EINTR); \
+      while (__result == -1 && errno == EINTR); \
       \
       __result; \
     })
