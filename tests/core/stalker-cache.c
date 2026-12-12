@@ -81,7 +81,7 @@
 # define ElfW(type) Elf_##type
 #endif
 
-#if defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO) && \
+#if defined (HAVE_FREEBSD) && !defined (GUM_HAVE_SEGMENT_BASE_CELLS) && \
     ((defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8) || defined (HAVE_ARM64))
 # define CACHE_HAVE_RESERVED_THREAD_CELLS 1
 #endif

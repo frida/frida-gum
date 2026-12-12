@@ -7,6 +7,9 @@
 #include "gumstalkerbackend-priv.h"
 
 #include "gummemory.h"
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+# include "gumprocess.h"
+#endif
 
 #ifdef HAVE_WINDOWS
 # include <windows.h>
@@ -14,10 +17,16 @@
 #if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
 # include <pthread.h>
 #endif
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+# include <string.h>
+# include <machine/sysarch.h>
+#endif
 
-#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (HAVE_FREEBSD)
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && \
+    defined (HAVE_FREEBSD) && !defined (GUM_HAVE_SEGMENT_BASE_CELLS)
 # define GUM_HAVE_RESERVED_THREAD_CELLS 1
-#elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE)
+#elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && \
+    !defined (GUM_HAVE_SEGMENT_BASE_CELLS)
 # define GUM_HAVE_TLS_KEY_CELLS 1
 #endif
 
@@ -60,6 +69,25 @@
     ((gsize) G_GUINT64_CONSTANT (0x5e17e1a1c0de0002))
 #endif
 
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+typedef struct _GumSegmentChunk GumSegmentChunk;
+typedef struct _GumSegmentBlock GumSegmentBlock;
+
+struct _GumSegmentBlock
+{
+  GumSegmentBlock * self;
+  GumThreadId owner;
+  gpointer cells[GUM_EXEC_CTX_SLOT_MAX_CELLS];
+};
+
+struct _GumSegmentChunk
+{
+  GumSegmentChunk * next;
+  guint n_blocks;
+  GumSegmentBlock blocks[1];
+};
+#endif
+
 #ifdef GUM_HAVE_TLS_KEY_SEARCH
 typedef struct _GumTlsKeyData GumTlsKeyData;
 
@@ -70,7 +98,21 @@ struct _GumTlsKeyData
 };
 #endif
 
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+static gboolean gum_probe_segment_base (void);
+#endif
 static gboolean gum_thread_cell_claim (GumThreadCell * self, guint rank);
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+static GumSegmentBlock * gum_segment_block_obtain (void);
+static GumSegmentBlock * gum_segment_block_take (GumThreadId owner);
+static GumSegmentBlock * gum_segment_block_find_free (GumThreadId owner);
+static GumSegmentChunk * gum_segment_chunk_new (void);
+static gboolean gum_segment_block_install (GumSegmentBlock * self);
+static gboolean gum_segment_block_is_known (gsize address);
+static gboolean gum_get_segment_base (gsize * base);
+static gboolean gum_set_segment_base (gsize base);
+static gsize gum_read_segment_self (void);
+#endif
 #ifdef GUM_HAVE_RESERVED_THREAD_CELLS
 static void gum_thread_cell_place (GumThreadCell * self, guint rank);
 static gpointer * gum_thread_cell_get_location (const GumThreadCell * self);
@@ -94,6 +136,12 @@ static gpointer gum_exec_ctx_slot_get_masked_value (const GumExecCtxSlot * self,
 
 GumExecCtxSlot _gum_stalker_exec_ctx_slot;
 
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+G_LOCK_DEFINE_STATIC (gum_segment_chunks);
+static GumSegmentChunk * gum_segment_chunks;
+static GumTlsKey gum_segment_block_key;
+static gboolean gum_segment_base_usable;
+#endif
 #ifdef GUM_HAVE_RESERVED_THREAD_CELLS
 static gboolean gum_thread_cells_reserved;
 static gssize gum_thread_cells_offset;
@@ -108,6 +156,10 @@ _gum_exec_ctx_slot_claim (GumExecCtxSlot * self,
   self->n_cells = n_cells;
   self->has_layout = TRUE;
 
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+  gum_segment_block_key = gum_tls_key_new ();
+  gum_segment_base_usable = gum_probe_segment_base ();
+#endif
 #ifdef GUM_HAVE_RESERVED_THREAD_CELLS
   gum_thread_cells_reserved = _gum_freebsd_reserve_static_tls (
       _gum_stalker_get_thread_pointer (), n_cells * sizeof (gpointer),
@@ -121,11 +173,47 @@ _gum_exec_ctx_slot_claim (GumExecCtxSlot * self,
   }
 }
 
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+
+static gboolean
+gum_probe_segment_base (void)
+{
+  gsize base;
+  GumSegmentBlock * block;
+  gboolean usable;
+
+  if (!gum_get_segment_base (&base) || base != 0)
+    return FALSE;
+
+  block = gum_segment_block_obtain ();
+  if (block == NULL)
+    return FALSE;
+
+  usable = gum_segment_block_install (block);
+
+  gum_set_segment_base (0);
+
+  return usable;
+}
+
+#endif
+
 static gboolean
 gum_thread_cell_claim (GumThreadCell * self,
                        guint rank)
 {
-#if defined (GUM_HAVE_RESERVED_THREAD_CELLS)
+#if defined (GUM_HAVE_SEGMENT_BASE_CELLS)
+  self->key = gum_tls_key_new ();
+
+  if (!gum_segment_base_usable)
+    return FALSE;
+
+  self->layout.thread_pointer_bias = 0;
+  self->layout.value_offset = G_STRUCT_OFFSET (GumSegmentBlock, cells) +
+      (rank * sizeof (gpointer));
+
+  return _gum_stalker_can_use_thread_cell (&self->layout);
+#elif defined (GUM_HAVE_RESERVED_THREAD_CELLS)
   self->key = gum_tls_key_new ();
 
   if (!gum_thread_cells_reserved)
@@ -146,6 +234,176 @@ gum_thread_cell_claim (GumThreadCell * self,
   return FALSE;
 #endif
 }
+
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+
+static GumSegmentBlock *
+gum_segment_block_obtain (void)
+{
+  GumSegmentBlock * block;
+
+  block = gum_tls_key_get_value (gum_segment_block_key);
+  if (block != NULL)
+    return block;
+
+  block = gum_segment_block_take (gum_process_get_current_thread_id ());
+  if (block != NULL)
+    gum_tls_key_set_value (gum_segment_block_key, block);
+
+  return block;
+}
+
+static GumSegmentBlock *
+gum_segment_block_take (GumThreadId owner)
+{
+  GumSegmentBlock * block;
+
+  G_LOCK (gum_segment_chunks);
+
+  block = gum_segment_block_find_free (owner);
+  if (block == NULL)
+  {
+    GumSegmentChunk * chunk = gum_segment_chunk_new ();
+
+    if (chunk != NULL)
+    {
+      chunk->next = gum_segment_chunks;
+      gum_segment_chunks = chunk;
+
+      block = &chunk->blocks[0];
+    }
+  }
+
+  if (block != NULL)
+  {
+    memset (block, 0, sizeof (GumSegmentBlock));
+    block->self = block;
+    block->owner = owner;
+  }
+
+  G_UNLOCK (gum_segment_chunks);
+
+  return block;
+}
+
+static GumSegmentBlock *
+gum_segment_block_find_free (GumThreadId owner)
+{
+  GumSegmentChunk * chunk;
+  guint i;
+
+  for (chunk = gum_segment_chunks; chunk != NULL; chunk = chunk->next)
+  {
+    for (i = 0; i != chunk->n_blocks; i++)
+    {
+      GumSegmentBlock * block = &chunk->blocks[i];
+
+      if (block->owner == 0 || block->owner == owner)
+        return block;
+    }
+  }
+
+  for (chunk = gum_segment_chunks; chunk != NULL; chunk = chunk->next)
+  {
+    for (i = 0; i != chunk->n_blocks; i++)
+    {
+      GumSegmentBlock * block = &chunk->blocks[i];
+
+      if (!gum_process_has_thread (block->owner))
+        return block;
+    }
+  }
+
+  return NULL;
+}
+
+static GumSegmentChunk *
+gum_segment_chunk_new (void)
+{
+  GumSegmentChunk * chunk;
+  gsize size;
+
+  size = gum_query_page_size ();
+
+  chunk = gum_memory_allocate (NULL, size, size, GUM_PAGE_RW);
+  if (chunk == NULL)
+    return NULL;
+
+  chunk->n_blocks = 1 + ((size - sizeof (GumSegmentChunk)) /
+      sizeof (GumSegmentBlock));
+
+  return chunk;
+}
+
+static gboolean
+gum_segment_block_install (GumSegmentBlock * self)
+{
+  gsize base;
+
+  if (!gum_set_segment_base (GPOINTER_TO_SIZE (self)))
+    return FALSE;
+
+  return gum_read_segment_self () == GPOINTER_TO_SIZE (self) &&
+      gum_get_segment_base (&base) &&
+      base == GPOINTER_TO_SIZE (self);
+}
+
+static gboolean
+gum_segment_block_is_known (gsize address)
+{
+  gboolean known = FALSE;
+  GumSegmentChunk * chunk;
+
+  G_LOCK (gum_segment_chunks);
+
+  for (chunk = gum_segment_chunks;
+      chunk != NULL && !known;
+      chunk = chunk->next)
+  {
+    const gsize first = GPOINTER_TO_SIZE (&chunk->blocks[0]);
+
+    known = address >= first &&
+        address < first + (chunk->n_blocks * sizeof (GumSegmentBlock)) &&
+        (address - first) % sizeof (GumSegmentBlock) == 0;
+  }
+
+  G_UNLOCK (gum_segment_chunks);
+
+  return known;
+}
+
+static gboolean
+gum_get_segment_base (gsize * base)
+{
+  gpointer value;
+
+  if (sysarch (AMD64_GET_GSBASE, &value) != 0)
+    return FALSE;
+
+  *base = GPOINTER_TO_SIZE (value);
+
+  return TRUE;
+}
+
+static gboolean
+gum_set_segment_base (gsize base)
+{
+  gpointer value = GSIZE_TO_POINTER (base);
+
+  return sysarch (AMD64_SET_GSBASE, &value) == 0;
+}
+
+static gsize
+gum_read_segment_self (void)
+{
+  gsize self;
+
+  asm volatile ("movq %%gs:0, %0" : "=r" (self));
+
+  return self;
+}
+
+#endif
 
 #ifdef GUM_HAVE_RESERVED_THREAD_CELLS
 
@@ -406,7 +664,18 @@ _gum_exec_ctx_slot_set_value (const GumExecCtxSlot * self,
       ? _gum_stalker_toggle_thread_cell_mask (value)
       : NULL;
 
-#ifdef GUM_HAVE_RESERVED_THREAD_CELLS
+#if defined (GUM_HAVE_SEGMENT_BASE_CELLS)
+  if (self->has_layout)
+  {
+    GumSegmentBlock * block = gum_tls_key_get_value (gum_segment_block_key);
+
+    if (block != NULL)
+    {
+      *((gpointer *) ((guint8 *) block +
+          self->cells[cell].layout.value_offset)) = masked_value;
+    }
+  }
+#elif defined (GUM_HAVE_RESERVED_THREAD_CELLS)
   if (self->has_layout)
     *gum_thread_cell_get_location (&self->cells[cell]) = masked_value;
 #endif
@@ -441,3 +710,50 @@ gum_exec_ctx_slot_get_masked_value (const GumExecCtxSlot * self,
 
   return gum_tls_key_get_value (cell->key);
 }
+
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+
+gboolean
+_gum_exec_ctx_slot_attach (const GumExecCtxSlot * self)
+{
+  gsize base;
+  GumSegmentBlock * block;
+
+  if (!self->has_layout)
+    return TRUE;
+
+  if (!gum_get_segment_base (&base))
+    return FALSE;
+
+  block = gum_tls_key_get_value (gum_segment_block_key);
+  if (block != NULL && base == GPOINTER_TO_SIZE (block))
+    return TRUE;
+
+  if (base != 0 && !gum_segment_block_is_known (base))
+    return FALSE;
+
+  block = gum_segment_block_obtain ();
+  if (block == NULL)
+    return FALSE;
+
+  if (gum_segment_block_install (block))
+    return TRUE;
+
+  gum_set_segment_base (base);
+
+  return FALSE;
+}
+
+gboolean
+_gum_exec_ctx_slot_adopt_segment_base (const GumExecCtxSlot * self,
+                                       gsize * base)
+{
+  if (*base != 0 && !gum_segment_block_is_known (*base))
+    return FALSE;
+
+  *base = GPOINTER_TO_SIZE (gum_tls_key_get_value (gum_segment_block_key));
+
+  return TRUE;
+}
+
+#endif

@@ -46,9 +46,12 @@
 # endif
 # define GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS  20
 
+# if GLIB_SIZEOF_VOID_P == 8 && \
+    (defined (HAVE_PROSPERO) || defined (GUM_VALIDATE_SEGMENT_BASE_CELLS))
+#  define GUM_HAVE_SEGMENT_BASE_CELLS 1
+# endif
 # if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_GLIBC) || \
-    (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))
+    defined (HAVE_GLIBC) || defined (HAVE_FREEBSD)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
 # if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \

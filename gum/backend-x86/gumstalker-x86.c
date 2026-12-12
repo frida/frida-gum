@@ -44,6 +44,11 @@
 #  define __NR_clone3 435
 # endif
 #endif
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+# include <sys/syscall.h>
+# include <sys/ucontext.h>
+# include <machine/sysarch.h>
+#endif
 
 #define GUM_CODE_SLAB_SIZE_INITIAL  (128 * 1024)
 #define GUM_STALKER_STACK_SIZE      (256 * 1024)
@@ -106,7 +111,7 @@
 
 #if (defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 4) || \
     ((defined (HAVE_GLIBC) || \
-      (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))) && \
+      (defined (HAVE_FREEBSD) && !defined (GUM_HAVE_SEGMENT_BASE_CELLS))) && \
      GLIB_SIZEOF_VOID_P == 8)
 # define GUM_THREAD_SEGMENT_IS_FS 1
 # define GUM_THREAD_SEGMENT X86_REG_FS
@@ -210,7 +215,10 @@ enum _GumExecCtxState
   GUM_EXEC_CTX_ACTIVE,
   GUM_EXEC_CTX_UNFOLLOW_PENDING,
   GUM_EXEC_CTX_DESTROY_PENDING,
-  GUM_EXEC_CTX_DEPARTED
+  GUM_EXEC_CTX_DEPARTED,
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+  GUM_EXEC_CTX_LEAVING,
+#endif
 };
 
 enum _GumExecCtxMode
@@ -412,6 +420,11 @@ static void gum_stalker_get_property (GObject * object, guint property_id,
 static void gum_stalker_set_property (GObject * object, guint property_id,
     const GValue * value, GParamSpec * pspec);
 
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+static gboolean gum_exec_ctx_has_left (GumExecCtx * ctx);
+static void gum_exec_ctx_check_left (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
+#endif
 G_GNUC_INTERNAL void _gum_stalker_do_follow_me (GumStalker * self,
     GumStalkerTransformer * transformer, GumEventSink * sink,
     gpointer * ret_addr_ptr);
@@ -425,6 +438,12 @@ static void gum_stalker_infect (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 static gpointer gum_exec_ctx_write_infect_thunk (GumExecCtx * ctx,
     gconstpointer syscall, gpointer code_address);
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+static void gum_exec_ctx_write_unattached_prolog (GumExecCtx * ctx,
+    GumX86Writer * cw);
+static void gum_exec_ctx_attach_or_leave (GumExecCtx * ctx);
+static void gum_exec_ctx_leave (GumExecCtx * ctx);
+#endif
 static void gum_stalker_disinfect (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 static void gum_exec_ctx_request_departure (GumExecCtx * ctx);
@@ -450,7 +469,7 @@ static GumExecCtx * gum_stalker_create_exec_ctx (GumStalker * self,
     GumThreadId thread_id, GumStalkerTransformer * transformer,
     GumEventSink * sink);
 static void gum_stalker_destroy_exec_ctx (GumStalker * self, GumExecCtx * ctx);
-static void gum_stalker_attach_exec_ctx (GumExecCtx * ctx);
+static gboolean gum_stalker_attach_exec_ctx (GumExecCtx * ctx);
 static void gum_stalker_detach_exec_ctx (void);
 static GumExecCtx * gum_stalker_get_exec_ctx (void);
 static GumExecCtx * gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
@@ -711,9 +730,26 @@ static GumVirtualizationRequirements gum_exec_block_virtualize_linux_syscall (
     GumExecBlock * block, GumGeneratorContext * gc);
 static void gum_exec_block_write_syscall_departure_check (GumExecBlock * block,
     GumGeneratorContext * gc);
+#endif
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+static void gum_exec_block_put_segment_base_guard (GumExecBlock * block,
+    GumGeneratorContext * gc);
+static gboolean gum_exec_ctx_guard_segment_base (GumExecCtx * ctx,
+    gpointer syscall_address, GumCpuContext * cpu_context);
+static gboolean gum_system_call_keeps_segment_base (gsize number,
+    const gsize * args);
+static gboolean gum_adopt_context_segment_base (gsize context_address);
+static gboolean gum_instruction_loads_segment_base (const cs_insn * insn);
+static GumVirtualizationRequirements
+    gum_exec_block_virtualize_segment_base_load (GumExecBlock * block,
+    GumGeneratorContext * gc);
+#endif
+#if defined (HAVE_LINUX) || defined (GUM_HAVE_SEGMENT_BASE_CELLS)
 static void gum_exec_block_put_syscall_check (GumExecBlock * block,
     GumGeneratorContext * gc, const gsize * numbers, guint n_numbers,
     gconstpointer matched, gconstpointer unmatched);
+#endif
+#ifdef HAVE_LINUX
 static void gum_exec_block_put_aligned_syscall (GumExecBlock * block,
     GumGeneratorContext * gc, const guint8 * syscall_insn,
     gsize syscall_size, gconstpointer child_resume_at);
@@ -877,6 +913,17 @@ static const gsize gum_clone_system_calls[] =
   __NR_clone,
   __NR_clone3,
   __NR_vfork,
+};
+#endif
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+static const gsize gum_segment_base_system_calls[] =
+{
+  SYS_syscall,
+  SYS___syscall,
+  SYS_sysarch,
+  SYS_sigreturn,
+  SYS_setcontext,
+  SYS_swapcontext,
 };
 #endif
 
@@ -1272,7 +1319,12 @@ rescan:
     GumExecCtx * ctx = cur->data;
 
     if (g_atomic_int_get (&ctx->state) == GUM_EXEC_CTX_DEPARTED ||
-        !gum_process_has_thread (ctx->thread_id))
+        !gum_process_has_thread (ctx->thread_id)
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+        || (g_atomic_int_get (&ctx->state) == GUM_EXEC_CTX_LEAVING &&
+          gum_exec_ctx_has_left (ctx))
+#endif
+        )
     {
       GUM_STALKER_UNLOCK (self);
 
@@ -1294,6 +1346,40 @@ rescan:
 
   return have_pending_garbage;
 }
+
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+
+static gboolean
+gum_exec_ctx_has_left (GumExecCtx * ctx)
+{
+  GumDisinfectContext dc;
+
+  dc.exec_ctx = ctx;
+  dc.success = FALSE;
+
+  gum_process_modify_thread (ctx->thread_id, gum_exec_ctx_check_left, &dc,
+      GUM_MODIFY_THREAD_FLAGS_NONE);
+
+  return dc.success;
+}
+
+static void
+gum_exec_ctx_check_left (GumThreadId thread_id,
+                         GumCpuContext * cpu_context,
+                         gpointer user_data)
+{
+  GumDisinfectContext * dc = user_data;
+  GumExecCtx * ctx = dc->exec_ctx;
+  const guint8 * pc = GSIZE_TO_POINTER (GUM_CPU_CONTEXT_XIP (cpu_context));
+  const guint8 * sp = GSIZE_TO_POINTER (GUM_CPU_CONTEXT_XSP (cpu_context));
+  const guint8 * thunks = ctx->thunks;
+
+  dc->success =
+      (pc < thunks || pc >= thunks + ctx->stalker->thunks_size) &&
+      (sp < (guint8 *) ctx->stack_base || sp >= (guint8 *) ctx->stack_top);
+}
+
+#endif
 
 #ifdef _MSC_VER
 
@@ -1325,7 +1411,11 @@ _gum_stalker_do_follow_me (GumStalker * self,
 
   ctx = gum_stalker_create_exec_ctx (self, gum_process_get_current_thread_id (),
       transformer, sink);
-  gum_stalker_attach_exec_ctx (ctx);
+  if (!gum_stalker_attach_exec_ctx (ctx))
+  {
+    gum_stalker_destroy_exec_ctx (self, ctx);
+    return;
+  }
 
   ctx->current_block = gum_exec_ctx_obtain_block_for (ctx, *ret_addr_ptr,
       &code_address);
@@ -1508,6 +1598,10 @@ gum_stalker_try_queue_exec_ctx (GumStalker * self,
     state = g_atomic_int_get (&candidate->state);
     if (state == GUM_EXEC_CTX_DEPARTED)
       continue;
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+    if (state == GUM_EXEC_CTX_LEAVING)
+      continue;
+#endif
 
     if (state == GUM_EXEC_CTX_DESTROY_PENDING)
       departing = TRUE;
@@ -1686,6 +1780,17 @@ gum_exec_ctx_write_infect_thunk (GumExecCtx * ctx,
 
   body = gum_x86_writer_cur (cw);
   ctx->infect_body = GUM_ADDRESS (body);
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+  ctx->thunk_target = code_address;
+  gum_exec_ctx_write_unattached_prolog (ctx, cw);
+  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
+      GUM_ADDRESS (gum_exec_ctx_attach_or_leave), 1,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (ctx));
+  gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_MINIMAL,
+      GUM_STACK_SWITCH_TO_LITERAL_FRAME, cw);
+
+  gum_x86_writer_put_jmp_near_ptr (cw, GUM_ADDRESS (&ctx->thunk_target));
+#else
   gum_exec_ctx_write_prolog (ctx, GUM_PROLOG_MINIMAL,
       GUM_STACK_SWITCH_TO_LITERAL_FRAME, cw);
   gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
@@ -1695,6 +1800,7 @@ gum_exec_ctx_write_infect_thunk (GumExecCtx * ctx,
       GUM_STACK_SWITCH_TO_LITERAL_FRAME, cw);
 
   gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (code_address));
+#endif
 
   gum_x86_writer_flush (cw);
   _gum_stalker_freeze (stalker, cw->base, gum_x86_writer_offset (cw));
@@ -1703,6 +1809,45 @@ gum_exec_ctx_write_infect_thunk (GumExecCtx * ctx,
 
   return body;
 }
+
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+
+static void
+gum_exec_ctx_write_unattached_prolog (GumExecCtx * ctx,
+                                      GumX86Writer * cw)
+{
+  const GumAddress spill = GUM_ADDRESS (&ctx->thunk_cells.spill);
+
+  if (!gum_x86_writer_put_mov_near_ptr_reg (cw, spill, GUM_X86_XAX))
+    g_assert_not_reached ();
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX,
+      GUM_ADDRESS (ctx->frame));
+  gum_x86_writer_put_mov_reg_ptr_reg (cw, GUM_X86_XAX, GUM_X86_XSP);
+  gum_x86_writer_put_mov_reg_reg (cw, GUM_X86_XSP, GUM_X86_XAX);
+  if (!gum_x86_writer_put_mov_reg_near_ptr (cw, GUM_X86_XAX, spill))
+    g_assert_not_reached ();
+
+  gum_x86_writer_put_call_address (cw,
+      GUM_ADDRESS (ctx->store->helpers[GUM_HELPER_PROLOG_MINIMAL]));
+}
+
+static void
+gum_exec_ctx_attach_or_leave (GumExecCtx * ctx)
+{
+  if (gum_stalker_attach_exec_ctx (ctx))
+    return;
+
+  ctx->thunk_target = ctx->current_block->real_start;
+  gum_exec_ctx_leave (ctx);
+}
+
+static void
+gum_exec_ctx_leave (GumExecCtx * ctx)
+{
+  g_atomic_int_set (&ctx->state, GUM_EXEC_CTX_LEAVING);
+}
+
+#endif
 
 static void
 gum_stalker_disinfect (GumThreadId thread_id,
@@ -2391,6 +2536,21 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
 #endif
 
   ctx->infect_body = GUM_ADDRESS (gum_x86_writer_cur (cw));
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+  ctx->thunk_target = resume_at;
+  gum_exec_ctx_write_unattached_prolog (ctx, cw);
+  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
+      GUM_ADDRESS (func), 2,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (cpu_context_copy),
+      GUM_ARG_ADDRESS, GUM_ADDRESS (data));
+  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
+      GUM_ADDRESS (gum_exec_ctx_leave), 1,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (ctx));
+  gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_MINIMAL,
+      GUM_STACK_SWITCH_TO_LITERAL_FRAME, cw);
+
+  gum_x86_writer_put_jmp_near_ptr (cw, GUM_ADDRESS (&ctx->thunk_target));
+#else
   gum_exec_ctx_write_prolog (ctx, GUM_PROLOG_MINIMAL,
       GUM_STACK_SWITCH_TO_LITERAL_FRAME, cw);
   gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
@@ -2405,6 +2565,7 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
       GUM_STACK_SWITCH_TO_LITERAL_FRAME, cw);
 
   gum_x86_writer_put_jmp_near_ptr (cw, GUM_ADDRESS (&ctx->resume_at));
+#endif
 
   gum_x86_writer_flush (cw);
   _gum_stalker_freeze (self, cw->base, gum_x86_writer_offset (cw));
@@ -2465,11 +2626,18 @@ gum_stalker_destroy_exec_ctx (GumStalker * self,
   gum_exec_ctx_free (ctx);
 }
 
-static void
+static gboolean
 gum_stalker_attach_exec_ctx (GumExecCtx * ctx)
 {
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+  if (!_gum_exec_ctx_slot_attach (&_gum_stalker_exec_ctx_slot))
+    return FALSE;
+#endif
+
   _gum_exec_ctx_slot_set_value (&_gum_stalker_exec_ctx_slot,
       GUM_EXEC_CTX_CELL_FRAME, ctx->frame);
+
+  return TRUE;
 }
 
 static void
@@ -4606,6 +4774,11 @@ gum_stalker_iterator_keep (GumStalkerIterator * self)
     default:
       if (gum_x86_reader_insn_is_jcc (insn))
         requirements = gum_exec_block_virtualize_branch_insn (block, gc);
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+      else if (gc->ctx->stalker->uses_thread_cells &&
+          gum_instruction_loads_segment_base (insn))
+        requirements = gum_exec_block_virtualize_segment_base_load (block, gc);
+#endif
       else
         requirements = GUM_REQUIRE_RELOCATION;
       break;
@@ -7629,6 +7802,10 @@ gum_exec_block_virtualize_syscall_insn (GumExecBlock * block,
 #if GLIB_SIZEOF_VOID_P == 8 && defined (HAVE_LINUX)
   return gum_exec_block_virtualize_linux_syscall (block, gc);
 #else
+# ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+  if (gc->ctx->stalker->uses_thread_cells)
+    gum_exec_block_put_segment_base_guard (block, gc);
+# endif
   return GUM_REQUIRE_RELOCATION;
 #endif
 }
@@ -7720,6 +7897,168 @@ gum_exec_block_write_syscall_departure_check (GumExecBlock * block,
   gc->opened_prolog = GUM_PROLOG_NONE;
 }
 
+#endif
+
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+
+static void
+gum_exec_block_put_segment_base_guard (GumExecBlock * block,
+                                       GumGeneratorContext * gc)
+{
+  GumX86Writer * cw = gc->code_writer;
+  gconstpointer guarded = cw->code + 1;
+  gconstpointer perform = cw->code + 2;
+  gconstpointer keep_following = cw->code + 3;
+
+  gum_exec_block_close_prolog (block, gc, cw);
+
+  gum_exec_block_put_syscall_check (block, gc, gum_segment_base_system_calls,
+      G_N_ELEMENTS (gum_segment_base_system_calls), guarded, perform);
+
+  gum_exec_block_open_prolog (block, GUM_PROLOG_FULL, gc, cw);
+  gum_exec_ctx_write_load_ctx_from_frame (GUM_PROLOG_FULL, GUM_X86_CTX_ARG_REG,
+      cw);
+  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
+      GUM_ADDRESS (gum_exec_ctx_guard_segment_base), 3,
+      GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start),
+      GUM_ARG_REGISTER, GUM_X86_XBX);
+  gum_x86_writer_put_test_reg_reg (cw, GUM_X86_EAX, GUM_X86_EAX);
+  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JE, keep_following,
+      GUM_LIKELY);
+
+  gum_exec_ctx_write_resume (gc->ctx, GUM_PROLOG_FULL, GUM_STACK_SWITCH, cw);
+  gum_exec_ctx_write_jmp_spilled (gc->ctx, cw);
+
+  gum_x86_writer_put_label (cw, keep_following);
+  gum_exec_block_close_prolog (block, gc, cw);
+
+  gum_x86_writer_put_label (cw, perform);
+}
+
+static gboolean
+gum_exec_ctx_guard_segment_base (GumExecCtx * ctx,
+                                 gpointer syscall_address,
+                                 GumCpuContext * cpu_context)
+{
+  gsize number, args[2];
+
+  number = cpu_context->rax;
+  args[0] = cpu_context->rdi;
+  args[1] = cpu_context->rsi;
+  if (number == SYS_syscall || number == SYS___syscall)
+  {
+    number = cpu_context->rdi;
+    args[0] = cpu_context->rsi;
+    args[1] = cpu_context->rdx;
+  }
+
+  if (gum_system_call_keeps_segment_base (number, args))
+    return FALSE;
+
+  gum_exec_ctx_unfollow (ctx, syscall_address);
+
+  return TRUE;
+}
+
+static gboolean
+gum_system_call_keeps_segment_base (gsize number,
+                                    const gsize * args)
+{
+  switch (number)
+  {
+    case SYS_sysarch:
+      return args[0] != AMD64_SET_GSBASE;
+    case SYS_sigreturn:
+    case SYS_setcontext:
+      return gum_adopt_context_segment_base (args[0]);
+    case SYS_swapcontext:
+      return gum_adopt_context_segment_base (args[1]);
+    default:
+      return TRUE;
+  }
+}
+
+static gboolean
+gum_adopt_context_segment_base (gsize context_address)
+{
+  ucontext_t * uc = GSIZE_TO_POINTER (context_address);
+  mcontext_t * mc = &uc->uc_mcontext;
+  gsize base;
+  GumPageProtection prot;
+
+  if (!gum_memory_is_readable (uc, sizeof (ucontext_t)))
+    return FALSE;
+
+  if ((mc->mc_flags & _MC_HASBASES) == 0)
+    return TRUE;
+
+  base = mc->mc_gsbase;
+  if (!_gum_exec_ctx_slot_adopt_segment_base (&_gum_stalker_exec_ctx_slot,
+        &base))
+  {
+    return FALSE;
+  }
+
+  if (base == (gsize) mc->mc_gsbase)
+    return TRUE;
+
+  if (!gum_memory_query_protection (&mc->mc_gsbase, &prot) ||
+      (prot & GUM_PAGE_WRITE) == 0)
+  {
+    return FALSE;
+  }
+
+  mc->mc_gsbase = base;
+
+  return TRUE;
+}
+
+static gboolean
+gum_instruction_loads_segment_base (const cs_insn * insn)
+{
+  const cs_x86 * x86 = &insn->detail->x86;
+
+  switch (insn->id)
+  {
+    case X86_INS_WRGSBASE:
+    case X86_INS_LGS:
+      return TRUE;
+    case X86_INS_MOV:
+    case X86_INS_POP:
+      return x86->op_count != 0 &&
+          x86->operands[0].type == X86_OP_REG &&
+          x86->operands[0].reg == X86_REG_GS;
+    default:
+      return FALSE;
+  }
+}
+
+static GumVirtualizationRequirements
+gum_exec_block_virtualize_segment_base_load (GumExecBlock * block,
+                                             GumGeneratorContext * gc)
+{
+  GumX86Writer * cw = gc->code_writer;
+
+  gum_exec_block_open_prolog (block, GUM_PROLOG_MINIMAL, gc, cw);
+  gum_exec_ctx_write_load_ctx_from_frame (gc->opened_prolog,
+      GUM_X86_CTX_ARG_REG, cw);
+  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
+      GUM_ADDRESS (gum_exec_ctx_unfollow), 2,
+      GUM_ARG_REGISTER, GUM_X86_CTX_ARG_REG,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
+  gum_exec_ctx_write_resume (gc->ctx, gc->opened_prolog, GUM_STACK_SWITCH,
+      cw);
+  gum_exec_ctx_write_jmp_spilled (gc->ctx, cw);
+  gc->opened_prolog = GUM_PROLOG_NONE;
+
+  return GUM_REQUIRE_RELOCATION;
+}
+
+#endif
+
+#if defined (HAVE_LINUX) || defined (GUM_HAVE_SEGMENT_BASE_CELLS)
+
 static void
 gum_exec_block_put_syscall_check (GumExecBlock * block,
                                   GumGeneratorContext * gc,
@@ -7746,6 +8085,10 @@ gum_exec_block_put_syscall_check (GumExecBlock * block,
   gum_x86_writer_put_label (cw, matched);
   gum_exec_ctx_write_unspill (ctx, GUM_X86_XCX, cw);
 }
+
+#endif
+
+#ifdef HAVE_LINUX
 
 static void
 gum_exec_block_put_aligned_syscall (GumExecBlock * block,

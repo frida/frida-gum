@@ -120,6 +120,12 @@ G_GNUC_INTERNAL void _gum_exec_ctx_slot_set_value (const GumExecCtxSlot * self,
     guint cell, gpointer value);
 G_GNUC_INTERNAL gpointer _gum_exec_ctx_slot_get_value (
     const GumExecCtxSlot * self, guint cell);
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+G_GNUC_INTERNAL gboolean _gum_exec_ctx_slot_attach (
+    const GumExecCtxSlot * self);
+G_GNUC_INTERNAL gboolean _gum_exec_ctx_slot_adopt_segment_base (
+    const GumExecCtxSlot * self, gsize * base);
+#endif
 
 G_GNUC_INTERNAL void _gum_stalker_thaw (GumStalker * self, gpointer code,
     gsize size);

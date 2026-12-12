@@ -243,6 +243,9 @@ struct _GumExecCtx
   gpointer infect_thunk;
   GumAddress infect_body;
   GumEmbeddedCells thunk_cells;
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+  gpointer thunk_target;
+#endif
 
   /*
    * Stalker for x86 no longer makes use of a shadow stack for handling CALL/RET
