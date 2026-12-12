@@ -10,6 +10,7 @@
 #include "fakeeventsink.h"
 #include "gumarmwriter.h"
 #include "gummemory.h"
+#include "gumstalker-priv.h"
 #include "stalkerdummychannel.h"
 #include "testutil.h"
 
@@ -68,6 +69,12 @@
 #define GUM_EVENT_TYPE_NAME_compile GUM_COMPILE
 
 #define WORKLOAD_INPUT_SIZE 65536
+#define RUNNER_WORKLOAD_INPUT_SIZE 16384
+#define TINY_CODE_RANGE_SIZE (2 * 1024 * 1024)
+#define RETURN_SITE_COUNT 16
+#define RETURN_SITE_ITERATIONS 100
+#define INDIRECT_SITE_ITERATIONS 100
+#define INDIRECT_SITE_SETTLING_ROUNDS 3
 #define WORKLOAD_INPUT_SEED 0x9e3779b9
 
 #define GUM_ASSERT_EVENT_ADDR(TYPE, INDEX, FIELD, VALUE)                  \
@@ -127,6 +134,7 @@ struct _TestArmStalkerFixture
   GumStalkerTransformer * transformer;
   GumFakeEventSink * sink;
   const GumMemoryRange * workload_input;
+  const GumMemoryRange * runner_range;
 
   guint8 * code;
   gsize code_size;
@@ -199,6 +207,7 @@ static GumAddress invoke_thumb_expecting_return_value (
     guint32 len, guint32 expected_return_value);
 static guint32 test_arm_stalker_fixture_follow_and_invoke (
     TestArmStalkerFixture * fixture, GumAddress addr);
+static void silence_warnings (void);
 
 static void
 test_arm_stalker_fixture_setup (TestArmStalkerFixture * fixture,
@@ -209,6 +218,9 @@ test_arm_stalker_fixture_setup (TestArmStalkerFixture * fixture,
   fixture->transformer = NULL;
   fixture->sink = GUM_FAKE_EVENT_SINK (gum_fake_event_sink_new ());
   fixture->workload_input = get_workload_input ();
+  fixture->runner_range = gum_module_get_range (gum_process_get_main_module ());
+
+  silence_warnings ();
 }
 
 static void
@@ -408,3 +420,104 @@ test_arm_stalker_fixture_follow_and_invoke (TestArmStalkerFixture * fixture,
 
   return retval;
 }
+
+static void
+silence_warnings (void)
+{
+  (void) invoke_arm_expecting_return_value;
+  (void) invoke_thumb_expecting_return_value;
+}
+
+typedef enum _TestWaitKind TestWaitKind;
+typedef struct _WaitLoop WaitLoop;
+typedef void (* WaitLoopBody) (WaitLoop * self,
+    void (* wait) (WaitLoop * self));
+typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
+    guint32 preset, gconstpointer allocator, guint32 * checksum);
+typedef guint (* ReturnSiteFunc) (guint n);
+
+enum _TestWaitKind
+{
+  TEST_WAIT_NONE,
+#ifndef HAVE_WINDOWS
+  TEST_WAIT_READ,
+#endif
+  TEST_WAIT_SLEEP,
+  TEST_WAIT_CONDITION
+};
+
+struct _WaitLoop
+{
+  TestWaitKind kind;
+  volatile GumThreadId thread_id;
+  volatile gboolean stop;
+  volatile guint iterations;
+#ifndef HAVE_WINDOWS
+  gint pipe_fds[2];
+#endif
+  GMutex mutex;
+  GCond cond;
+  guint wakeups;
+  WaitLoopBody body;
+};
+
+G_STATIC_ASSERT (G_STRUCT_OFFSET (WaitLoop, stop) == 8);
+G_STATIC_ASSERT (G_STRUCT_OFFSET (WaitLoop, iterations) == 12);
+
+struct _GumTestStalkerObserver
+{
+  GObject parent;
+
+  GumMemoryRange code;
+  guint64 total;
+  guint64 num_switch_callbacks;
+  guint num_backpatches;
+  GArray * switches;
+  gboolean last_switch_in_code;
+
+  gconstpointer backpatch_target;
+  guint n_backpatches_to_target;
+
+  const GumMemoryRange * backpatch_range;
+  guint n_backpatches_within_range;
+
+  guint64 n_call_regs;
+  guint64 n_rets;
+  guint64 n_jmp_regs;
+  guint64 n_static_branches;
+};
+
+#define GUM_TYPE_TEST_STALKER_OBSERVER (gum_test_stalker_observer_get_type ())
+G_DECLARE_FINAL_TYPE (GumTestStalkerObserver, gum_test_stalker_observer, GUM,
+                      TEST_STALKER_OBSERVER, GObject)
+
+GumMemoryRange make_workload_input (
+    const GumMemoryRange * runner_range);
+guint32 compress_and_checksum (const GumMemoryRange * input);
+guint32 compress_with_preset (const GumMemoryRange * input,
+    guint32 preset);
+WorkloadCompressFunc get_workload_compress_func (void);
+gboolean skip_if_stores_are_private (void);
+guint cache_workload (guint n);
+guint cache_workload_leaf (guint x);
+guint cache_workload_rejected (guint x);
+guint cache_workload_uncacheable (guint x);
+GumStalkerTransformer * make_counting_transformer (
+    guint * n_transforms, gboolean cacheable);
+void wait_loop_init (WaitLoop * self, TestWaitKind kind);
+void wait_loop_clear (WaitLoop * self);
+void wait_loop_wake (WaitLoop * self);
+void wait_loop_wait (WaitLoop * self);
+guint64 count_slow_paths (ReturnSiteFunc func, guint n,
+    const volatile guint64 * counter, guint * result);
+void pretend_workload (const GumMemoryRange * runner_range);
+gdouble measure_cold_workload (const GumMemoryRange * runner_range,
+    GumEventSink * sink);
+gdouble measure_cold_workload_with_cache (
+    const GumMemoryRange * runner_range, GumEventSink * sink,
+    const gchar * cache_dir);
+gchar * run_test_helper (const gchar * test_path, gchar ** envp);
+
+#ifdef GUM_HAVE_STALKER_CACHE
+extern GumStalkerCacheLoadMode cache_load_mode;
+#endif

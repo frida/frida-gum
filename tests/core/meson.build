@@ -95,6 +95,7 @@ if host_arch == 'arm'
     'arch-arm' / 'armreader.c',
     'arch-arm' / 'interceptor-arm.c',
     'arch-arm' / 'stalker-arm.c',
+    'stalker-cache.c',
   ]
 endif
 

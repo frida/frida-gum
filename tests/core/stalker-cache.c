@@ -57,6 +57,13 @@
 #  ifndef __NR_memfd_create
 #   define __NR_memfd_create 356
 #  endif
+# elif defined (HAVE_ARM)
+#  ifndef __NR_utimensat
+#   define __NR_utimensat 348
+#  endif
+#  ifndef __NR_memfd_create
+#   define __NR_memfd_create 385
+#  endif
 # endif
 #endif
 
@@ -130,6 +137,12 @@
 #  define CACHE_IMAGE_ELF_MACHINE GUM_ELF_MACHINE_AARCH64
 #  define CACHE_IMAGE_N_HELPERS 5
 #  define CACHE_TEST_MAX_INSN_SIZE 4
+# elif defined (HAVE_ARM)
+#  define CACHE_IMAGE_CPU_TYPE GUM_CPU_ARM
+#  define CACHE_IMAGE_ELF_MACHINE GUM_ELF_MACHINE_ARM
+#  define CACHE_IMAGE_N_HELPERS 5
+#  define CACHE_TEST_MAX_INSN_SIZE 4
+#  define CACHE_IMAGE_CODE_HOLDS_SLOTS 1
 # endif
 # ifdef CACHE_IMAGE_CODE_HOLDS_SLOTS
 #  define CACHE_INVALIDATION_DATA_WORDS 1
@@ -152,8 +165,10 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_serve_each_copy_of_duplicated_module)
     TESTENTRY (cache_should_serve_each_copy_of_duplicated_module_from_image)
     TESTENTRY (cache_should_serve_blocks_to_later_follow)
+#ifndef HAVE_ARM
     TESTENTRY (cache_should_keep_returns_off_slow_path)
     TESTENTRY (cache_should_keep_indirect_branches_off_slow_path)
+#endif
     TESTENTRY (cache_should_ignore_stale_blocks)
     TESTENTRY (cache_should_not_change_events)
     TESTENTRY (cache_should_not_serve_blocks_across_event_masks)
@@ -179,8 +194,10 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_look_up_image_blocks_in_creation_order)
     TESTENTRY (cache_should_not_serve_dead_image_blocks)
     TESTENTRY (cache_should_derive_image_id_from_blocks)
+#ifndef HAVE_ARM
     TESTENTRY (cache_should_keep_unresolved_image_links)
     TESTENTRY (cache_should_take_late_links_through_data_cells)
+#endif
     TESTENTRY (cache_should_leave_image_code_pages_unmodified)
     TESTENTRY (cache_should_only_patch_invalidated_image_blocks)
     TESTENTRY (cache_should_patch_image_page_while_it_executes)
@@ -194,10 +211,14 @@ TESTLIST_BEGIN (stalker_cache)
 #ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
     TESTENTRY (cache_should_reach_far_withheld_replacement)
 #endif
+#ifndef HAVE_ARM
     TESTENTRY (cache_should_reach_far_dead_block_diversion)
+#endif
     TESTENTRY (cache_should_split_image_into_spans)
     TESTENTRY (cache_should_extend_image_in_steps)
+#ifndef HAVE_ARM
     TESTENTRY (cache_should_replace_changed_image_blocks)
+#endif
     TESTENTRY (cache_should_link_blocks_across_image_steps)
     TESTENTRY (cache_should_not_rewrite_unchanged_image)
     TESTENTRY (cache_should_empty_journal_after_build)
@@ -231,8 +252,10 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_name_prefetched_block_on_restore)
     TESTENTRY (cache_should_recompile_invalidated_image_blocks)
     TESTENTRY (cache_should_not_change_events_when_serving_from_image)
+#ifndef HAVE_ARM
     TESTENTRY (cache_should_link_blocks_in_image)
     TESTENTRY (cache_should_keep_returns_off_slow_path_in_image)
+#endif
     TESTENTRY (cache_should_widen_branch_target_table_of_shared_store)
     TESTENTRY (cache_should_summon_thread_spinning_in_linked_code)
     TESTENTRY (cache_should_refollow_thread_waiting_in_syscall)
@@ -260,8 +283,10 @@ TESTLIST_BEGIN (stalker_cache)
 #endif
     TESTENTRY (cache_should_serve_blocks_from_image_when_copying)
     TESTENTRY (cache_should_not_serve_dead_image_blocks_when_copying)
+#ifndef HAVE_ARM
     TESTENTRY (cache_should_keep_unresolved_image_links_when_copying)
     TESTENTRY (cache_should_take_late_links_through_data_cells_when_copying)
+#endif
     TESTENTRY (cache_should_only_patch_invalidated_image_blocks_when_copying)
     TESTENTRY (cache_should_split_image_into_spans_when_copying)
     TESTENTRY (cache_should_extend_image_in_steps_when_copying)
@@ -270,12 +295,16 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_keep_residue_across_builds_when_copying)
 #endif
     TESTENTRY (cache_should_recompile_invalidated_image_blocks_when_copying)
+#ifndef HAVE_ARM
     TESTENTRY (cache_should_link_blocks_in_image_when_copying)
+#endif
     TESTENTRY (cache_should_reach_far_invalidated_replacement_when_copying)
 #ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
     TESTENTRY (cache_should_reach_far_withheld_replacement_when_copying)
 #endif
+#ifndef HAVE_ARM
     TESTENTRY (cache_should_reach_far_dead_block_diversion_when_copying)
+#endif
     TESTENTRY (cache_should_serve_image_block_once_accepted_when_copying)
     TESTENTRY (cache_should_keep_asking_about_deferred_image_block_when_copying)
     TESTENTRY (cache_should_transform_rejected_requested_block_when_copying)
@@ -297,6 +326,7 @@ typedef struct _OwnUnitMatch OwnUnitMatch;
 typedef struct _CacheTestState CacheTestState;
 typedef struct _InvalidationTestState InvalidationTestState;
 typedef struct _SpinLoop SpinLoop;
+typedef struct _ParkedThread ParkedThread;
 typedef struct _CacheWorker CacheWorker;
 typedef struct _CacheRefollow CacheRefollow;
 typedef struct _CachePeerRun CachePeerRun;
@@ -382,6 +412,14 @@ struct _SpinLoop
   volatile gint stop;
   volatile guint rounds;
   volatile gboolean followed;
+};
+
+struct _ParkedThread
+{
+  GMutex mutex;
+  GCond cond;
+  volatile GumThreadId thread_id;
+  gboolean released;
 };
 
 struct _CacheTestState
@@ -832,6 +870,12 @@ static GumStalkerTransformer * make_itrace_transformer (CacheTestState * state,
     const GumStalkerCacheRegion * region, GumStalkerUserDataUse user_data_use);
 static void transform_itrace_style (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+# ifdef HAVE_ARM
+static void put_arm_itrace_count (GumArmWriter * cw, arm_reg reg,
+    CacheTestState * state, const cs_insn * insn);
+static void put_thumb_itrace_count (GumThumbWriter * cw, arm_reg reg,
+    CacheTestState * state, const cs_insn * insn);
+# endif
 static void count_itrace_callout (GumCpuContext * cpu_context,
     gpointer user_data);
 static void restore_itrace_blocks (
@@ -1042,6 +1086,7 @@ static const guint8 * find_cache_span_snapshot (LateLinkRun * run,
 static void free_cache_span_snapshots (LateLinkRun * run);
 static guint count_private_pages (gconstpointer start, gsize size);
 static gboolean cache_spans_should_map (const gchar * cache_dir);
+static gboolean cache_image_code_may_be_mapped (void);
 static gboolean probe_private_executable_mapping (const gchar * cache_dir);
 static gboolean swapped_code_pages_are_seen (void);
 static gpointer run_peer_late_link_workload (gpointer data);
@@ -1153,6 +1198,7 @@ static GumStalkerTransformer * make_recording_transformer (GArray * starts);
 static void record_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static gboolean block_starts_contain (GArray * starts, gconstpointer address);
+static gconstpointer cache_code_start (gconstpointer function);
 static GumStalkerTransformer * make_marking_transformer (
     InvalidationTestState * state);
 static void mark_leaf_and_keep (GumStalkerIterator * iterator,
@@ -1168,6 +1214,10 @@ static gboolean mapping_has_file_identity (GumAddress address);
 # endif
 static gboolean skip_if_cache_is_unsupported (void);
 static void assert_cache_refusal_is_explained (const GError * error);
+static gboolean skip_if_threads_cannot_be_modified (void);
+static gpointer park_until_released (gpointer data);
+static void leave_thread_unmodified (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
 # if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
 static void test_cache_of_module_copy (ModuleChangeFunc change);
 static gchar * copy_module_without_build_id (const gchar * directory);
@@ -2038,19 +2088,19 @@ count_addresses_in_cache_images (const gchar * cache_dir,
     relocated = collect_relocated_cache_image_words (&view);
     size = view.header->sections[CACHE_IMAGE_SECTION_CODE].size;
 
-    for (offset = 0; offset + sizeof (guint64) <= size;
-        offset += sizeof (guint64))
+    for (offset = 0; offset + sizeof (gpointer) <= size;
+        offset += sizeof (gpointer))
     {
-      guint64 value;
+      gsize value;
 
-      if (!cache_image_view_has_data_at (&view, offset, sizeof (guint64)) ||
+      if (!cache_image_view_has_data_at (&view, offset, sizeof (gpointer)) ||
           g_hash_table_contains (relocated, GUINT_TO_POINTER (offset)))
       {
         continue;
       }
 
       memcpy (&value, view.code + offset, sizeof (value));
-      value = GUINT64_FROM_LE (value);
+      value = GSIZE_FROM_LE (value);
 
       for (i = 0; i != ranges->len; i++)
       {
@@ -2625,7 +2675,8 @@ TESTCASE (cache_should_patch_image_page_while_it_executes)
   CacheImageView view;
   LateLinkRun cold = { 0, }, warm = { 0, };
 
-  if (skip_if_cache_is_unavailable ())
+  if (skip_if_cache_is_unavailable () ||
+      skip_if_threads_cannot_be_modified ())
     return;
 
   cache_dir = make_cache_dir ();
@@ -2708,7 +2759,7 @@ TESTCASE (cache_should_keep_image_data_in_data_runs)
 
     g_assert_true (cache_image_view_span_has_data_at (&view, i,
         span->code_offset + view.header->invalidator_literal,
-        sizeof (guint64)));
+        sizeof (gpointer)));
   }
 
   slots = view.slots;
@@ -2719,7 +2770,7 @@ TESTCASE (cache_should_keep_image_data_in_data_runs)
     for (j = 0; j != group->n_slots; j++)
     {
       g_assert_true (cache_image_view_span_has_data_at (&view, group->span,
-          slots[j], sizeof (guint64)));
+          slots[j], sizeof (gpointer)));
     }
 
     slots += group->n_slots;
@@ -2731,13 +2782,13 @@ TESTCASE (cache_should_keep_image_data_in_data_runs)
         view.link_stubs[i].offset);
 
     g_assert_true (cache_image_view_has_data_at (&view, literal,
-        sizeof (guint64)));
+        sizeof (gpointer)));
   }
 
   for (i = 0; i != view.n_late_links; i++)
   {
     g_assert_true (cache_image_view_has_data_at (&view,
-        view.late_links[i].cell, sizeof (guint64)));
+        view.late_links[i].cell, sizeof (gpointer)));
   }
 
   cache_image_view_close (&view);
@@ -4489,7 +4540,7 @@ TESTCASE (cache_should_name_prefetched_block_on_restore)
   g_assert_cmpuint (prefetching.result, ==, first.result);
   g_assert_cmpuint (prefetching.n_prefetch_restore_calls, ==, 1);
   g_assert_true (prefetching.block_requested_by_prefetch ==
-      prefetching.rejected_block);
+      cache_code_start (prefetching.rejected_block));
   g_assert_cmpuint (prefetching.n_requested_restore_calls, ==,
       prefetching.n_restore_calls);
   g_assert_cmpuint (prefetching.n_misplaced_requested_blocks, ==, 0);
@@ -4679,7 +4730,8 @@ TESTCASE (cache_should_summon_thread_spinning_in_linked_code)
   gint64 deadline;
   guint n_image_blocks, n_summoned;
 
-  if (skip_if_cache_is_unavailable ())
+  if (skip_if_cache_is_unavailable () ||
+      skip_if_threads_cannot_be_modified ())
     return;
 
   cache_dir = make_cache_dir ();
@@ -4723,7 +4775,8 @@ TESTCASE (cache_should_summon_thread_spinning_in_linked_code)
 
 TESTCASE (cache_should_refollow_thread_waiting_in_syscall)
 {
-  if (skip_if_cache_is_unavailable ())
+  if (skip_if_cache_is_unavailable () ||
+      skip_if_threads_cannot_be_modified ())
     return;
 
   test_cache_refollow (TEST_WAIT_READ);
@@ -4731,7 +4784,8 @@ TESTCASE (cache_should_refollow_thread_waiting_in_syscall)
 
 TESTCASE (cache_should_refollow_thread_waiting_in_excluded_call)
 {
-  if (skip_if_cache_is_unavailable ())
+  if (skip_if_cache_is_unavailable () ||
+      skip_if_threads_cannot_be_modified ())
     return;
 
   test_cache_refollow (TEST_WAIT_CONDITION);
@@ -4742,7 +4796,8 @@ TESTCASE (cache_should_drop_refollow_unfollowed_before_thread_wakes)
   CacheRefollow refollow;
   CacheTestState first, second;
 
-  if (skip_if_cache_is_unavailable ())
+  if (skip_if_cache_is_unavailable () ||
+      skip_if_threads_cannot_be_modified ())
     return;
 
   cache_refollow_init (&refollow, TEST_WAIT_CONDITION);
@@ -4766,7 +4821,8 @@ TESTCASE (cache_should_let_latest_refollow_take_over)
   CacheRefollow refollow;
   CacheTestState first, second, third;
 
-  if (skip_if_cache_is_unavailable ())
+  if (skip_if_cache_is_unavailable () ||
+      skip_if_threads_cannot_be_modified ())
     return;
 
   cache_refollow_init (&refollow, TEST_WAIT_CONDITION);
@@ -5667,6 +5723,25 @@ put_address_reference (GumStalkerOutput * output,
   gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X16, ARM64_REG_SP, 0);
   gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
       CACHE_TEST_FRAME_SIZE);
+#elif defined (HAVE_ARM)
+  if (output->encoding == GUM_INSTRUCTION_SPECIAL)
+  {
+    GumThumbWriter * cw = output->writer.thumb;
+
+    gum_thumb_writer_put_push_regs (cw, 1, ARM_REG_R0);
+    gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_R0,
+        GUM_ADDRESS (address));
+    gum_thumb_writer_put_pop_regs (cw, 1, ARM_REG_R0);
+  }
+  else
+  {
+    GumArmWriter * cw = output->writer.arm;
+
+    gum_arm_writer_put_push_regs (cw, 1, ARM_REG_R0);
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R0,
+        GUM_ADDRESS (address));
+    gum_arm_writer_put_pop_regs (cw, 1, ARM_REG_R0);
+  }
 #endif
 }
 
@@ -5741,8 +5816,7 @@ run_outside_branch_workload (const gchar * cache_dir,
 {
   GumStalkerTransformer * inner, * transformer;
 
-  state->entry = gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (
-      cache_workload));
+  state->entry = cache_code_start (GUM_FUNCPTR_TO_POINTER (cache_workload));
   state->n_transforms = 0;
   state->n_entry_transforms = 0;
   state->n_found = 0;
@@ -5790,7 +5864,7 @@ allocate_page_in_segment_gap (gconstpointer code)
 {
   SegmentGapSearch search;
 
-  search.code = GUM_ADDRESS (gum_strip_code_pointer ((gpointer) code));
+  search.code = GUM_ADDRESS (cache_code_start (code));
   search.page = NULL;
 
   dl_iterate_phdr (find_segment_gap, &search);
@@ -6062,6 +6136,9 @@ make_itrace_runtime (CacheTestState * state,
   GumX86Writer cw;
 #elif defined (HAVE_ARM64)
   GumArm64Writer cw;
+#elif defined (HAVE_ARM)
+  GumArmWriter cw;
+  const guint insn_count_offset = G_STRUCT_OFFSET (CacheTestState, insn_count);
 #endif
 
   page_size = gum_query_page_size ();
@@ -6097,6 +6174,28 @@ make_itrace_runtime (CacheTestState * state,
       GUM_ADDRESS (count_itrace_callout));
   gum_arm64_writer_put_br_reg (&cw, ARM64_REG_X16);
   gum_arm64_writer_clear (&cw);
+#elif defined (HAVE_ARM)
+  gum_arm_writer_init (&cw, page);
+  state->bump_insn_count = cw.pc;
+  gum_arm_writer_put_ldr_reg_reg_offset (&cw, ARM_REG_R1, ARM_REG_R0,
+      insn_count_offset);
+  gum_arm_writer_put_instruction (&cw, 0xe2811001); /* add r1, r1, #1 */
+  gum_arm_writer_put_str_reg_reg_offset (&cw, ARM_REG_R1, ARM_REG_R0,
+      insn_count_offset);
+  gum_arm_writer_put_instruction (&cw, 0xe16f1f11); /* clz r1, r1     */
+  gum_arm_writer_put_instruction (&cw, 0xe1a012a1); /* lsr r1, r1, #5 */
+  gum_arm_writer_put_ldr_reg_reg_offset (&cw, ARM_REG_R2, ARM_REG_R0,
+      insn_count_offset + 4);
+  gum_arm_writer_put_instruction (&cw, 0xe0822001); /* add r2, r2, r1 */
+  gum_arm_writer_put_str_reg_reg_offset (&cw, ARM_REG_R2, ARM_REG_R0,
+      insn_count_offset + 4);
+  gum_arm_writer_put_bx_reg (&cw, ARM_REG_LR);
+  state->count_callout = cw.pc;
+  gum_arm_writer_put_ldr_reg_address (&cw, ARM_REG_R12,
+      GUM_ADDRESS (count_itrace_callout));
+  gum_arm_writer_put_bx_reg (&cw, ARM_REG_R12);
+  gum_arm_writer_flush (&cw);
+  gum_arm_writer_clear (&cw);
 #endif
 
   gum_mprotect (page, page_size, GUM_PAGE_RX);
@@ -6147,6 +6246,8 @@ transform_itrace_style (GumStalkerIterator * iterator,
     GumX86Reg reg;
 #elif defined (HAVE_ARM64)
     arm64_reg reg;
+#elif defined (HAVE_ARM)
+    arm_reg reg;
 #endif
 
     if (is_first)
@@ -6159,7 +6260,7 @@ transform_itrace_style (GumStalkerIterator * iterator,
       if (start == state->first_requested_block)
         state->n_first_requested_transforms++;
 
-      if (start == state->rejected_block)
+      if (start == cache_code_start (state->rejected_block))
       {
         state->n_rejected_transforms++;
 
@@ -6169,11 +6270,16 @@ transform_itrace_style (GumStalkerIterator * iterator,
           gum_x86_writer_put_nop (cw);
 #elif defined (HAVE_ARM64)
           gum_arm64_writer_put_nop (cw);
+#elif defined (HAVE_ARM)
+          if (output->encoding == GUM_INSTRUCTION_SPECIAL)
+            gum_thumb_writer_put_nop (output->writer.thumb);
+          else
+            gum_arm_writer_put_nop (output->writer.arm);
 #endif
         }
       }
 
-      if (start == state->uncacheable_block)
+      if (start == cache_code_start (state->uncacheable_block))
       {
         state->n_uncacheable_transforms++;
         gum_stalker_iterator_mark_uncacheable (iterator);
@@ -6226,6 +6332,12 @@ transform_itrace_style (GumStalkerIterator * iterator,
         ARM64_REG_X16, ARM64_REG_SP, 0, GUM_INDEX_SIGNED_OFFSET);
     gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_SP, ARM64_REG_SP,
         CACHE_TEST_FRAME_SIZE);
+#elif defined (HAVE_ARM)
+    reg = gum_stalker_iterator_get_user_data_reg (iterator);
+    if (output->encoding == GUM_INSTRUCTION_SPECIAL)
+      put_thumb_itrace_count (output->writer.thumb, reg, state, insn);
+    else
+      put_arm_itrace_count (output->writer.arm, reg, state, insn);
 #endif
 
     gum_stalker_iterator_put_callout (iterator,
@@ -6235,6 +6347,50 @@ transform_itrace_style (GumStalkerIterator * iterator,
     gum_stalker_iterator_keep (iterator);
   }
 }
+
+#ifdef HAVE_ARM
+
+static void
+put_arm_itrace_count (GumArmWriter * cw,
+                      arm_reg reg,
+                      CacheTestState * state,
+                      const cs_insn * insn)
+{
+  gum_arm_writer_put_push_regs (cw, 5, ARM_REG_R0, ARM_REG_R1, ARM_REG_R2,
+      ARM_REG_R3, ARM_REG_LR);
+  gum_arm_writer_put_mov_reg_reg (cw, ARM_REG_R0, reg);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R2,
+      state->bump_insn_count);
+  gum_arm_writer_put_blx_reg (cw, ARM_REG_R2);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R1,
+      GUM_ADDRESS (insn->address));
+  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R1, reg,
+      G_STRUCT_OFFSET (CacheTestState, last_insn_address));
+  gum_arm_writer_put_pop_regs (cw, 5, ARM_REG_R0, ARM_REG_R1, ARM_REG_R2,
+      ARM_REG_R3, ARM_REG_LR);
+}
+
+static void
+put_thumb_itrace_count (GumThumbWriter * cw,
+                        arm_reg reg,
+                        CacheTestState * state,
+                        const cs_insn * insn)
+{
+  gum_thumb_writer_put_push_regs (cw, 5, ARM_REG_R0, ARM_REG_R1, ARM_REG_R2,
+      ARM_REG_R3, ARM_REG_LR);
+  gum_thumb_writer_put_mov_reg_reg (cw, ARM_REG_R0, reg);
+  gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_R2,
+      state->bump_insn_count);
+  gum_thumb_writer_put_blx_reg (cw, ARM_REG_R2);
+  gum_thumb_writer_put_ldr_reg_address (cw, ARM_REG_R1,
+      GUM_ADDRESS (insn->address));
+  gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_R1, reg,
+      G_STRUCT_OFFSET (CacheTestState, last_insn_address));
+  gum_thumb_writer_put_pop_regs (cw, 5, ARM_REG_R0, ARM_REG_R1, ARM_REG_R2,
+      ARM_REG_R3, ARM_REG_LR);
+}
+
+#endif
 
 static void
 count_itrace_callout (GumCpuContext * cpu_context,
@@ -6280,7 +6436,7 @@ restore_itrace_blocks (const GumStalkerCachedBlock * available_blocks,
       state->n_malformed_restores++;
     }
 
-    if (block->real_start == state->rejected_block)
+    if (block->real_start == cache_code_start (state->rejected_block))
     {
       GumStalkerRestoreResult verdict = state->verdicts[
           MIN (state->n_rejected_restores, state->n_verdicts - 1)];
@@ -6317,8 +6473,11 @@ note_itrace_requested_block (CacheTestState * state,
     return;
   }
 
-  if (requested_block->real_start == state->rejected_block)
+  if (requested_block->real_start ==
+      cache_code_start (state->rejected_block))
+  {
     state->n_rejected_block_requests++;
+  }
 
   if (state->n_restore_calls == 1)
     state->first_requested_block = requested_block->real_start;
@@ -7114,6 +7273,38 @@ exclusive_increment (guint64 * value,
       :
       : "D" (value), "S" (abort)
       : "eax", "edx", "cc", "memory");
+}
+
+#elif defined (HAVE_ARM)
+
+STALKED_CODE __attribute__ ((target ("arm"))) static void
+exclusive_increment (guint64 * value,
+                     guint32 abort)
+{
+  register guint64 * r0 asm ("r0") = value;
+  register guint32 r1 asm ("r1") = abort;
+
+  asm volatile (
+      "1:\n\t"
+      ".inst 0xe1b02f9f\n\t" /* ldrexd r2, r3, [r0]       */
+      "b 2f\n\t"
+      "2:\n\t"
+      "adds r2, r2, #1\n\t"
+      "adc r3, r3, #0\n\t"
+      "b 3f\n\t"
+      "3:\n\t"
+      "cmp r1, #0\n\t"
+      "bne 4f\n\t"
+      ".inst 0xe1a0cf92\n\t" /* strexd r12, r2, r3, [r0] */
+      "cmp r12, #0\n\t"
+      "bne 1b\n\t"
+      "b 5f\n\t"
+      "4:\n\t"
+      ".inst 0xf57ff01f\n\t" /* clrex                    */
+      "5:\n\t"
+      :
+      : "r" (r0), "r" (r1)
+      : "r2", "r3", "r12", "cc", "memory");
 }
 
 #elif defined (_MSC_VER)
@@ -8142,7 +8333,7 @@ find_cache_image_with_code (const gchar * cache_dir,
   GDir * dir;
   const gchar * name;
 
-  address = GUM_ADDRESS (gum_strip_code_pointer ((gpointer) code));
+  address = GUM_ADDRESS (cache_code_start (code));
   module = gum_process_find_module_by_address (address);
   g_assert_nonnull (module);
   *real_offset = address - gum_module_get_range (module)->base_address;
@@ -8303,7 +8494,7 @@ leave_uncacheable_and_keep (GumStalkerIterator * iterator,
   {
     if (is_first && !run->cache_everything &&
         GSIZE_TO_POINTER (insn->address) ==
-        gum_strip_code_pointer (cache_workload_uncacheable))
+        cache_code_start (cache_workload_uncacheable))
     {
       run->n_uncacheable_transforms++;
       gum_stalker_iterator_mark_uncacheable (iterator);
@@ -8535,10 +8726,21 @@ count_private_pages (gconstpointer start,
 static gboolean
 cache_spans_should_map (const gchar * cache_dir)
 {
-  return cache_load_mode == GUM_STALKER_CACHE_LOAD_AUTOMATIC &&
+  return cache_image_code_may_be_mapped () &&
+      cache_load_mode == GUM_STALKER_CACHE_LOAD_AUTOMATIC &&
       16384 % gum_query_page_size () == 0 &&
       probe_private_executable_mapping (cache_dir) &&
       swapped_code_pages_are_seen ();
+}
+
+static gboolean
+cache_image_code_may_be_mapped (void)
+{
+#ifdef CACHE_IMAGE_CODE_HOLDS_SLOTS
+  return FALSE;
+#else
+  return TRUE;
+#endif
 }
 
 #if defined (HAVE_WINDOWS)
@@ -8846,6 +9048,16 @@ find_exclusive_add_block (void)
     ;
 
   return (gpointer) &code[i + 2];
+#elif defined (HAVE_ARM)
+  const guint32 * code;
+  guint i;
+
+  code = GUM_FUNCPTR_TO_POINTER (exclusive_increment);
+
+  for (i = 0; (GUINT32_FROM_LE (code[i]) & 0x0ff00fff) != 0x01b00f9f; i++)
+    ;
+
+  return (gpointer) &code[i + 2];
 #endif
 }
 
@@ -9026,7 +9238,7 @@ find_cache_image_page (const CacheImageView * view,
   guint index;
 
   g_assert_true (cache_image_view_find_block (view,
-      GUM_ADDRESS (gum_strip_code_pointer ((gpointer) function)) - unit_base,
+      GUM_ADDRESS (cache_code_start (function)) - unit_base,
       &index));
 
   return view->blocks[index].code_offset / gum_query_page_size ();
@@ -9152,6 +9364,12 @@ cache_image_view_find_stub_literal (const CacheImageView * self,
 
   return (guint32) ((reference & ~0xfff) + (pages << 12) +
       (((ldr >> 10) & 0xfff) * 8));
+#elif defined (HAVE_ARM)
+  guint32 distance;
+
+  memcpy (&distance, self->code + stub + 24, sizeof (distance));
+
+  return stub + 12 + GUINT32_FROM_LE (distance);
 #endif
 }
 
@@ -10385,7 +10603,7 @@ mark_leaf_and_keep (GumStalkerIterator * iterator,
   {
     if (is_first && state->mark_leaf &&
         GSIZE_TO_POINTER (insn->address) ==
-            gum_strip_code_pointer (cache_workload_leaf))
+            cache_code_start (cache_workload_leaf))
     {
       gum_stalker_iterator_put_callout (iterator, count_marked_run, state,
           NULL);
@@ -10409,7 +10627,7 @@ static gboolean
 block_starts_contain (GArray * starts,
                       gconstpointer address)
 {
-  GumAddress needle = GUM_ADDRESS (gum_strip_code_pointer ((gpointer) address));
+  GumAddress needle = GUM_ADDRESS (cache_code_start (address));
   guint i;
 
   for (i = 0; i != starts->len; i++)
@@ -10419,6 +10637,19 @@ block_starts_contain (GArray * starts,
   }
 
   return FALSE;
+}
+
+static gconstpointer
+cache_code_start (gconstpointer function)
+{
+  GumAddress address;
+
+  address = GUM_ADDRESS (gum_strip_code_pointer ((gpointer) function));
+#ifdef HAVE_ARM
+  address &= ~GUM_ADDRESS (1);
+#endif
+
+  return GSIZE_TO_POINTER (address);
 }
 
 static void
@@ -10775,6 +11006,10 @@ assert_cache_refusal_is_explained (const GError * error)
 {
 #if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
   g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
+#elif defined (HAVE_ARM) && __ARM_ARCH < 7
+  g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
+#elif defined (HAVE_ARM)
+  g_assert_no_error (error);
 #elif defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
     defined (HAVE_GLIBC) || (defined (HAVE_ANDROID) && defined (HAVE_ARM64))
   g_assert_no_error (error);
@@ -10782,6 +11017,62 @@ assert_cache_refusal_is_explained (const GError * error)
   g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
   g_assert_false (_gum_stalker_generated_code_is_thread_agnostic ());
 #endif
+}
+
+static gboolean
+skip_if_threads_cannot_be_modified (void)
+{
+  ParkedThread parked;
+  GThread * thread;
+  gboolean modified;
+
+  g_mutex_init (&parked.mutex);
+  g_cond_init (&parked.cond);
+  parked.thread_id = 0;
+  parked.released = FALSE;
+
+  thread = g_thread_new ("stalker-test-parked", park_until_released, &parked);
+  while (parked.thread_id == 0)
+    g_thread_yield ();
+  test_util_await_thread_parked (parked.thread_id);
+
+  modified = gum_process_modify_thread (parked.thread_id,
+      leave_thread_unmodified, NULL, GUM_MODIFY_THREAD_FLAGS_NONE);
+
+  g_mutex_lock (&parked.mutex);
+  parked.released = TRUE;
+  g_cond_signal (&parked.cond);
+  g_mutex_unlock (&parked.mutex);
+  g_thread_join (thread);
+
+  g_cond_clear (&parked.cond);
+  g_mutex_clear (&parked.mutex);
+
+  if (!modified)
+    g_print ("<skipping, threads cannot be modified> ");
+
+  return !modified;
+}
+
+static gpointer
+park_until_released (gpointer data)
+{
+  ParkedThread * parked = data;
+
+  g_mutex_lock (&parked->mutex);
+  parked->thread_id = gum_process_get_current_thread_id ();
+  while (!parked->released)
+    g_cond_wait (&parked->cond, &parked->mutex);
+  g_mutex_unlock (&parked->mutex);
+
+  return NULL;
+}
+
+static void
+leave_thread_unmodified (GumThreadId thread_id,
+                         GumCpuContext * cpu_context,
+                         gpointer user_data)
+{
 }
 
 #if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)

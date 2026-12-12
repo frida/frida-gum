@@ -863,6 +863,7 @@ static guint run_cache_workload (TestScriptFixture * fixture,
     const TestCacheWorkload * workload, const gchar * setup_code,
     const gchar * follow_options);
 static gboolean skip_if_cache_is_unavailable (void);
+static gboolean skip_if_stores_are_private (void);
 static void assert_cache_dir_refused (TestScriptFixture * fixture,
     GumStalkerCacheObstacle obstacle, const gchar * reason);
 #endif
@@ -6591,13 +6592,14 @@ run_stalked_through_nested_functions (gpointer data)
     "           gpointer user_data)\n" \
     "{\n" \
     "  const cs_insn * insn;\n" \
+    "  guint32 start = 0;\n" \
     "  guint32 n = 0;\n" \
     "  guint32 n_workload = 0;\n" \
     "\n" \
     "  while (gum_stalker_iterator_next (iterator, &insn))\n" \
     "  {\n" \
-    "    gboolean in_workload = insn->address >= (guint64) workloadStart &&\n" \
-    "        insn->address < (guint64) workloadEnd;\n" \
+    "    gboolean in_workload = insn->address >= (gsize) workloadStart &&\n" \
+    "        insn->address < (gsize) workloadEnd;\n" \
     "\n" \
     "    if (in_workload &&\n" \
     "        gum_stalker_iterator_get_memory_access (iterator) ==\n" \
@@ -6607,6 +6609,8 @@ run_stalked_through_nested_functions (gpointer data)
     "          NULL, NULL);\n" \
     "    }\n" \
     "    gum_stalker_iterator_keep (iterator);\n" \
+    "    if (n == 0)\n" \
+    "      start = (guint32) insn->address;\n" \
     "    n += insn->size;\n" \
     "    if (in_workload)\n" \
     "      n_workload += insn->size;\n" \
@@ -6635,11 +6639,11 @@ run_stalked_through_nested_functions (gpointer data)
     "  for (i = 0; i != n_blocks; i++)\n" \
     "  {\n" \
     "    const GumStalkerCachedBlock * block = &available_blocks[i];\n" \
-    "    const guint32 * n = block->cache_data;\n" \
+    "    const guint32 * start = block->cache_data;\n" \
     "\n" \
     "    numRestores++;\n" \
     "    if (block->cache_data_size != sizeof (guint32) ||\n" \
-    "        *n != block->real_size ||\n" \
+    "        *start != (guint32) (gsize) block->real_start ||\n" \
     "        results[i] != GUM_STALKER_RESTORE_ACCEPTED ||\n" \
     "        user_data != (gpointer) 3)\n" \
     "    {\n" \
@@ -6715,7 +6719,8 @@ TESTCASE (follow_with_cmodule_transform_can_be_cached)
     n_instruction_hits[i] = 0;
 
     setup_code = g_strdup_printf (CACHE_COUNTING_CMODULE_TEMPLATE,
-        "gum_stalker_iterator_set_cache_data (iterator, &n, sizeof (n));",
+        "gum_stalker_iterator_set_cache_data (iterator, &start, "
+          "sizeof (start));",
         GPOINTER_TO_SIZE (&n_transformed_bytes[i]),
         GPOINTER_TO_SIZE (&n_restores[i]),
         GPOINTER_TO_SIZE (&n_mismatches[i]),
@@ -6847,6 +6852,29 @@ TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
     "    iterator.putPopReg('xax');" \
     "    iterator.putPopfx();" \
     "    iterator.putLeaRegRegOffset('xsp', 'xsp', 128);"
+#elif defined (HAVE_ARM)
+# define CACHE_JS_COUNTER_INCREMENT \
+    "    if (iterator.putPushRegs !== undefined) {" \
+    "      iterator.putPushRegs(['r0', 'r1', 'r2']);" \
+    "      iterator.putMrsRegReg('r2', 'apsr-nzcvq');" \
+    "      iterator.putLdrRegAddress('r0', counter);" \
+    "      iterator.putLdrRegRegOffset('r1', 'r0', 0);" \
+    "      iterator.putAddRegImm('r1', 1);" \
+    "      iterator.putStrRegRegOffset('r1', 'r0', 0);" \
+    "      iterator.putMsrRegReg('apsr-nzcvq', 'r2');" \
+    "      iterator.putPopRegs(['r0', 'r1', 'r2']);" \
+    "    } else {" \
+    "      iterator.putSubRegRegImm('sp', 'sp', 8);" \
+    "      iterator.putStrRegRegOffset('r0', 'sp', 0);" \
+    "      iterator.putStrRegRegOffset('r1', 'sp', 4);" \
+    "      iterator.putLdrRegAddress('r0', counter);" \
+    "      iterator.putLdrRegRegOffset('r1', 'r0', 0);" \
+    "      iterator.putAddRegRegImm('r1', 'r1', 1);" \
+    "      iterator.putStrRegRegOffset('r1', 'r0', 0);" \
+    "      iterator.putLdrRegRegOffset('r0', 'sp', 0);" \
+    "      iterator.putLdrRegRegOffset('r1', 'sp', 4);" \
+    "      iterator.putAddRegRegImm('sp', 'sp', 8);" \
+    "    }"
 #elif defined (HAVE_ARM64)
 # define CACHE_JS_COUNTER_INCREMENT \
     "    iterator.putStpRegRegRegOffset('x16', 'x17', 'sp', -144," \
@@ -6857,6 +6885,11 @@ TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
     "    iterator.putStrRegRegOffset('x17', 'x16', 0);" \
     "    iterator.putLdpRegRegRegOffset('x16', 'x17', 'sp', 144," \
     "        'post-adjust');"
+#endif
+#ifdef HAVE_ARM
+# define CACHE_JS_STRIP_CODE_POINTER ".and(ptr(1).not())"
+#else
+# define CACHE_JS_STRIP_CODE_POINTER ".strip()"
 #endif
 #define CACHE_JS_COUNTER_FOLLOW_OPTIONS_TEMPLATE \
     "transform(iterator) {" \
@@ -7247,6 +7280,8 @@ TESTCASE (follow_with_js_transform_shares_store_across_threads)
 
   if (skip_if_cache_is_unavailable ())
     return;
+  if (skip_if_stores_are_private ())
+    return;
 
   cache_workload_init (&workload);
 
@@ -7274,6 +7309,8 @@ TESTCASE (follow_with_js_transform_shares_store_across_callout_functions)
   TestJsCacheRun runs[2];
 
   if (skip_if_cache_is_unavailable ())
+    return;
+  if (skip_if_stores_are_private ())
     return;
 
   cache_workload_init (&workload);
@@ -7346,7 +7383,7 @@ TESTCASE (follow_with_js_transform_unfollows_only_failing_thread)
       "const threadIds = [%" G_GSIZE_FORMAT ", %" G_GSIZE_FORMAT "];"
       "const callouts = [0, 0];"
       "let armed = false;"
-      "const entry = " GUM_PTR_CONST ".strip();"
+      "const entry = " GUM_PTR_CONST CACHE_JS_STRIP_CODE_POINTER ";"
       "const workloadModule = Process.getModuleByAddress(entry);"
       "Process.enumerateModules()"
       "    .filter(m => !m.base.equals(workloadModule.base))"
@@ -7430,7 +7467,7 @@ TESTCASE (follow_with_js_transform_calls_out_to_running_follow)
       "Stalker.cacheDir = '%s';"
       "const threadId = %" G_GSIZE_FORMAT ";"
       "const callouts = { first: 0, second: 0, third: 0 };"
-      "const entry = " GUM_PTR_CONST ".strip();"
+      "const entry = " GUM_PTR_CONST CACHE_JS_STRIP_CODE_POINTER ";"
       "const workloadModule = Process.getModuleByAddress(entry);"
       "Process.enumerateModules()"
       "    .filter(m => !m.base.equals(workloadModule.base))"
@@ -7800,6 +7837,11 @@ TESTCASE (follow_with_js_transform_keeps_callout_data_across_slabs)
 
 TESTCASE (follow_with_js_transform_limits_callout_data_per_instruction)
 {
+  const guint capacity = 4096;
+  const guint site_header_size = GUM_ALIGN_SIZE (
+      sizeof (gpointer) + (3 * sizeof (guint32)), sizeof (gpointer));
+  const guint quotes_size = 2;
+  const guint fitting_length = capacity - site_header_size - quotes_size;
   TestCacheWorkload workload;
 
   if (skip_if_cache_is_unavailable ())
@@ -7822,21 +7864,25 @@ TESTCASE (follow_with_js_transform_limits_callout_data_per_instruction)
       "Stalker.follow(%" G_GSIZE_FORMAT ", {"
       "  transform(iterator) {"
       "    iterator.next();"
-      "    tryPutCallout(iterator, 'x'.repeat(4071));"
-      "    tryPutCallout(iterator, 'x'.repeat(4070));"
+      "    tryPutCallout(iterator, 'x'.repeat(%u));"
+      "    tryPutCallout(iterator, 'x'.repeat(%u));"
       "    tryPutCallout(iterator, 'x');"
       "    throw new Error('done');"
       "  },"
       "  cache: { key: 'limiting', callouts: { onBlock } }"
       "});",
       workload.escaped_cache_dir,
-      gum_process_get_current_thread_id ());
+      gum_process_get_current_thread_id (),
+      fitting_length + 1,
+      fitting_length);
   g_usleep (1);
-  EXPECT_SEND_MESSAGE_WITH ("\"callout data takes 4104 bytes, but the "
-      "callouts of one instruction can carry at most 4096 bytes in total\"");
+  EXPECT_SEND_MESSAGE_WITH ("\"callout data takes %u bytes, but the "
+      "callouts of one instruction can carry at most 4096 bytes in total\"",
+      capacity + 8);
   EXPECT_SEND_MESSAGE_WITH ("\"ok\"");
-  EXPECT_SEND_MESSAGE_WITH ("\"callout data takes 32 bytes, but the "
-      "callouts of one instruction can carry at most 4096 bytes in total\"");
+  EXPECT_SEND_MESSAGE_WITH ("\"callout data takes %u bytes, but the "
+      "callouts of one instruction can carry at most 4096 bytes in total\"",
+      GUM_ALIGN_SIZE (site_header_size + quotes_size + 1, 8));
   EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: done");
   EXPECT_NO_MESSAGES ();
 
@@ -7862,11 +7908,12 @@ TESTCASE (follow_with_js_transform_keeps_callout_data_across_invalidation)
   COMPILE_AND_LOAD_SCRIPT (
       "Stalker.cacheDir = '%s';"
       "const threadId = %" G_GSIZE_FORMAT ";"
-      "const entry = " GUM_PTR_CONST ".strip();"
+      "const entryFunction = " GUM_PTR_CONST ";"
+      "const entry = entryFunction" CACHE_JS_STRIP_CODE_POINTER ";"
       CACHE_JS_SAVING_CALLOUT_CODE
       "function onEntry(context, data) {"
       "  if (saved === null)"
-      "    Stalker.invalidate(threadId, entry);"
+      "    Stalker.invalidate(threadId, entryFunction);"
       "  check(data);"
       "}"
       "Stalker.follow(threadId, makeSavingOptions('invalidation', onEntry));"
@@ -7910,7 +7957,7 @@ TESTCASE (follow_with_js_transform_keeps_callout_data_across_refollow)
   COMPILE_AND_LOAD_SCRIPT (
       "Stalker.cacheDir = '%s';"
       "const threadId = %" G_GSIZE_FORMAT ";"
-      "const entry = " GUM_PTR_CONST ".strip();"
+      "const entry = " GUM_PTR_CONST CACHE_JS_STRIP_CODE_POINTER ";"
       CACHE_JS_SAVING_CALLOUT_CODE
       "function onEntry(context, data) {"
       "  check(data);"
@@ -7998,7 +8045,7 @@ TESTCASE (follow_with_js_transform_keeps_callout_data_per_script)
         "Stalker.cacheDir = '%s';"
         "const name = 'script%u';"
         "const threadId = %" G_GSIZE_FORMAT ";"
-        "const entry = " GUM_PTR_CONST ".strip();"
+        "const entry = " GUM_PTR_CONST CACHE_JS_STRIP_CODE_POINTER ";"
         CACHE_JS_SAVING_CALLOUT_CODE
         "function onEntry(context, data) {"
         "  if (data.owner === undefined)"
@@ -8304,7 +8351,7 @@ run_js_cache_workload (TestScriptFixture * fixture,
       "let numMismatches = 0;"
       "const markedBlocks = new Set();"
       "const counter = " GUM_PTR_CONST ";"
-      "const entry = " GUM_PTR_CONST ".strip();"
+      "const entry = " GUM_PTR_CONST CACHE_JS_STRIP_CODE_POINTER ";"
       "const workloadModule = Process.getModuleByAddress(entry);"
       "const workloadEnd = workloadModule.base.add(workloadModule.size);"
       "Process.enumerateModules()"
@@ -8470,7 +8517,7 @@ run_js_cache_workload_on_two_threads (TestScriptFixture * fixture,
       "const mismatches = [0, 0];"
       "const receivedData = [];"
       "let numTransforms = 0;"
-      "const entry = " GUM_PTR_CONST ".strip();"
+      "const entry = " GUM_PTR_CONST CACHE_JS_STRIP_CODE_POINTER ";"
       "const workloadModule = Process.getModuleByAddress(entry);"
       "const workloadEnd = workloadModule.base.add(workloadModule.size);"
       "Process.enumerateModules()"
@@ -8771,6 +8818,24 @@ skip_if_cache_is_unavailable (void)
   return TRUE;
 }
 
+static gboolean
+skip_if_stores_are_private (void)
+{
+  GumStalker * stalker;
+  gboolean shared;
+
+  stalker = gum_stalker_new ();
+  shared = _gum_stalker_shares_code_stores (stalker);
+  g_object_unref (stalker);
+
+  if (shared)
+    return FALSE;
+
+  g_test_skip ("Code stores are private in this process");
+
+  return TRUE;
+}
+
 TESTCASE (cache_dir_should_be_refused_without_exec_ctx_slot_layout)
 {
   assert_cache_dir_refused (fixture,
@@ -8897,9 +8962,12 @@ TESTCASE (cache_dir_can_be_set)
 static void
 assert_cache_refusal_is_explained (const GError * error)
 {
-#if !(defined (HAVE_I386) || defined (HAVE_ARM64)) || \
-    (defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4)
+#if !(defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)) || \
+    (defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4) || \
+    (defined (HAVE_ARM) && __ARM_ARCH < 7)
   g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
+#elif defined (HAVE_ARM)
+  g_assert_no_error (error);
 #elif defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
     defined (HAVE_GLIBC) || (defined (HAVE_ANDROID) && defined (HAVE_ARM64))
   g_assert_no_error (error);

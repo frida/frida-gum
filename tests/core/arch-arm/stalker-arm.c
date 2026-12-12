@@ -319,21 +319,19 @@ TESTLIST_BEGIN (stalker)
   TESTGROUP_END ()
 TESTLIST_END ()
 
+#ifdef GUM_HAVE_STALKER_CACHE
+GumStalkerCacheLoadMode cache_load_mode = GUM_STALKER_CACHE_LOAD_AUTOMATIC;
+#endif
+
 typedef struct _CodePatcher CodePatcher;
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef struct _BlockingCallLoop BlockingCallLoop;
-typedef enum _TestWaitKind TestWaitKind;
 typedef enum _TestFollowHistory TestFollowHistory;
-typedef struct _WaitLoop WaitLoop;
 typedef struct _CodeSnapshot CodeSnapshot;
 typedef struct _RerouteSpinner RerouteSpinner;
 typedef struct _ObservedSwitch ObservedSwitch;
-typedef void (* WaitLoopBody) (WaitLoop * self,
-    void (* wait) (WaitLoop * self));
 typedef gint (* RerouteFunc) (void);
-typedef gint (* WorkloadCompressFunc) (gconstpointer input, gsize size,
-    guint32 preset, gconstpointer allocator, guint32 * checksum);
 
 struct _CodePatcher
 {
@@ -377,39 +375,11 @@ struct _BlockingCallLoop
   gpointer blocker;
 };
 
-enum _TestWaitKind
-{
-  TEST_WAIT_NONE,
-#ifndef HAVE_WINDOWS
-  TEST_WAIT_READ,
-#endif
-  TEST_WAIT_SLEEP,
-  TEST_WAIT_CONDITION
-};
-
 enum _TestFollowHistory
 {
   TEST_FOLLOWED,
   TEST_REFOLLOWED
 };
-
-struct _WaitLoop
-{
-  TestWaitKind kind;
-  volatile GumThreadId thread_id;
-  volatile gboolean stop;
-  volatile guint iterations;
-#ifndef HAVE_WINDOWS
-  gint pipe_fds[2];
-#endif
-  GMutex mutex;
-  GCond cond;
-  guint wakeups;
-  WaitLoopBody body;
-};
-
-G_STATIC_ASSERT (G_STRUCT_OFFSET (WaitLoop, stop) == 8);
-G_STATIC_ASSERT (G_STRUCT_OFFSET (WaitLoop, iterations) == 12);
 
 struct _CodeSnapshot
 {
@@ -426,22 +396,6 @@ struct _ObservedSwitch
   gpointer start_address;
   gpointer from_insn;
   gboolean backpatched;
-};
-
-#define GUM_TYPE_TEST_STALKER_OBSERVER (gum_test_stalker_observer_get_type ())
-G_DECLARE_FINAL_TYPE (GumTestStalkerObserver, gum_test_stalker_observer, GUM,
-                      TEST_STALKER_OBSERVER, GObject)
-
-struct _GumTestStalkerObserver
-{
-  GObject parent;
-
-  GumMemoryRange code;
-  guint64 total;
-  guint64 num_switch_callbacks;
-  guint num_backpatches;
-  GArray * switches;
-  gboolean last_switch_in_code;
 };
 
 struct _RerouteSpinner
@@ -493,16 +447,25 @@ static void gum_test_stalker_observer_iface_init (gpointer g_iface,
 static void gum_test_stalker_observer_finalize (GObject * object);
 static void gum_test_stalker_observer_increment_total (
     GumStalkerObserver * observer);
+static void gum_test_stalker_observer_increment_call_reg (
+    GumStalkerObserver * observer);
+static void gum_test_stalker_observer_increment_ret (
+    GumStalkerObserver * observer);
+static void gum_test_stalker_observer_increment_jmp_reg (
+    GumStalkerObserver * observer);
+static void gum_test_stalker_observer_increment_static_branch (
+    GumStalkerObserver * observer);
 static void gum_test_stalker_observer_notify_backpatch (
     GumStalkerObserver * observer, const GumBackpatch * backpatch, gsize size);
 static void gum_test_stalker_observer_switch_callback (
     GumStalkerObserver * observer, gpointer from_address,
     gpointer start_address, gpointer from_insn, gpointer * target);
 
-static guint32 pretend_workload (const GumMemoryRange * input);
+static guint32 pretend_fixed_workload (const GumMemoryRange * input);
 static guint32 run_workload (const GumMemoryRange * input,
     gconstpointer allocator);
-static WorkloadCompressFunc get_workload_compress_func (void);
+static void count_and_keep (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static gboolean test_log_fatal_func (const gchar * log_domain,
     GLogLevelFlags log_level, const gchar * message, gpointer user_data);
 static GLogWriterOutput test_log_writer_func (GLogLevelFlags log_level,
@@ -669,12 +632,8 @@ static GThread * start_wait_loop_body (TestArmStalkerFixture * fixture,
 static gpointer run_wait_loop_body (gpointer data);
 static void count_compile_event (const GumEvent * event,
     GumCpuContext * cpu_context, gpointer user_data);
-static void wait_loop_init (WaitLoop * self, TestWaitKind kind);
-static void wait_loop_clear (WaitLoop * self);
 static void wait_loop_step (WaitLoop * self);
-static void wait_loop_wake (WaitLoop * self);
 static gpointer run_wait_loop (gpointer data);
-static void wait_loop_wait (WaitLoop * self);
 static gpointer increment_integer (gpointer data);
 static void patch_code_pointer (GumAddress code, guint offset,
     GumAddress value);
@@ -4469,6 +4428,11 @@ gum_test_stalker_observer_iface_init (gpointer g_iface,
   GumStalkerObserverInterface * iface = g_iface;
 
   iface->increment_total = gum_test_stalker_observer_increment_total;
+  iface->increment_call_imm = gum_test_stalker_observer_increment_static_branch;
+  iface->increment_call_reg = gum_test_stalker_observer_increment_call_reg;
+  iface->increment_ret = gum_test_stalker_observer_increment_ret;
+  iface->increment_jmp_imm = gum_test_stalker_observer_increment_static_branch;
+  iface->increment_jmp_reg = gum_test_stalker_observer_increment_jmp_reg;
   iface->notify_backpatch = gum_test_stalker_observer_notify_backpatch;
   iface->switch_callback = gum_test_stalker_observer_switch_callback;
 }
@@ -4504,6 +4468,31 @@ gum_test_stalker_observer_increment_total (GumStalkerObserver * observer)
 }
 
 static void
+gum_test_stalker_observer_increment_call_reg (GumStalkerObserver * observer)
+{
+  GUM_TEST_STALKER_OBSERVER (observer)->n_call_regs++;
+}
+
+static void
+gum_test_stalker_observer_increment_ret (GumStalkerObserver * observer)
+{
+  GUM_TEST_STALKER_OBSERVER (observer)->n_rets++;
+}
+
+static void
+gum_test_stalker_observer_increment_jmp_reg (GumStalkerObserver * observer)
+{
+  GUM_TEST_STALKER_OBSERVER (observer)->n_jmp_regs++;
+}
+
+static void
+gum_test_stalker_observer_increment_static_branch (
+    GumStalkerObserver * observer)
+{
+  GUM_TEST_STALKER_OBSERVER (observer)->n_static_branches++;
+}
+
+static void
 gum_test_stalker_observer_notify_backpatch (GumStalkerObserver * observer,
                                             const GumBackpatch * backpatch,
                                             gsize size)
@@ -4512,6 +4501,18 @@ gum_test_stalker_observer_notify_backpatch (GumStalkerObserver * observer,
   ObservedSwitch * last;
 
   self->num_backpatches++;
+
+  if (gum_stalker_backpatch_get_to (backpatch) == self->backpatch_target)
+    self->n_backpatches_to_target++;
+
+  if (self->backpatch_range != NULL &&
+      GUM_MEMORY_RANGE_INCLUDES (self->backpatch_range,
+        GUM_ADDRESS (gum_stalker_backpatch_get_from (backpatch))) &&
+      GUM_MEMORY_RANGE_INCLUDES (self->backpatch_range,
+        GUM_ADDRESS (gum_stalker_backpatch_get_to (backpatch))))
+  {
+    self->n_backpatches_within_range++;
+  }
 
   if (!self->last_switch_in_code)
     return;
@@ -4655,7 +4656,7 @@ TESTCASE (can_follow_workload)
   }
 
   func = DUP_TESTCODE (call_workload);
-  patch_code_pointer (func, 4 * 4, GUM_ADDRESS (pretend_workload));
+  patch_code_pointer (func, 4 * 4, GUM_ADDRESS (pretend_fixed_workload));
   call_workload_impl = GSIZE_TO_POINTER (func);
 
   crc = call_workload_impl (fixture->workload_input);
@@ -4697,14 +4698,14 @@ TESTCASE (performance)
   }
 
   timer = g_timer_new ();
-  pretend_workload (fixture->workload_input);
+  pretend_fixed_workload (fixture->workload_input);
 
   g_timer_reset (timer);
-  pretend_workload (fixture->workload_input);
+  pretend_fixed_workload (fixture->workload_input);
   normal_cold = g_timer_elapsed (timer, NULL);
 
   g_timer_reset (timer);
-  pretend_workload (fixture->workload_input);
+  pretend_fixed_workload (fixture->workload_input);
   normal_hot = g_timer_elapsed (timer, NULL);
 
   g_test_log_set_fatal_handler (test_log_fatal_func, NULL);
@@ -4715,11 +4716,11 @@ TESTCASE (performance)
       GUM_EVENT_SINK (fixture->sink));
 
   g_timer_reset (timer);
-  pretend_workload (fixture->workload_input);
+  pretend_fixed_workload (fixture->workload_input);
   stalker_cold = g_timer_elapsed (timer, NULL);
 
   g_timer_reset (timer);
-  pretend_workload (fixture->workload_input);
+  pretend_fixed_workload (fixture->workload_input);
   stalker_hot = g_timer_elapsed (timer, NULL);
 
   gum_stalker_unfollow_me (fixture->stalker);
@@ -4736,7 +4737,7 @@ TESTCASE (performance)
 }
 
 STALKED_CODE static guint32
-pretend_workload (const GumMemoryRange * input)
+pretend_fixed_workload (const GumMemoryRange * input)
 {
   return run_workload (input, test_util_get_workload_allocator ());
 }
@@ -4757,7 +4758,7 @@ run_workload (const GumMemoryRange * input,
   return checksum;
 }
 
-static WorkloadCompressFunc
+WorkloadCompressFunc
 get_workload_compress_func (void)
 {
   static gsize cached_func = 0;
@@ -4785,6 +4786,210 @@ get_workload_compress_func (void)
 
   return GUM_POINTER_TO_FUNCPTR (WorkloadCompressFunc,
       GSIZE_TO_POINTER (cached_func));
+}
+
+GumMemoryRange
+make_workload_input (const GumMemoryRange * runner_range)
+{
+  GumMemoryRange input;
+
+  input.base_address = runner_range->base_address;
+  input.size = MIN (runner_range->size, RUNNER_WORKLOAD_INPUT_SIZE);
+
+  return input;
+}
+
+STALKED_CODE guint32
+compress_and_checksum (const GumMemoryRange * input)
+{
+  return compress_with_preset (input, 1);
+}
+
+STALKED_CODE guint32
+compress_with_preset (const GumMemoryRange * input,
+                      guint32 preset)
+{
+  WorkloadCompressFunc compress;
+  guint32 checksum;
+  gint ret;
+
+  compress = get_workload_compress_func ();
+  ret = compress (GSIZE_TO_POINTER (input->base_address), input->size, preset,
+      test_util_get_workload_allocator (), &checksum);
+  g_assert_cmpint (ret, ==, LZMA_STREAM_END);
+
+  return checksum;
+}
+
+STALKED_CODE void
+pretend_workload (const GumMemoryRange * runner_range)
+{
+  GumMemoryRange input;
+
+  input.base_address = runner_range->base_address;
+  input.size = MIN (runner_range->size, 65536);
+
+  compress_with_preset (&input, 9 | LZMA_PRESET_EXTREME);
+}
+
+gdouble
+measure_cold_workload (const GumMemoryRange * runner_range,
+                       GumEventSink * sink)
+{
+  return measure_cold_workload_with_cache (runner_range, sink, NULL);
+}
+
+gdouble
+measure_cold_workload_with_cache (const GumMemoryRange * runner_range,
+                                  GumEventSink * sink,
+                                  const gchar * cache_dir)
+{
+  gdouble duration;
+  GumStalker * stalker;
+  GTimer * timer;
+
+  stalker = gum_stalker_new ();
+  test_util_exclude_runner_code (stalker);
+  gum_stalker_set_trust_threshold (stalker, 0);
+#ifdef GUM_HAVE_STALKER_CACHE
+  _gum_stalker_set_cache_load_mode (stalker, cache_load_mode);
+#endif
+  g_assert_true (gum_stalker_set_cache_dir (stalker, cache_dir, NULL));
+
+  timer = g_timer_new ();
+  gum_stalker_follow_me (stalker, NULL, sink);
+  pretend_workload (runner_range);
+  gum_stalker_unfollow_me (stalker);
+  duration = g_timer_elapsed (timer, NULL);
+  g_timer_destroy (timer);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+
+  return duration;
+}
+
+gboolean
+skip_if_stores_are_private (void)
+{
+  if (_gum_stalker_generated_code_is_thread_agnostic ())
+    return FALSE;
+
+  g_test_skip ("Code stores are private: no ExecCtx slot readable by "
+      "generated code");
+
+  return TRUE;
+}
+
+STALKED_CODE guint
+cache_workload (guint n)
+{
+  volatile guint acc = 0;
+  guint i;
+
+  for (i = 0; i != n; i++)
+  {
+    acc = cache_workload_leaf (acc + i);
+    acc = cache_workload_rejected (acc);
+    acc = cache_workload_uncacheable (acc);
+  }
+
+  return acc;
+}
+
+STALKED_CODE guint
+cache_workload_leaf (guint x)
+{
+  return (x * 3) + 1;
+}
+
+STALKED_CODE guint
+cache_workload_rejected (guint x)
+{
+  return x ^ 0x5a5a;
+}
+
+STALKED_CODE guint
+cache_workload_uncacheable (guint x)
+{
+  return x + 7;
+}
+
+GumStalkerTransformer *
+make_counting_transformer (guint * n_transforms,
+                           gboolean cacheable)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  inner = gum_stalker_transformer_make_from_callback (count_and_keep,
+      n_transforms, NULL);
+  if (!cacheable)
+    return inner;
+
+  transformer = gum_stalker_transformer_make_cacheable (inner,
+      "count-and-keep", NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL,
+      NULL);
+  g_object_unref (inner);
+
+  return transformer;
+}
+
+static void
+count_and_keep (GumStalkerIterator * iterator,
+                GumStalkerOutput * output,
+                gpointer user_data)
+{
+  guint * n_transforms = user_data;
+
+  (*n_transforms)++;
+
+  while (gum_stalker_iterator_next (iterator, NULL))
+    gum_stalker_iterator_keep (iterator);
+}
+
+STALKED_CODE guint64
+count_slow_paths (ReturnSiteFunc func,
+                  guint n,
+                  const volatile guint64 * counter,
+                  guint * result)
+{
+  guint64 n_slow_paths = 0;
+  const guint rounds[] = { 0, n };
+  guint i;
+  guint64 count_before;
+
+  for (i = 0; i != G_N_ELEMENTS (rounds); i++)
+  {
+    count_before = *counter;
+    *result = func (rounds[i]);
+    n_slow_paths = *counter - count_before;
+  }
+
+  return n_slow_paths;
+}
+
+gchar *
+run_test_helper (const gchar * test_path,
+                 gchar ** envp)
+{
+  gchar * output = NULL;
+  const gchar * argv[] = {
+    gum_module_get_path (gum_process_get_main_module ()),
+    "-p", test_path,
+    NULL
+  };
+  gint wait_status;
+  GError * error = NULL;
+
+  g_assert_true (g_spawn_sync (NULL, (gchar **) argv, envp,
+      G_SPAWN_LEAVE_DESCRIPTORS_OPEN | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL,
+      &output, NULL, &wait_status, &error));
+  g_assert_no_error (error);
+  if (!g_spawn_check_wait_status (wait_status, NULL))
+    g_error ("Test helper %s failed:\n%s", test_path, output);
+
+  return output;
 }
 
 static gboolean
@@ -8462,7 +8667,7 @@ count_compile_event (const GumEvent * event,
   g_atomic_int_inc (n_compiles);
 }
 
-static void
+void
 wait_loop_init (WaitLoop * self,
                 TestWaitKind kind)
 {
@@ -8478,7 +8683,7 @@ wait_loop_init (WaitLoop * self,
   self->wakeups = 0;
 }
 
-static void
+void
 wait_loop_clear (WaitLoop * self)
 {
   g_cond_clear (&self->cond);
@@ -8500,7 +8705,7 @@ wait_loop_step (WaitLoop * self)
     g_usleep (1000);
 }
 
-static void
+void
 wait_loop_wake (WaitLoop * self)
 {
   switch (self->kind)
@@ -8544,7 +8749,7 @@ run_wait_loop (gpointer data)
   return NULL;
 }
 
-STALKED_CODE static void
+STALKED_CODE void
 wait_loop_wait (WaitLoop * self)
 {
   switch (self->kind)

@@ -1626,13 +1626,7 @@ static gboolean
 gum_code_store_key_is_shareable (const GumCodeStoreKey * self,
                                  GumStalker * stalker)
 {
-#ifdef GUM_HAVE_SHARED_CODE_STORES
-  return self->cache_key != NULL &&
-      stalker->uses_thread_cells &&
-      stalker->code_write_mode != GUM_CODE_WRITE_WHILE_THAWED;
-#else
-  return FALSE;
-#endif
+  return self->cache_key != NULL && _gum_stalker_shares_code_stores (stalker);
 }
 
 static void

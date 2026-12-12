@@ -342,6 +342,11 @@ if host_arch == 'arm'
     'gumexecctxslot.c',
     'gumcodestore.c',
     'gumexecblock.c',
+    'gumcachedblock.c',
+    'gumblockrecorder.c',
+    'gumcacheimage.c',
+    'gumstoreimage.c',
+    'gumcacheimagebuilder.c',
   ]
 endif
 
