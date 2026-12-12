@@ -26,6 +26,9 @@
 #  define __NR_clone3 435
 # endif
 #endif
+#if __ARM_ARCH < 7 && defined (HAVE_SYS_AUXV_H)
+# include <sys/auxv.h>
+#endif
 
 #if defined (HAVE_WINDOWS)
 # define WORKLOAD_MODULE_FILENAME "stalker-workload.dll"
@@ -1792,11 +1795,23 @@ check_reference (ExecCtxReferenceScan * scan,
 
 #ifdef HAVE_GLIBC
 
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && __ARM_ARCH < 7
+static gboolean cpu_has_thread_register (void);
+#endif
+
 TESTCASE (generated_code_should_only_rely_on_cells_outliving_follow)
 {
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
   gboolean can_unfollow_before_tls_teardown;
   GumModule * nptl;
+
+# if __ARM_ARCH < 7
+  if (!cpu_has_thread_register ())
+  {
+    g_assert_false (_gum_stalker_generated_code_is_thread_agnostic ());
+    return;
+  }
+# endif
 
   nptl = gum_process_find_module_by_address (
       gum_module_find_global_export_by_name ("pthread_create"));
@@ -1811,6 +1826,20 @@ TESTCASE (generated_code_should_only_rely_on_cells_outliving_follow)
   g_assert_false (_gum_stalker_generated_code_is_thread_agnostic ());
 #endif
 }
+
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && __ARM_ARCH < 7
+
+static gboolean
+cpu_has_thread_register (void)
+{
+# ifdef HAVE_SYS_AUXV_H
+  return (getauxval (AT_HWCAP) & (1U << 15)) != 0;
+# else
+  return FALSE;
+# endif
+}
+
+#endif
 
 #endif
 
@@ -11237,7 +11266,8 @@ TESTCASE (shared_store_should_share_call_targets)
     return;
 
   test_target_sharing (fixture, test_arm_stalker_fixture_dup_code (fixture,
-      arm_blx_reg_loop, sizeof (arm_blx_reg_loop)), SHARED_TARGET_CALLS, 0);
+      (const guint32 *) arm_blx_reg_loop, sizeof (arm_blx_reg_loop)),
+      SHARED_TARGET_CALLS, 0);
 }
 
 TESTCASE (sharers_should_run_link_fields_being_patched)
