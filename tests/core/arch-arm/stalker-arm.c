@@ -410,6 +410,24 @@ struct _ObservedSwitch
   gboolean backpatched;
 };
 
+#define GUM_TYPE_SWITCHING_STALKER_OBSERVER \
+    (gum_switching_stalker_observer_get_type ())
+G_DECLARE_FINAL_TYPE (GumSwitchingStalkerObserver,
+                      gum_switching_stalker_observer, GUM,
+                      SWITCHING_STALKER_OBSERVER, GObject)
+
+struct _GumSwitchingStalkerObserver
+{
+  GObject parent;
+
+  GumMemoryRange code;
+  guint64 total;
+  guint64 num_switch_callbacks;
+  guint num_backpatches;
+  GArray * switches;
+  gboolean last_switch_in_code;
+};
+
 struct _RerouteSpinner
 {
   GumStalker * stalker;
@@ -454,9 +472,19 @@ static gboolean cpu_implements_armv7 (void);
 static void test_observer_on_loop (TestArmStalkerFixture * fixture,
     const guint32 * code, guint code_size, GumAddress thumb_bit,
     gsize loop_offset, gsize branch_offset, gsize exit_offset);
-static void assert_observed_switch (GumTestStalkerObserver * observer,
+static void assert_observed_switch (GumSwitchingStalkerObserver * observer,
     guint index, GumAddress from, GumAddress start_address,
     GumAddress from_insn, gboolean backpatched);
+static void gum_switching_stalker_observer_iface_init (gpointer g_iface,
+    gpointer iface_data);
+static void gum_switching_stalker_observer_finalize (GObject * object);
+static void gum_switching_stalker_observer_increment_total (
+    GumStalkerObserver * observer);
+static void gum_switching_stalker_observer_notify_backpatch (
+    GumStalkerObserver * observer, const GumBackpatch * backpatch, gsize size);
+static void gum_switching_stalker_observer_switch_callback (
+    GumStalkerObserver * observer, gpointer from_address,
+    gpointer start_address, gpointer from_insn, gpointer * target);
 static void test_linked_call_loop (TestArmStalkerFixture * fixture,
     gconstpointer code, guint code_size, GumAddress thumb_bit,
     GumAddress expected_lr);
@@ -466,7 +494,6 @@ static GArray * collect_call_events (TestArmStalkerFixture * fixture,
     guint (* f) (void), gint trust_threshold);
 static void gum_test_stalker_observer_iface_init (gpointer g_iface,
     gpointer iface_data);
-static void gum_test_stalker_observer_finalize (GObject * object);
 static void gum_test_stalker_observer_increment_total (
     GumStalkerObserver * observer);
 static void gum_test_stalker_observer_increment_call_reg (
@@ -479,9 +506,6 @@ static void gum_test_stalker_observer_increment_static_branch (
     GumStalkerObserver * observer);
 static void gum_test_stalker_observer_notify_backpatch (
     GumStalkerObserver * observer, const GumBackpatch * backpatch, gsize size);
-static void gum_test_stalker_observer_switch_callback (
-    GumStalkerObserver * observer, gpointer from_address,
-    gpointer start_address, gpointer from_insn, gpointer * target);
 
 static guint32 pretend_fixed_workload (const GumMemoryRange * input);
 static guint32 run_workload (const GumMemoryRange * input,
@@ -699,6 +723,12 @@ G_DEFINE_TYPE_EXTENDED (GumTestStalkerObserver,
                         0,
                         G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_OBSERVER,
                             gum_test_stalker_observer_iface_init))
+G_DEFINE_TYPE_EXTENDED (GumSwitchingStalkerObserver,
+                        gum_switching_stalker_observer,
+                        G_TYPE_OBJECT,
+                        0,
+                        G_IMPLEMENT_INTERFACE (GUM_TYPE_STALKER_OBSERVER,
+                            gum_switching_stalker_observer_iface_init))
 
 static void run_on_thread (const GumCpuContext * cpu_context,
     gpointer user_data);
@@ -4475,7 +4505,7 @@ test_observer_on_loop (TestArmStalkerFixture * fixture,
 {
   GumAddress func, loop, branch;
   guint (* f) (void);
-  GumTestStalkerObserver * observer;
+  GumSwitchingStalkerObserver * observer;
   guint value;
 
   func = test_arm_stalker_fixture_dup_code (fixture, code, code_size);
@@ -4483,7 +4513,7 @@ test_observer_on_loop (TestArmStalkerFixture * fixture,
   loop = func + loop_offset;
   branch = func + branch_offset;
 
-  observer = g_object_new (GUM_TYPE_TEST_STALKER_OBSERVER, NULL);
+  observer = g_object_new (GUM_TYPE_SWITCHING_STALKER_OBSERVER, NULL);
   observer->code.base_address = func;
   observer->code.size = code_size;
 
@@ -4518,7 +4548,7 @@ test_observer_on_loop (TestArmStalkerFixture * fixture,
 }
 
 static void
-assert_observed_switch (GumTestStalkerObserver * observer,
+assert_observed_switch (GumSwitchingStalkerObserver * observer,
                         guint index,
                         GumAddress from,
                         GumAddress start_address,
@@ -4532,6 +4562,96 @@ assert_observed_switch (GumTestStalkerObserver * observer,
   GUM_ASSERT_CMPADDR (GUM_ADDRESS (s->start_address), ==, start_address);
   GUM_ASSERT_CMPADDR (GUM_ADDRESS (s->from_insn), ==, from_insn);
   g_assert_cmpint (s->backpatched, ==, backpatched);
+}
+
+static void
+gum_switching_stalker_observer_class_init (
+    GumSwitchingStalkerObserverClass * klass)
+{
+  GObjectClass * object_class = G_OBJECT_CLASS (klass);
+
+  object_class->finalize = gum_switching_stalker_observer_finalize;
+}
+
+static void
+gum_switching_stalker_observer_iface_init (gpointer g_iface,
+                                           gpointer iface_data)
+{
+  GumStalkerObserverInterface * iface = g_iface;
+
+  iface->increment_total = gum_switching_stalker_observer_increment_total;
+  iface->notify_backpatch = gum_switching_stalker_observer_notify_backpatch;
+  iface->switch_callback = gum_switching_stalker_observer_switch_callback;
+}
+
+static void
+gum_switching_stalker_observer_init (GumSwitchingStalkerObserver * self)
+{
+  self->switches = g_array_new (FALSE, FALSE, sizeof (ObservedSwitch));
+}
+
+static void
+gum_switching_stalker_observer_finalize (GObject * object)
+{
+  GumSwitchingStalkerObserver * self = GUM_SWITCHING_STALKER_OBSERVER (object);
+
+  g_array_unref (self->switches);
+
+  G_OBJECT_CLASS (gum_switching_stalker_observer_parent_class)->finalize (
+      object);
+}
+
+static void
+gum_switching_stalker_observer_increment_total (GumStalkerObserver * observer)
+{
+  GUM_SWITCHING_STALKER_OBSERVER (observer)->total++;
+}
+
+static void
+gum_switching_stalker_observer_notify_backpatch (
+    GumStalkerObserver * observer,
+    const GumBackpatch * backpatch,
+    gsize size)
+{
+  GumSwitchingStalkerObserver * self =
+      GUM_SWITCHING_STALKER_OBSERVER (observer);
+  ObservedSwitch * last;
+
+  self->num_backpatches++;
+
+  if (!self->last_switch_in_code)
+    return;
+
+  last = &g_array_index (self->switches, ObservedSwitch,
+      self->switches->len - 1);
+  last->backpatched = TRUE;
+}
+
+static void
+gum_switching_stalker_observer_switch_callback (
+    GumStalkerObserver * observer,
+    gpointer from_address,
+    gpointer start_address,
+    gpointer from_insn,
+    gpointer * target)
+{
+  GumSwitchingStalkerObserver * self =
+      GUM_SWITCHING_STALKER_OBSERVER (observer);
+  GumAddress start = GUM_ADDRESS (start_address) & ~GUM_ADDRESS (1);
+  ObservedSwitch s;
+
+  self->num_switch_callbacks++;
+
+  self->last_switch_in_code = start >= self->code.base_address &&
+      start < self->code.base_address + self->code.size;
+  if (!self->last_switch_in_code)
+    return;
+
+  s.from = from_address;
+  s.start_address = start_address;
+  s.from_insn = from_insn;
+  s.backpatched = FALSE;
+  g_array_append_val (self->switches, s);
 }
 
 TESTCODE (arm_call_loop,
@@ -4800,31 +4920,16 @@ gum_test_stalker_observer_iface_init (gpointer g_iface,
   iface->increment_jmp_imm = gum_test_stalker_observer_increment_static_branch;
   iface->increment_jmp_reg = gum_test_stalker_observer_increment_jmp_reg;
   iface->notify_backpatch = gum_test_stalker_observer_notify_backpatch;
-  iface->switch_callback = gum_test_stalker_observer_switch_callback;
 }
 
 static void
 gum_test_stalker_observer_class_init (GumTestStalkerObserverClass * klass)
 {
-  GObjectClass * object_class = G_OBJECT_CLASS (klass);
-
-  object_class->finalize = gum_test_stalker_observer_finalize;
 }
 
 static void
 gum_test_stalker_observer_init (GumTestStalkerObserver * self)
 {
-  self->switches = g_array_new (FALSE, FALSE, sizeof (ObservedSwitch));
-}
-
-static void
-gum_test_stalker_observer_finalize (GObject * object)
-{
-  GumTestStalkerObserver * self = GUM_TEST_STALKER_OBSERVER (object);
-
-  g_array_unref (self->switches);
-
-  G_OBJECT_CLASS (gum_test_stalker_observer_parent_class)->finalize (object);
 }
 
 static void
@@ -4864,7 +4969,6 @@ gum_test_stalker_observer_notify_backpatch (GumStalkerObserver * observer,
                                             gsize size)
 {
   GumTestStalkerObserver * self = GUM_TEST_STALKER_OBSERVER (observer);
-  ObservedSwitch * last;
 
   self->num_backpatches++;
 
@@ -4879,38 +4983,6 @@ gum_test_stalker_observer_notify_backpatch (GumStalkerObserver * observer,
   {
     self->n_backpatches_within_range++;
   }
-
-  if (!self->last_switch_in_code)
-    return;
-
-  last = &g_array_index (self->switches, ObservedSwitch,
-      self->switches->len - 1);
-  last->backpatched = TRUE;
-}
-
-static void
-gum_test_stalker_observer_switch_callback (GumStalkerObserver * observer,
-                                           gpointer from_address,
-                                           gpointer start_address,
-                                           gpointer from_insn,
-                                           gpointer * target)
-{
-  GumTestStalkerObserver * self = GUM_TEST_STALKER_OBSERVER (observer);
-  GumAddress start = GUM_ADDRESS (start_address) & ~GUM_ADDRESS (1);
-  ObservedSwitch s;
-
-  self->num_switch_callbacks++;
-
-  self->last_switch_in_code = start >= self->code.base_address &&
-      start < self->code.base_address + self->code.size;
-  if (!self->last_switch_in_code)
-    return;
-
-  s.from = from_address;
-  s.start_address = start_address;
-  s.from_insn = from_insn;
-  s.backpatched = FALSE;
-  g_array_append_val (self->switches, s);
 }
 
 TESTCODE (call_thumb,
