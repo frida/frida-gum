@@ -17,6 +17,9 @@
 # include "gummemory-priv.h"
 #endif
 #include "gumunwindbroker-priv.h"
+#ifdef HAVE_GLIBC
+# include "backend-linux/gumlinux-priv.h"
+#endif
 #include "gumthumbreader.h"
 #include "gumthumbwriter-priv.h"
 
@@ -9299,9 +9302,7 @@ static gpointer
 gum_find_thread_exit_implementation (void)
 {
 #if defined (HAVE_GLIBC)
-  return GSIZE_TO_POINTER (gum_module_find_export_by_name (
-        gum_process_get_libc_module (),
-        "__call_tls_dtors"));
+  return _gum_linux_find_thread_terminate_impl ();
 #elif defined (HAVE_ANDROID)
   return GSIZE_TO_POINTER (gum_module_find_export_by_name (
         gum_process_get_libc_module (),
