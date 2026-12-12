@@ -361,6 +361,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (shared_store_should_share_call_targets)
   TESTENTRY (sharers_should_run_link_fields_being_patched)
   TESTENTRY (sharers_should_run_inline_caches_being_filled)
+  TESTENTRY (arm_exclusive_load_store_should_not_be_disturbed_among_sharers)
+  TESTENTRY (thumb_exclusive_load_store_should_not_be_disturbed_among_sharers)
   TESTENTRY (keyless_transformer_should_not_share_store)
   TESTENTRY (equal_cache_keys_should_share_store)
   TESTENTRY (different_cache_keys_should_not_share_store)
@@ -11051,6 +11053,9 @@ static gboolean spinner_thread_await_iterations (SpinnerThread * self,
     guint target, gint64 deadline);
 static void spinner_thread_stop (SpinnerThread * self);
 static gpointer run_spinner_thread (gpointer data);
+static void test_exclusive_store_among_sharers (
+    TestArmStalkerFixture * fixture, const guint8 * template,
+    guint template_size, GumAddress thumb_bit);
 static void sharing_thread_start (SharingThread * self, GumStalker * stalker,
     GumStalkerTransformer * transformer, GumEventType mask,
     SharingWorkloadFunc workload, SharingWorkloadFunc late_workload);
@@ -11150,6 +11155,59 @@ TESTCASE (sharers_should_run_inline_caches_being_filled)
     return;
 
   test_spinner (fixture, TRUE);
+}
+
+TESTCODE (arm_ldrex_strex_loop,
+  0x80, 0x33, 0xa0, 0xe1, /* lsl r3, r0, #7             */
+  0x20, 0x00, 0x9f, 0xe5, /* ldr r0, [pointer_to_value] */
+  /* retry:                                             */
+  0x9f, 0x1f, 0x90, 0xe1, /* ldrex r1, [r0]             */
+  0x01, 0x10, 0x81, 0xe2, /* add r1, r1, 1              */
+  0x91, 0x2f, 0x80, 0xe1, /* strex r2, r1, [r0]         */
+  0x00, 0x00, 0x52, 0xe3, /* cmp r2, 0                  */
+  0xfa, 0xff, 0xff, 0x1a, /* bne retry                  */
+  0x01, 0x30, 0x53, 0xe2, /* subs r3, r3, 1             */
+  0xf8, 0xff, 0xff, 0x1a, /* bne retry                  */
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, 0                  */
+  0x1e, 0xff, 0x2f, 0xe1, /* bx lr                      */
+  /* pointer_to_value:                                  */
+  0x11, 0x22, 0x33, 0x44,
+);
+
+TESTCODE (thumb_ldrex_strex_loop,
+  0xc3, 0x01,             /* lsls r3, r0, #7            */
+  0x06, 0x48,             /* ldr r0, [pointer_to_value] */
+  /* retry:                                             */
+  0x50, 0xe8, 0x00, 0x1f, /* ldrex r1, [r0]             */
+  0x01, 0x31,             /* adds r1, 1                 */
+  0x40, 0xe8, 0x00, 0x12, /* strex r2, r1, [r0]         */
+  0x00, 0x2a,             /* cmp r2, 0                  */
+  0xf8, 0xd1,             /* bne retry                  */
+  0x01, 0x3b,             /* subs r3, 1                 */
+  0xf6, 0xd1,             /* bne retry                  */
+  0x00, 0x20,             /* movs r0, 0                 */
+  0x70, 0x47,             /* bx lr                      */
+  0x00, 0x00,             /* <alignment padding>        */
+  /* pointer_to_value:                                  */
+  0x11, 0x22, 0x33, 0x44,
+);
+
+TESTCASE (arm_exclusive_load_store_should_not_be_disturbed_among_sharers)
+{
+  if (skip_if_stores_are_private () || !check_arm_exclusives_support ())
+    return;
+
+  test_exclusive_store_among_sharers (fixture, arm_ldrex_strex_loop,
+      CODE_SIZE (arm_ldrex_strex_loop), 0);
+}
+
+TESTCASE (thumb_exclusive_load_store_should_not_be_disturbed_among_sharers)
+{
+  if (skip_if_stores_are_private () || !check_thumb2_support ())
+    return;
+
+  test_exclusive_store_among_sharers (fixture, thumb_ldrex_strex_loop,
+      CODE_SIZE (thumb_ldrex_strex_loop), 1);
 }
 
 TESTCASE (keyless_transformer_should_not_share_store)
@@ -11689,6 +11747,46 @@ run_spinner_thread (gpointer data)
   gum_stalker_unfollow_me (self->stalker);
 
   return NULL;
+}
+
+static void
+test_exclusive_store_among_sharers (TestArmStalkerFixture * fixture,
+                                    const guint8 * template,
+                                    guint template_size,
+                                    GumAddress thumb_bit)
+{
+  guint32 code[64], val;
+  gint num_cmp_callouts;
+  GumStalkerTransformer * inner, * transformer;
+  SharingWorkloadFunc func;
+  SharingThread a, b;
+
+  memcpy (code, template, template_size);
+  code[(template_size / sizeof (guint32)) - 1] = GPOINTER_TO_SIZE (&val);
+  func = GUM_POINTER_TO_FUNCPTR (SharingWorkloadFunc,
+      test_arm_stalker_fixture_dup_code (fixture, code, template_size) +
+      thumb_bit);
+
+  inner = gum_stalker_transformer_make_from_callback (
+      insert_callout_after_cmp, &num_cmp_callouts, NULL);
+  transformer = gum_stalker_transformer_make_cacheable (inner, "exclusive",
+      NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL, NULL);
+  g_object_unref (inner);
+
+  val = 0;
+  num_cmp_callouts = 0;
+  sharing_thread_start (&a, fixture->stalker, transformer, GUM_NOTHING, func,
+      NULL);
+  sharing_thread_start (&b, fixture->stalker, transformer, GUM_NOTHING, func,
+      NULL);
+  sdc_await_run_confirmation (&a.channel);
+  sdc_await_run_confirmation (&b.channel);
+  sharing_thread_finish (&b);
+  sharing_thread_finish (&a);
+
+  g_assert_cmpuint (val, ==, 2 * (SHARING_WORKLOAD_ITERATIONS << 7));
+
+  g_object_unref (transformer);
 }
 
 static void
