@@ -8361,7 +8361,7 @@ run_late_link_workload (const gchar * cache_dir,
   GumEventSink * sink = NULL;
   GumStalker * stalker;
   DoorHammer hammer;
-  guint i;
+  guint i, n_invalidations_seen;
   guint n_transforms_before;
   guint64 n_static_branches_before;
 
@@ -8396,12 +8396,12 @@ run_late_link_workload (const gchar * cache_dir,
   if (run->hammer_leaf)
   {
     start_door_hammer (&hammer, stalker);
-    for (i = 0;
+    for (i = 0, n_invalidations_seen = 0;
         i < CACHE_DOOR_STRESS_PASSES ||
-        g_atomic_int_get (&hammer.n_invalidations) <
-          CACHE_DOOR_STRESS_INVALIDATIONS;
+        n_invalidations_seen < CACHE_DOOR_STRESS_INVALIDATIONS;
         i++)
     {
+      n_invalidations_seen = g_atomic_int_get (&hammer.n_invalidations);
       g_assert_cmpuint (cache_workload (iterations), ==, run->result);
     }
     stop_door_hammer (&hammer, run);
