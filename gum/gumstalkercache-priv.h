@@ -129,6 +129,8 @@ G_GNUC_INTERNAL gboolean _gum_stalker_cache_runs_translated (void);
 G_GNUC_INTERNAL void _gum_stalker_cache_hash_identity (gconstpointer identity,
     gsize size, guint8 * id);
 
+G_GNUC_INTERNAL gboolean _gum_stalker_cache_fs_check_support (
+    GError ** error);
 G_GNUC_INTERNAL GumStalkerCacheFsHandle _gum_stalker_cache_fs_open (
     const gchar * path, GumStalkerCacheFsMode mode);
 G_GNUC_INTERNAL void _gum_stalker_cache_fs_close (

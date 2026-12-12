@@ -64,6 +64,12 @@ static gboolean gum_probe_executable_mapping (GumStalkerCacheFsHandle handle);
 static void gum_swap_in_page (gpointer copy, gpointer page, gsize page_size);
 #endif
 
+gboolean
+_gum_stalker_cache_fs_check_support (GError ** error)
+{
+  return TRUE;
+}
+
 GumStalkerCacheFsHandle
 _gum_stalker_cache_fs_open (const gchar * path,
                             GumStalkerCacheFsMode mode)

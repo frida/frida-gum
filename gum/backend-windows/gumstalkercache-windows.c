@@ -514,6 +514,12 @@ _gum_stalker_cache_query_target (GumStalkerCacheTarget * target)
   target->page_size = gum_query_page_size ();
 }
 
+gboolean
+_gum_stalker_cache_fs_check_support (GError ** error)
+{
+  return TRUE;
+}
+
 GumStalkerCacheFsHandle
 _gum_stalker_cache_fs_open (const gchar * path,
                             GumStalkerCacheFsMode mode)
