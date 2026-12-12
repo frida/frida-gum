@@ -18,7 +18,8 @@
 # define GUM_HAVE_UNWIND_PC_TRANSLATION 1
 #endif
 
-#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (HAVE_ANDROID)
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && \
+    (defined (HAVE_ANDROID) || __ARM_ARCH_ISA_THUMB < 2)
 # define GUM_INVALIDATE_STUB_SIZE 28
 #elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE)
 # define GUM_INVALIDATE_STUB_SIZE 24
@@ -69,6 +70,7 @@ typedef struct _GumExecCtxFrame GumExecCtxFrame;
 typedef struct _GumExecFrame GumExecFrame;
 #ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _GumCacheImageStubTemplates GumCacheImageStubTemplates;
+typedef enum _GumThumbStubState GumThumbStubState;
 #endif
 
 struct _GumStalker
@@ -219,10 +221,17 @@ enum
 
 #ifdef GUM_HAVE_STALKER_CACHE
 
+enum _GumThumbStubState
+{
+  GUM_THUMB_STUB_IN_THUMB,
+  GUM_THUMB_STUB_IN_ARM
+};
+
 struct _GumCacheImageStubTemplates
 {
   guint8 arm_trampoline[GUM_STALKER_TRAMPOLINE_SIZE];
   guint8 thumb_trampoline[GUM_STALKER_TRAMPOLINE_SIZE];
+  GumThumbStubState thumb_stub_state;
 };
 
 #endif
