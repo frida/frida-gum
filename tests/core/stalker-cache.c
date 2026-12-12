@@ -106,6 +106,13 @@
 # define CACHE_HELPER_DUPLICATE_ENV "GUM_STALKER_CACHE_TEST_DUPLICATE"
 # define CACHE_HELPER_THRESHOLD_ENV "GUM_STALKER_CACHE_TEST_THRESHOLD"
 # define CACHE_HELPER_STATIC_TLS_ENV "GUM_STALKER_CACHE_TEST_STATIC_TLS"
+# define CACHE_HELPER_LOCK_ENV "GUM_STALKER_CACHE_TEST_LOCK"
+# define CACHE_HELPER_ABANDON_ENV "GUM_STALKER_CACHE_TEST_ABANDON"
+# define CACHE_LOCK_HELPER_IDLE 0
+# define CACHE_LOCK_HELPER_WAITING 1
+# define CACHE_LOCK_HELPER_ACQUIRED 2
+# define CACHE_LOCK_HELPER_TIMEOUT (10 * G_USEC_PER_SEC)
+# define CACHE_LOCK_CONTENTION_TIME (100 * G_TIME_SPAN_MILLISECOND)
 # define CACHE_RECORDS_SUFFIX ".journal"
 # define CACHE_HEAD_SUFFIX ".head"
 # define CACHE_HEAD_MAGIC 0x64616568
@@ -227,6 +234,8 @@ TESTLIST_BEGIN (stalker_cache)
 #endif
     TESTENTRY (cache_should_serve_other_processes)
     TESTENTRY (cache_should_not_duplicate_blocks_committed_by_other_process)
+    TESTENTRY (cache_lock_should_exclude_other_process)
+    TESTENTRY (cache_lock_should_be_taken_over_from_dead_owner)
     TESTENTRY (cache_should_serve_blocks_from_image)
     TESTENTRY (cache_should_resume_excluded_indirect_call_from_image)
     TESTENTRY (cache_image_should_not_embed_addresses)
@@ -352,6 +361,7 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_preset_helper)
     TESTENTRY (cache_map_helper)
     TESTENTRY (cache_duplicate_helper)
+    TESTENTRY (cache_lock_helper)
 #if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
     defined (HAVE_FREEBSD) || defined (HAVE_QNX)
     TESTENTRY (cache_module_helper)
@@ -958,6 +968,12 @@ static int find_segment_gap (struct dl_phdr_info * info, size_t size,
 static void run_cache_helper (const gchar * cache_dir,
     const gchar * lzma_cache_dir, gboolean warm, CacheHelperResult * result);
 static gpointer run_cold_cache_helper (gpointer data);
+static gpointer run_contending_lock_helper (gpointer data);
+static void run_cache_lock_helper (const gchar * path, gboolean abandon);
+static void wait_for_lock_helper_to_start (GumStalkerCacheFsHandle handle);
+static guint8 read_lock_helper_state (GumStalkerCacheFsHandle handle);
+static void write_lock_helper_state (GumStalkerCacheFsHandle handle,
+    guint8 state);
 static void run_cache_preset_helper (const gchar * cache_dir, guint32 preset);
 static void cache_test_state_init (CacheTestState * state);
 static void run_itrace_workload (const gchar * cache_dir,
@@ -2180,6 +2196,59 @@ TESTCASE (cache_should_not_duplicate_blocks_committed_by_other_process)
 
   remove_cache_dir (helper.lzma_cache_dir);
   remove_cache_dir (helper.cache_dir);
+}
+
+TESTCASE (cache_lock_should_exclude_other_process)
+{
+  gchar * cache_dir, * path;
+  GumStalkerCacheFsHandle handle;
+  GThread * thread;
+
+  cache_dir = make_cache_dir ();
+  path = g_build_filename (cache_dir, "lock" CACHE_HEAD_SUFFIX, NULL);
+
+  handle = _gum_stalker_cache_fs_open (path, GUM_STALKER_CACHE_FS_UPDATE);
+  g_assert_true (handle != GUM_STALKER_CACHE_FS_INVALID_HANDLE);
+  write_lock_helper_state (handle, CACHE_LOCK_HELPER_IDLE);
+  _gum_stalker_cache_fs_lock (handle);
+
+  thread = g_thread_new ("stalker-test-lock-helper",
+      run_contending_lock_helper, path);
+  wait_for_lock_helper_to_start (handle);
+  g_usleep (CACHE_LOCK_CONTENTION_TIME);
+  g_assert_cmpuint (read_lock_helper_state (handle), ==,
+      CACHE_LOCK_HELPER_WAITING);
+
+  _gum_stalker_cache_fs_unlock (handle);
+  g_thread_join (thread);
+  g_assert_cmpuint (read_lock_helper_state (handle), ==,
+      CACHE_LOCK_HELPER_ACQUIRED);
+
+  _gum_stalker_cache_fs_close (handle);
+  g_free (path);
+  remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_lock_should_be_taken_over_from_dead_owner)
+{
+  gchar * cache_dir, * path;
+  GumStalkerCacheFsHandle handle;
+
+  cache_dir = make_cache_dir ();
+  path = g_build_filename (cache_dir, "lock" CACHE_HEAD_SUFFIX, NULL);
+
+  run_cache_lock_helper (path, TRUE);
+
+  handle = _gum_stalker_cache_fs_open (path, GUM_STALKER_CACHE_FS_UPDATE);
+  g_assert_true (handle != GUM_STALKER_CACHE_FS_INVALID_HANDLE);
+  g_assert_cmpuint (read_lock_helper_state (handle), ==,
+      CACHE_LOCK_HELPER_ACQUIRED);
+  _gum_stalker_cache_fs_lock (handle);
+  _gum_stalker_cache_fs_unlock (handle);
+
+  _gum_stalker_cache_fs_close (handle);
+  g_free (path);
+  remove_cache_dir (cache_dir);
 }
 
 TESTCASE (cache_should_serve_blocks_from_image)
@@ -5688,6 +5757,31 @@ TESTCASE (cache_map_helper)
       run.n_mapped_spans);
 }
 
+TESTCASE (cache_lock_helper)
+{
+  const gchar * path;
+  gboolean abandon;
+  GumStalkerCacheFsHandle handle;
+
+  path = g_getenv (CACHE_HELPER_LOCK_ENV);
+  if (path == NULL)
+    return;
+  abandon = g_getenv (CACHE_HELPER_ABANDON_ENV) != NULL;
+
+  handle = _gum_stalker_cache_fs_open (path, GUM_STALKER_CACHE_FS_UPDATE);
+  g_assert_true (handle != GUM_STALKER_CACHE_FS_INVALID_HANDLE);
+
+  write_lock_helper_state (handle, CACHE_LOCK_HELPER_WAITING);
+  _gum_stalker_cache_fs_lock (handle);
+  write_lock_helper_state (handle, CACHE_LOCK_HELPER_ACQUIRED);
+
+  if (abandon)
+    return;
+
+  _gum_stalker_cache_fs_unlock (handle);
+  _gum_stalker_cache_fs_close (handle);
+}
+
 TESTCASE (cache_duplicate_helper)
 {
   const gchar * cache_dir, * module_dir, * threshold;
@@ -6414,6 +6508,65 @@ run_cold_cache_helper (gpointer data)
       &helper->result);
 
   return NULL;
+}
+
+static gpointer
+run_contending_lock_helper (gpointer data)
+{
+  const gchar * path = data;
+
+  run_cache_lock_helper (path, FALSE);
+
+  return NULL;
+}
+
+static void
+run_cache_lock_helper (const gchar * path,
+                       gboolean abandon)
+{
+  gchar ** envp;
+
+  envp = g_get_environ ();
+  envp = g_environ_setenv (envp, CACHE_HELPER_LOCK_ENV, path, TRUE);
+  if (abandon)
+    envp = g_environ_setenv (envp, CACHE_HELPER_ABANDON_ENV, "1", TRUE);
+
+  g_free (run_test_helper ("/Core/Stalker/Cache/cache_lock_helper", envp));
+
+  g_strfreev (envp);
+}
+
+static void
+wait_for_lock_helper_to_start (GumStalkerCacheFsHandle handle)
+{
+  gint64 deadline;
+
+  deadline = g_get_monotonic_time () + CACHE_LOCK_HELPER_TIMEOUT;
+
+  while (read_lock_helper_state (handle) == CACHE_LOCK_HELPER_IDLE)
+  {
+    g_assert_cmpint (g_get_monotonic_time (), <, deadline);
+    g_usleep (1000);
+  }
+}
+
+static guint8
+read_lock_helper_state (GumStalkerCacheFsHandle handle)
+{
+  guint8 state;
+
+  g_assert_true (_gum_stalker_cache_fs_read (handle, &state, sizeof (state),
+      0));
+
+  return state;
+}
+
+static void
+write_lock_helper_state (GumStalkerCacheFsHandle handle,
+                         guint8 state)
+{
+  g_assert_true (_gum_stalker_cache_fs_write (handle, &state, sizeof (state),
+      0));
 }
 
 static void
