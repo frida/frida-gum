@@ -2866,10 +2866,30 @@ _gum_stalker_count_code_ranges (GumStalker * self,
   return n;
 }
 
+void
+_gum_stalker_set_code_range_size (GumStalker * self,
+                                  gsize size)
+{
+  self->private_code_range_size = size;
+}
+
+void
+_gum_stalker_set_entry_reach (GumStalker * self,
+                              gsize reach)
+{
+  self->entry_reach = reach;
+}
+
 guint
 _gum_stalker_get_entry_gate_visits (GumStalker * self)
 {
   return g_atomic_int_get (&self->entry_gate_visits);
+}
+
+guint
+_gum_stalker_get_current_branch_target_index_bits (void)
+{
+  return gum_stalker_get_exec_ctx ()->store->branch_target_index_bits;
 }
 
 gboolean
