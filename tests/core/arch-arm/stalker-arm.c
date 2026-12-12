@@ -274,6 +274,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (branch_thumb)
   TESTENTRY (can_follow_workload)
   TESTENTRY (performance)
+  TESTENTRY (multithreaded_performance)
 
   TESTENTRY (custom_transformer)
   TESTENTRY (arm_user_data_reg_should_hold_user_data_across_instructions)
@@ -459,6 +460,7 @@ typedef struct _BlockingCallLoop BlockingCallLoop;
 typedef enum _TestFollowHistory TestFollowHistory;
 typedef struct _CodeSnapshot CodeSnapshot;
 typedef struct _RerouteSpinner RerouteSpinner;
+typedef struct _WorkloadThread WorkloadThread;
 typedef struct _FirstRouteSpinner FirstRouteSpinner;
 typedef struct _ObservedSwitch ObservedSwitch;
 typedef gint (* RerouteFunc) (void);
@@ -544,6 +546,15 @@ struct _GumSwitchingStalkerObserver
   guint num_backpatches;
   GArray * switches;
   gboolean last_switch_in_code;
+};
+
+struct _WorkloadThread
+{
+  GumStalker * stalker;
+  GumMemoryRange input;
+
+  GThread * thread;
+  guint32 checksum;
 };
 
 struct _RerouteSpinner
@@ -641,6 +652,10 @@ static void gum_test_stalker_observer_notify_backpatch (
 static guint32 pretend_fixed_workload (const GumMemoryRange * input);
 static guint32 run_workload (const GumMemoryRange * input,
     gconstpointer allocator);
+static gdouble measure_workload_on_threads (WorkloadThread * threads,
+    GThreadFunc func);
+static gpointer run_workload_directly (gpointer data);
+static gpointer run_workload_following_self (gpointer data);
 static void count_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static guint64 count_round_slow_paths (ReturnSiteFunc func, guint n,
@@ -837,6 +852,7 @@ struct _PrefetchArena
 
 #define PREFETCH_ARENA_SIZE (128 * 1024 * 1024)
 #define PREFETCH_ARENA_ALIGNMENT 64
+#define WORKLOAD_THREAD_COUNT 4
 
 static void prefetch_on_event (const GumEvent * event,
     GumCpuContext * cpu_context, gpointer user_data);
@@ -7301,6 +7317,42 @@ TESTCASE (performance)
   g_print ("\t<ratio_hot=%f>\n", stalker_hot / normal_hot);
 }
 
+TESTCASE (multithreaded_performance)
+{
+  GumMemoryRange input;
+  guint32 expected_checksum;
+  WorkloadThread threads[WORKLOAD_THREAD_COUNT];
+  guint i;
+  gdouble duration_direct, duration_stalked;
+
+  if (!g_test_slow ())
+  {
+    g_print ("<skipping, run in slow mode> ");
+    return;
+  }
+
+  input = make_workload_input (fixture->runner_range);
+  expected_checksum = compress_and_checksum (&input);
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+  {
+    threads[i].stalker = fixture->stalker;
+    threads[i].input = input;
+    threads[i].checksum = 0;
+  }
+
+  duration_direct = measure_workload_on_threads (threads,
+      run_workload_directly);
+  duration_stalked = measure_workload_on_threads (threads,
+      run_workload_following_self);
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+    g_assert_cmphex (threads[i].checksum, ==, expected_checksum);
+
+  g_print ("<duration_direct=%f duration_stalked=%f ratio=%f> ",
+      duration_direct, duration_stalked, duration_stalked / duration_direct);
+}
+
 STALKED_CODE static guint32
 pretend_fixed_workload (const GumMemoryRange * input)
 {
@@ -7351,6 +7403,50 @@ get_workload_compress_func (void)
 
   return GUM_POINTER_TO_FUNCPTR (WorkloadCompressFunc,
       GSIZE_TO_POINTER (cached_func));
+}
+
+static gdouble
+measure_workload_on_threads (WorkloadThread * threads,
+                             GThreadFunc func)
+{
+  gdouble duration;
+  GTimer * timer;
+  guint i;
+
+  timer = g_timer_new ();
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+    threads[i].thread = g_thread_new ("stalker-test-worker", func, &threads[i]);
+
+  for (i = 0; i != WORKLOAD_THREAD_COUNT; i++)
+    g_thread_join (threads[i].thread);
+
+  duration = g_timer_elapsed (timer, NULL);
+  g_timer_destroy (timer);
+
+  return duration;
+}
+
+static gpointer
+run_workload_directly (gpointer data)
+{
+  WorkloadThread * self = data;
+
+  self->checksum = compress_and_checksum (&self->input);
+
+  return NULL;
+}
+
+static gpointer
+run_workload_following_self (gpointer data)
+{
+  WorkloadThread * self = data;
+
+  gum_stalker_follow_me (self->stalker, NULL, NULL);
+  self->checksum = compress_and_checksum (&self->input);
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
 }
 
 GumMemoryRange
