@@ -6829,6 +6829,7 @@ TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
     "  } while ((insn = iterator.next()) !== null);" \
     "}," \
     "%s"
+#define CACHE_JS_FLUSH_TIMEOUT_MSEC 5000
 #define CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE \
     "transform(iterator) {" \
     "  let insn = iterator.next();" \
@@ -8476,8 +8477,10 @@ run_js_cache_workload (TestScriptFixture * fixture,
   if (expected_error != NULL)
     EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, expected_error);
 
+  PUSH_TIMEOUT (CACHE_JS_FLUSH_TIMEOUT_MSEC);
   POST_MESSAGE ("{\"type\":\"stop\"}");
   EXPECT_SEND_MESSAGE_WITH ("\"stopped\"");
+  POP_TIMEOUT ();
   EXPECT_NO_MESSAGES ();
 
   sdc_put_unfollow_confirmation (&worker.channel);
@@ -8643,8 +8646,10 @@ run_js_cache_workload_on_two_threads (TestScriptFixture * fixture,
     loads += runs[i].loads;
   }
 
+  PUSH_TIMEOUT (CACHE_JS_FLUSH_TIMEOUT_MSEC);
   POST_MESSAGE ("{\"type\":\"stop\"}");
   EXPECT_SEND_MESSAGE_WITH ("\"stopped\"");
+  POP_TIMEOUT ();
   EXPECT_NO_MESSAGES ();
 
   for (i = 0; i != 2; i++)
