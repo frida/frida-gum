@@ -26,7 +26,6 @@ typedef struct _GumAddressMap GumAddressMap;
 typedef struct _GumAddressMapEntry GumAddressMapEntry;
 typedef struct _GumPendingActivation GumPendingActivation;
 typedef struct _GumStoreRange GumStoreRange;
-typedef guint GumExecBlockFlags;
 typedef struct _GumSlowSlab GumSlowSlab;
 typedef struct _GumDataSlab GumDataSlab;
 typedef struct _GumSlab GumSlab;
@@ -238,6 +237,8 @@ enum _GumExecBlockFlags
   GUM_EXEC_BLOCK_DETACHED              = 1 << 5,
   GUM_EXEC_BLOCK_THUMB                 = 1 << 6,
 };
+
+#define GUM_EXEC_BLOCK_MODE_MASK GUM_EXEC_BLOCK_THUMB
 
 enum _GumFieldWriteMode
 {
@@ -542,6 +543,9 @@ G_GNUC_INTERNAL void _gum_exec_block_restore_excluded_calls (
     GumExecBlock * block, const GumCachedExcludedCall * calls, guint n_calls);
 G_GNUC_INTERNAL gboolean _gum_exec_block_find_code_part (GumExecBlock * block,
     GumAddress address, GumCodePart * part, gsize * offset);
+G_GNUC_INTERNAL gconstpointer _gum_exec_block_get_real_address (
+    GumExecBlock * block);
+G_GNUC_INTERNAL gpointer _gum_exec_block_get_entry (GumExecBlock * block);
 #endif
 G_GNUC_INTERNAL GumExecBlock * _gum_exec_block_build (GumExecCtx * ctx,
     gpointer real_address, GumExecBlockFlags flags);
@@ -578,6 +582,8 @@ G_GNUC_INTERNAL void _gum_store_image_load (GumStoreImage * self,
 G_GNUC_INTERNAL void _gum_store_image_free (GumStoreImage * self);
 G_GNUC_INTERNAL gboolean _gum_store_image_find_block (GumStoreImage * self,
     guint64 real_offset, guint * index);
+G_GNUC_INTERNAL gboolean _gum_store_image_find_code (GumStoreImage * self,
+    GumAddress offset, guint * index);
 G_GNUC_INTERNAL GumExecBlock * _gum_store_image_get_block (GumStoreImage * self,
     guint index);
 G_GNUC_INTERNAL void _gum_store_image_list_block (GumStoreImage * self,
@@ -603,6 +609,10 @@ G_GNUC_INTERNAL guint64 _gum_cached_block_measure (
     const GumCachedBlockHeader * header);
 G_GNUC_INTERNAL gboolean _gum_cached_block_is_well_formed (
     const GumCachedBlock * self);
+G_GNUC_INTERNAL GumExecBlockFlags _gum_cached_block_flags_to_mode (
+    guint32 flags);
+G_GNUC_INTERNAL guint32 _gum_cached_block_flags_from_mode (
+    GumExecBlockFlags mode);
 G_GNUC_INTERNAL gboolean _gum_cached_block_owns_slot (
     const GumCachedBlock * self, guint fixup_index);
 G_GNUC_INTERNAL gboolean _gum_cached_fixup_form_suits_target (

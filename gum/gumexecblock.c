@@ -33,7 +33,9 @@ _gum_exec_block_build (GumExecCtx * ctx,
   unit = _gum_code_store_find_cache_unit (ctx->store, ctx, real_address,
       flags);
   adoption = (unit != NULL)
-      ? _gum_code_store_adopt_image_block (ctx->store, ctx, unit, real_address,
+      ? _gum_code_store_adopt_image_block (ctx->store, ctx, unit,
+          GSIZE_TO_POINTER (_gum_stalker_encode_code_address (
+            GUM_ADDRESS (real_address), flags)),
           &image_block)
       : GUM_IMAGE_ADOPTION_UNAVAILABLE;
   if (adoption == GUM_IMAGE_ADOPTION_DONE)
@@ -475,5 +477,19 @@ _gum_exec_block_find_code_part (GumExecBlock * block,
   }
 
   return FALSE;
+}
+
+gconstpointer
+_gum_exec_block_get_real_address (GumExecBlock * block)
+{
+  return GSIZE_TO_POINTER (_gum_stalker_encode_code_address (
+      GUM_ADDRESS (block->real_start), block->flags));
+}
+
+gpointer
+_gum_exec_block_get_entry (GumExecBlock * block)
+{
+  return GSIZE_TO_POINTER (_gum_stalker_encode_code_address (
+      GUM_ADDRESS (block->code_start), block->flags));
 }
 #endif

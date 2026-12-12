@@ -685,7 +685,7 @@ gum_store_image_prepare_blocks (GumStoreImage * self,
     _gum_exec_block_describe_cached (block,
         self->cache_data + entry->cache_data_offset, entry->cache_data_size,
         &available_blocks[n_available]);
-    if (real_address == requested_address)
+    if (_gum_exec_block_get_real_address (block) == requested_address)
       requested_block = &available_blocks[n_available];
     results[n_available] = GUM_STALKER_RESTORE_ACCEPTED;
     n_available++;
@@ -779,7 +779,7 @@ gum_store_image_prepare_block (GumStoreImage * self,
       (entry->last_callout_offset != GUM_CACHED_BLOCK_NO_CALLOUT)
       ? (GumCalloutEntry *) (span->origin + entry->last_callout_offset)
       : NULL;
-  block->flags = 0;
+  block->flags = _gum_cached_block_flags_to_mode (entry->flags);
   block->recycle_count = 0;
   block->invalidated = FALSE;
   block->ic_entries = (entry->n_ic_tables != 0)
@@ -824,7 +824,10 @@ gum_store_image_block_is_valid (GumStoreImage * self,
     return FALSE;
   }
 
-  return !_gum_stalker_has_call_probes_at (stalker, real_address);
+  return !_gum_stalker_has_call_probes_at (stalker,
+      GSIZE_TO_POINTER (_gum_stalker_encode_code_address (
+        GUM_ADDRESS (real_address),
+        _gum_cached_block_flags_to_mode (entry->flags))));
 }
 
 gboolean
@@ -925,6 +928,20 @@ gum_store_image_find_replacement (GumStoreImage * self,
 }
 
 gboolean
+_gum_store_image_find_code (GumStoreImage * self,
+                            GumAddress offset,
+                            guint * index)
+{
+  GumExecBlockFlags mode;
+  guint64 real_offset;
+
+  real_offset = _gum_stalker_decode_code_address (offset, &mode);
+
+  return _gum_store_image_find_block (self, real_offset, index) &&
+      _gum_cached_block_flags_to_mode (self->blocks[*index].flags) == mode;
+}
+
+gboolean
 _gum_store_image_find_block (GumStoreImage * self,
                              guint64 real_offset,
                              guint * index)
@@ -971,7 +988,7 @@ gum_store_image_route_activation_targets (GumStoreImage * self,
     guint index;
     GumExecBlock * block;
 
-    if (!_gum_store_image_find_block (self,
+    if (!_gum_store_image_find_code (self,
         GUM_ADDRESS (activation->target) - self->unit_base, &index))
     {
       continue;
@@ -1044,7 +1061,8 @@ gum_store_image_apply_late_links (GumStoreImage * self,
     span = gum_store_image_find_span (self, link->cell);
     cell = (gpointer *) (span->origin + link->cell +
         span->code_slab.slab.writable_delta);
-    *cell = _gum_store_image_get_block (self, link->target)->code_start;
+    *cell = _gum_exec_block_get_entry (
+        _gum_store_image_get_block (self, link->target));
   }
 }
 

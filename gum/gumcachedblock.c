@@ -58,8 +58,12 @@ _gum_cached_block_load (GumExecCtx * ctx,
     return GUM_CACHED_BLOCK_MISSING;
   }
 
-  if (!_gum_cached_block_parse (&cached, record.data, record.size))
+  if (!_gum_cached_block_parse (&cached, record.data, record.size) ||
+      _gum_cached_block_flags_to_mode (cached.header->flags) !=
+        (block->flags & GUM_EXEC_BLOCK_MODE_MASK))
+  {
     lookup = GUM_CACHED_BLOCK_MISSING;
+  }
   else if ((cached.header->flags & GUM_CACHED_BLOCK_WITHHELD) != 0)
     lookup = GUM_CACHED_BLOCK_WITHHOLDING;
   else
@@ -249,6 +253,18 @@ _gum_cached_block_is_well_formed (const GumCachedBlock * self)
   }
 
   return TRUE;
+}
+
+GumExecBlockFlags
+_gum_cached_block_flags_to_mode (guint32 flags)
+{
+  return ((flags & GUM_CACHED_BLOCK_THUMB) != 0) ? GUM_EXEC_BLOCK_THUMB : 0;
+}
+
+guint32
+_gum_cached_block_flags_from_mode (GumExecBlockFlags mode)
+{
+  return ((mode & GUM_EXEC_BLOCK_THUMB) != 0) ? GUM_CACHED_BLOCK_THUMB : 0;
 }
 
 gboolean

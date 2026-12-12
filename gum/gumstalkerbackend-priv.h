@@ -34,6 +34,7 @@ typedef struct _GumCodeStore GumCodeStore;
 typedef struct _GumCodeStoreKey GumCodeStoreKey;
 typedef struct _GumCodeStoreWriters GumCodeStoreWriters;
 typedef struct _GumExecBlock GumExecBlock;
+typedef guint GumExecBlockFlags;
 typedef guint GumFieldWriteMode;
 typedef struct _GumCodeWriteBatch GumCodeWriteBatch;
 typedef struct _GumCodeSlab GumCodeSlab;
@@ -175,6 +176,10 @@ G_GNUC_INTERNAL GumCpuFeatures _gum_stalker_query_code_features (
 G_GNUC_INTERNAL GumAddress _gum_stalker_get_recompile_impl (void);
 G_GNUC_INTERNAL gboolean _gum_stalker_has_call_probes_at (GumStalker * self,
     gconstpointer address);
+G_GNUC_INTERNAL GumAddress _gum_stalker_decode_code_address (
+    GumAddress address, GumExecBlockFlags * mode);
+G_GNUC_INTERNAL GumAddress _gum_stalker_encode_code_address (
+    GumAddress address, GumExecBlockFlags mode);
 #endif
 
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -223,10 +228,10 @@ G_GNUC_INTERNAL void _gum_cache_image_put_late_link_stub (
     GumAddress cell, GumAddress miss_target);
 G_GNUC_INTERNAL void _gum_cache_image_put_far_link_stub (
     const GumCacheImageTemplates * self, guint8 * code, GumAddress pc,
-    GumAddress literal);
+    GumAddress literal, GumExecBlockFlags mode);
 G_GNUC_INTERNAL gboolean _gum_cache_image_put_trampoline (
     const GumCacheImageTemplates * self, guint8 * code, GumAddress pc,
-    GumAddress literal, GumAddress helpers);
+    GumAddress literal, GumAddress helpers, GumExecBlockFlags mode);
 #endif
 
 G_END_DECLS
