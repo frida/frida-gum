@@ -35,6 +35,7 @@ static GumStoreRange * gum_store_image_find_range (GumCodeStore * store,
 static gboolean gum_store_image_map_spans (GumStoreImage * self,
     GumCodeStore * store, const GumCacheImageHeader * header,
     const GumCacheImageSpan * entries);
+static gboolean gum_store_image_code_holds_slots (void);
 static guint8 * gum_store_image_map_span (GumStoreImage * self,
     GumCodeStore * store, const GumCacheImageHeader * header,
     const GumCacheImageSpan * entry, GumStalkerCacheView * view);
@@ -47,6 +48,8 @@ static void gum_store_image_add_view_range (GumCodeStore * store, guint8 * code,
 static void gum_store_image_place_span (GumStoreImage * self,
     GumCodeStore * store, const GumCacheImageHeader * header,
     const GumCacheImageSpan * entry, GumStoreImageSpan * span);
+static void gum_store_image_unlink (GumStoreImage * self,
+    const GumCacheImageHeader * header);
 static void gum_store_image_apply_slots (GumStoreImage * self,
     GumCodeStore * store, const GumCacheImageHeader * header);
 static gboolean gum_store_image_resolve_slot_base (GumStoreImage * self,
@@ -77,8 +80,6 @@ static gboolean gum_store_image_find_replacement (GumStoreImage * self,
     guint index, guint * replacement);
 static void gum_store_image_route_activation_targets (GumStoreImage * self,
     GumCodeStore * store);
-static void gum_store_image_unlink (GumStoreImage * self,
-    const GumCacheImageHeader * header);
 static void gum_store_image_apply_late_links (GumStoreImage * self,
     const GumCacheImageHeader * header);
 static void gum_store_image_publish_branch_targets (GumStoreImage * self,
@@ -185,6 +186,8 @@ _gum_store_image_load (GumStoreImage * self,
     }
   }
 
+  if (self->writable_code)
+    gum_store_image_unlink (self, header);
   gum_store_image_apply_slots (self, store, header);
 
   self->block_flags = gum_internal_calloc (self->n_blocks, sizeof (guint8));
@@ -192,9 +195,7 @@ _gum_store_image_load (GumStoreImage * self,
   gum_store_image_divert_failed_blocks (self, store);
   gum_store_image_route_activation_targets (self, store);
 
-  if (self->writable_code)
-    gum_store_image_unlink (self, header);
-  else
+  if (!self->writable_code)
     gum_store_image_apply_late_links (self, header);
 
   for (i = 0; i != self->n_spans; i++)
@@ -384,7 +385,8 @@ gum_store_image_map_spans (GumStoreImage * self,
   gboolean mapped;
   guint i;
 
-  if (self->writable_code ||
+  if (gum_store_image_code_holds_slots () ||
+      self->writable_code ||
       stalker->cache_load_mode != GUM_STALKER_CACHE_LOAD_AUTOMATIC ||
       GUM_CACHE_IMAGE_PAGE_SIZE % stalker->page_size != 0)
   {
@@ -429,6 +431,16 @@ gum_store_image_map_spans (GumStoreImage * self,
   gum_internal_free (codes);
 
   return mapped;
+}
+
+static gboolean
+gum_store_image_code_holds_slots (void)
+{
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+  return TRUE;
+#else
+  return FALSE;
+#endif
 }
 
 static guint8 *
@@ -554,6 +566,32 @@ gum_store_image_place_span (GumStoreImage * self,
 
   gum_store_image_span_init (span, store, header, entry, code,
       range->writable_delta, FALSE);
+}
+
+static void
+gum_store_image_unlink (GumStoreImage * self,
+                        const GumCacheImageHeader * header)
+{
+  const GumCacheImageLink * links;
+  guint n_links, i;
+  GumCodeWriteBatch batch;
+
+  links = _gum_cache_image_section_data (header, GUM_CACHE_IMAGE_SECTION_LINKS);
+  n_links = _gum_cache_image_section_length (header,
+      GUM_CACHE_IMAGE_SECTION_LINKS, sizeof (GumCacheImageLink));
+
+  _gum_code_write_batch_init (&batch);
+
+  for (i = 0; i != n_links; i++)
+  {
+    const GumCacheImageLink * link = &links[i];
+    GumStoreImageSpan * span = gum_store_image_find_span (self, link->field);
+
+    _gum_code_write_batch_write_code (&batch, &span->code_slab.slab,
+        span->origin + link->field, link->original);
+  }
+
+  _gum_code_write_batch_finish (&batch);
 }
 
 static void
@@ -998,34 +1036,6 @@ gum_store_image_route_activation_targets (GumStoreImage * self,
 
     _gum_exec_block_route_entry (block, _gum_exec_block_get_trampoline (block),
         GUM_FIELD_WRITE_DIRECT, &batch);
-  }
-
-  _gum_code_write_batch_finish (&batch);
-}
-
-static void
-gum_store_image_unlink (GumStoreImage * self,
-                        const GumCacheImageHeader * header)
-{
-  const GumCacheImageLink * links;
-  guint n_links, i;
-  GumCodeWriteBatch batch;
-
-  links = _gum_cache_image_section_data (header, GUM_CACHE_IMAGE_SECTION_LINKS);
-  n_links = _gum_cache_image_section_length (header,
-      GUM_CACHE_IMAGE_SECTION_LINKS, sizeof (GumCacheImageLink));
-
-  _gum_code_write_batch_init (&batch);
-
-  for (i = 0; i != n_links; i++)
-  {
-    const GumCacheImageLink * link = &links[i];
-    GumExecBlock * source = _gum_store_image_get_block (self, link->source);
-
-    _gum_code_write_batch_write_code (&batch, &source->code_slab->slab,
-        source->code_start - self->blocks[link->source].code_offset +
-          link->field,
-        link->original);
   }
 
   _gum_code_write_batch_finish (&batch);
