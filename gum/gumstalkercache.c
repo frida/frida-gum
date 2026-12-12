@@ -338,6 +338,16 @@ static gboolean gum_stalker_cache_head_slot_is_valid (
 static void gum_stalker_cache_journal_header_init (
     GumStalkerCacheJournalHeader * self, guint64 generation,
     guint64 committed_size, guint64 last_index);
+static GumMetalHashTable * gum_cache_key_table_new (
+    GDestroyNotify value_destroy);
+static gpointer gum_cache_key_new (guint64 key);
+static gpointer gum_cache_key_copy (gconstpointer key);
+static gconstpointer gum_cache_key_ref (const guint64 * key);
+static guint64 gum_cache_key_get (gconstpointer key);
+#if GLIB_SIZEOF_VOID_P == 4
+static guint gum_cache_key_hash (gconstpointer key);
+static gboolean gum_cache_key_equal (gconstpointer a, gconstpointer b);
+#endif
 static guint8 * gum_put_record (guint8 * cursor, guint64 key,
     gconstpointer data, gsize size, guint64 checksum);
 static void gum_put_index_header (guint8 * cursor, guint n_entries,
@@ -1311,8 +1321,8 @@ gum_stalker_cache_file_open (GumStalkerCache * cache,
   self->unit = unit;
   self->head = GUM_STALKER_CACHE_FS_INVALID_HANDLE;
   self->journal = GUM_STALKER_CACHE_FS_INVALID_HANDLE;
-  self->index = gum_metal_hash_table_new (NULL, NULL);
-  self->pending = gum_metal_hash_table_new_full (NULL, NULL, NULL,
+  self->index = gum_cache_key_table_new (NULL);
+  self->pending = gum_cache_key_table_new (
       (GDestroyNotify) gum_stalker_cache_blob_unref);
 
   if (!gum_stalker_cache_format_prefix (cache, recipe, unit, self->prefix))
@@ -1518,13 +1528,16 @@ gum_stalker_cache_file_refresh (GumStalkerCacheFile * self)
 
   gum_stalker_cache_file_map (self, header.committed_size);
 
-  fresh_entries = gum_metal_hash_table_new (NULL, NULL);
+  fresh_entries = gum_cache_key_table_new (NULL);
   gum_stalker_cache_file_read_index (self, header.last_index, self->last_index,
       fresh_entries, &self->index_depth);
 
   gum_metal_hash_table_iter_init (&iter, fresh_entries);
   while (gum_metal_hash_table_iter_next (&iter, &key, &position))
-    gum_metal_hash_table_insert (self->index, key, position);
+  {
+    gum_metal_hash_table_insert (self->index, gum_cache_key_copy (key),
+        position);
+  }
 
   gum_stalker_cache_file_drop_committed_pending (self, fresh_entries);
 
@@ -1560,7 +1573,7 @@ gum_stalker_cache_file_store (GumStalkerCacheFile * self,
       return;
   }
 
-  gum_metal_hash_table_insert (self->pending, GSIZE_TO_POINTER (key),
+  gum_metal_hash_table_insert (self->pending, gum_cache_key_new (key),
       gum_stalker_cache_blob_new_copy (data, size));
   self->pending_size += size;
 
@@ -1577,7 +1590,8 @@ gum_stalker_cache_file_lookup (GumStalkerCacheFile * self,
   guint64 position;
   GumStalkerCacheEntry entry;
 
-  pending = gum_metal_hash_table_lookup (self->pending, GSIZE_TO_POINTER (key));
+  pending = gum_metal_hash_table_lookup (self->pending,
+      gum_cache_key_ref (&key));
   if (pending != NULL)
   {
     record->data = pending->data;
@@ -1587,7 +1601,7 @@ gum_stalker_cache_file_lookup (GumStalkerCacheFile * self,
   }
 
   position = GPOINTER_TO_SIZE (gum_metal_hash_table_lookup (self->index,
-      GSIZE_TO_POINTER (key)));
+      gum_cache_key_ref (&key)));
   if (!gum_stalker_cache_file_read_record (self, key, position, &entry))
     return FALSE;
 
@@ -1728,7 +1742,7 @@ gum_stalker_cache_file_drop_pending_served_by_image (GumStalkerCacheFile * self)
   {
     GumStalkerCacheEntry entry;
 
-    entry.key = GPOINTER_TO_SIZE (key);
+    entry.key = gum_cache_key_get (key);
     entry.checksum = gum_compute_checksum (blob->data, blob->size);
 
     if (gum_manifest_contains (live, self->image_header.n_live_entries,
@@ -1768,7 +1782,7 @@ gum_stalker_cache_file_append_pending (GumStalkerCacheFile * self)
   buffer_size = gum_stalker_cache_file_measure_pending (self, write_full_index,
       &n_entries);
   buffer = gum_internal_malloc (buffer_size);
-  positions = gum_metal_hash_table_new (NULL, NULL);
+  positions = gum_cache_key_table_new (NULL);
 
   records_position = self->committed_size;
   cursor = gum_stalker_cache_file_put_pending (self, buffer, records_position,
@@ -1791,7 +1805,10 @@ gum_stalker_cache_file_append_pending (GumStalkerCacheFile * self)
 
     gum_metal_hash_table_iter_init (&iter, positions);
     while (gum_metal_hash_table_iter_next (&iter, &key, &position))
-      gum_metal_hash_table_insert (self->index, key, position);
+    {
+      gum_metal_hash_table_insert (self->index, gum_cache_key_copy (key),
+          position);
+    }
 
     self->last_index = index_position;
     self->index_depth = depth;
@@ -1919,7 +1936,7 @@ gum_stalker_cache_file_collect_entries (GumStalkerCacheFile * self,
   gum_metal_hash_table_iter_init (&iter, self->index);
   while (gum_metal_hash_table_iter_next (&iter, &key, &position))
   {
-    if (!gum_stalker_cache_file_read_record (self, GPOINTER_TO_SIZE (key),
+    if (!gum_stalker_cache_file_read_record (self, gum_cache_key_get (key),
         GPOINTER_TO_SIZE (position), &entry))
     {
       continue;
@@ -2298,11 +2315,11 @@ gum_stalker_cache_file_read_index (GumStalkerCacheFile * self,
 
     for (i = 0; i != header->n_entries; i++)
     {
-      gpointer key = GSIZE_TO_POINTER (chunk_entries[i].key);
+      const guint64 key = chunk_entries[i].key;
 
-      if (!gum_metal_hash_table_contains (entries, key))
+      if (!gum_metal_hash_table_contains (entries, gum_cache_key_ref (&key)))
       {
-        gum_metal_hash_table_insert (entries, key,
+        gum_metal_hash_table_insert (entries, gum_cache_key_new (key),
             GSIZE_TO_POINTER (chunk_entries[i].position));
       }
     }
@@ -2329,7 +2346,7 @@ gum_stalker_cache_file_drop_committed_pending (GumStalkerCacheFile * self,
     guint64 position = GPOINTER_TO_SIZE (
         gum_metal_hash_table_lookup (committed, key));
 
-    if (gum_stalker_cache_file_read_record (self, GPOINTER_TO_SIZE (key),
+    if (gum_stalker_cache_file_read_record (self, gum_cache_key_get (key),
           position, &entry) &&
         entry.size == blob->size &&
         memcmp (entry.data, blob->data, blob->size) == 0)
@@ -2382,10 +2399,10 @@ gum_stalker_cache_file_put_pending (GumStalkerCacheFile * self,
   gum_metal_hash_table_iter_init (&iter, self->pending);
   while (gum_metal_hash_table_iter_next (&iter, &key, (gpointer *) &blob))
   {
-    gum_metal_hash_table_insert (positions, key,
+    gum_metal_hash_table_insert (positions, gum_cache_key_copy (key),
         GSIZE_TO_POINTER (base_position + (cursor - start)));
 
-    cursor = gum_put_record (cursor, GPOINTER_TO_SIZE (key), blob->data,
+    cursor = gum_put_record (cursor, gum_cache_key_get (key), blob->data,
         blob->size, gum_compute_checksum (blob->data, blob->size));
   }
 
@@ -2408,7 +2425,7 @@ gum_stalker_cache_file_put_index (GumStalkerCacheFile * self,
   gum_metal_hash_table_iter_init (&iter, positions);
   while (gum_metal_hash_table_iter_next (&iter, &key, &position))
   {
-    entry->key = GPOINTER_TO_SIZE (key);
+    entry->key = gum_cache_key_get (key);
     entry->position = GPOINTER_TO_SIZE (position);
     entry++;
   }
@@ -2421,7 +2438,7 @@ gum_stalker_cache_file_put_index (GumStalkerCacheFile * self,
       if (gum_metal_hash_table_contains (positions, key))
         continue;
 
-      entry->key = GPOINTER_TO_SIZE (key);
+      entry->key = gum_cache_key_get (key);
       entry->position = GPOINTER_TO_SIZE (position);
       entry++;
     }
@@ -2467,6 +2484,77 @@ gum_stalker_cache_journal_header_init (GumStalkerCacheJournalHeader * self,
   self->committed_size = committed_size;
   self->last_index = last_index;
 }
+
+static GumMetalHashTable *
+gum_cache_key_table_new (GDestroyNotify value_destroy)
+{
+#if GLIB_SIZEOF_VOID_P == 8
+  return gum_metal_hash_table_new_full (NULL, NULL, NULL, value_destroy);
+#else
+  return gum_metal_hash_table_new_full (gum_cache_key_hash,
+      gum_cache_key_equal, gum_internal_free, value_destroy);
+#endif
+}
+
+static gpointer
+gum_cache_key_new (guint64 key)
+{
+#if GLIB_SIZEOF_VOID_P == 8
+  return GSIZE_TO_POINTER (key);
+#else
+  guint64 * boxed;
+
+  boxed = gum_internal_malloc (sizeof (guint64));
+  *boxed = key;
+
+  return boxed;
+#endif
+}
+
+static gpointer
+gum_cache_key_copy (gconstpointer key)
+{
+  return gum_cache_key_new (gum_cache_key_get (key));
+}
+
+static gconstpointer
+gum_cache_key_ref (const guint64 * key)
+{
+#if GLIB_SIZEOF_VOID_P == 8
+  return GSIZE_TO_POINTER (*key);
+#else
+  return key;
+#endif
+}
+
+static guint64
+gum_cache_key_get (gconstpointer key)
+{
+#if GLIB_SIZEOF_VOID_P == 8
+  return GPOINTER_TO_SIZE (key);
+#else
+  return *((const guint64 *) key);
+#endif
+}
+
+#if GLIB_SIZEOF_VOID_P == 4
+
+static guint
+gum_cache_key_hash (gconstpointer key)
+{
+  const guint64 value = gum_cache_key_get (key);
+
+  return (guint) (value ^ (value >> 32));
+}
+
+static gboolean
+gum_cache_key_equal (gconstpointer a,
+                     gconstpointer b)
+{
+  return gum_cache_key_get (a) == gum_cache_key_get (b);
+}
+
+#endif
 
 static guint8 *
 gum_put_record (guint8 * cursor,

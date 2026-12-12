@@ -202,6 +202,7 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_fall_back_to_older_head_slot)
     TESTENTRY (cache_should_ignore_torn_journal_tail)
     TESTENTRY (cache_should_ignore_index_with_oversized_count)
+    TESTENTRY (cache_should_tell_apart_keys_sharing_low_half)
     TESTENTRY (cache_should_rebuild_when_head_image_is_unusable)
 #ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
     TESTENTRY (cache_should_keep_residue_across_builds)
@@ -989,6 +990,14 @@ static GHashTable * collect_cache_appended_keys (const gchar * path);
 static void append_cache_record (const gchar * path, guint64 key,
     gconstpointer data, gsize size);
 # endif
+static GumStalkerCache * open_record_cache (const gchar * cache_dir,
+    GumStalkerCacheRecipe ** recipe, const GumStalkerCacheUnit ** unit);
+static void assert_cache_record_absent (GumStalkerCache * cache,
+    GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
+    guint64 key);
+static void assert_cache_record_equals (GumStalkerCache * cache,
+    GumStalkerCacheRecipe * recipe, const GumStalkerCacheUnit * unit,
+    guint64 key, const gchar * expected);
 static void test_unusable_head_image (CacheHeadDamageFunc damage);
 static void remove_current_cache_image (const gchar * prefix);
 static void mismatch_current_cache_image_id (const gchar * prefix);
@@ -3798,6 +3807,85 @@ TESTCASE (cache_should_ignore_index_with_oversized_count)
   g_assert_cmpuint (n_transforms, >, 0);
 
   remove_cache_dir (cache_dir);
+}
+
+TESTCASE (cache_should_tell_apart_keys_sharing_low_half)
+{
+  const guint64 first_key = G_GUINT64_CONSTANT (0x0000000112345678);
+  const guint64 second_key = G_GUINT64_CONSTANT (0x0000000212345678);
+  gchar * cache_dir;
+  GumStalkerCache * cache;
+  GumStalkerCacheRecipe * recipe;
+  const GumStalkerCacheUnit * unit;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_dir = make_cache_dir ();
+
+  cache = open_record_cache (cache_dir, &recipe, &unit);
+  _gum_stalker_cache_store (cache, recipe, unit, first_key, "first", 5);
+  assert_cache_record_absent (cache, recipe, unit, second_key);
+  _gum_stalker_cache_store (cache, recipe, unit, second_key, "second", 6);
+  assert_cache_record_equals (cache, recipe, unit, first_key, "first");
+  assert_cache_record_equals (cache, recipe, unit, second_key, "second");
+  _gum_stalker_cache_flush (cache);
+  _gum_stalker_cache_unref (cache);
+
+  cache = open_record_cache (cache_dir, &recipe, &unit);
+  assert_cache_record_equals (cache, recipe, unit, first_key, "first");
+  assert_cache_record_equals (cache, recipe, unit, second_key, "second");
+  _gum_stalker_cache_unref (cache);
+
+  remove_cache_dir (cache_dir);
+}
+
+static GumStalkerCache *
+open_record_cache (const gchar * cache_dir,
+                   GumStalkerCacheRecipe ** recipe,
+                   const GumStalkerCacheUnit ** unit)
+{
+  const gchar recipe_data[] = "record-keys";
+  GumStalkerCache * cache;
+  GError * error = NULL;
+
+  cache = _gum_stalker_cache_new (cache_dir, &error);
+  g_assert_no_error (error);
+  _gum_stalker_cache_set_journal_threshold (cache, CACHE_KEEP_JOURNAL);
+
+  *recipe = _gum_stalker_cache_obtain_recipe (cache, recipe_data,
+      sizeof (recipe_data), NULL);
+  *unit = _gum_stalker_cache_get_own_unit (cache);
+
+  return cache;
+}
+
+static void
+assert_cache_record_absent (GumStalkerCache * cache,
+                            GumStalkerCacheRecipe * recipe,
+                            const GumStalkerCacheUnit * unit,
+                            guint64 key)
+{
+  GumStalkerCacheRecord record;
+
+  g_assert_false (_gum_stalker_cache_lookup (cache, recipe, unit, key,
+      &record));
+}
+
+static void
+assert_cache_record_equals (GumStalkerCache * cache,
+                            GumStalkerCacheRecipe * recipe,
+                            const GumStalkerCacheUnit * unit,
+                            guint64 key,
+                            const gchar * expected)
+{
+  GumStalkerCacheRecord record;
+
+  g_assert_true (_gum_stalker_cache_lookup (cache, recipe, unit, key,
+      &record));
+  g_assert_cmpuint (record.size, ==, strlen (expected));
+  g_assert_cmpint (memcmp (record.data, expected, record.size), ==, 0);
+  _gum_stalker_cache_record_release (&record);
 }
 
 TESTCASE (cache_should_rebuild_when_head_image_is_unusable)
