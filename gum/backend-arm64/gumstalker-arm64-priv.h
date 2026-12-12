@@ -127,6 +127,7 @@ struct _GumStalker
   GumStalkerCache * cache;
   gsize cache_image_span_size;
   gsize cache_journal_threshold;
+  gsize cache_image_growth_limit;
   GumStalkerCacheLoadMode cache_load_mode;
   GumStalkerCacheObstacle cache_obstacle;
   volatile gint cached_block_loads;

@@ -865,6 +865,8 @@ gum_stalker_set_cache_dir (GumStalker * self,
   {
     _gum_stalker_cache_set_journal_threshold (cache,
         self->cache_journal_threshold);
+    _gum_stalker_cache_set_image_growth_limit (cache,
+        self->cache_image_growth_limit);
   }
 
   GUM_STALKER_UNLOCK (self);
@@ -952,6 +954,19 @@ _gum_stalker_set_cache_journal_threshold (GumStalker * self,
   self->cache_journal_threshold = size;
   if (self->cache != NULL)
     _gum_stalker_cache_set_journal_threshold (self->cache, size);
+
+  GUM_STALKER_UNLOCK (self);
+}
+
+void
+_gum_stalker_set_cache_image_growth_limit (GumStalker * self,
+                                           gsize size)
+{
+  GUM_STALKER_LOCK (self);
+
+  self->cache_image_growth_limit = size;
+  if (self->cache != NULL)
+    _gum_stalker_cache_set_image_growth_limit (self->cache, size);
 
   GUM_STALKER_UNLOCK (self);
 }

@@ -194,6 +194,8 @@ G_GNUC_INTERNAL void _gum_stalker_set_cache_image_span_size (
     GumStalker * self, gsize size);
 G_GNUC_INTERNAL void _gum_stalker_set_cache_journal_threshold (
     GumStalker * self, gsize size);
+G_GNUC_INTERNAL void _gum_stalker_set_cache_image_growth_limit (
+    GumStalker * self, gsize size);
 G_GNUC_INTERNAL void _gum_stalker_set_cache_load_mode (GumStalker * self,
     GumStalkerCacheLoadMode mode);
 G_GNUC_INTERNAL void _gum_stalker_set_cache_obstacle (GumStalker * self,

@@ -146,6 +146,8 @@ G_GNUC_INTERNAL GumStalkerCache * _gum_stalker_cache_ref (
 G_GNUC_INTERNAL void _gum_stalker_cache_unref (GumStalkerCache * self);
 G_GNUC_INTERNAL void _gum_stalker_cache_set_journal_threshold (
     GumStalkerCache * self, gsize size);
+G_GNUC_INTERNAL void _gum_stalker_cache_set_image_growth_limit (
+    GumStalkerCache * self, gsize size);
 
 G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_stalker_cache_get_own_unit (
     GumStalkerCache * self);

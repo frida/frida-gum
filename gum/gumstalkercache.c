@@ -63,6 +63,7 @@ struct _GumStalkerCache
   gchar * directory;
   GumStalkerCacheTarget target;
   gsize journal_threshold;
+  gsize image_growth_limit;
 
   GumMetalHashTable * units;
   guint claim;
@@ -420,6 +421,7 @@ _gum_stalker_cache_new (const gchar * directory,
   g_mutex_init (&self->mutex);
   self->directory = g_strdup (directory);
   _gum_stalker_cache_query_target (&self->target);
+  self->image_growth_limit = G_MAXSIZE;
 
   self->units = gum_metal_hash_table_new_full (gum_hash_unit_id,
       gum_unit_ids_equal, NULL,
@@ -507,6 +509,15 @@ _gum_stalker_cache_set_journal_threshold (GumStalkerCache * self,
 {
   g_mutex_lock (&self->mutex);
   self->journal_threshold = size;
+  g_mutex_unlock (&self->mutex);
+}
+
+void
+_gum_stalker_cache_set_image_growth_limit (GumStalkerCache * self,
+                                           gsize size)
+{
+  g_mutex_lock (&self->mutex);
+  self->image_growth_limit = size;
   g_mutex_unlock (&self->mutex);
 }
 
@@ -1730,7 +1741,8 @@ gum_stalker_cache_file_warrants_image (GumStalkerCacheFile * self)
     return TRUE;
 
   threshold = (self->image != NULL)
-      ? self->image_header.payload_size / 8
+      ? MIN (self->image_header.payload_size / 8,
+          self->cache->image_growth_limit)
       : 0;
 
   return self->committed_size - self->residue_size >

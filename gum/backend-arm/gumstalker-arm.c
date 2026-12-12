@@ -1915,6 +1915,7 @@ gum_stalker_init (GumStalker * self)
   self->entry_reach = G_MAXSIZE;
 #ifdef GUM_HAVE_STALKER_CACHE
   self->cache_image_span_size = GUM_CACHE_IMAGE_SPAN_SIZE;
+  self->cache_image_growth_limit = G_MAXSIZE;
   self->cache_load_mode = GUM_STALKER_CACHE_LOAD_AUTOMATIC;
 #endif
   self->range_header_size = GUM_ALIGN_SIZE (sizeof (GumStoreRange), page_size);
