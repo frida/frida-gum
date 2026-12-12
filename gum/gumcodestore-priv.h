@@ -196,6 +196,18 @@ struct _GumStoreRange
   GumStoreRange * next;
 };
 
+struct _GumIcEntry
+{
+  gpointer real_start;
+  gpointer code_start;
+};
+
+#ifdef GUM_HAVE_VACANT_IC_ENTRY
+# define GUM_VACANT_IC_ENTRY (&_gum_vacant_ic_entry)
+#else
+# define GUM_VACANT_IC_ENTRY NULL
+#endif
+
 struct _GumExecBlock
 {
   /*
@@ -226,6 +238,9 @@ struct _GumExecBlock
   gboolean invalidated;
 
   GumIcEntry ** ic_entries;
+#ifdef GUM_HAVE_ENCODED_IC_ENTRIES
+  GumIcEntry ic_entry;
+#endif
 };
 
 enum _GumExecBlockFlags
@@ -291,12 +306,6 @@ struct _GumCalloutEntry
   gpointer pc;
 
   GumCalloutEntry * next;
-};
-
-struct _GumIcEntry
-{
-  gpointer real_start;
-  gpointer code_start;
 };
 
 #ifdef GUM_STALKER_EXCLUDED_CALL_RETURN_INDEX_BITS
@@ -404,6 +413,10 @@ struct _GumCodeWriteBatch
 
 #endif
 
+#ifdef GUM_HAVE_VACANT_IC_ENTRY
+G_GNUC_INTERNAL extern GumIcEntry _gum_vacant_ic_entry;
+#endif
+
 G_GNUC_INTERNAL void _gum_stalker_compute_pool_geometry (GumStalker * self,
     const GumCodeStoreKey * key, GumPoolGeometry * geometry);
 
@@ -490,6 +503,8 @@ G_GNUC_INTERNAL void _gum_code_store_forget_detached_block (
     GumCodeStore * store, gconstpointer address);
 G_GNUC_INTERNAL GumIcEntry ** _gum_code_store_new_ic_table (
     GumCodeStore * store);
+G_GNUC_INTERNAL void _gum_code_store_vacate_ic_slots (GumIcEntry ** slots,
+    gsize n);
 G_GNUC_INTERNAL void _gum_code_store_key_init (GumCodeStoreKey * self,
     GumStalker * stalker, GumStalkerTransformer * transformer,
     GumEventType sink_mask, GumThreadId thread_id);
@@ -573,6 +588,9 @@ G_GNUC_INTERNAL void _gum_exec_block_add_flags (GumExecBlock * block,
     GumExecBlockFlags flags);
 G_GNUC_INTERNAL GumIcEntry * _gum_exec_block_get_ic_entry (
     GumExecBlock * block);
+#ifdef GUM_HAVE_ENCODED_IC_ENTRIES
+G_GNUC_INTERNAL void _gum_exec_block_encode_ic_entry (GumExecBlock * block);
+#endif
 #ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
 G_GNUC_INTERNAL void _gum_exec_block_add_excluded_call (GumExecBlock * block,
     GumAddress return_address, gsize code_offset, gpointer real_return_address);

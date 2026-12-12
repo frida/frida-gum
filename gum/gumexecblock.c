@@ -151,6 +151,9 @@ _gum_exec_block_new (GumExecCtx * ctx,
   block->slow_start = _gum_slab_cursor (&slow_slab->slab);
 
   block->flags = flags;
+#ifdef GUM_HAVE_ENCODED_IC_ENTRIES
+  _gum_exec_block_encode_ic_entry (block);
+#endif
 
   _gum_stalker_thaw (stalker, trampoline,
       GUM_STALKER_TRAMPOLINE_SIZE + code_available);
@@ -360,12 +363,31 @@ _gum_exec_block_matches_real_code (GumExecBlock * block)
 GumIcEntry *
 _gum_exec_block_get_ic_entry (GumExecBlock * block)
 {
+#ifdef GUM_HAVE_ENCODED_IC_ENTRIES
+  return &block->ic_entry;
+#else
   G_STATIC_ASSERT (G_STRUCT_OFFSET (GumExecBlock, code_start) ==
       G_STRUCT_OFFSET (GumExecBlock, real_start) +
       G_STRUCT_OFFSET (GumIcEntry, code_start));
 
   return (GumIcEntry *) &block->real_start;
+#endif
 }
+
+#ifdef GUM_HAVE_ENCODED_IC_ENTRIES
+
+void
+_gum_exec_block_encode_ic_entry (GumExecBlock * block)
+{
+  block->ic_entry.real_start = GSIZE_TO_POINTER (
+      _gum_stalker_encode_code_address (GUM_ADDRESS (block->real_start),
+          block->flags));
+  block->ic_entry.code_start = GSIZE_TO_POINTER (
+      _gum_stalker_encode_code_address (GUM_ADDRESS (block->code_start),
+          block->flags));
+}
+
+#endif
 
 #ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
 void
