@@ -736,9 +736,9 @@ static void gum_exec_block_write_thumb_invalidate_stub_in_arm (
 static void gum_exec_block_write_arm_invalidate_stub (GumExecBlock * block,
     GumArmWriter * cw);
 static guint32 gum_exec_block_compute_arm_resting_entry (
-    GumExecBlock * block);
+    GumExecBlock * block, guint32 current);
 static guint16 gum_exec_block_compute_thumb_resting_entry (
-    GumExecBlock * block);
+    GumExecBlock * block, guint16 current);
 static gpointer gum_exec_block_encode_instruction_pointer (
     const GumExecBlock * block, gpointer ptr);
 
@@ -4695,8 +4695,7 @@ gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
   output.writer.arm = cw;
   output.encoding = GUM_INSTRUCTION_DEFAULT;
 
-  gum_arm_writer_put_instruction (cw,
-      gum_exec_block_compute_arm_resting_entry (block));
+  gum_arm_writer_put_instruction (cw, GUM_ARM_ENTRY_NOP);
 
   gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R3);
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
@@ -4787,8 +4786,7 @@ gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
   output.writer.thumb = cw;
   output.encoding = GUM_INSTRUCTION_SPECIAL;
 
-  gum_thumb_writer_put_instruction (cw,
-      gum_exec_block_compute_thumb_resting_entry (block));
+  gum_thumb_writer_put_instruction (cw, GUM_THUMB_ENTRY_NOP);
 
   gum_exec_ctx_write_thumb_load_frame (ctx, cw, ARM_REG_R3);
   gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
@@ -7617,21 +7615,22 @@ _gum_exec_block_route_entry (GumExecBlock * block,
   GumCodeStore * store = block->store;
   GumSlab * slab = &block->code_slab->slab;
   guint32 * veneer_literal = (guint32 *) block->code_start - 1;
+  guint32 * patch_point = _gum_exec_block_get_patch_point (block);
+  guint32 current_word = GUINT32_FROM_LE (*patch_point);
   guint32 entry_word;
 
   if ((block->flags & GUM_EXEC_BLOCK_THUMB) != 0)
   {
-    guint16 body_head = GUINT16_FROM_LE (((guint16 *) block->code_start)[1]);
-
-    entry_word = (body_head << 16) | ((target != NULL)
+    entry_word = (current_word & 0xffff0000) | ((target != NULL)
         ? GUM_THUMB_ENTRY_TO_VENEER
-        : gum_exec_block_compute_thumb_resting_entry (block));
+        : gum_exec_block_compute_thumb_resting_entry (block,
+            current_word & 0xffff));
   }
   else
   {
     entry_word = (target != NULL)
         ? GUM_ARM_ENTRY_TO_VENEER
-        : gum_exec_block_compute_arm_resting_entry (block);
+        : gum_exec_block_compute_arm_resting_entry (block, current_word);
   }
 
   if (target != NULL)
@@ -7640,23 +7639,26 @@ _gum_exec_block_route_entry (GumExecBlock * block,
         GPOINTER_TO_SIZE (gum_exec_block_encode_instruction_pointer (block,
           (gpointer) target)), mode, batch);
   }
-  _gum_code_store_update_field (store, slab,
-      _gum_exec_block_get_patch_point (block), GUINT32_TO_LE (entry_word),
-      mode, batch);
+  _gum_code_store_update_field (store, slab, patch_point,
+      GUINT32_TO_LE (entry_word), mode, batch);
 }
 
 static guint32
-gum_exec_block_compute_arm_resting_entry (GumExecBlock * block)
+gum_exec_block_compute_arm_resting_entry (GumExecBlock * block,
+                                          guint32 current)
 {
-  return _gum_code_store_is_shareable (block->store)
+  return (_gum_code_store_is_shareable (block->store) &&
+      current != GUM_ARM_ENTRY_NOP)
       ? GUM_ARM_ENTRY_TO_BODY
       : GUM_ARM_ENTRY_NOP;
 }
 
 static guint16
-gum_exec_block_compute_thumb_resting_entry (GumExecBlock * block)
+gum_exec_block_compute_thumb_resting_entry (GumExecBlock * block,
+                                            guint16 current)
 {
-  return _gum_code_store_is_shareable (block->store)
+  return (_gum_code_store_is_shareable (block->store) &&
+      current != GUM_THUMB_ENTRY_NOP)
       ? GUM_THUMB_ENTRY_TO_BODY
       : GUM_THUMB_ENTRY_NOP;
 }

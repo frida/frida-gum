@@ -45,7 +45,7 @@
 #define GUM_STALKER_STUB_ALIGNMENT                 4
 #define GUM_STALKER_TAG_EXCLUDED_CALL(t)           ((guint8 *) (t) + 1)
 #define GUM_STALKER_CPU_TYPE                       GUM_CPU_ARM
-#define GUM_STALKER_CODE_VERSION                   2
+#define GUM_STALKER_CODE_VERSION                   3
 #define GUM_STALKER_N_HELPERS                      6
 #define GUM_STALKER_N_INVALIDATORS                 2
 #define GUM_STALKER_FIRST_INVALIDATOR              GUM_HELPER_ARM_INVALIDATOR
