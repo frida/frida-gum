@@ -547,6 +547,16 @@ static gboolean gum_exec_ctx_uses_branch_targets (GumExecCtx * ctx);
 static void gum_exec_ctx_write_thunks (GumExecCtx * ctx);
 static void gum_exec_ctx_put_departure_thunk (GumExecCtx * ctx,
     GumArmWriter * cw);
+#ifdef HAVE_LINUX
+static GumIcEntry * gum_exec_ctx_put_kuser_stubs (GumExecCtx * ctx,
+    GumArmWriter * cw);
+static void gum_exec_ctx_put_kuser_stub (GumExecCtx * ctx, guint32 helper,
+    gconstpointer miss, GumArmWriter * cw);
+static void gum_exec_ctx_put_kuser_return_miss (GumExecCtx * ctx,
+    GumArmWriter * cw);
+static void gum_exec_ctx_publish_kuser_stubs (GumExecCtx * ctx);
+static void gum_exec_ctx_publish_return_target (GumExecCtx * ctx);
+#endif
 static gpointer gum_stalker_obtain_departure_gate (GumStalker * self);
 static gpointer gum_stalker_create_departure_gate (GumStalker * self);
 static gboolean gum_cpu_implements_armv7 (void);
@@ -1045,6 +1055,16 @@ G_DEFINE_TYPE_WITH_CODE (GumStalker, gum_stalker, G_TYPE_OBJECT,
 static gpointer gum_thread_exit_address;
 static GumIcEntry ** gum_no_branch_targets;
 static gpointer gum_departure_gate;
+
+#ifdef HAVE_LINUX
+static const guint32 gum_kuser_helpers[] =
+{
+  0xffff0fa0, /* __kernel_memory_barrier */
+  0xffff0fc0, /* __kernel_cmpxchg */
+  0xffff0fe0, /* __kernel_get_tls */
+  0xffff0f60, /* __kernel_cmpxchg64 */
+};
+#endif
 
 gboolean
 gum_stalker_is_supported (void)
@@ -3752,6 +3772,10 @@ gum_exec_ctx_select_branch_targets (GumExecCtx * ctx)
   ctx->frame->jump_targets = targets;
   ctx->frame->call_targets = targets + 1;
   ctx->branch_targets_pending = FALSE;
+
+#ifdef HAVE_LINUX
+  gum_exec_ctx_publish_kuser_stubs (ctx);
+#endif
 }
 
 static void
@@ -3779,6 +3803,10 @@ gum_exec_ctx_write_thunks (GumExecCtx * ctx)
 
   ctx->departure_thunk = gum_arm_writer_cur (cw);
   gum_exec_ctx_put_departure_thunk (ctx, cw);
+
+#ifdef HAVE_LINUX
+  ctx->kuser_entries = gum_exec_ctx_put_kuser_stubs (ctx, cw);
+#endif
 
   ctx->infect_thunk = gum_arm_writer_cur (cw);
 
@@ -10075,6 +10103,134 @@ gum_exec_block_write_thumb_svc_in_arm (GumExecBlock * block,
 
 #endif
 
+#ifdef HAVE_LINUX
+
+static GumIcEntry *
+gum_exec_ctx_put_kuser_stubs (GumExecCtx * ctx,
+                              GumArmWriter * cw)
+{
+  gconstpointer miss = cw->code + 1;
+  GumAddress stubs[G_N_ELEMENTS (gum_kuser_helpers)];
+  GumIcEntry * entries;
+  guint i;
+
+  for (i = 0; i != G_N_ELEMENTS (gum_kuser_helpers); i++)
+  {
+    stubs[i] = cw->pc;
+    gum_exec_ctx_put_kuser_stub (ctx, gum_kuser_helpers[i], miss, cw);
+  }
+
+  gum_arm_writer_put_label (cw, miss);
+  gum_exec_ctx_put_kuser_return_miss (ctx, cw);
+  gum_arm_writer_flush (cw);
+
+  entries = gum_arm_writer_cur (cw);
+  for (i = 0; i != G_N_ELEMENTS (gum_kuser_helpers); i++)
+  {
+    gum_arm_writer_put_instruction (cw, gum_kuser_helpers[i]);
+    gum_arm_writer_put_instruction (cw, stubs[i]);
+  }
+
+  return entries;
+}
+
+static void
+gum_exec_ctx_put_kuser_stub (GumExecCtx * ctx,
+                             guint32 helper,
+                             gconstpointer miss,
+                             GumArmWriter * cw)
+{
+  gum_arm_writer_put_mov_reg_reg (cw, ARM_REG_R9, ARM_REG_LR);
+  gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R3);
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
+      gum_scratch_shadow_offset (ARM_REG_R3));
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R11, helper);
+  gum_arm_writer_put_call_reg (cw, ARM_REG_R11);
+  gum_arm_writer_put_mov_reg_reg (cw, ARM_REG_LR, ARM_REG_R9);
+
+  gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R11);
+  gum_write_arm_branch_target_lookup (ctx->store,
+      GUM_IC_FALLBACK_JUMP_TARGETS, miss, cw);
+}
+
+static void
+gum_exec_ctx_put_kuser_return_miss (GumExecCtx * ctx,
+                                    GumArmWriter * cw)
+{
+  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R9, ARM_REG_R11,
+      G_STRUCT_OFFSET (GumExecCtxFrame, lookup_key));
+  gum_exec_block_write_arm_ic_miss (cw);
+
+  gum_exec_ctx_write_arm_prolog (ctx, cw, GUM_ARM_PROLOG_ATTACHED);
+
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R2, ARM_REG_R10,
+      GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
+      G_STRUCT_OFFSET (GumExecCtxFrame, lookup_key));
+  gum_exec_ctx_write_arm_load_ctx (cw, ARM_REG_R0);
+  gum_arm_writer_put_call_address_with_arguments (cw,
+      GUM_ADDRESS (GUM_ENTRYGATE (ret)), 4,
+      GUM_ARG_REGISTER, ARM_REG_R0,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (0),
+      GUM_ARG_REGISTER, ARM_REG_R2,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (0));
+
+  gum_exec_ctx_write_arm_load_ctx (cw, ARM_REG_R0);
+  gum_arm_writer_put_call_address_with_arguments (cw,
+      GUM_ADDRESS (gum_exec_ctx_publish_return_target), 1,
+      GUM_ARG_REGISTER, ARM_REG_R0);
+
+  gum_exec_ctx_write_arm_epilog_and_resume (ctx, cw);
+}
+
+static void
+gum_exec_ctx_publish_kuser_stubs (GumExecCtx * ctx)
+{
+  guint i;
+
+  if (!gum_exec_ctx_uses_branch_targets (ctx) ||
+      gum_exec_ctx_tracks_depth (ctx))
+  {
+    return;
+  }
+
+  for (i = 0; i != G_N_ELEMENTS (gum_kuser_helpers); i++)
+  {
+    GumIcEntry * entry = &ctx->kuser_entries[i];
+
+    _gum_code_store_publish_branch_target (ctx->store,
+        ctx->frame->jump_targets, entry);
+    _gum_code_store_publish_branch_target (ctx->store,
+        ctx->frame->call_targets, entry);
+  }
+}
+
+static void
+gum_exec_ctx_publish_return_target (GumExecCtx * ctx)
+{
+  GumExecBlock * block = ctx->current_block;
+  GumIcEntry * entry;
+  gboolean just_unfollowed;
+
+  just_unfollowed = block == NULL;
+  if (just_unfollowed)
+    return;
+
+  entry = _gum_exec_block_get_ic_entry (block);
+  if (ctx->frame->resume_at != entry->code_start)
+    return;
+
+  if (!gum_exec_ctx_may_now_backpatch (ctx, block) ||
+      !gum_exec_ctx_uses_branch_targets (ctx))
+  {
+    return;
+  }
+
+  _gum_code_store_publish_branch_target (ctx->store, ctx->frame->jump_targets,
+      entry);
+}
+
+#endif
+
 static void
 gum_exec_block_write_arm_handle_kuser_helper (GumExecBlock * block,
                                               const GumBranchTarget * target,
@@ -10142,6 +10298,11 @@ gum_exec_block_write_arm_handle_kuser_helper (GumExecBlock * block,
   gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R10,
       GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
       G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
+
+  gum_exec_ctx_write_arm_load_ctx (cw, ARM_REG_R0);
+  gum_arm_writer_put_call_address_with_arguments (cw,
+      GUM_ADDRESS (gum_exec_ctx_publish_kuser_stubs), 1,
+      GUM_ARG_REGISTER, ARM_REG_R0);
 
   gum_exec_block_arm_close_prolog (block, gc);
 
@@ -10261,6 +10422,11 @@ gum_exec_block_write_thumb_handle_kuser_helper (GumExecBlock * block,
   gum_thumb_writer_put_str_reg_reg_offset (cw, ARM_REG_R0, ARM_REG_R10,
       GUM_FRAME_OFFSET_FROM_CPU_CONTEXT +
       G_STRUCT_OFFSET (GumExecCtxFrame, spill_lr));
+
+  gum_exec_ctx_write_thumb_load_ctx (cw, ARM_REG_R0);
+  gum_thumb_writer_put_call_address_with_arguments (cw,
+      GUM_ADDRESS (gum_exec_ctx_publish_kuser_stubs), 1,
+      GUM_ARG_REGISTER, ARM_REG_R0);
 
   gum_exec_block_thumb_close_prolog (block, gc);
 
@@ -11547,19 +11713,16 @@ static gboolean
 gum_is_kuser_helper (gconstpointer address)
 {
 #ifdef HAVE_LINUX
-  switch (GPOINTER_TO_SIZE (address))
+  guint i;
+
+  for (i = 0; i != G_N_ELEMENTS (gum_kuser_helpers); i++)
   {
-    case 0xffff0fa0: /* __kernel_memory_barrier */
-    case 0xffff0fc0: /* __kernel_cmpxchg */
-    case 0xffff0fe0: /* __kernel_get_tls */
-    case 0xffff0f60: /* __kernel_cmpxchg64 */
+    if (GPOINTER_TO_SIZE (address) == gum_kuser_helpers[i])
       return TRUE;
-    default:
-      return FALSE;
   }
-#else
-  return FALSE;
 #endif
+
+  return FALSE;
 }
 
 static gboolean
