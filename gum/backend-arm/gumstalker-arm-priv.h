@@ -172,6 +172,8 @@ struct _GumExecCtx
 
   gpointer departure_target;
   gpointer departure_mark;
+  gconstpointer departure_hold_pc;
+  volatile gboolean departure_held;
 
   gpointer thunks;
   gpointer departure_thunk;
