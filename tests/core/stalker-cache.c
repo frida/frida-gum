@@ -8980,6 +8980,7 @@ hammer_leaf (gpointer data)
     gum_stalker_invalidate_for_thread (hammer->stalker, hammer->target,
         cache_workload_leaf);
     g_atomic_int_inc (&hammer->n_invalidations);
+    g_thread_yield ();
   }
 
   return NULL;
