@@ -118,6 +118,8 @@ G_GNUC_INTERNAL void _gum_stalker_set_entry_reach (GumStalker * self,
     gsize reach);
 G_GNUC_INTERNAL guint _gum_stalker_get_entry_gate_visits (GumStalker * self);
 G_GNUC_INTERNAL guint _gum_stalker_get_current_branch_target_index_bits (void);
+G_GNUC_INTERNAL gboolean _gum_stalker_is_holding_departures (
+    GumStalker * self);
 G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
     void);
 G_GNUC_INTERNAL void _gum_stalker_force_thumb1_code (GumStalker * self);
