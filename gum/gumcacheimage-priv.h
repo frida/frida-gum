@@ -11,13 +11,13 @@
 
 #ifdef GUM_HAVE_STALKER_CACHE
 
-# define GUM_CACHED_BLOCK_FORMAT_VERSION 16
+# define GUM_CACHED_BLOCK_FORMAT_VERSION 17
 # define GUM_CACHED_BLOCK_MAX_UNITS      32
 # define GUM_CACHED_BLOCK_MAX_REGIONS    32
 # define GUM_CACHED_BLOCK_NO_CALLOUT     G_MAXUINT32
 # define GUM_N_CODE_PARTS                3
 # define GUM_CACHE_IMAGE_MAGIC           0x6d696773
-# define GUM_CACHE_IMAGE_FORMAT_VERSION  14
+# define GUM_CACHE_IMAGE_FORMAT_VERSION  15
 # define GUM_CACHE_IMAGE_PAGE_SIZE       (16 * 1024)
 # define GUM_CACHE_IMAGE_MAX_UNITS       64
 # define GUM_CACHE_IMAGE_MAX_REGIONS     64
@@ -38,6 +38,7 @@ typedef guint GumCachedFixupTarget;
 typedef gsize GumCacheSlot;
 typedef struct _GumCachedExcludedCall GumCachedExcludedCall;
 typedef struct _GumCachedLink GumCachedLink;
+typedef struct _GumCachedDataRange GumCachedDataRange;
 typedef struct _GumCacheImageHeader GumCacheImageHeader;
 typedef struct _GumCacheImageSection GumCacheImageSection;
 typedef guint GumCacheImageSectionId;
@@ -95,7 +96,7 @@ struct _GumCachedBlockHeader
   guint32 n_links;
   guint32 cache_data_size;
   guint32 call_target_unit;
-  guint32 padding;
+  guint32 n_data_ranges;
   guint64 call_target_offset;
 };
 
@@ -150,6 +151,14 @@ struct _GumCachedLink
   guint32 code_offset;
   guint32 target_unit;
   guint64 target_offset;
+};
+
+struct _GumCachedDataRange
+{
+  guint32 offset;
+  guint16 size;
+  guint8 part;
+  guint8 padding;
 };
 
 struct _GumCacheImageSection

@@ -20,6 +20,10 @@ static gboolean gum_block_recorder_owns_address (GumBlockRecorder * self,
     GumAddress address);
 static gboolean gum_block_recorder_classify_references (GumBlockRecorder * self,
     GumExecBlock * block);
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+static void gum_block_recorder_add_data_word (GumBlockRecorder * self,
+    GumCodePart part, gsize offset);
+#endif
 static gboolean gum_block_recorder_classify_address (GumBlockRecorder * self,
     GumExecBlock * block, GumAddress value, GumCachedFixup * fixup);
 static gboolean gum_block_recorder_find_ic_table (GumBlockRecorder * self,
@@ -57,6 +61,7 @@ _gum_block_recorder_start (GumBlockRecorder * self,
   gum_metal_array_remove_all (&self->ic_tables);
   gum_metal_array_remove_all (&self->excluded_calls);
   gum_metal_array_remove_all (&self->links);
+  gum_metal_array_remove_all (&self->data_ranges);
   gum_metal_array_remove_all (&self->cache_data);
   gum_metal_array_remove_all (&self->fixups);
   gum_metal_array_remove_all (&self->units);
@@ -363,6 +368,14 @@ gum_block_recorder_classify_references (GumBlockRecorder * self,
       return FALSE;
     }
 
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+    if (reference->kind != GUM_CODE_REFERENCE_PC_RELATIVE &&
+        part != GUM_CODE_PART_POOL)
+    {
+      gum_block_recorder_add_data_word (self, part, offset);
+    }
+#endif
+
     fixup.target = GUM_CACHED_FIXUP_TARGET_NONE;
     fixup.form = GUM_CACHED_FIXUP_FORM_SLOT;
     fixup.part = part;
@@ -419,6 +432,33 @@ gum_block_recorder_classify_references (GumBlockRecorder * self,
 
   return TRUE;
 }
+
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+static void
+gum_block_recorder_add_data_word (GumBlockRecorder * self,
+                                  GumCodePart part,
+                                  gsize offset)
+{
+  GumMetalArray * ranges = &self->data_ranges;
+  GumCachedDataRange * range;
+
+  if (ranges->length != 0)
+  {
+    range = gum_metal_array_element_at (ranges, ranges->length - 1);
+    if (range->part == part && range->offset + range->size == offset)
+    {
+      range->size += sizeof (guint32);
+      return;
+    }
+  }
+
+  range = gum_metal_array_append (ranges);
+  range->offset = offset;
+  range->size = sizeof (guint32);
+  range->part = part;
+  range->padding = 0;
+}
+#endif
 
 static gboolean
 gum_block_recorder_classify_address (GumBlockRecorder * self,
@@ -762,6 +802,7 @@ gum_block_recorder_serialize (GumBlockRecorder * self,
   header.n_links = self->links.length;
   header.cache_data_size = self->cache_data.length;
   header.call_target_unit = call_target_unit;
+  header.n_data_ranges = self->data_ranges.length;
   header.call_target_offset = call_target_offset;
 
   size = _gum_cached_block_measure (&header);
@@ -807,6 +848,10 @@ gum_block_recorder_serialize (GumBlockRecorder * self,
   memcpy (cursor, self->links.data,
       self->links.length * sizeof (GumCachedLink));
   cursor += self->links.length * sizeof (GumCachedLink);
+
+  memcpy (cursor, self->data_ranges.data,
+      self->data_ranges.length * sizeof (GumCachedDataRange));
+  cursor += self->data_ranges.length * sizeof (GumCachedDataRange);
 
   memcpy (cursor, self->cache_data.data, self->cache_data.length);
   cursor += GUM_ALIGN_SIZE (self->cache_data.length, 8);

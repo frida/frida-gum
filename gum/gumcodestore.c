@@ -327,6 +327,7 @@ gum_code_store_setup_cache (GumCodeStore * store)
   gum_metal_array_init (&recorder->excluded_calls,
       sizeof (GumCachedExcludedCall));
   gum_metal_array_init (&recorder->links, sizeof (GumCachedLink));
+  gum_metal_array_init (&recorder->data_ranges, sizeof (GumCachedDataRange));
   gum_metal_array_init (&recorder->cache_data, sizeof (guint8));
   gum_metal_array_init (&recorder->fixups, sizeof (GumCachedFixup));
   gum_metal_array_init (&recorder->units, sizeof (GumStalkerCacheUnit *));
@@ -522,6 +523,7 @@ gum_code_store_teardown_cache (GumCodeStore * store)
   gum_metal_array_free (&recorder->units);
   gum_metal_array_free (&recorder->fixups);
   gum_metal_array_free (&recorder->cache_data);
+  gum_metal_array_free (&recorder->data_ranges);
   gum_metal_array_free (&recorder->links);
   gum_metal_array_free (&recorder->excluded_calls);
   gum_metal_array_free (&recorder->ic_tables);

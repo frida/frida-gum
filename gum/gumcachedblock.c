@@ -107,6 +107,9 @@ _gum_cached_block_parse (GumCachedBlock * self,
   self->links = (const GumCachedLink *) cursor;
   cursor += header->n_links * sizeof (GumCachedLink);
 
+  self->data_ranges = (const GumCachedDataRange *) cursor;
+  cursor += header->n_data_ranges * sizeof (GumCachedDataRange);
+
   self->cache_data = cursor;
   cursor += GUM_ALIGN_SIZE (header->cache_data_size, 8);
 
@@ -133,6 +136,7 @@ _gum_cached_block_measure (const GumCachedBlockHeader * header)
       ((guint64) header->n_fixups * sizeof (GumCachedFixup)) +
       ((guint64) header->n_excluded_calls * sizeof (GumCachedExcludedCall)) +
       ((guint64) header->n_links * sizeof (GumCachedLink)) +
+      ((guint64) header->n_data_ranges * sizeof (GumCachedDataRange)) +
       GUM_ALIGN_UINT64 (header->cache_data_size, 8) +
       GUM_ALIGN_UINT64 (header->real_size, 8) +
       GUM_ALIGN_UINT64 (header->code_size, 8) +
@@ -247,6 +251,26 @@ _gum_cached_block_is_well_formed (const GumCachedBlock * self)
           GUM_STALKER_FIELD_ALIGNMENT != 0 ||
         link->code_offset >= header->code_size ||
         link->target_unit >= header->n_units)
+    {
+      return FALSE;
+    }
+  }
+
+  for (i = 0; i != header->n_data_ranges; i++)
+  {
+    const GumCachedDataRange * range = &self->data_ranges[i];
+    guint32 part_size;
+
+    if (range->part == GUM_CODE_PART_FAST)
+      part_size = header->code_size;
+    else if (range->part == GUM_CODE_PART_SLOW)
+      part_size = header->slow_size;
+    else
+      return FALSE;
+
+    if (range->offset % GUM_STALKER_SLOT_ALIGNMENT != 0 ||
+        range->offset > part_size ||
+        part_size - range->offset < range->size)
     {
       return FALSE;
     }

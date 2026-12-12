@@ -64,6 +64,7 @@ struct _GumBlockRecorder
   GumMetalArray ic_tables;
   GumMetalArray excluded_calls;
   GumMetalArray links;
+  GumMetalArray data_ranges;
   GumMetalArray cache_data;
   guint flags;
   gconstpointer call_target;
@@ -325,6 +326,7 @@ struct _GumCachedBlock
   const GumCachedFixup * fixups;
   const GumCachedExcludedCall * excluded_calls;
   const GumCachedLink * links;
+  const GumCachedDataRange * data_ranges;
   const guint8 * cache_data;
   const guint8 * real_code;
   const guint8 * code;

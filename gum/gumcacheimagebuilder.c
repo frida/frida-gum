@@ -250,7 +250,18 @@ static guint gum_cache_image_builder_find_data_group (
 static void gum_cache_image_builder_emit (GumCacheImageBuilder * self);
 static void gum_cache_image_builder_collect_data_runs (
     GumCacheImageBuilder * self);
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+static void gum_cache_image_builder_collect_inline_data (
+    GumCacheImageBuilder * self);
+static void gum_cache_image_builder_add_data_words (
+    GumCacheImageBuilder * self, guint32 base, const guint32 * offsets,
+    guint n);
+#endif
 static gint gum_compare_data_runs (gconstpointer a, gconstpointer b);
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+static void gum_cache_image_builder_merge_data_runs (
+    GumCacheImageBuilder * self);
+#endif
 static guint gum_cache_image_builder_count_base_lookup (
     GumCacheImageBuilder * self);
 static void gum_cache_image_builder_emit_base (GumCacheImageBuilder * self);
@@ -2237,8 +2248,15 @@ gum_cache_image_builder_collect_data_runs (GumCacheImageBuilder * self)
           GUM_CACHE_IMAGE_PAGE_SIZE));
   }
 
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+  gum_cache_image_builder_collect_inline_data (self);
+#endif
+
   qsort (self->data_runs.data, self->data_runs.length,
       sizeof (GumCacheImageDataRun), gum_compare_data_runs);
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+  gum_cache_image_builder_merge_data_runs (self);
+#endif
 
   runs = self->data_runs.data;
   run = 0;
@@ -2254,6 +2272,86 @@ gum_cache_image_builder_collect_data_runs (GumCacheImageBuilder * self)
   }
 }
 
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+
+static void
+gum_cache_image_builder_collect_inline_data (GumCacheImageBuilder * self)
+{
+  static const guint32 trampoline_words[] = GUM_STALKER_TRAMPOLINE_DATA_WORDS;
+  static const guint32 far_link_stub_words[] =
+      GUM_STALKER_FAR_LINK_STUB_DATA_WORDS;
+  static const guint32 late_link_stub_words[] =
+      GUM_STALKER_LATE_LINK_STUB_DATA_WORDS;
+  const GumCacheImagePlan * plans = self->plans.data;
+  const GumCacheImageFarTarget * targets = self->far_targets.data;
+  const GumCacheImageLateLinkStub * stubs = self->late_link_stubs.data;
+  guint i;
+
+  for (i = 0; i != self->plans.length; i++)
+  {
+    const GumCacheImagePlan * plan = &plans[i];
+    const GumCachedBlock * cached = &plan->cached;
+    guint32 positions[GUM_N_CODE_PARTS];
+    guint j;
+
+    if (!plan->included)
+      continue;
+
+    gum_cache_image_builder_locate_parts (self, plan, positions);
+
+    gum_cache_image_builder_add_data_words (self,
+        positions[GUM_CODE_PART_FAST] - GUM_STALKER_TRAMPOLINE_SIZE,
+        trampoline_words, G_N_ELEMENTS (trampoline_words));
+
+    for (j = 0; j != cached->header->n_data_ranges; j++)
+    {
+      const GumCachedDataRange * range = &cached->data_ranges[j];
+
+      gum_cache_image_builder_add_data_run (self,
+          positions[range->part] + range->offset, range->size);
+    }
+
+    for (j = 0; j != cached->header->n_links; j++)
+    {
+      gum_cache_image_builder_add_data_run (self,
+          positions[GUM_CODE_PART_FAST] + cached->links[j].code_offset,
+          sizeof (guint32));
+    }
+  }
+
+  for (i = 0; i != self->far_targets.length; i++)
+  {
+    if (!gum_cache_image_far_target_is_new (&targets[i]))
+      continue;
+
+    gum_cache_image_builder_add_data_words (self, targets[i].offset,
+        far_link_stub_words, G_N_ELEMENTS (far_link_stub_words));
+  }
+
+  for (i = 0; i != self->late_link_stubs.length; i++)
+  {
+    gum_cache_image_builder_add_data_words (self, stubs[i].stub,
+        late_link_stub_words, G_N_ELEMENTS (late_link_stub_words));
+  }
+}
+
+static void
+gum_cache_image_builder_add_data_words (GumCacheImageBuilder * self,
+                                        guint32 base,
+                                        const guint32 * offsets,
+                                        guint n)
+{
+  guint i;
+
+  for (i = 0; i != n; i++)
+  {
+    gum_cache_image_builder_add_data_run (self, base + offsets[i],
+        sizeof (guint32));
+  }
+}
+
+#endif
+
 static gint
 gum_compare_data_runs (gconstpointer a,
                        gconstpointer b)
@@ -2267,6 +2365,34 @@ gum_compare_data_runs (gconstpointer a,
     return 1;
   return 0;
 }
+
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+
+static void
+gum_cache_image_builder_merge_data_runs (GumCacheImageBuilder * self)
+{
+  GumCacheImageDataRun * runs = self->data_runs.data;
+  guint n, i;
+
+  n = 0;
+  for (i = 0; i != self->data_runs.length; i++)
+  {
+    const GumCacheImageDataRun * run = &runs[i];
+    GumCacheImageDataRun * last = (n != 0) ? &runs[n - 1] : NULL;
+
+    if (last != NULL && run->offset <= last->offset + last->size)
+    {
+      last->size = MAX (last->size, run->offset + run->size - last->offset);
+      continue;
+    }
+
+    runs[n++] = *run;
+  }
+
+  self->data_runs.length = n;
+}
+
+#endif
 
 static guint
 gum_cache_image_builder_count_base_lookup (GumCacheImageBuilder * self)
