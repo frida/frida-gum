@@ -1630,9 +1630,14 @@ TESTCASE (generated_code_should_only_rely_on_cells_outliving_follow)
 {
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
   gboolean can_unfollow_before_tls_teardown;
+  GumModule * nptl;
 
+  nptl = gum_process_find_module_by_address (
+      gum_module_find_global_export_by_name ("pthread_create"));
   can_unfollow_before_tls_teardown = gum_module_find_export_by_name (
-      gum_process_get_libc_module (), "__call_tls_dtors") != 0;
+      gum_process_get_libc_module (), "__call_tls_dtors") != 0 ||
+      gum_module_find_symbol_by_name (nptl, "__nptl_deallocate_tsd") != 0;
+  g_object_unref (nptl);
 
   g_assert_cmpint (_gum_stalker_generated_code_is_thread_agnostic (), ==,
       can_unfollow_before_tls_teardown);
