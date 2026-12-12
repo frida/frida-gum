@@ -17,6 +17,9 @@
 #else
 # include "gumelfmodule-priv.h"
 #endif
+#ifdef HAVE_FREEBSD
+# include "backend-freebsd/gumfreebsd-priv.h"
+#endif
 
 #include <lzma.h>
 #include <glib/gstdio.h>
@@ -68,6 +71,11 @@
 #   define __NR_memfd_create 385
 #  endif
 # endif
+#endif
+#ifdef HAVE_FREEBSD
+# include <dlfcn.h>
+# include <link.h>
+# include <sys/stat.h>
 #endif
 
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -182,7 +190,7 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_leave_out_blocks_embedding_indirect_user_data)
     TESTENTRY (cache_should_find_address_keeping_block_out)
     TESTENTRY (cache_should_leave_out_blocks_branching_outside_units)
-#ifdef HAVE_LINUX
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
     TESTENTRY (cache_should_leave_out_blocks_branching_into_segment_gap)
 #endif
     TESTENTRY (cache_should_serve_other_processes)
@@ -265,18 +273,23 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_records)
     TESTENTRY (cache_should_not_instrument_exclusive_access_from_stale_image)
 #endif
-#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
     TESTENTRY (cache_should_serve_module_without_build_id_to_other_process)
     TESTENTRY (cache_should_not_serve_module_replaced_by_other_file)
     TESTENTRY (cache_should_not_serve_module_rewritten_with_other_size)
     TESTENTRY (cache_should_not_serve_module_rewritten_with_other_mtime)
 #endif
-#ifdef HAVE_LINUX
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
     TESTENTRY (cache_should_leave_out_module_deleted_after_loading)
+#endif
+#ifdef HAVE_LINUX
     TESTENTRY (cache_should_identify_mapped_file_by_its_own_device)
 #endif
-#if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
+#if (defined (HAVE_LINUX) && !defined (HAVE_ANDROID)) || \
+    (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))
     TESTENTRY (cache_should_leave_out_module_in_memfd)
+#endif
+#if (defined (HAVE_LINUX) && !defined (HAVE_ANDROID)) || defined (HAVE_FREEBSD)
     TESTENTRY (cache_should_serve_module_with_nonzero_vaddr)
 #endif
     TESTENTRY (cache_should_serve_blocks_from_image_when_copying)
@@ -305,7 +318,7 @@ TESTLIST_BEGIN (stalker_cache)
     TESTENTRY (cache_preset_helper)
     TESTENTRY (cache_map_helper)
     TESTENTRY (cache_duplicate_helper)
-#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
     TESTENTRY (cache_module_helper)
 #endif
   TESTGROUP_END ()
@@ -330,9 +343,15 @@ typedef struct _CacheHelperRun CacheHelperRun;
 typedef struct _HeapReferenceState HeapReferenceState;
 typedef struct _UncacheableAddressState UncacheableAddressState;
 typedef struct _OutsideBranchState OutsideBranchState;
-# ifdef HAVE_LINUX
+# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 typedef struct _SegmentGapSearch SegmentGapSearch;
+# endif
+# ifdef HAVE_LINUX
 typedef struct _KernelTimespec KernelTimespec;
+# endif
+# ifdef HAVE_FREEBSD
+typedef struct _FileIdentityCheck FileIdentityCheck;
+typedef struct _PrivatePageCount PrivatePageCount;
 # endif
 typedef struct _CacheHeadSlot CacheHeadSlot;
 typedef struct _CacheRecordsHeader CacheRecordsHeader;
@@ -365,7 +384,7 @@ typedef void (* CacheTestFunc) (TestCacheFixture * fixture,
     gconstpointer data);
 typedef void (* CacheHeadDamageFunc) (const gchar * prefix);
 typedef gint * (* CounterFunc) (void);
-# if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
+# if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 typedef void (* ModuleChangeFunc) (const gchar * path);
 typedef gint (* DataModuleFunc) (void);
 # endif
@@ -494,17 +513,35 @@ struct _OutsideBranchState
   guint n_found;
 };
 
-# ifdef HAVE_LINUX
+# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 struct _SegmentGapSearch
 {
   GumAddress code;
   gpointer page;
 };
+# endif
 
+# ifdef HAVE_LINUX
 struct _KernelTimespec
 {
   glong tv_sec;
   glong tv_nsec;
+};
+# endif
+
+# ifdef HAVE_FREEBSD
+struct _FileIdentityCheck
+{
+  GumAddress address;
+  gboolean has_identity;
+};
+
+struct _PrivatePageCount
+{
+  GumAddress start;
+  GumAddress end;
+  gsize page_size;
+  guint n;
 };
 # endif
 
@@ -843,7 +880,7 @@ static void run_outside_branch_workload (const gchar * cache_dir,
     OutsideBranchState * state);
 static void keep_and_find_outside_branch (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
-# ifdef HAVE_LINUX
+# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 static gpointer allocate_page_in_segment_gap (gconstpointer code);
 static int find_segment_gap (struct dl_phdr_info * info, size_t size,
     void * data);
@@ -1094,6 +1131,10 @@ static const guint8 * find_cache_span_snapshot (LateLinkRun * run,
     gconstpointer code);
 static void free_cache_span_snapshots (LateLinkRun * run);
 static guint count_private_pages (gconstpointer start, gsize size);
+#ifdef HAVE_FREEBSD
+static gboolean count_private_pages_in_vm_entry (
+    const struct kinfo_vmentry * entry, gpointer user_data);
+#endif
 static gboolean cache_spans_should_map (const gchar * cache_dir);
 static gboolean cache_image_code_may_be_mapped (void);
 static gboolean probe_private_executable_mapping (const gchar * cache_dir);
@@ -1218,12 +1259,16 @@ static void mark_leaf_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void count_marked_run (GumCpuContext * cpu_context, gpointer user_data);
 static gboolean skip_if_cache_is_unavailable (void);
-# ifdef HAVE_LINUX
+# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 static gboolean own_module_has_identity (void);
 static gboolean module_has_build_id (GumModule * module);
 static gboolean find_build_id_section (const GumSectionDetails * details,
     gpointer user_data);
 static gboolean mapping_has_file_identity (GumAddress address);
+# endif
+# ifdef HAVE_FREEBSD
+static gboolean check_vm_entry_file_identity (
+    const struct kinfo_vmentry * entry, gpointer user_data);
 # endif
 static gboolean skip_if_cache_is_unsupported (void);
 static void assert_cache_refusal_is_explained (const GError * error);
@@ -1234,10 +1279,10 @@ static gboolean skip_if_threads_cannot_be_modified (void);
 static gpointer park_until_released (gpointer data);
 static void leave_thread_unmodified (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
-# if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
+# if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 static void test_cache_of_module_copy (ModuleChangeFunc change);
 static gchar * copy_module_without_build_id (const gchar * directory);
-#  ifdef HAVE_LINUX
+#  if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 static gboolean skip_if_file_identity_is_unavailable (const gchar * path);
 #  endif
 static void test_cache_of_module_file (const gchar * module_path,
@@ -1256,7 +1301,12 @@ static GumModule * load_module (const gchar * path);
 static guint run_module_helper_workload (const gchar * cache_dir,
     GumModule * module);
 # endif
-# ifdef HAVE_LINUX
+# if (defined (HAVE_LINUX) && !defined (HAVE_ANDROID)) || \
+    (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))
+static gint create_anonymous_file (const gchar * name);
+static GumModule * load_module_from_fd (gint fd);
+# endif
+# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 static void test_cache_of_module (GumModule * module,
     const gchar * function_name, gboolean expect_cached);
 static GArray * run_data_module_workload (const gchar * cache_dir,
@@ -1848,7 +1898,7 @@ TESTCASE (cache_should_leave_out_blocks_branching_outside_units)
   assert_outside_branch_left_out (&detour);
 }
 
-#ifdef HAVE_LINUX
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 
 TESTCASE (cache_should_leave_out_blocks_branching_into_segment_gap)
 {
@@ -5064,7 +5114,7 @@ TESTCASE (cache_should_not_instrument_exclusive_access_from_stale_image)
 
 #endif
 
-#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 
 TESTCASE (cache_should_serve_module_without_build_id_to_other_process)
 {
@@ -5100,7 +5150,7 @@ TESTCASE (cache_should_not_serve_module_rewritten_with_other_mtime)
 
 #endif
 
-#ifdef HAVE_LINUX
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 
 TESTCASE (cache_should_leave_out_module_deleted_after_loading)
 {
@@ -5126,6 +5176,10 @@ TESTCASE (cache_should_leave_out_module_deleted_after_loading)
   remove_cache_dir (module_dir);
   g_free (module_path);
 }
+
+#endif
+
+#ifdef HAVE_LINUX
 
 TESTCASE (cache_should_identify_mapped_file_by_its_own_device)
 {
@@ -5166,11 +5220,12 @@ TESTCASE (cache_should_identify_mapped_file_by_its_own_device)
 
 #endif
 
-#if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
+#if (defined (HAVE_LINUX) && !defined (HAVE_ANDROID)) || \
+    (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))
 
 TESTCASE (cache_should_leave_out_module_in_memfd)
 {
-  gchar * data_dir, * source_path, * contents, * module_path;
+  gchar * data_dir, * source_path, * contents;
   gsize size;
   gint fd;
   GumModule * module;
@@ -5182,22 +5237,23 @@ TESTCASE (cache_should_leave_out_module_in_memfd)
   source_path = g_build_filename (data_dir, CACHE_TARGET_FILENAME, NULL);
   g_assert_true (g_file_get_contents (source_path, &contents, &size, NULL));
 
-  fd = syscall (__NR_memfd_create, "stalker-cache-target", 0);
-  g_assert_cmpint (fd, !=, -1);
+  fd = create_anonymous_file ("stalker-cache-target");
   g_assert_cmpint (write (fd, contents, size), ==, size);
 
-  module_path = g_strdup_printf ("/proc/self/fd/%d", fd);
-  module = load_module (module_path);
+  module = load_module_from_fd (fd);
 
   test_cache_of_module (module, CACHE_TARGET_FUNCTION, FALSE);
 
   g_object_unref (module);
-  g_free (module_path);
   close (fd);
   g_free (contents);
   g_free (source_path);
   g_free (data_dir);
 }
+
+#endif
+
+#if (defined (HAVE_LINUX) && !defined (HAVE_ANDROID)) || defined (HAVE_FREEBSD)
 
 TESTCASE (cache_should_serve_module_with_nonzero_vaddr)
 {
@@ -5459,7 +5515,7 @@ TESTCASE (cache_duplicate_helper)
       n_transforms[1]);
 }
 
-#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 
 TESTCASE (cache_module_helper)
 {
@@ -5998,7 +6054,7 @@ keep_and_find_outside_branch (GumStalkerIterator * iterator,
     state->n_found++;
 }
 
-# ifdef HAVE_LINUX
+# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 
 static gpointer
 allocate_page_in_segment_gap (gconstpointer code)
@@ -8861,6 +8917,43 @@ count_private_pages (gconstpointer start,
   return n;
 }
 
+#elif defined (HAVE_FREEBSD)
+
+static guint
+count_private_pages (gconstpointer start,
+                     gsize size)
+{
+  PrivatePageCount count;
+
+  count.start = GUM_ADDRESS (start);
+  count.end = count.start + size;
+  count.page_size = gum_query_page_size ();
+  count.n = 0;
+
+  _gum_freebsd_enumerate_vm_entries (getpid (),
+      count_private_pages_in_vm_entry, &count);
+
+  return count.n;
+}
+
+static gboolean
+count_private_pages_in_vm_entry (const struct kinfo_vmentry * entry,
+                                 gpointer user_data)
+{
+  PrivatePageCount * count = user_data;
+  GumAddress start, end;
+
+  start = MAX (entry->kve_start, count->start);
+  end = MIN (entry->kve_end, count->end);
+  if (start < end && (entry->kve_flags & KVME_FLAG_COW) != 0 &&
+      (entry->kve_flags & KVME_FLAG_NEEDS_COPY) == 0)
+  {
+    count->n += (end - start) / count->page_size;
+  }
+
+  return entry->kve_end < count->end;
+}
+
 #else
 
 static guint
@@ -11099,7 +11192,7 @@ skip_if_cache_is_unavailable (void)
   if (skip_if_stores_are_private ())
     return TRUE;
 
-#ifdef HAVE_LINUX
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
   if (!own_module_has_identity ())
   {
     g_test_skip ("Stalker cache is off: Gum's own module has neither a build "
@@ -11111,7 +11204,7 @@ skip_if_cache_is_unavailable (void)
   return skip_if_cache_is_unsupported ();
 }
 
-#ifdef HAVE_LINUX
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 
 static gboolean
 own_module_has_identity (void)
@@ -11150,6 +11243,8 @@ find_build_id_section (const GumSectionDetails * details,
   return FALSE;
 }
 
+# ifdef HAVE_LINUX
+
 static gboolean
 mapping_has_file_identity (GumAddress address)
 {
@@ -11187,6 +11282,42 @@ mapping_has_file_identity (GumAddress address)
   return has_identity;
 }
 
+# else
+
+static gboolean
+mapping_has_file_identity (GumAddress address)
+{
+  FileIdentityCheck check;
+
+  check.address = address;
+  check.has_identity = FALSE;
+
+  _gum_freebsd_enumerate_vm_entries (getpid (), check_vm_entry_file_identity,
+      &check);
+
+  return check.has_identity;
+}
+
+static gboolean
+check_vm_entry_file_identity (const struct kinfo_vmentry * entry,
+                              gpointer user_data)
+{
+  FileIdentityCheck * check = user_data;
+  struct stat st;
+
+  if (check->address >= entry->kve_end)
+    return TRUE;
+
+  check->has_identity = check->address >= entry->kve_start &&
+      entry->kve_type == KVME_TYPE_VNODE &&
+      stat (entry->kve_path, &st) == 0 &&
+      st.st_ino == entry->kve_vn_fileid;
+
+  return FALSE;
+}
+
+# endif
+
 #endif
 
 static gboolean
@@ -11223,7 +11354,8 @@ assert_cache_refusal_is_explained (const GError * error)
 #elif defined (HAVE_ARM)
   g_assert_no_error (error);
 #elif defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_GLIBC) || (defined (HAVE_ANDROID) && defined (HAVE_ARM64))
+    defined (HAVE_GLIBC) || \
+    (defined (HAVE_ANDROID) && defined (HAVE_ARM64)) || defined (HAVE_FREEBSD)
   g_assert_no_error (error);
 #else
   g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
@@ -11301,7 +11433,7 @@ leave_thread_unmodified (GumThreadId thread_id,
 {
 }
 
-#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX)
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 
 static void
 test_cache_of_module_copy (ModuleChangeFunc change)
@@ -11311,7 +11443,7 @@ test_cache_of_module_copy (ModuleChangeFunc change)
   module_dir = make_cache_dir ();
   module_path = copy_module_without_build_id (module_dir);
 
-#ifdef HAVE_LINUX
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
   if (!skip_if_file_identity_is_unavailable (module_path))
 #endif
     test_cache_of_module_file (module_path, change);
@@ -11340,7 +11472,7 @@ copy_module_without_build_id (const gchar * directory)
   return path;
 }
 
-#ifdef HAVE_LINUX
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 
 static gboolean
 skip_if_file_identity_is_unavailable (const gchar * path)
@@ -11604,7 +11736,64 @@ run_module_helper_workload (const gchar * cache_dir,
 
 #endif
 
-#ifdef HAVE_LINUX
+#if defined (HAVE_LINUX) && !defined (HAVE_ANDROID)
+
+static gint
+create_anonymous_file (const gchar * name)
+{
+  gint fd;
+
+  fd = syscall (__NR_memfd_create, name, 0);
+  g_assert_cmpint (fd, !=, -1);
+
+  return fd;
+}
+
+static GumModule *
+load_module_from_fd (gint fd)
+{
+  GumModule * module;
+  gchar * path;
+
+  path = g_strdup_printf ("/proc/self/fd/%d", fd);
+  module = load_module (path);
+  g_free (path);
+
+  return module;
+}
+
+#elif defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO)
+
+static gint
+create_anonymous_file (const gchar * name)
+{
+  gint fd;
+
+  fd = memfd_create (name, 0);
+  g_assert_cmpint (fd, !=, -1);
+
+  return fd;
+}
+
+static GumModule *
+load_module_from_fd (gint fd)
+{
+  gpointer handle;
+  GumModule * module;
+
+  handle = fdlopen (fd, RTLD_LAZY);
+  g_assert_nonnull (handle);
+
+  module = gum_process_find_module_by_address (
+      GUM_ADDRESS (dlsym (handle, CACHE_TARGET_FUNCTION)));
+  g_assert_nonnull (module);
+
+  return module;
+}
+
+#endif
+
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 
 static void
 test_cache_of_module (GumModule * module,

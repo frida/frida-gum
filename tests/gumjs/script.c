@@ -8969,7 +8969,8 @@ assert_cache_refusal_is_explained (const GError * error)
 #elif defined (HAVE_ARM)
   g_assert_no_error (error);
 #elif defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_GLIBC) || (defined (HAVE_ANDROID) && defined (HAVE_ARM64))
+    defined (HAVE_GLIBC) || \
+    (defined (HAVE_ANDROID) && defined (HAVE_ARM64)) || defined (HAVE_FREEBSD)
   g_assert_no_error (error);
 #else
   g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
