@@ -8819,9 +8819,13 @@ count_entries_followed_by_wide_instruction (const CodeSnapshot * snapshot)
     const GumMemoryRange * range =
         &g_array_index (snapshot->ranges, GumMemoryRange, i);
     const guint16 * code = g_ptr_array_index (snapshot->copies, i);
+    guint16 entry;
 
-    if (range->size >= 6 &&
-        GUINT16_FROM_LE (code[0]) == 0xbf00 &&
+    if (range->size < 6)
+      continue;
+
+    entry = GUINT16_FROM_LE (code[0]);
+    if ((entry == 0xbf00 || entry == 0xe7ff) &&
         (GUINT16_FROM_LE (code[1]) >> 11) >= 0x1d)
     {
       n++;
