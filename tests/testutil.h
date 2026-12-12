@@ -152,6 +152,7 @@ gchar * test_util_diff_xml (const gchar * expected_xml,
 gchar * test_util_get_data_dir (void);
 gchar * test_util_make_temp_dir (const gchar * tmpl);
 void test_util_remove_temp_dir (const gchar * path);
+gchar ** test_util_list_dir (const gchar * path);
 void test_util_set_file_contents (const gchar * path, const gchar * contents,
     gssize length);
 #ifdef HAVE_QNX

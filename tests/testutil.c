@@ -481,6 +481,25 @@ test_util_remove_temp_dir (const gchar * path)
 #endif
 }
 
+gchar **
+test_util_list_dir (const gchar * path)
+{
+  GPtrArray * names;
+  GDir * dir;
+  const gchar * name;
+
+  names = g_ptr_array_new ();
+
+  dir = g_dir_open (path, 0, NULL);
+  while ((name = g_dir_read_name (dir)) != NULL)
+    g_ptr_array_add (names, g_strdup (name));
+  g_dir_close (dir);
+
+  g_ptr_array_add (names, NULL);
+
+  return (gchar **) g_ptr_array_free (names, FALSE);
+}
+
 void
 test_util_set_file_contents (const gchar * path,
                              const gchar * contents,

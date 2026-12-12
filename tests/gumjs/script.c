@@ -8249,18 +8249,18 @@ cache_workload_init (TestCacheWorkload * self)
 static void
 cache_workload_finalize (TestCacheWorkload * self)
 {
-  GDir * dir;
-  const gchar * name;
+  gchar ** names;
+  guint i;
 
-  dir = g_dir_open (self->cache_dir, 0, NULL);
-  while ((name = g_dir_read_name (dir)) != NULL)
+  names = test_util_list_dir (self->cache_dir);
+  for (i = 0; names[i] != NULL; i++)
   {
-    gchar * path = g_build_filename (self->cache_dir, name, NULL);
+    gchar * path = g_build_filename (self->cache_dir, names[i], NULL);
 
     g_assert_cmpint (g_unlink (path), ==, 0);
     g_free (path);
   }
-  g_dir_close (dir);
+  g_strfreev (names);
   test_util_remove_temp_dir (self->cache_dir);
 
   test_util_workload_arena_free (self->arena);

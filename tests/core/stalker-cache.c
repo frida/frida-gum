@@ -7995,18 +7995,18 @@ make_cache_stalker (const gchar * cache_dir,
 static void
 remove_cache_dir (gchar * cache_dir)
 {
-  GDir * dir;
-  const gchar * name;
+  gchar ** names;
+  guint i;
 
-  dir = g_dir_open (cache_dir, 0, NULL);
-  while ((name = g_dir_read_name (dir)) != NULL)
+  names = test_util_list_dir (cache_dir);
+  for (i = 0; names[i] != NULL; i++)
   {
-    gchar * path = g_build_filename (cache_dir, name, NULL);
+    gchar * path = g_build_filename (cache_dir, names[i], NULL);
 
     remove_file_once_released (path);
     g_free (path);
   }
-  g_dir_close (dir);
+  g_strfreev (names);
 
   test_util_remove_temp_dir (cache_dir);
   g_free (cache_dir);
@@ -8188,22 +8188,22 @@ static void
 remove_cache_files (const gchar * cache_dir,
                     const gchar * suffix)
 {
-  GDir * dir;
-  const gchar * name;
+  gchar ** names;
+  guint i;
 
-  dir = g_dir_open (cache_dir, 0, NULL);
-  while ((name = g_dir_read_name (dir)) != NULL)
+  names = test_util_list_dir (cache_dir);
+  for (i = 0; names[i] != NULL; i++)
   {
     gchar * path;
 
-    if (!g_str_has_suffix (name, suffix))
+    if (!g_str_has_suffix (names[i], suffix))
       continue;
 
-    path = g_build_filename (cache_dir, name, NULL);
+    path = g_build_filename (cache_dir, names[i], NULL);
     remove_file_once_released (path);
     g_free (path);
   }
-  g_dir_close (dir);
+  g_strfreev (names);
 }
 
 static gboolean
