@@ -221,7 +221,8 @@ gconstpointer
 _gum_exec_block_compute_entry_target (GumExecBlock * block)
 {
   if (block->invalidated ||
-      _gum_code_store_awaits_activation_at (block->store, block->real_start))
+      _gum_code_store_awaits_activation_at (block->store,
+          _gum_exec_block_get_real_address (block)))
   {
     return _gum_exec_block_get_trampoline (block);
   }
@@ -501,13 +502,6 @@ _gum_exec_block_find_code_part (GumExecBlock * block,
   return FALSE;
 }
 
-gconstpointer
-_gum_exec_block_get_real_address (GumExecBlock * block)
-{
-  return GSIZE_TO_POINTER (_gum_stalker_encode_code_address (
-      GUM_ADDRESS (block->real_start), block->flags));
-}
-
 gpointer
 _gum_exec_block_get_entry (GumExecBlock * block)
 {
@@ -515,3 +509,10 @@ _gum_exec_block_get_entry (GumExecBlock * block)
       GUM_ADDRESS (block->code_start), block->flags));
 }
 #endif
+
+gconstpointer
+_gum_exec_block_get_real_address (GumExecBlock * block)
+{
+  return GSIZE_TO_POINTER (_gum_stalker_encode_code_address (
+      GUM_ADDRESS (block->real_start), block->flags));
+}

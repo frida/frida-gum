@@ -171,6 +171,10 @@ G_GNUC_INTERNAL gboolean _gum_stalker_can_use_thread_cell (
     const GumThreadCellLayout * layout);
 #endif
 G_GNUC_INTERNAL gpointer _gum_stalker_toggle_thread_cell_mask (gpointer value);
+G_GNUC_INTERNAL GumAddress _gum_stalker_decode_code_address (
+    GumAddress address, GumExecBlockFlags * mode);
+G_GNUC_INTERNAL GumAddress _gum_stalker_encode_code_address (
+    GumAddress address, GumExecBlockFlags mode);
 
 #ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL GumCpuFeatures _gum_stalker_query_code_features (
@@ -178,10 +182,6 @@ G_GNUC_INTERNAL GumCpuFeatures _gum_stalker_query_code_features (
 G_GNUC_INTERNAL GumAddress _gum_stalker_get_recompile_impl (void);
 G_GNUC_INTERNAL gboolean _gum_stalker_has_call_probes_at (GumStalker * self,
     gconstpointer address);
-G_GNUC_INTERNAL GumAddress _gum_stalker_decode_code_address (
-    GumAddress address, GumExecBlockFlags * mode);
-G_GNUC_INTERNAL GumAddress _gum_stalker_encode_code_address (
-    GumAddress address, GumExecBlockFlags mode);
 #endif
 
 #ifdef GUM_HAVE_STALKER_CACHE

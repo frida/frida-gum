@@ -3465,6 +3465,21 @@ gum_exec_ctx_write_scratch_slab (GumExecCtx * ctx,
   block->slow_slab = prev_slow_slab;
 }
 
+GumAddress
+_gum_stalker_decode_code_address (GumAddress address,
+                                  GumExecBlockFlags * mode)
+{
+  *mode = 0;
+  return address;
+}
+
+GumAddress
+_gum_stalker_encode_code_address (GumAddress address,
+                                  GumExecBlockFlags mode)
+{
+  return address;
+}
+
 #ifdef GUM_HAVE_STALKER_CACHE
 gboolean
 _gum_stalker_has_call_probes_at (GumStalker * self,
@@ -3480,21 +3495,6 @@ _gum_stalker_has_call_probes_at (GumStalker * self,
   gum_spinlock_release (&self->probe_lock);
 
   return has_probes;
-}
-
-GumAddress
-_gum_stalker_decode_code_address (GumAddress address,
-                                  GumExecBlockFlags * mode)
-{
-  *mode = 0;
-  return address;
-}
-
-GumAddress
-_gum_stalker_encode_code_address (GumAddress address,
-                                  GumExecBlockFlags mode)
-{
-  return address;
 }
 
 guint

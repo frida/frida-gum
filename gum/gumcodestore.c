@@ -841,8 +841,11 @@ _gum_code_store_is_replacing_block (GumCodeStore * store,
                                     GumExecBlock * block,
                                     GumExecBlock * replaced)
 {
-  if (_gum_address_map_lookup (&store->mappings, block->real_start) != NULL)
+  if (_gum_address_map_lookup (&store->mappings,
+        _gum_exec_block_get_real_address (block)) != NULL)
+  {
     return TRUE;
+  }
 
 #ifdef GUM_HAVE_STALKER_CACHE
   return replaced != NULL &&
@@ -1365,7 +1368,8 @@ void
 _gum_code_store_add_detached_block (GumCodeStore * store,
                                     GumExecBlock * block)
 {
-  _gum_address_map_insert (&store->detached_blocks, block->real_start, block);
+  _gum_address_map_insert (&store->detached_blocks,
+      _gum_exec_block_get_real_address (block), block);
 }
 
 void
