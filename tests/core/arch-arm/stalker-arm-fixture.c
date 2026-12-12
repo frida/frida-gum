@@ -468,12 +468,8 @@ struct _GumTestStalkerObserver
 {
   GObject parent;
 
-  GumMemoryRange code;
   guint64 total;
-  guint64 num_switch_callbacks;
   guint num_backpatches;
-  GArray * switches;
-  gboolean last_switch_in_code;
 
   gconstpointer backpatch_target;
   guint n_backpatches_to_target;
