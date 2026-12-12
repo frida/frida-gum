@@ -483,6 +483,7 @@ static gboolean gum_linux_find_lock (GumLinuxPThreadSpec * spec);
 static gboolean gum_linux_stack_includes_guard (void);
 static gboolean gum_linux_get_libc_version (guint * major, guint * minor);
 static gboolean gum_linux_find_start_impl (GumLinuxPThreadSpec * spec);
+static GumAddress gum_find_nptl_tsd_teardown (void);
 #if defined (HAVE_I386)
 static gpointer gum_linux_find_dominating_start_hook (gpointer call_site);
 static gboolean gum_linux_try_use_dominating_site (gconstpointer site,
@@ -3304,8 +3305,7 @@ gum_detect_pthread_internals (GumLinuxPThreadSpec * spec)
   if (!gum_linux_find_start_impl (spec))
     return FALSE;
 
-  spec->terminate_impl = GSIZE_TO_POINTER (gum_module_find_export_by_name (
-      gum_process_get_libc_module (), "__call_tls_dtors"));
+  spec->terminate_impl = _gum_linux_find_thread_terminate_impl ();
   if (spec->terminate_impl == NULL)
     return FALSE;
 
@@ -3951,6 +3951,37 @@ beach:
   }
 
   return success;
+}
+
+gpointer
+_gum_linux_find_thread_terminate_impl (void)
+{
+  GumAddress impl;
+
+  impl = gum_module_find_export_by_name (gum_process_get_libc_module (),
+      "__call_tls_dtors");
+  if (impl == 0)
+    impl = gum_find_nptl_tsd_teardown ();
+
+  return GSIZE_TO_POINTER (impl);
+}
+
+static GumAddress
+gum_find_nptl_tsd_teardown (void)
+{
+  GumModule * nptl;
+  GumAddress impl;
+
+  nptl = gum_process_find_module_by_address (
+      gum_module_find_global_export_by_name ("pthread_create"));
+  if (nptl == NULL)
+    return 0;
+
+  impl = gum_module_find_symbol_by_name (nptl, "__nptl_deallocate_tsd");
+
+  g_object_unref (nptl);
+
+  return impl;
 }
 
 #if defined (HAVE_I386)

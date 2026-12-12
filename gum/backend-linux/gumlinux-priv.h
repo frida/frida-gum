@@ -124,6 +124,9 @@ struct _GumLinuxPThread
 G_GNUC_INTERNAL const GumProgramModules * _gum_query_program_modules (void);
 
 G_GNUC_INTERNAL const Dl_info * _gum_process_get_libc_info (void);
+#ifdef HAVE_GLIBC
+G_GNUC_INTERNAL gpointer _gum_linux_find_thread_terminate_impl (void);
+#endif
 
 G_GNUC_INTERNAL void gum_proc_maps_iter_init_for_self (GumProcMapsIter * iter);
 G_GNUC_INTERNAL void gum_proc_maps_iter_init_for_pid (GumProcMapsIter * iter,
