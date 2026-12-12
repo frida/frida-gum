@@ -11,10 +11,20 @@
 #include <string.h>
 
 #define GUM_SELF_PROCESS (-1)
+#define GUM_MAX_MODULES 256
+#define GUM_FIRST_JAILED_MODULE 0x2000
+#define GUM_MAX_JAILED_MODULES 32
 
+typedef struct _GumModuleHandleRange GumModuleHandleRange;
 typedef struct _GumDynlibDynsec GumDynlibDynsec;
 typedef struct _GumDynlibObj GumDynlibObj;
 typedef struct _GumDynlibSymbols GumDynlibSymbols;
+
+struct _GumModuleHandleRange
+{
+  int first;
+  int end;
+};
 
 struct _GumDynlibDynsec
 {
@@ -127,6 +137,7 @@ struct _GumDynlibSymbols
   gsize strings_size;
 };
 
+extern int sceKernelGetModuleInfo (int handle, GumProsperoModuleInfo * info);
 extern int kernel_dynlib_obj (pid_t pid, guint32 handle, GumDynlibObj * obj);
 
 static gboolean gum_dynlib_symbols_load (GumDynlibSymbols * self,
@@ -136,6 +147,40 @@ static const gchar * gum_dynlib_symbols_get_name (const GumDynlibSymbols * self,
     const Elf64_Sym * symbol);
 
 static gboolean gum_dynlib_obj_load (GumDynlibObj * self, const gchar * path);
+
+static const GumModuleHandleRange gum_module_handle_ranges[] =
+{
+  { 0, GUM_MAX_MODULES },
+  { GUM_FIRST_JAILED_MODULE, GUM_FIRST_JAILED_MODULE + GUM_MAX_JAILED_MODULES },
+};
+
+void
+_gum_prospero_enumerate_modules (GumFoundProsperoModuleFunc func,
+                                 gpointer user_data)
+{
+  guint range_index;
+
+  for (range_index = 0;
+      range_index != G_N_ELEMENTS (gum_module_handle_ranges);
+      range_index++)
+  {
+    const GumModuleHandleRange * handles =
+        &gum_module_handle_ranges[range_index];
+    int handle;
+
+    for (handle = handles->first; handle != handles->end; handle++)
+    {
+      GumProsperoModuleInfo info;
+
+      info.size = sizeof (info);
+      if (sceKernelGetModuleInfo (handle, &info) != 0)
+        continue;
+
+      if (!func (handle, &info, user_data))
+        return;
+    }
+  }
+}
 
 void
 _gum_prospero_module_enumerate_exports (const gchar * path,

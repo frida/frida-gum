@@ -7,45 +7,23 @@
 #include "gummoduleregistry-elf.h"
 
 #include "gummodule-elf.h"
+#include "gummodule-prospero.h"
 
 #include <dlfcn.h>
 #include <ps5/kernel.h>
 #include <unistd.h>
 
-#define GUM_MAX_MODULES 256
-#define GUM_FIRST_JAILED_MODULE 0x2000
-#define GUM_MAX_JAILED_MODULES 32
 #define GUM_MAX_MODULE_PATH 1024
 #define GUM_MAX_REDIRECT_SIZE 16
-#define GUM_MAX_MODULE_SEGMENTS 4
 
-typedef struct _GumModuleHandleRange GumModuleHandleRange;
-typedef struct _GumSceKernelModuleSegmentInfo GumSceKernelModuleSegmentInfo;
-typedef struct _GumSceKernelModuleInfo GumSceKernelModuleInfo;
+typedef struct _GumEnumerateModulesContext GumEnumerateModulesContext;
 
-struct _GumModuleHandleRange
+struct _GumEnumerateModulesContext
 {
-  int first;
-  int end;
+  GumFoundModuleFunc func;
+  gpointer user_data;
 };
 
-struct _GumSceKernelModuleSegmentInfo
-{
-  gpointer base_address;
-  guint32 size;
-  gint32 prot;
-};
-
-struct _GumSceKernelModuleInfo
-{
-  gsize size;
-  gchar name[256];
-  GumSceKernelModuleSegmentInfo segments[GUM_MAX_MODULE_SEGMENTS];
-  guint32 num_segments;
-  guint8 fingerprint[20];
-};
-
-extern int sceKernelGetModuleInfo (int handle, GumSceKernelModuleInfo * info);
 extern int kernel_dynlib_path (pid_t pid, uint32_t handle, char * buffer,
     size_t size);
 extern int sceKernelLoadStartModule (const char * path, gsize argc,
@@ -53,65 +31,54 @@ extern int sceKernelLoadStartModule (const char * path, gsize argc,
 extern int sceKernelStopUnloadModule (int handle, gsize argc,
     const void * argv, guint32 flags, const void * options, int * result);
 
+static gboolean gum_emit_module (int handle, const GumProsperoModuleInfo * info,
+    gpointer user_data);
 static const gchar * gum_query_module_path (int handle,
-    const GumSceKernelModuleInfo * info, gchar * buffer);
+    const GumProsperoModuleInfo * info, gchar * buffer);
 static gpointer gum_create_module_handle (GumNativeModule * module,
     gpointer user_data);
 
-static void gum_compute_module_range (const GumSceKernelModuleInfo * info,
+static void gum_compute_module_range (const GumProsperoModuleInfo * info,
     GumMemoryRange * range);
-
-static const GumModuleHandleRange gum_module_handle_ranges[] =
-{
-  { 0, GUM_MAX_MODULES },
-  { GUM_FIRST_JAILED_MODULE, GUM_FIRST_JAILED_MODULE + GUM_MAX_JAILED_MODULES },
-};
 
 void
 _gum_module_registry_enumerate_loaded_modules (GumFoundModuleFunc func,
                                                gpointer user_data)
 {
-  guint range_index;
+  GumEnumerateModulesContext ctx;
 
-  for (range_index = 0;
-      range_index != G_N_ELEMENTS (gum_module_handle_ranges);
-      range_index++)
-  {
-    const GumModuleHandleRange * handles =
-        &gum_module_handle_ranges[range_index];
-    int handle;
+  ctx.func = func;
+  ctx.user_data = user_data;
 
-    for (handle = handles->first; handle != handles->end; handle++)
-    {
-      GumSceKernelModuleInfo info;
-      gchar path[GUM_MAX_MODULE_PATH];
-      GumMemoryRange range;
-      GumNativeModule * module;
-      gboolean carry_on;
+  _gum_prospero_enumerate_modules (gum_emit_module, &ctx);
+}
 
-      info.size = sizeof (info);
-      if (sceKernelGetModuleInfo (handle, &info) != 0)
-        continue;
+static gboolean
+gum_emit_module (int handle,
+                 const GumProsperoModuleInfo * info,
+                 gpointer user_data)
+{
+  GumEnumerateModulesContext * ctx = user_data;
+  gchar path[GUM_MAX_MODULE_PATH];
+  GumMemoryRange range;
+  GumNativeModule * module;
+  gboolean carry_on;
 
-      gum_compute_module_range (&info, &range);
+  gum_compute_module_range (info, &range);
 
-      module = _gum_native_module_make (
-          gum_query_module_path (handle, &info, path), &range,
-          gum_create_module_handle, NULL, NULL, (GDestroyNotify) dlclose);
+  module = _gum_native_module_make (gum_query_module_path (handle, info, path),
+      &range, gum_create_module_handle, NULL, NULL, (GDestroyNotify) dlclose);
 
-      carry_on = func (GUM_MODULE (module), user_data);
+  carry_on = ctx->func (GUM_MODULE (module), ctx->user_data);
 
-      g_object_unref (module);
+  g_object_unref (module);
 
-      if (!carry_on)
-        return;
-    }
-  }
+  return carry_on;
 }
 
 static const gchar *
 gum_query_module_path (int handle,
-                       const GumSceKernelModuleInfo * info,
+                       const GumProsperoModuleInfo * info,
                        gchar * buffer)
 {
   if (kernel_dynlib_path (getpid (), handle, buffer, GUM_MAX_MODULE_PATH) != 0)
@@ -152,7 +119,7 @@ _gum_module_registry_handle_rtld_notification (GumSynchronizeModulesFunc sync,
 }
 
 static void
-gum_compute_module_range (const GumSceKernelModuleInfo * info,
+gum_compute_module_range (const GumProsperoModuleInfo * info,
                           GumMemoryRange * range)
 {
   GumAddress lowest, highest;
@@ -163,7 +130,7 @@ gum_compute_module_range (const GumSceKernelModuleInfo * info,
 
   for (i = 0; i != info->num_segments; i++)
   {
-    const GumSceKernelModuleSegmentInfo * segment = &info->segments[i];
+    const GumProsperoModuleSegment * segment = &info->segments[i];
     GumAddress start = GUM_ADDRESS (segment->base_address);
 
     lowest = MIN (lowest, start);
