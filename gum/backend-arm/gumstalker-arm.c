@@ -43,6 +43,7 @@
 #define GUM_DATA_SLAB_SIZE_INITIAL  (GUM_CODE_SLAB_SIZE_INITIAL / 5)
 #define GUM_DATA_SLAB_SIZE_DYNAMIC  (GUM_STALKER_CODE_SLAB_SIZE_DYNAMIC / 5)
 #define GUM_SCRATCH_SLAB_SIZE       16384
+#define GUM_SHARED_CODE_RANGE_SIZE  (32 * 1024 * 1024)
 #define GUM_PRIVATE_CODE_RANGE_SIZE (384 * 1024)
 #define GUM_EXEC_BLOCK_MIN_CAPACITY 1024
 #define GUM_EXEC_BLOCK_MIN_SLOW_CAPACITY 2048
@@ -1867,6 +1868,7 @@ gum_stalker_init (GumStalker * self)
       self->frames_size +
       self->thunks_size +
       0;
+  self->shared_code_range_size = GUM_SHARED_CODE_RANGE_SIZE;
   self->private_code_range_size = GUM_PRIVATE_CODE_RANGE_SIZE;
   self->entry_reach = G_MAXSIZE;
 #ifdef GUM_HAVE_STALKER_CACHE
@@ -1890,6 +1892,7 @@ gum_stalker_init (GumStalker * self)
     self->code_write_mode = GUM_CODE_WRITE_IN_PLACE;
   else
     self->code_write_mode = GUM_CODE_WRITE_WHILE_THAWED;
+  self->uses_thread_cells = _gum_stalker_exec_ctx_slot.has_layout;
 
   g_mutex_init (&self->mutex);
   self->contexts = NULL;
@@ -3360,6 +3363,7 @@ void
 _gum_stalker_set_code_range_size (GumStalker * self,
                                   gsize size)
 {
+  self->shared_code_range_size = size;
   self->private_code_range_size = size;
 }
 
