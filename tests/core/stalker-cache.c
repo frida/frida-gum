@@ -329,6 +329,7 @@ typedef struct _UncacheableAddressState UncacheableAddressState;
 typedef struct _OutsideBranchState OutsideBranchState;
 # ifdef HAVE_LINUX
 typedef struct _SegmentGapSearch SegmentGapSearch;
+typedef struct _KernelTimespec KernelTimespec;
 # endif
 typedef struct _CacheHeadSlot CacheHeadSlot;
 typedef struct _CacheRecordsHeader CacheRecordsHeader;
@@ -495,6 +496,12 @@ struct _SegmentGapSearch
 {
   GumAddress code;
   gpointer page;
+};
+
+struct _KernelTimespec
+{
+  glong tv_sec;
+  glong tv_nsec;
 };
 # endif
 
@@ -11427,7 +11434,11 @@ static void
 set_modification_time (const gchar * path,
                        guint64 mtime)
 {
+#ifdef HAVE_LINUX
+  KernelTimespec times[2];
+#else
   struct timespec times[2];
+#endif
 
   times[0].tv_sec = 0;
   times[0].tv_nsec = UTIME_OMIT;
