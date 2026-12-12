@@ -22,6 +22,13 @@
 #ifdef HAVE_DARWIN
 # include <pthread.h>
 #endif
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+# include <pthread.h>
+# include <signal.h>
+# include <ucontext.h>
+# include <machine/sysarch.h>
+# include <sys/wait.h>
+#endif
 #ifdef HAVE_LINUX
 # include <errno.h>
 # include <pthread.h>
@@ -322,9 +329,29 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (run_on_thread_other)
     TESTENTRY (run_on_thread_other_sync)
   TESTGROUP_END ()
+
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+  TESTGROUP_BEGIN ("SegmentBase")
+    TESTENTRY (followed_thread_setting_segment_base_should_be_unfollowed)
+    TESTENTRY (context_from_before_follow_should_swap_back_into_followed_code)
+    TESTENTRY (context_from_before_follow_should_keep_thread_alive)
+    TESTENTRY (signal_handler_should_return_to_followed_thread)
+    TESTENTRY (thread_created_by_followed_thread_should_be_followable)
+    TESTENTRY (thread_owning_segment_base_should_stay_unfollowed)
+    TESTENTRY (fork_child_should_keep_segment_base)
+    TESTENTRY (probe_should_refuse_thread_owning_segment_base)
+    TESTENTRY_SIMPLE ("Core/Stalker", test_stalker, segment_base_probe_helper)
+  TESTGROUP_END ()
+#endif
 TESTLIST_END ()
 
 #define STACK_RANGE_HELPER_ENV "GUM_STALKER_STACK_RANGE_TEST_HELPER"
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+# define SEGMENT_BASE_HELPER_ENV "GUM_STALKER_SEGMENT_BASE_TEST_HELPER"
+# define SEGMENT_BASE_SENTINEL G_GUINT64_CONSTANT (0x5e65ba5e5e65ba5e)
+# define SEGMENT_BASE_WORDS 8
+# define SEGMENT_BASE_STACK_SIZE (256 * 1024)
+#endif
 
 #ifdef HAVE_LINUX
 
@@ -393,6 +420,35 @@ struct _TestThreadSyncData
   GumThreadId thread_id;
   gboolean * done;
 };
+
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+
+typedef struct _SegmentBaseThread SegmentBaseThread;
+typedef struct _SegmentBaseContexts SegmentBaseContexts;
+
+struct _SegmentBaseThread
+{
+  GumStalker * stalker;
+  StalkerDummyChannel channel;
+  gsize foreign_base[SEGMENT_BASE_WORDS];
+  gsize inherited_base;
+  gboolean following;
+  gboolean following_self;
+  gsize observed_base;
+  gsize observed_self;
+};
+
+struct _SegmentBaseContexts
+{
+  GumStalker * stalker;
+  ucontext_t before;
+  ucontext_t during;
+  gpointer stack;
+  gsize observed_base;
+  gsize observed_self;
+};
+
+#endif
 
 enum _BlockingCallPhase
 {
@@ -706,6 +762,22 @@ static void run_on_thread (const GumCpuContext * cpu_context,
 static GThread * create_sleeping_dummy_thread_sync (gboolean * done,
     GumThreadId * thread_id);
 static gpointer sleeping_dummy (gpointer data);
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+static void prepare_context_from_before_follow (SegmentBaseContexts * contexts,
+    void (* func) (void));
+static void observe_segment_base_and_swap_back (void);
+static void * restore_context_from_before_follow (void * data);
+static void observe_segment_base_and_exit (void);
+static void on_segment_base_signal (int sig);
+static gpointer report_inherited_segment_base (gpointer data);
+static gpointer refuse_follow_while_owning_segment_base (gpointer data);
+static gint check_forked_child_segment_base (GumStalker * stalker,
+    gsize parent_base);
+static void assert_foreign_base_untouched (const gsize * foreign_base);
+static gsize get_segment_base (void);
+static void set_segment_base (gsize base);
+static gsize read_segment_self (void);
+#endif
 
 static const guint8 flat_code[] = {
   0x33, 0xc0, /* xor eax, eax */
@@ -14728,3 +14800,434 @@ sleeping_dummy (gpointer data)
 
   return NULL;
 }
+
+#ifdef GUM_HAVE_SEGMENT_BASE_CELLS
+
+static SegmentBaseContexts * segment_base_contexts;
+static volatile gsize segment_base_in_handler;
+static volatile gsize segment_self_in_handler;
+
+TESTCASE (followed_thread_setting_segment_base_should_be_unfollowed)
+{
+  gsize foreign_base[SEGMENT_BASE_WORDS] = { SEGMENT_BASE_SENTINEL, };
+  void * value = foreign_base;
+  void * observed = NULL;
+  int set_result, get_result;
+  gboolean following;
+  gsize observed_self;
+
+  g_assert_true (_gum_stalker_generated_code_is_thread_agnostic ());
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  set_result = sysarch (AMD64_SET_GSBASE, &value);
+  following = gum_stalker_is_following_me (fixture->stalker);
+  get_result = sysarch (AMD64_GET_GSBASE, &observed);
+  observed_self = read_segment_self ();
+  set_segment_base (0);
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (set_result, ==, 0);
+  g_assert_false (following);
+  g_assert_cmpint (get_result, ==, 0);
+  g_assert_true (observed == (void *) foreign_base);
+  g_assert_cmphex (observed_self, ==, SEGMENT_BASE_SENTINEL);
+  assert_foreign_base_untouched (foreign_base);
+}
+
+TESTCASE (context_from_before_follow_should_swap_back_into_followed_code)
+{
+  SegmentBaseContexts contexts;
+  gboolean following;
+  gsize base_after;
+
+  contexts.stalker = fixture->stalker;
+  prepare_context_from_before_follow (&contexts,
+      observe_segment_base_and_swap_back);
+
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  g_assert_cmpint (swapcontext (&contexts.during, &contexts.before), ==, 0);
+  following = gum_stalker_is_following_me (fixture->stalker);
+  base_after = get_segment_base ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_free (contexts.stack);
+
+  g_assert_true (following);
+  g_assert_cmphex (contexts.observed_base, !=, 0);
+  g_assert_cmphex (contexts.observed_self, ==, contexts.observed_base);
+  g_assert_cmphex (base_after, ==, contexts.observed_base);
+}
+
+static void
+prepare_context_from_before_follow (SegmentBaseContexts * contexts,
+                                    void (* func) (void))
+{
+  contexts->stack = g_malloc (SEGMENT_BASE_STACK_SIZE);
+  contexts->observed_base = 0;
+  contexts->observed_self = 0;
+
+  g_assert_cmpint (getcontext (&contexts->before), ==, 0);
+  contexts->before.uc_stack.ss_sp = contexts->stack;
+  contexts->before.uc_stack.ss_size = SEGMENT_BASE_STACK_SIZE;
+  contexts->before.uc_link = NULL;
+  makecontext (&contexts->before, func, 0);
+
+  segment_base_contexts = contexts;
+}
+
+static void
+observe_segment_base_and_swap_back (void)
+{
+  SegmentBaseContexts * contexts = segment_base_contexts;
+
+  contexts->observed_base = get_segment_base ();
+  contexts->observed_self = read_segment_self ();
+
+  setcontext (&contexts->during);
+}
+
+TESTCASE (context_from_before_follow_should_keep_thread_alive)
+{
+  SegmentBaseContexts contexts;
+  pthread_t thread;
+
+  contexts.stalker = fixture->stalker;
+  prepare_context_from_before_follow (&contexts,
+      observe_segment_base_and_exit);
+
+  g_assert_cmpint (pthread_create (&thread, NULL,
+      restore_context_from_before_follow, &contexts), ==, 0);
+  g_assert_cmpint (pthread_join (thread, NULL), ==, 0);
+
+  g_free (contexts.stack);
+
+  g_assert_cmphex (contexts.observed_base, !=, 0);
+  g_assert_cmphex (contexts.observed_self, ==, contexts.observed_base);
+}
+
+static void *
+restore_context_from_before_follow (void * data)
+{
+  SegmentBaseContexts * contexts = data;
+
+  gum_stalker_follow_me (contexts->stalker, NULL, NULL);
+  setcontext (&contexts->before);
+
+  return NULL;
+}
+
+static void
+observe_segment_base_and_exit (void)
+{
+  SegmentBaseContexts * contexts = segment_base_contexts;
+
+  contexts->observed_base = get_segment_base ();
+  contexts->observed_self = read_segment_self ();
+
+  pthread_exit (NULL);
+}
+
+TESTCASE (signal_handler_should_return_to_followed_thread)
+{
+  struct sigaction action, previous_action;
+  gboolean following;
+  gsize base_after, self_after;
+
+  memset (&action, 0, sizeof (action));
+  action.sa_handler = on_segment_base_signal;
+  sigemptyset (&action.sa_mask);
+  g_assert_cmpint (sigaction (SIGUSR1, &action, &previous_action), ==, 0);
+  segment_base_in_handler = 0;
+  segment_self_in_handler = 0;
+
+  fixture->sink->mask = GUM_EXEC;
+  gum_stalker_follow_me (fixture->stalker, fixture->transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  pthread_kill (pthread_self (), SIGUSR1);
+  following = gum_stalker_is_following_me (fixture->stalker);
+  base_after = get_segment_base ();
+  self_after = read_segment_self ();
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (sigaction (SIGUSR1, &previous_action, NULL), ==, 0);
+
+  g_assert_true (following);
+  g_assert_cmphex (base_after, !=, 0);
+  g_assert_cmphex (self_after, ==, base_after);
+  g_assert_cmphex (segment_base_in_handler, ==, base_after);
+  g_assert_cmphex (segment_self_in_handler, ==, base_after);
+  g_assert_cmpuint (fixture->sink->events->length, >, 0);
+}
+
+static void
+on_segment_base_signal (int sig)
+{
+  segment_base_in_handler = get_segment_base ();
+  segment_self_in_handler = read_segment_self ();
+}
+
+TESTCASE (thread_created_by_followed_thread_should_be_followable)
+{
+  SegmentBaseThread target = { 0, };
+  gsize parent_base;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  target.stalker = fixture->stalker;
+  sdc_init (&target.channel);
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  parent_base = get_segment_base ();
+  thread = g_thread_new ("stalker-segment-base", report_inherited_segment_base,
+      &target);
+  gum_stalker_unfollow_me (fixture->stalker);
+  thread_id = sdc_await_thread_id (&target.channel);
+
+  fixture->sink->mask = GUM_EXEC;
+  gum_stalker_follow (fixture->stalker, thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  sdc_put_follow_confirmation (&target.channel);
+
+  sdc_await_run_confirmation (&target.channel);
+  g_assert_cmpuint (fixture->sink->events->length, >, 0);
+
+  gum_stalker_unfollow (fixture->stalker, thread_id);
+  sdc_put_unfollow_confirmation (&target.channel);
+
+  sdc_await_flush_confirmation (&target.channel);
+  sdc_put_finish_confirmation (&target.channel);
+
+  g_thread_join (thread);
+
+  sdc_finalize (&target.channel);
+
+  g_assert_cmphex (parent_base, !=, 0);
+  g_assert_cmphex (target.inherited_base, ==, parent_base);
+  g_assert_true (target.following);
+  g_assert_cmphex (target.observed_base, !=, 0);
+  g_assert_cmphex (target.observed_base, !=, parent_base);
+  g_assert_cmphex (target.observed_self, ==, target.observed_base);
+}
+
+static gpointer
+report_inherited_segment_base (gpointer data)
+{
+  SegmentBaseThread * target = data;
+
+  target->inherited_base = get_segment_base ();
+
+  sdc_put_thread_id (&target->channel, gum_process_get_current_thread_id ());
+
+  sdc_await_follow_confirmation (&target->channel);
+
+  target->following = gum_stalker_is_following_me (target->stalker);
+  target->observed_base = get_segment_base ();
+  target->observed_self = read_segment_self ();
+
+  sdc_put_run_confirmation (&target->channel);
+
+  sdc_await_unfollow_confirmation (&target->channel);
+
+  sdc_put_flush_confirmation (&target->channel);
+
+  sdc_await_finish_confirmation (&target->channel);
+
+  return NULL;
+}
+
+TESTCASE (thread_owning_segment_base_should_stay_unfollowed)
+{
+  SegmentBaseThread target = { 0, };
+  GThread * thread;
+  GumThreadId thread_id;
+
+  target.stalker = fixture->stalker;
+  target.foreign_base[0] = SEGMENT_BASE_SENTINEL;
+  sdc_init (&target.channel);
+
+  thread = g_thread_new ("stalker-segment-owner",
+      refuse_follow_while_owning_segment_base, &target);
+  thread_id = sdc_await_thread_id (&target.channel);
+
+  fixture->sink->mask = GUM_EXEC;
+  gum_stalker_follow (fixture->stalker, thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  sdc_put_follow_confirmation (&target.channel);
+
+  sdc_await_run_confirmation (&target.channel);
+  sdc_put_finish_confirmation (&target.channel);
+
+  g_thread_join (thread);
+
+  sdc_finalize (&target.channel);
+
+  g_assert_false (target.following);
+  g_assert_false (target.following_self);
+  g_assert_cmphex (target.observed_base, ==,
+      GPOINTER_TO_SIZE (target.foreign_base));
+  g_assert_cmphex (target.observed_self, ==, SEGMENT_BASE_SENTINEL);
+  assert_foreign_base_untouched (target.foreign_base);
+  g_assert_cmpuint (fixture->sink->events->length, ==, 0);
+}
+
+static gpointer
+refuse_follow_while_owning_segment_base (gpointer data)
+{
+  SegmentBaseThread * target = data;
+
+  set_segment_base (GPOINTER_TO_SIZE (target->foreign_base));
+
+  sdc_put_thread_id (&target->channel, gum_process_get_current_thread_id ());
+
+  sdc_await_follow_confirmation (&target->channel);
+
+  target->following = gum_stalker_is_following_me (target->stalker);
+
+  gum_stalker_follow_me (target->stalker, NULL, NULL);
+  target->following_self = gum_stalker_is_following_me (target->stalker);
+  gum_stalker_unfollow_me (target->stalker);
+
+  target->observed_base = get_segment_base ();
+  target->observed_self = read_segment_self ();
+
+  set_segment_base (0);
+
+  sdc_put_run_confirmation (&target->channel);
+
+  sdc_await_finish_confirmation (&target->channel);
+
+  return NULL;
+}
+
+TESTCASE (fork_child_should_keep_segment_base)
+{
+  gsize parent_base;
+  pid_t pid;
+  int status;
+
+  gum_stalker_follow_me (fixture->stalker, NULL, NULL);
+  parent_base = get_segment_base ();
+  pid = fork ();
+  if (pid == 0)
+    _exit (check_forked_child_segment_base (fixture->stalker, parent_base));
+  gum_stalker_unfollow_me (fixture->stalker);
+
+  g_assert_cmpint (pid, >, 0);
+  g_assert_cmpint (waitpid (pid, &status, 0), ==, pid);
+  g_assert_true (WIFEXITED (status));
+  g_assert_cmpint (WEXITSTATUS (status), ==, 0);
+}
+
+static gint
+check_forked_child_segment_base (GumStalker * stalker,
+                                 gsize parent_base)
+{
+  gpointer p;
+
+  p = malloc (1);
+  free (p);
+
+  if (!gum_stalker_is_following_me (stalker))
+    return 1;
+  if (get_segment_base () != parent_base)
+    return 2;
+  if (read_segment_self () != parent_base)
+    return 3;
+
+  return 0;
+}
+
+TESTCASE (probe_should_refuse_thread_owning_segment_base)
+{
+  gchar ** envp;
+  gchar * output;
+
+  envp = g_environ_setenv (g_get_environ (), SEGMENT_BASE_HELPER_ENV, "1",
+      TRUE);
+  output = run_test_helper (
+      "/Core/Stalker/SegmentBase/segment_base_probe_helper", envp);
+  g_strfreev (envp);
+
+  g_assert_nonnull (strstr (output, "<segment_base=refused>"));
+
+  g_free (output);
+}
+
+void
+test_stalker_segment_base_probe_helper (void)
+{
+  gsize foreign_base[SEGMENT_BASE_WORDS] = { SEGMENT_BASE_SENTINEL, };
+  GumStalker * stalker;
+  gboolean thread_agnostic, following;
+  gsize observed_base, observed_self;
+
+  if (g_getenv (SEGMENT_BASE_HELPER_ENV) == NULL)
+    return;
+
+  g_assert_null (g_type_class_peek (GUM_TYPE_STALKER));
+
+  set_segment_base (GPOINTER_TO_SIZE (foreign_base));
+  stalker = gum_stalker_new ();
+  thread_agnostic = _gum_stalker_generated_code_is_thread_agnostic ();
+  observed_base = get_segment_base ();
+  observed_self = read_segment_self ();
+  set_segment_base (0);
+
+  gum_stalker_follow_me (stalker, NULL, NULL);
+  following = gum_stalker_is_following_me (stalker);
+  gum_stalker_unfollow_me (stalker);
+
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (10000);
+  g_object_unref (stalker);
+
+  g_assert_false (thread_agnostic);
+  g_assert_cmphex (observed_base, ==, GPOINTER_TO_SIZE (foreign_base));
+  g_assert_cmphex (observed_self, ==, SEGMENT_BASE_SENTINEL);
+  assert_foreign_base_untouched (foreign_base);
+  g_assert_true (following);
+
+  g_print ("<segment_base=refused> ");
+}
+
+static void
+assert_foreign_base_untouched (const gsize * foreign_base)
+{
+  guint i;
+
+  g_assert_cmphex (foreign_base[0], ==, SEGMENT_BASE_SENTINEL);
+  for (i = 1; i != SEGMENT_BASE_WORDS; i++)
+    g_assert_cmphex (foreign_base[i], ==, 0);
+}
+
+static gsize
+get_segment_base (void)
+{
+  void * base = NULL;
+
+  g_assert_cmpint (sysarch (AMD64_GET_GSBASE, &base), ==, 0);
+
+  return GPOINTER_TO_SIZE (base);
+}
+
+static void
+set_segment_base (gsize base)
+{
+  void * value = GSIZE_TO_POINTER (base);
+
+  g_assert_cmpint (sysarch (AMD64_SET_GSBASE, &value), ==, 0);
+}
+
+static gsize
+read_segment_self (void)
+{
+  gsize self;
+
+  asm volatile ("movq %%gs:0, %0" : "=r" (self));
+
+  return self;
+}
+
+#endif
