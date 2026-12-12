@@ -7555,16 +7555,21 @@ gum_exec_ctx_backpatch_arm_branch_to_current (GumExecBlock * block,
   gum_exec_ctx_query_block_switch_callback (ctx, block, block->real_start,
       from_insn, &target);
 
-  if (!_gum_code_store_link (ctx->store, ctx, from, code_offset, target))
+  if (!_gum_code_store_link (ctx->store, ctx, from, code_offset,
+        gum_exec_block_encode_instruction_pointer (block, target)))
+  {
     return;
+  }
 
   if (ctx->observer)
   {
     GumBackpatch p;
 
     p.type = GUM_BACKPATCH_ARM;
-    p.to = block->real_start;
-    p.from = from->real_start;
+    p.to = gum_exec_block_encode_instruction_pointer (block,
+        block->real_start);
+    p.from = gum_exec_block_encode_instruction_pointer (from,
+        from->real_start);
     p.from_insn = from_insn;
     p.code_offset = code_offset;
     p.opened_prolog = GUM_PROLOG_CLOSED;
@@ -7605,8 +7610,10 @@ gum_exec_ctx_backpatch_thumb_branch_to_current (GumExecBlock * block,
     GumBackpatch p;
 
     p.type = GUM_BACKPATCH_THUMB;
-    p.to = block->real_start;
-    p.from = from->real_start;
+    p.to = gum_exec_block_encode_instruction_pointer (block,
+        block->real_start);
+    p.from = gum_exec_block_encode_instruction_pointer (from,
+        from->real_start);
     p.from_insn = from_insn;
     p.code_offset = code_offset;
     p.opened_prolog = GUM_PROLOG_CLOSED;
