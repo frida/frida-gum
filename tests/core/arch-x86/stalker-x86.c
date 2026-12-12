@@ -6487,6 +6487,7 @@ static void check_literal (ExecCtxReferenceScan * scan, const guint8 * code,
     gsize remaining);
 static void check_reference (ExecCtxReferenceScan * scan, guint64 location,
     guint64 value);
+static gboolean jumps_over_literal (const cs_insn * insn, gsize remaining);
 
 TESTCASE (generated_code_should_not_reference_exec_ctx)
 {
@@ -6792,6 +6793,14 @@ scan_code_range (const GumRangeDetails * details,
         }
       }
     }
+
+    if (jumps_over_literal (insn, remaining))
+    {
+      check_literal (scan, code, remaining);
+      code += sizeof (gpointer);
+      remaining -= sizeof (gpointer);
+      address += sizeof (gpointer);
+    }
   }
 
   cs_free (insn, 1);
@@ -6839,6 +6848,20 @@ check_reference (ExecCtxReferenceScan * scan,
       scan->n_references++;
     }
   }
+}
+
+static gboolean
+jumps_over_literal (const cs_insn * insn,
+                    gsize remaining)
+{
+  const cs_x86 * x86 = &insn->detail->x86;
+
+  return insn->id == X86_INS_JMP &&
+      x86->op_count == 1 &&
+      x86->operands[0].type == X86_OP_IMM &&
+      x86->operands[0].imm ==
+          (gint64) (insn->address + insn->size + sizeof (gpointer)) &&
+      remaining >= sizeof (gpointer);
 }
 
 #ifdef HAVE_GLIBC
