@@ -38,7 +38,10 @@
 #define GUM_STALKER_SLOW_SLAB_SIZE_DYNAMIC         (4 * 1024 * 1024)
 #define GUM_STALKER_BLOCK_WORST_CASE_CAPACITY      4096
 #define GUM_STALKER_BLOCK_WORST_CASE_POOL_CAPACITY (8 * 1024)
+#define GUM_STALKER_CODE_ALIGNMENT                 2
 #define GUM_STALKER_BRANCH_TARGET_SHIFT            0
+#define GUM_STALKER_SLOT_ALIGNMENT                 4
+#define GUM_STALKER_FIELD_ALIGNMENT                4
 #define GUM_STALKER_STUB_ALIGNMENT                 4
 #define GUM_STALKER_TAG_EXCLUDED_CALL(t)           ((guint8 *) (t) + 1)
 #define GUM_STALKER_CPU_TYPE                       GUM_CPU_ARM
@@ -48,14 +51,19 @@
 #define GUM_STALKER_FIRST_INVALIDATOR              GUM_HELPER_ARM_INVALIDATOR
 #define GUM_STALKER_TRAMPOLINE_SIZE \
     (GUM_INVALIDATE_STUB_SIZE + GUM_ENTRY_VENEER_SIZE)
-#define GUM_STALKER_FAR_LINK_STUB_MAX_SIZE         8
+#define GUM_STALKER_FAR_LINK_STUB_MAX_SIZE         32
 #define GUM_STALKER_BODY_OFFSET                    0
 #define GUM_STALKER_ENTRY_FIELD_OFFSET             0
+
+#define GUM_HAVE_SLOTS_IN_CODE 1
 
 G_BEGIN_DECLS
 
 typedef struct _GumExecCtxFrame GumExecCtxFrame;
 typedef struct _GumExecFrame GumExecFrame;
+#ifdef GUM_HAVE_STALKER_CACHE
+typedef struct _GumCacheImageStubTemplates GumCacheImageStubTemplates;
+#endif
 
 struct _GumStalker
 {
@@ -105,6 +113,15 @@ struct _GumStalker
 
   GArray * exclusions;
   gint trust_threshold;
+#ifdef GUM_HAVE_STALKER_CACHE
+  gchar * cache_dir;
+  GumStalkerCache * cache;
+  gsize cache_image_span_size;
+  gsize cache_journal_threshold;
+  GumStalkerCacheLoadMode cache_load_mode;
+  GumStalkerCacheObstacle cache_obstacle;
+  volatile gint cached_block_loads;
+#endif
   volatile gboolean any_probes_attached;
   volatile gint last_probe_id;
   GumSpinlock probe_lock;
@@ -188,6 +205,16 @@ enum
   GUM_INVALIDATOR_ARM,
   GUM_INVALIDATOR_THUMB,
 };
+
+#ifdef GUM_HAVE_STALKER_CACHE
+
+struct _GumCacheImageStubTemplates
+{
+  guint8 arm_trampoline[GUM_STALKER_TRAMPOLINE_SIZE];
+  guint8 thumb_trampoline[GUM_STALKER_TRAMPOLINE_SIZE];
+};
+
+#endif
 
 G_END_DECLS
 
