@@ -733,7 +733,7 @@ static void test_first_routes_while_executing (
 static gboolean await_first_route_sighting (volatile gint * sightings,
     gint previous, gint64 deadline);
 static gpointer run_first_route_spinner (gpointer data);
-static guint count_entries_followed_by_wide_instruction (
+static guint count_entries_followed_by_frame_load (
     const CodeSnapshot * snapshot);
 static void test_callout_writing_scratch_registers (
     TestArmStalkerFixture * fixture, GumAddress code, GumAddress func,
@@ -8913,7 +8913,7 @@ test_entry_rerouting_while_executing (TestArmStalkerFixture * fixture,
   if (mode == CS_MODE_THUMB)
   {
     g_assert_cmpint (
-        count_entries_followed_by_wide_instruction (&snapshot) != 0, ==,
+        count_entries_followed_by_frame_load (&snapshot) != 0, ==,
         _gum_stalker_generated_code_is_thread_agnostic ());
   }
 
@@ -9115,7 +9115,7 @@ run_first_route_spinner (gpointer data)
 }
 
 static guint
-count_entries_followed_by_wide_instruction (const CodeSnapshot * snapshot)
+count_entries_followed_by_frame_load (const CodeSnapshot * snapshot)
 {
   guint n = 0;
   guint i;
@@ -9125,14 +9125,16 @@ count_entries_followed_by_wide_instruction (const CodeSnapshot * snapshot)
     const GumMemoryRange * range =
         &g_array_index (snapshot->ranges, GumMemoryRange, i);
     const guint16 * code = g_ptr_array_index (snapshot->copies, i);
-    guint16 entry;
+    guint16 entry, next;
 
     if (range->size < 6)
       continue;
 
     entry = GUINT16_FROM_LE (code[0]);
+    next = GUINT16_FROM_LE (code[1]);
     if ((entry == 0xbf00 || entry == 0xe7ff) &&
-        (GUINT16_FROM_LE (code[1]) >> 11) >= 0x1d)
+        ((next >> 11) >= 0x1d ||
+         (next == 0x46c0 && GUINT16_FROM_LE (code[2]) == 0x4778)))
     {
       n++;
     }

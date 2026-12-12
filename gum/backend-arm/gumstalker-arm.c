@@ -55,6 +55,7 @@
 #else
 # define GUM_ARM_ENTRY_NOP 0xe1a00000
 #endif
+#define GUM_ARM_ENTRY_HINT_NOP    0xe320f000
 #define GUM_ARM_ENTRY_TO_BODY     0xeaffffff
 #define GUM_ARM_ENTRY_TO_VENEER   0xeafffffc
 #define GUM_CACHE_IMAGE_SPAN_SIZE (16 * 1024 * 1024)
@@ -63,6 +64,7 @@
 #else
 # define GUM_THUMB_ENTRY_NOP      0x46c0
 #endif
+#define GUM_THUMB_ENTRY_HINT_NOP  0xbf00
 #define GUM_THUMB_ENTRY_TO_BODY   0xe7ff
 #define GUM_THUMB_ENTRY_TO_VENEER \
     (0xe000 | (0x800 - ((GUM_ENTRY_VENEER_SIZE + 4) / 2)))
@@ -745,6 +747,9 @@ static void gum_exec_block_write_thumb_invalidate_stub_in_arm (
     GumExecBlock * block, GumThumbWriter * cw);
 static void gum_exec_block_write_arm_invalidate_stub (GumExecBlock * block,
     GumArmWriter * cw);
+static guint32 gum_exec_block_compute_arm_fresh_entry (GumExecBlock * block);
+static guint16 gum_exec_block_compute_thumb_fresh_entry (
+    GumExecBlock * block);
 static guint32 gum_exec_block_compute_arm_resting_entry (
     GumExecBlock * block, guint32 current);
 static guint16 gum_exec_block_compute_thumb_resting_entry (
@@ -4707,7 +4712,8 @@ gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
   output.writer.arm = cw;
   output.encoding = GUM_INSTRUCTION_DEFAULT;
 
-  gum_arm_writer_put_instruction (cw, GUM_ARM_ENTRY_NOP);
+  gum_arm_writer_put_instruction (cw,
+      gum_exec_block_compute_arm_fresh_entry (block));
 
   gum_exec_ctx_write_arm_load_frame (ctx, cw, ARM_REG_R3);
   gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
@@ -4798,7 +4804,8 @@ gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
   output.writer.thumb = cw;
   output.encoding = GUM_INSTRUCTION_SPECIAL;
 
-  gum_thumb_writer_put_instruction (cw, GUM_THUMB_ENTRY_NOP);
+  gum_thumb_writer_put_instruction (cw,
+      gum_exec_block_compute_thumb_fresh_entry (block));
 
   gum_exec_ctx_write_thumb_load_frame (ctx, cw, ARM_REG_R3);
   gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R3, ARM_REG_R3,
@@ -7734,23 +7741,44 @@ _gum_exec_block_route_entry (GumExecBlock * block,
 }
 
 static guint32
+gum_exec_block_compute_arm_fresh_entry (GumExecBlock * block)
+{
+  return _gum_code_store_is_shareable (block->store)
+      ? GUM_ARM_ENTRY_HINT_NOP
+      : GUM_ARM_ENTRY_NOP;
+}
+
+static guint16
+gum_exec_block_compute_thumb_fresh_entry (GumExecBlock * block)
+{
+  if (!_gum_code_store_is_shareable (block->store))
+    return GUM_THUMB_ENTRY_NOP;
+
+  return ((block->store->stalker->cpu_features & GUM_CPU_THUMB2) != 0)
+      ? GUM_THUMB_ENTRY_HINT_NOP
+      : GUM_THUMB_ENTRY_TO_BODY;
+}
+
+static guint32
 gum_exec_block_compute_arm_resting_entry (GumExecBlock * block,
                                           guint32 current)
 {
-  return (_gum_code_store_is_shareable (block->store) &&
-      current != GUM_ARM_ENTRY_NOP)
+  guint32 fresh = gum_exec_block_compute_arm_fresh_entry (block);
+
+  return (_gum_code_store_is_shareable (block->store) && current != fresh)
       ? GUM_ARM_ENTRY_TO_BODY
-      : GUM_ARM_ENTRY_NOP;
+      : fresh;
 }
 
 static guint16
 gum_exec_block_compute_thumb_resting_entry (GumExecBlock * block,
                                             guint16 current)
 {
-  return (_gum_code_store_is_shareable (block->store) &&
-      current != GUM_THUMB_ENTRY_NOP)
+  guint16 fresh = gum_exec_block_compute_thumb_fresh_entry (block);
+
+  return (_gum_code_store_is_shareable (block->store) && current != fresh)
       ? GUM_THUMB_ENTRY_TO_BODY
-      : GUM_THUMB_ENTRY_NOP;
+      : fresh;
 }
 
 static gpointer
