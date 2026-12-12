@@ -552,6 +552,7 @@ static void gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
 static void gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
     GumExecBlock * block, gconstpointer input_code, gpointer output_code,
     GumAddress output_pc, guint * input_size, guint * output_size);
+static void gum_pad_thumb_code_to_word (GumThumbWriter * cw);
 static void gum_exec_ctx_maybe_emit_compile_event (GumExecCtx * ctx,
     GumExecBlock * block);
 
@@ -4300,9 +4301,19 @@ gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
   if (!all_labels_resolved)
     gum_panic ("Failed to resolve slow labels");
 
+  gum_pad_thumb_code_to_word (cw);
+  gum_pad_thumb_code_to_word (cws);
+
   *input_size = rl->input_cur - rl->input_start;
   *output_size = gum_thumb_writer_offset (cw);
   block->slow_size = gum_thumb_writer_offset (cws);
+}
+
+static void
+gum_pad_thumb_code_to_word (GumThumbWriter * cw)
+{
+  if (cw->pc % 4 != 0)
+    gum_thumb_writer_put_breakpoint (cw);
 }
 
 static void
