@@ -12287,7 +12287,7 @@ TESTCASE (summons_should_unfollow_thread_spinning_among_sharers)
   guint n, i;
   SummonSpinner * spinners;
 
-  if (skip_if_stores_are_private ())
+  if (skip_if_stores_are_private () || !check_thread_modification_support ())
     return;
 
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
