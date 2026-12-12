@@ -958,6 +958,10 @@ static void gum_exec_block_write_thumb_check_excluded (
     gconstpointer not_excluded, GumGeneratorContext * gc);
 static void gum_exec_block_write_thumb_excluded_call (GumExecBlock * block,
     GumGeneratorContext * gc);
+static void gum_exec_block_write_arm_departure_check (GumExecBlock * block,
+    GumGeneratorContext * gc);
+static void gum_exec_block_write_thumb_departure_check (GumExecBlock * block,
+    GumGeneratorContext * gc);
 static void gum_exec_block_write_thumb_excluded_jump (GumExecBlock * block,
     GumGeneratorContext * gc);
 static void gum_exec_block_write_arm_handle_not_taken (GumExecBlock * block,
@@ -10056,6 +10060,13 @@ gum_exec_block_virtualize_arm_svc_insn (GumExecBlock * block,
       GUM_ADDRESS (gc->instruction->end));
 # endif
 
+  if (_gum_code_store_is_shareable (block->store))
+  {
+    gum_exec_block_arm_open_prolog (block, gc);
+    gum_exec_block_write_arm_departure_check (block, gc);
+    gum_exec_block_arm_close_prolog (block, gc);
+  }
+
   gum_arm_relocator_skip_one (gc->arm_relocator);
 #else
   gum_exec_block_dont_virtualize_arm_insn (block, gc);
@@ -10187,6 +10198,13 @@ gum_exec_block_virtualize_thumb_svc_insn (GumExecBlock * block,
       GUM_ADDRESS (gc->instruction->end + 1));
 
   gum_thumb_writer_put_label (cw, done);
+
+  if (_gum_code_store_is_shareable (block->store))
+  {
+    gum_exec_block_thumb_open_prolog (block, gc);
+    gum_exec_block_write_thumb_departure_check (block, gc);
+    gum_exec_block_thumb_close_prolog (block, gc);
+  }
 
   gum_thumb_relocator_skip_one (gc->thumb_relocator);
 #else
@@ -10803,6 +10821,9 @@ gum_exec_block_write_arm_excluded_call (GumExecBlock * block,
       GUM_ADDRESS (gum_exec_ctx_end_call), 1,
       GUM_ARG_REGISTER, ARM_REG_R0);
 
+  if (_gum_code_store_is_shareable (block->store))
+    gum_exec_block_write_arm_departure_check (block, gc);
+
   gum_exec_block_write_arm_handle_continue (block, gc);
 }
 
@@ -10940,7 +10961,63 @@ gum_exec_block_write_thumb_excluded_call (GumExecBlock * block,
       GUM_ADDRESS (gum_exec_ctx_end_call), 1,
       GUM_ARG_REGISTER, ARM_REG_R0);
 
+  if (_gum_code_store_is_shareable (block->store))
+    gum_exec_block_write_thumb_departure_check (block, gc);
+
   gum_exec_block_write_thumb_handle_continue (block, gc);
+}
+
+static void
+gum_exec_block_write_arm_departure_check (GumExecBlock * block,
+                                          GumGeneratorContext * gc)
+{
+  GumArmWriter * cw = gc->arm_writer;
+  gconstpointer keep_following = cw->code + 1;
+
+  gum_exec_ctx_write_arm_load_ctx (cw, ARM_REG_R0);
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R0,
+      G_STRUCT_OFFSET (GumExecCtx, state));
+  gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R1,
+      GUM_EXEC_CTX_UNFOLLOW_PENDING);
+  gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, keep_following);
+
+  gum_arm_writer_put_call_address_with_arguments (cw,
+      GUM_ADDRESS (GUM_ENTRYGATE (jmp_imm)), 4,
+      GUM_ARG_REGISTER, ARM_REG_R0,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (block),
+      GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->end),
+      GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
+  gum_exec_block_arm_close_prolog_and_resume (block, gc);
+
+  gum_arm_writer_put_label (cw, keep_following);
+}
+
+static void
+gum_exec_block_write_thumb_departure_check (GumExecBlock * block,
+                                            GumGeneratorContext * gc)
+{
+  GumThumbWriter * cw = gc->thumb_writer;
+  gconstpointer depart = cw->code + 1;
+  gconstpointer keep_following = cw->code + 2;
+
+  gum_exec_ctx_write_thumb_load_ctx (cw, ARM_REG_R0);
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R0,
+      G_STRUCT_OFFSET (GumExecCtx, state));
+  gum_thumb_writer_put_cmp_reg_imm (cw, ARM_REG_R1,
+      GUM_EXEC_CTX_UNFOLLOW_PENDING);
+  gum_thumb_writer_put_b_cond_label (cw, ARM_CC_EQ, depart);
+  gum_thumb_writer_put_b_label (cw, keep_following);
+
+  gum_thumb_writer_put_label (cw, depart);
+  gum_thumb_writer_put_call_address_with_arguments (cw,
+      GUM_ADDRESS (GUM_ENTRYGATE (jmp_imm)), 4,
+      GUM_ARG_REGISTER, ARM_REG_R0,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (block),
+      GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->end + 1),
+      GUM_ARG_ADDRESS, GUM_ADDRESS (gc->instruction->start));
+  gum_exec_block_thumb_close_prolog_and_resume (block, gc);
+
+  gum_thumb_writer_put_label (cw, keep_following);
 }
 
 static void
