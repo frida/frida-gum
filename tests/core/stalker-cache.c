@@ -131,6 +131,11 @@
 #  define CACHE_IMAGE_N_HELPERS 5
 #  define CACHE_TEST_MAX_INSN_SIZE 4
 # endif
+# ifdef CACHE_IMAGE_CODE_HOLDS_SLOTS
+#  define CACHE_INVALIDATION_DATA_WORDS 1
+# else
+#  define CACHE_INVALIDATION_DATA_WORDS 0
+# endif
 
 #endif
 
@@ -327,6 +332,7 @@ typedef struct _CacheManifestEntry CacheManifestEntry;
 typedef struct _CacheImageView CacheImageView;
 typedef struct _CacheImageSnapshot CacheImageSnapshot;
 typedef struct _LateLinkRun LateLinkRun;
+typedef struct _CacheSpanSnapshot CacheSpanSnapshot;
 typedef struct _FarExclusiveRun FarExclusiveRun;
 typedef struct _DoorHammer DoorHammer;
 #ifdef HAVE_DARWIN
@@ -691,10 +697,18 @@ struct _LateLinkRun
   gconstpointer first_code;
   guint n_code_pages;
   guint n_differing_words;
+  guint n_differing_data_words;
   guint n_private_code_pages;
+  GArray * snapshots;
   guint n_hammer_invalidations;
   guint n_hammer_gate_visits;
   guint64 generation_after_midway;
+};
+
+struct _CacheSpanSnapshot
+{
+  gconstpointer code;
+  guint8 * copy;
 };
 
 #ifdef HAVE_DARWIN
@@ -1015,10 +1029,17 @@ static gpointer hammer_leaf (gpointer data);
 static void stop_door_hammer (DoorHammer * hammer, LateLinkRun * run);
 static void leave_uncacheable_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
+static void snapshot_cache_spans (GumCpuContext * cpu_context,
+    gpointer user_data);
+static gboolean snapshot_cache_span (
+    const GumStalkerCacheSpanDetails * details, gpointer user_data);
 static gboolean inspect_cache_span (
     const GumStalkerCacheSpanDetails * details, gpointer user_data);
 static void compare_cache_span_with_file (
     const GumStalkerCacheSpanDetails * details, LateLinkRun * run);
+static const guint8 * find_cache_span_snapshot (LateLinkRun * run,
+    gconstpointer code);
+static void free_cache_span_snapshots (LateLinkRun * run);
 static guint count_private_pages (gconstpointer start, gsize size);
 static gboolean cache_spans_should_map (const gchar * cache_dir);
 static gboolean probe_private_executable_mapping (const gchar * cache_dir);
@@ -1117,6 +1138,8 @@ static void assert_cache_image_mapping_symbols (GumElfModule * module,
     const guint8 * file);
 static gboolean collect_mapping_symbol (const GumElfSymbolDetails * details,
     gpointer user_data);
+static gboolean mapping_symbols_mark_data (GArray * symbols,
+    GumAddress address, gsize size);
 static const gchar * cache_image_block_mapping_symbol (
     const CacheImageBlock * block);
 static const gchar * mapping_symbol_at (GArray * symbols,
@@ -2079,6 +2102,9 @@ collect_relocated_cache_image_words (const CacheImageView * view)
     slots += group->n_slots;
   }
 
+  for (i = 0; i != view->n_links; i++)
+    g_hash_table_add (words, GUINT_TO_POINTER (view->links[i].site));
+
   return words;
 }
 
@@ -2547,6 +2573,7 @@ TESTCASE (cache_should_leave_image_code_pages_unmodified)
       cache_spans_should_map (cache_dir) ? warm.n_spans : 0);
   g_assert_cmpuint (warm.n_code_pages, >, 0);
   g_assert_cmpuint (warm.n_differing_words, ==, 0);
+  g_assert_cmpuint (warm.n_differing_data_words, ==, 0);
   g_assert_cmpuint (warm.n_private_code_pages, ==, 0);
 
   cache_image_view_close (&view);
@@ -2581,6 +2608,8 @@ TESTCASE (cache_should_only_patch_invalidated_image_blocks)
       cache_spans_should_map (cache_dir) ? warm.n_spans : 0);
   g_assert_cmpuint (warm.n_code_pages, >, 0);
   g_assert_cmpuint (warm.n_differing_words, ==, 1);
+  g_assert_cmpuint (warm.n_differing_data_words, ==,
+      CACHE_INVALIDATION_DATA_WORDS);
   g_assert_cmpuint (warm.n_private_code_pages, ==,
       (warm.n_mapped_spans != 0) ? 1 : 0);
 
@@ -2621,6 +2650,8 @@ TESTCASE (cache_should_patch_image_page_while_it_executes)
   g_assert_cmpuint (warm.n_mapped_spans, ==,
       cache_spans_should_map (cache_dir) ? warm.n_spans : 0);
   g_assert_cmpuint (warm.n_differing_words, ==, 1);
+  g_assert_cmpuint (warm.n_differing_data_words, ==,
+      CACHE_INVALIDATION_DATA_WORDS);
   g_assert_cmpuint (warm.n_private_code_pages, ==,
       (warm.n_mapped_spans != 0) ? 1 : 0);
 
@@ -8207,6 +8238,7 @@ run_late_link_workload (const gchar * cache_dir,
   _gum_stalker_enumerate_current_cache_spans (inspect_cache_span, run);
   gum_stalker_set_observer (stalker, NULL);
   gum_stalker_unfollow_me (stalker);
+  free_cache_span_snapshots (run);
 
   while (gum_stalker_garbage_collect (stalker))
     g_usleep (10000);
@@ -8275,11 +8307,46 @@ leave_uncacheable_and_keep (GumStalkerIterator * iterator,
     {
       run->n_uncacheable_transforms++;
       gum_stalker_iterator_mark_uncacheable (iterator);
+      if (run->view != NULL)
+      {
+        gum_stalker_iterator_put_callout (iterator, snapshot_cache_spans, run,
+            NULL);
+      }
     }
     is_first = FALSE;
 
     gum_stalker_iterator_keep (iterator);
   }
+}
+
+static void
+snapshot_cache_spans (GumCpuContext * cpu_context,
+                      gpointer user_data)
+{
+  LateLinkRun * run = user_data;
+
+  if (run->snapshots != NULL)
+    return;
+
+  run->snapshots = g_array_new (FALSE, FALSE, sizeof (CacheSpanSnapshot));
+  _gum_stalker_enumerate_current_cache_spans (snapshot_cache_span, run);
+}
+
+static gboolean
+snapshot_cache_span (const GumStalkerCacheSpanDetails * details,
+                     gpointer user_data)
+{
+  LateLinkRun * run = user_data;
+  CacheSpanSnapshot snapshot;
+
+  if (details->unit_base != run->unit_base)
+    return TRUE;
+
+  snapshot.code = details->code;
+  snapshot.copy = g_memdup2 (details->code, details->size);
+  g_array_append_val (run->snapshots, snapshot);
+
+  return TRUE;
 }
 
 static gboolean
@@ -8309,12 +8376,15 @@ compare_cache_span_with_file (const GumStalkerCacheSpanDetails * details,
 {
   const CacheImageView * view = run->view;
   const guint32 page_size = view->header->page_size;
+  const guint8 * snapshot;
   guint32 offset;
+
+  snapshot = find_cache_span_snapshot (run, details->code);
 
   for (offset = 0; offset != details->size; offset += page_size)
   {
     const guint32 location = details->code_offset + offset;
-    const guint32 * loaded, * file;
+    const guint32 * loaded, * file, * placed;
     guint i;
 
     if (cache_image_view_has_data_at (view, location, page_size))
@@ -8326,12 +8396,55 @@ compare_cache_span_with_file (const GumStalkerCacheSpanDetails * details,
       run->n_private_code_pages++;
 
     file = (const guint32 *) (view->code + location);
+    placed = (const guint32 *) (snapshot + offset);
     for (i = 0; i != page_size / sizeof (guint32); i++)
     {
-      if (loaded[i] != file[i])
+      if (cache_image_view_has_data_at (view, location + (i * 4), 4))
+      {
+        if (loaded[i] != placed[i])
+          run->n_differing_data_words++;
+      }
+      else if (loaded[i] != file[i])
+      {
         run->n_differing_words++;
+      }
     }
   }
+}
+
+static const guint8 *
+find_cache_span_snapshot (LateLinkRun * run,
+                          gconstpointer code)
+{
+  guint i;
+
+  g_assert_nonnull (run->snapshots);
+
+  for (i = 0; i != run->snapshots->len; i++)
+  {
+    const CacheSpanSnapshot * snapshot =
+        &g_array_index (run->snapshots, CacheSpanSnapshot, i);
+
+    if (snapshot->code == code)
+      return snapshot->copy;
+  }
+
+  g_assert_not_reached ();
+  return NULL;
+}
+
+static void
+free_cache_span_snapshots (LateLinkRun * run)
+{
+  guint i;
+
+  if (run->snapshots == NULL)
+    return;
+
+  for (i = 0; i != run->snapshots->len; i++)
+    g_free (g_array_index (run->snapshots, CacheSpanSnapshot, i).copy);
+  g_array_free (run->snapshots, TRUE);
+  run->snapshots = NULL;
 }
 
 #if defined (HAVE_WINDOWS)
@@ -9878,11 +9991,14 @@ static void
 assert_cache_image_mapping_symbols (GumElfModule * module,
                                     const guint8 * file)
 {
-  GumElfSectionDetails header_section, text, spans_section, blocks_section;
+  GumElfSectionDetails header_section, text, spans_section, blocks_section,
+      groups_section, slots_section;
   const CacheImageHeader * header;
   const CacheImageSpan * spans;
   const CacheImageBlock * blocks;
-  guint n_spans, n_blocks, i, j;
+  const CacheImageSlotGroup * groups;
+  const guint32 * slots;
+  guint n_spans, n_blocks, n_groups, i, j;
   GArray * symbols;
   const GumElfSymbolDetails * first_data;
 #ifdef HAVE_ARM
@@ -9899,6 +10015,10 @@ assert_cache_image_mapping_symbols (GumElfModule * module,
       &spans_section));
   g_assert_true (find_cache_image_section (module, ".gum.blocks",
       &blocks_section));
+  g_assert_true (find_cache_image_section (module, ".gum.slot_groups",
+      &groups_section));
+  g_assert_true (find_cache_image_section (module, ".gum.slots",
+      &slots_section));
 
   header = (const CacheImageHeader *) (file + header_section.offset);
   spans = (const CacheImageSpan *) (file + spans_section.offset);
@@ -9906,6 +10026,10 @@ assert_cache_image_mapping_symbols (GumElfModule * module,
   blocks = (const CacheImageBlock *) (file + blocks_section.offset);
   n_blocks = blocks_section.size / sizeof (CacheImageBlock);
   g_assert_cmpuint (n_blocks, >, 0);
+  groups = (const CacheImageSlotGroup *) (file + groups_section.offset);
+  n_groups = groups_section.size / sizeof (CacheImageSlotGroup);
+  g_assert_cmpuint (n_groups, >, 0);
+  slots = (const guint32 *) (file + slots_section.offset);
 
   symbols = g_array_new (FALSE, FALSE, sizeof (GumElfSymbolDetails));
   gum_elf_module_enumerate_symbols (module, collect_mapping_symbol, symbols);
@@ -9984,6 +10108,15 @@ assert_cache_image_mapping_symbols (GumElfModule * module,
       n_thumb_blocks++;
 #endif
   }
+  for (i = 0; i != n_groups; i++)
+  {
+    for (j = 0; j != groups[i].n_slots; j++)
+    {
+      g_assert_true (mapping_symbols_mark_data (symbols,
+          text.address + slots[j], sizeof (gpointer)));
+    }
+    slots += groups[i].n_slots;
+  }
 #ifdef HAVE_ARM
   g_assert_cmpuint (n_thumb_symbols != 0, ==, n_thumb_blocks != 0);
 #endif
@@ -10001,6 +10134,31 @@ collect_mapping_symbol (const GumElfSymbolDetails * details,
     g_array_append_val (symbols, *details);
 
   return TRUE;
+}
+
+static gboolean
+mapping_symbols_mark_data (GArray * symbols,
+                           GumAddress address,
+                           gsize size)
+{
+  const gchar * kind = NULL;
+  guint i;
+
+  for (i = 0; i != symbols->len; i++)
+  {
+    const GumElfSymbolDetails * symbol =
+        &g_array_index (symbols, GumElfSymbolDetails, i);
+
+    if (symbol->address >= address + size)
+      break;
+
+    if (symbol->address > address)
+      return FALSE;
+
+    kind = symbol->name;
+  }
+
+  return kind != NULL && strcmp (kind, "$d") == 0;
 }
 
 static const gchar *

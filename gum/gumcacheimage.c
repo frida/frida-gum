@@ -8,6 +8,12 @@
 
 #ifdef GUM_HAVE_STALKER_CACHE
 
+#ifdef GUM_HAVE_SLOTS_IN_CODE
+# define GUM_DATA_RUN_ALIGNMENT GUM_STALKER_SLOT_ALIGNMENT
+#else
+# define GUM_DATA_RUN_ALIGNMENT GUM_CACHE_IMAGE_PAGE_SIZE
+#endif
+
 static gboolean gum_cache_image_invalidators_are_valid (
     const GumCacheImageHeader * header);
 static gboolean gum_cache_image_data_runs_are_valid (
@@ -130,9 +136,9 @@ gum_cache_image_data_runs_are_valid (const GumCacheImageHeader * header)
     const GumCacheImageDataRun * run = &runs[i];
 
     if (run->offset < end ||
-        run->offset % GUM_CACHE_IMAGE_PAGE_SIZE != 0 ||
+        run->offset % GUM_DATA_RUN_ALIGNMENT != 0 ||
         run->size == 0 ||
-        run->size % GUM_CACHE_IMAGE_PAGE_SIZE != 0)
+        run->size % GUM_DATA_RUN_ALIGNMENT != 0)
     {
       return FALSE;
     }
