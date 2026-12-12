@@ -118,7 +118,7 @@
 G_BEGIN_DECLS
 
 typedef struct _TestUtilWorkloadArena TestUtilWorkloadArena;
-#if defined (HAVE_I386) || defined (HAVE_ARM64)
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
 typedef struct _TestOutsideDetour TestOutsideDetour;
 
 struct _TestOutsideDetour
@@ -127,6 +127,9 @@ struct _TestOutsideDetour
   guint8 original[16];
   guint size;
   gpointer code;
+#ifdef HAVE_ARM
+  gboolean is_thumb;
+#endif
 };
 #endif
 
@@ -162,7 +165,7 @@ gconstpointer test_util_workload_arena_get_allocator (
     TestUtilWorkloadArena * self);
 void test_util_workload_arena_reset (TestUtilWorkloadArena * self);
 void test_util_await_thread_parked (GumThreadId thread_id);
-#if defined (HAVE_I386) || defined (HAVE_ARM64)
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
 void test_util_add_outside_detour (TestOutsideDetour * detour,
     gpointer function);
 void test_util_add_outside_detour_at (TestOutsideDetour * detour,

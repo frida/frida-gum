@@ -10,6 +10,9 @@
 
 #if defined (HAVE_I386)
 # include "gumx86relocator.h"
+#elif defined (HAVE_ARM)
+# include "gumarmrelocator.h"
+# include "gumthumbrelocator.h"
 #elif defined (HAVE_ARM64)
 # include "gumarm64relocator.h"
 #endif
@@ -86,7 +89,7 @@ static void * workload_alloc (void * opaque, size_t nmemb, size_t size);
 static void workload_free (void * opaque, void * ptr);
 static void * workload_arena_alloc (void * opaque, size_t nmemb, size_t size);
 static void workload_arena_free (void * opaque, void * ptr);
-#if defined (HAVE_I386) || defined (HAVE_ARM64)
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
 static void put_outside_detour (gpointer mem, gpointer user_data);
 static void put_original_code (gpointer mem, gpointer user_data);
 #endif
@@ -614,7 +617,7 @@ test_util_await_thread_parked (GumThreadId thread_id)
   }
 }
 
-#if defined (HAVE_I386) || defined (HAVE_ARM64)
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
 
 void
 test_util_add_outside_detour (TestOutsideDetour * detour,
@@ -624,7 +627,13 @@ test_util_add_outside_detour (TestOutsideDetour * detour,
   gpointer code;
 
   spec.near_address = gum_strip_code_pointer (function);
+#ifdef HAVE_ARM
+  spec.max_distance = ((GPOINTER_TO_SIZE (function) & 1) != 0)
+      ? GUM_THUMB_B_MAX_DISTANCE
+      : GUM_ARM_B_MAX_DISTANCE;
+#else
   spec.max_distance = G_MAXINT32 / 2;
+#endif
 
   code = gum_memory_allocate_near (&spec, gum_query_page_size (),
       gum_query_page_size (), GUM_PAGE_RW);
@@ -642,6 +651,11 @@ test_util_add_outside_detour_at (TestOutsideDetour * detour,
 #if defined (HAVE_I386)
   GumX86Writer cw;
   GumX86Relocator rl;
+#elif defined (HAVE_ARM)
+  GumThumbWriter tw;
+  GumThumbRelocator trl;
+  GumArmWriter aw;
+  GumArmRelocator arl;
 #else
   GumArm64Writer cw;
   GumArm64Relocator rl;
@@ -664,6 +678,41 @@ test_util_add_outside_detour_at (TestOutsideDetour * detour,
   gum_x86_writer_flush (&cw);
   gum_x86_relocator_clear (&rl);
   gum_x86_writer_clear (&cw);
+#elif defined (HAVE_ARM)
+  detour->is_thumb = (GPOINTER_TO_SIZE (function) & 1) != 0;
+  detour->function = GSIZE_TO_POINTER (GPOINTER_TO_SIZE (function) & ~1);
+  if (detour->is_thumb)
+  {
+    gum_thumb_writer_init (&tw, detour->code);
+    gum_thumb_relocator_init (&trl, detour->function, &tw);
+    do
+    {
+      detour->size = gum_thumb_relocator_read_one (&trl, NULL);
+    }
+    while (detour->size < 4);
+    gum_thumb_relocator_write_all (&trl);
+    resume_at = (guint8 *) detour->function + detour->size;
+    gum_thumb_writer_put_branch_address (&tw, GUM_ADDRESS (resume_at) | 1);
+    gum_thumb_writer_flush (&tw);
+    gum_thumb_relocator_clear (&trl);
+    gum_thumb_writer_clear (&tw);
+  }
+  else
+  {
+    gum_arm_writer_init (&aw, detour->code);
+    gum_arm_relocator_init (&arl, detour->function, &aw);
+    do
+    {
+      detour->size = gum_arm_relocator_read_one (&arl, NULL);
+    }
+    while (detour->size < 4);
+    gum_arm_relocator_write_all (&arl);
+    resume_at = (guint8 *) detour->function + detour->size;
+    gum_arm_writer_put_branch_address (&aw, GUM_ADDRESS (resume_at));
+    gum_arm_writer_flush (&aw);
+    gum_arm_relocator_clear (&arl);
+    gum_arm_writer_clear (&aw);
+  }
 #else
   gum_arm64_writer_init (&cw, detour->code);
   gum_arm64_relocator_init (&rl, detour->function, &cw);
@@ -710,6 +759,27 @@ put_outside_detour (gpointer mem,
   g_assert_cmpuint (gum_x86_writer_offset (&cw), ==, 5);
   gum_x86_writer_put_nop_padding (&cw, detour->size - 5);
   gum_x86_writer_clear (&cw);
+#elif defined (HAVE_ARM)
+  if (detour->is_thumb)
+  {
+    GumThumbWriter cw;
+
+    gum_thumb_writer_init (&cw, mem);
+    cw.pc = GUM_ADDRESS (detour->function);
+    gum_thumb_writer_put_b_imm (&cw, GUM_ADDRESS (detour->code));
+    while (gum_thumb_writer_offset (&cw) != detour->size)
+      gum_thumb_writer_put_nop (&cw);
+    gum_thumb_writer_clear (&cw);
+  }
+  else
+  {
+    GumArmWriter cw;
+
+    gum_arm_writer_init (&cw, mem);
+    cw.pc = GUM_ADDRESS (detour->function);
+    g_assert_true (gum_arm_writer_put_b_imm (&cw, GUM_ADDRESS (detour->code)));
+    gum_arm_writer_clear (&cw);
+  }
 #else
   GumArm64Writer cw;
 

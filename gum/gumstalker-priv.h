@@ -16,6 +16,9 @@
 # if (defined (HAVE_GLIBC) || defined (HAVE_ANDROID)) && __ARM_ARCH >= 7
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
+# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+#  define GUM_HAVE_STALKER_CACHE 1
+# endif
 #endif
 
 #ifdef HAVE_ARM64
@@ -183,6 +186,7 @@ G_GNUC_INTERNAL void _gum_stalker_set_cache_load_mode (GumStalker * self,
 G_GNUC_INTERNAL void _gum_stalker_set_cache_obstacle (GumStalker * self,
     GumStalkerCacheObstacle obstacle);
 G_GNUC_INTERNAL guint _gum_stalker_get_cached_block_loads (GumStalker * self);
+G_GNUC_INTERNAL gboolean _gum_stalker_shares_code_stores (GumStalker * self);
 G_GNUC_INTERNAL gboolean _gum_stalker_iterator_find_uncacheable_address (
     GumStalkerIterator * self, GumAddress * address);
 G_GNUC_INTERNAL gboolean _gum_stalker_can_cache_generated_code (
