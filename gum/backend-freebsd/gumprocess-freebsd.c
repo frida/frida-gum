@@ -10,6 +10,7 @@
 #include "gum-init.h"
 #include "gummodule-elf.h"
 #include "gum/gumfreebsd.h"
+#include "gumfreebsd-priv.h"
 #ifdef HAVE_PROSPERO
 # include "gumprocess-prospero.h"
 # define gum_ptrace _gum_prospero_ptrace
@@ -44,6 +45,7 @@
     })
 
 typedef struct _GumModifyThreadContext GumModifyThreadContext;
+typedef struct _GumEmitRangesContext GumEmitRangesContext;
 
 struct _GumModifyThreadContext
 {
@@ -51,6 +53,13 @@ struct _GumModifyThreadContext
   pid_t pid;
   lwpid_t target_thread;
   lwpid_t interruptible_thread;
+};
+
+struct _GumEmitRangesContext
+{
+  GumPageProtection prot;
+  GumFoundRangeFunc func;
+  gpointer user_data;
 };
 
 static void gum_deinit_libc_module (void);
@@ -70,6 +79,8 @@ static void gum_store_cpu_context (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 static GumThreadState gum_thread_state_from_proc (const struct kinfo_proc * p);
 #endif
+static gboolean gum_emit_range_from_vm_entry (
+    const struct kinfo_vmentry * entry, gpointer user_data);
 static GumPageProtection gum_page_protection_from_vmentry (int native_prot);
 
 static GumModule * gum_libc_module;
@@ -578,6 +589,53 @@ gum_freebsd_enumerate_ranges (pid_t pid,
                               GumFoundRangeFunc func,
                               gpointer user_data)
 {
+  GumEmitRangesContext ctx;
+
+  ctx.prot = prot;
+  ctx.func = func;
+  ctx.user_data = user_data;
+
+  _gum_freebsd_enumerate_vm_entries (pid, gum_emit_range_from_vm_entry, &ctx);
+}
+
+static gboolean
+gum_emit_range_from_vm_entry (const struct kinfo_vmentry * entry,
+                              gpointer user_data)
+{
+  GumEmitRangesContext * ctx = user_data;
+  GumRangeDetails details;
+  GumMemoryRange range;
+  GumFileMapping file;
+
+  range.base_address = entry->kve_start;
+  range.size = entry->kve_end - entry->kve_start;
+
+  details.range = &range;
+  details.protection = gum_page_protection_from_vmentry (entry->kve_protection);
+  if (entry->kve_type == KVME_TYPE_VNODE)
+  {
+    file.path = entry->kve_path;
+    file.offset = entry->kve_offset;
+    file.size = entry->kve_vn_size;
+
+    details.file = &file;
+  }
+  else
+  {
+    details.file = NULL;
+  }
+
+  if ((details.protection & ctx->prot) != ctx->prot)
+    return TRUE;
+
+  return ctx->func (&details, ctx->user_data);
+}
+
+void
+_gum_freebsd_enumerate_vm_entries (pid_t pid,
+                                   GumFoundVmEntryFunc func,
+                                   gpointer user_data)
+{
   int mib[4];
   gpointer entries = NULL;
   gpointer cursor, end;
@@ -615,37 +673,13 @@ gum_freebsd_enumerate_ranges (pid_t pid,
 
   while (cursor != end)
   {
-    struct kinfo_vmentry * e = cursor;
-    GumRangeDetails details;
-    GumMemoryRange range;
-    GumFileMapping file;
+    const struct kinfo_vmentry * e = cursor;
 
     if (e->kve_structsize == 0)
       break;
 
-    range.base_address = e->kve_start;
-    range.size = e->kve_end - e->kve_start;
-
-    details.range = &range;
-    details.protection = gum_page_protection_from_vmentry (e->kve_protection);
-    if (e->kve_type == KVME_TYPE_VNODE)
-    {
-      file.path = e->kve_path;
-      file.offset = e->kve_offset;
-      file.size = e->kve_vn_size;
-
-      details.file = &file;
-    }
-    else
-    {
-      details.file = NULL;
-    }
-
-    if ((details.protection & prot) == prot)
-    {
-      if (!func (&details, user_data))
-        goto beach;
-    }
+    if (!func (e, user_data))
+      goto beach;
 
     cursor += e->kve_structsize;
   }
