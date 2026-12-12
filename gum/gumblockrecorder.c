@@ -459,6 +459,13 @@ gum_block_recorder_classify_address (GumBlockRecorder * self,
     return !is_signed;
   }
 
+  if (gum_block_recorder_find_helper (self, address, &index))
+  {
+    fixup->target = GUM_CACHED_FIXUP_TARGET_HELPER;
+    fixup->arg = index;
+    return !is_signed;
+  }
+
   if (store->key.user_data_use == GUM_STALKER_USER_DATA_EMBEDDED &&
       store->key.user_data != NULL &&
       value == GUM_ADDRESS (store->key.user_data))
@@ -682,7 +689,9 @@ gum_block_recorder_find_helper (GumBlockRecorder * self,
 
   for (i = 0; i != GUM_STALKER_N_HELPERS; i++)
   {
-    if (GUM_ADDRESS (self->store->helpers[i]) == address)
+    const gpointer helper = self->store->helpers[i];
+
+    if (helper != NULL && GUM_ADDRESS (helper) == address)
     {
       *index = i;
       return TRUE;

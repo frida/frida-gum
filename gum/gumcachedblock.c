@@ -539,6 +539,15 @@ _gum_cached_fixup_is_slot (const GumCachedFixup * self)
       self->form == GUM_CACHED_FIXUP_FORM_SIGNED_SLOT;
 }
 
+guint
+_gum_cached_fixup_get_slot_kind (const GumCachedFixup * self)
+{
+  if (self->target == GUM_CACHED_FIXUP_TARGET_HELPER)
+    return GUM_CACHE_SLOT_KIND (GUM_CACHED_FIXUP_TARGET_CODE, self->form);
+
+  return GUM_CACHE_SLOT_KIND (self->target, self->form);
+}
+
 gboolean
 _gum_cached_fixup_form_suits_target (const GumCachedFixup * self)
 {
@@ -549,12 +558,11 @@ _gum_cached_fixup_form_suits_target (const GumCachedFixup * self)
     case GUM_CACHED_FIXUP_TARGET_USER_DATA:
       return self->form == GUM_CACHED_FIXUP_FORM_SLOT;
     case GUM_CACHED_FIXUP_TARGET_CODE:
+    case GUM_CACHED_FIXUP_TARGET_HELPER:
       return self->form != GUM_CACHED_FIXUP_FORM_SIGNED_SLOT;
     case GUM_CACHED_FIXUP_TARGET_IMAGE:
     case GUM_CACHED_FIXUP_TARGET_REGION:
       return TRUE;
-    case GUM_CACHED_FIXUP_TARGET_HELPER:
-      return !_gum_cached_fixup_is_slot (self);
     default:
       return FALSE;
   }

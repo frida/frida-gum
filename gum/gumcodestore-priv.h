@@ -609,6 +609,8 @@ G_GNUC_INTERNAL gboolean _gum_cached_fixup_form_suits_target (
     const GumCachedFixup * self);
 G_GNUC_INTERNAL gboolean _gum_cached_fixup_is_slot (
     const GumCachedFixup * self);
+G_GNUC_INTERNAL guint _gum_cached_fixup_get_slot_kind (
+    const GumCachedFixup * self);
 G_GNUC_INTERNAL guint _gum_cached_fixup_measure (const GumCachedFixup * self);
 #endif
 

@@ -1926,7 +1926,7 @@ gum_cache_image_builder_count (GumCacheImageBuilder * self)
       if (_gum_cached_block_owns_slot (cached, j))
       {
         self->slot_counts[gum_cache_image_builder_index_slot_group (self,
-            plan->span, GUM_CACHE_SLOT_KIND (fixup->target, fixup->form),
+            plan->span, _gum_cached_fixup_get_slot_kind (fixup),
             gum_cache_image_plan_map_arg (plan, fixup))]++;
       }
     }
@@ -2598,6 +2598,10 @@ gum_cache_image_builder_fill_slot (GumCacheImageBuilder * self,
     case GUM_CACHED_FIXUP_TARGET_CODE:
       value = positions[fixup->arg] + fixup->value;
       break;
+    case GUM_CACHED_FIXUP_TARGET_HELPER:
+      value = gum_cache_image_builder_locate_helper (self, plan->span,
+          fixup->arg);
+      break;
     case GUM_CACHED_FIXUP_TARGET_IMAGE:
     case GUM_CACHED_FIXUP_TARGET_REGION:
       value = fixup->value;
@@ -2609,7 +2613,7 @@ gum_cache_image_builder_fill_slot (GumCacheImageBuilder * self,
 
   memcpy (code + location, &value, sizeof (value));
   gum_cache_image_builder_add_slot (self, plan->span,
-      GUM_CACHE_SLOT_KIND (fixup->target, fixup->form),
+      _gum_cached_fixup_get_slot_kind (fixup),
       gum_cache_image_plan_map_arg (plan, fixup), location);
 }
 
