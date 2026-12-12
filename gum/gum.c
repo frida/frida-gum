@@ -41,6 +41,10 @@
 #if defined (HAVE_ARM64) && defined (HAVE_LINUX)
 # include <sys/auxv.h>
 #endif
+#if defined (HAVE_ARM64) && defined (HAVE_FREEBSD)
+# include <sys/auxv.h>
+# include <machine/elf.h>
+#endif
 #if defined (HAVE_ARM) && __ARM_ARCH_ISA_THUMB < 2 && \
     defined (HAVE_SYS_AUXV_H)
 # include <sys/auxv.h>
@@ -986,6 +990,21 @@ gum_do_query_cpu_features (void)
   GumCpuFeatures features = 0;
 
   if ((getauxval (AT_HWCAP) & GUM_HWCAP_PACA) != 0)
+    features |= GUM_CPU_PTRAUTH;
+
+  return features;
+}
+
+#elif defined (HAVE_ARM64) && defined (HAVE_FREEBSD)
+
+static GumCpuFeatures
+gum_do_query_cpu_features (void)
+{
+  GumCpuFeatures features = 0;
+  gulong hwcap = 0;
+
+  elf_aux_info (AT_HWCAP, &hwcap, sizeof (hwcap));
+  if ((hwcap & HWCAP_PACA) != 0)
     features |= GUM_CPU_PTRAUTH;
 
   return features;
