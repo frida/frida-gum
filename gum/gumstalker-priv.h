@@ -19,7 +19,8 @@
 #  define GUM_HAVE_SHARED_CODE_STORES 1
 # endif
 # if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_LINUX) || defined (HAVE_QNX) || defined (G_OS_NONE)
+    defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX) || \
+    defined (G_OS_NONE)
 #  define GUM_HAVE_STALKER_CACHE 1
 # endif
 #endif

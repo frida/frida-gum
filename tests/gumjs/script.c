@@ -9005,11 +9005,12 @@ assert_cache_refusal_is_explained (const GError * error)
     (defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4) || \
     (defined (HAVE_ARM) && __ARM_ARCH < 7)
   g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
-#elif defined (HAVE_ARM)
+#elif defined (HAVE_ARM) && !defined (HAVE_FREEBSD)
   g_assert_no_error (error);
 #elif defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
     defined (HAVE_GLIBC) || \
-    (defined (HAVE_ANDROID) && defined (HAVE_ARM64)) || defined (HAVE_FREEBSD)
+    (defined (HAVE_ANDROID) && defined (HAVE_ARM64)) || \
+    (defined (HAVE_FREEBSD) && !defined (HAVE_ARM))
   g_assert_no_error (error);
 #else
   g_assert_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED);
