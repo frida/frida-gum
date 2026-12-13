@@ -25,7 +25,8 @@
 # define GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS  20
 
 # if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_GLIBC) || defined (HAVE_ANDROID) || defined (HAVE_FREEBSD)
+    defined (HAVE_GLIBC) || defined (HAVE_ANDROID) || \
+    defined (HAVE_FREEBSD) || defined (G_OS_NONE)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
 # define GUM_HAVE_SHARED_CODE_STORES 1

@@ -47,6 +47,8 @@
 
 #if defined (HAVE_WINDOWS)
 # define GUM_LOAD_CURRENT_CTX_SIZE         8
+#elif defined (G_OS_NONE)
+# define GUM_LOAD_CURRENT_CTX_SIZE         36
 #elif defined (HAVE_DARWIN) || defined (HAVE_GLIBC) || \
     defined (HAVE_ANDROID) || defined (HAVE_FREEBSD)
 # define GUM_LOAD_CURRENT_CTX_SIZE         16
@@ -54,7 +56,11 @@
 # define GUM_LOAD_CURRENT_CTX_SIZE         4
 #endif
 #define GUM_RESTORATION_PROLOG_SIZE        (GUM_LOAD_CURRENT_CTX_SIZE + 8)
-#define GUM_LATE_LINK_STUB_MAX_SIZE        64
+#ifdef G_OS_NONE
+# define GUM_LATE_LINK_STUB_MAX_SIZE       80
+#else
+# define GUM_LATE_LINK_STUB_MAX_SIZE       64
+#endif
 
 G_BEGIN_DECLS
 

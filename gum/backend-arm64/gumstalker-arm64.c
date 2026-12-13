@@ -35,6 +35,9 @@
 #ifdef HAVE_LINUX
 # include "guminterceptor.h"
 #endif
+#ifdef G_OS_NONE
+# include "gum/gumbarebone.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -71,6 +74,8 @@
 #define GUM_EXEC_CTX_COOKIE         G_GUINT64_CONSTANT (0xffffffffff0000)
 #define GUM_SUB_IMM_LIMIT           4096
 #define GUM_LDR_OFFSET_LIMIT        (4096 * 8)
+#define GUM_ARM64_MOVN_IMM          0x92800000
+#define GUM_ARM64_MOVZ_IMM          0xd2800000
 
 #define GUM_INSTRUCTION_OFFSET_NONE (-1)
 
@@ -428,6 +433,9 @@ static void gum_stalker_destroy_exec_ctx (GumStalker * self, GumExecCtx * ctx);
 static void gum_stalker_attach_exec_ctx (GumExecCtx * ctx);
 static void gum_stalker_detach_exec_ctx (GumExecCtx * ctx);
 static GumExecCtx * gum_stalker_get_exec_ctx (void);
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
+static gboolean gum_can_clear_bits_from_register (guint64 bits);
+#endif
 static GumExecCtx * gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
     GumThreadId thread_id);
 static GumExecCtx * gum_stalker_find_exec_ctx_by_stack_address (
@@ -525,6 +533,12 @@ static void gum_write_load_ctx_from_slot (const GumThreadCellLayout * layout,
     GumArm64Writer * cw, arm64_reg reg);
 static arm64_reg gum_write_load_thread_cells_base (
     const GumThreadCellLayout * layout, GumArm64Writer * cw, arm64_reg reg);
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
+static arm64_reg gum_write_load_thread_words_base (
+    const GumThreadCellLayout * layout, GumArm64Writer * cw, arm64_reg reg);
+static void gum_write_mov_reg_u64 (GumArm64Writer * cw, arm64_reg reg,
+    guint64 value);
+#endif
 static void gum_write_load_ctx_from_prolog_frame (GumArm64Writer * cw,
     arm64_reg reg);
 static void gum_stalker_invoke_callout (GumCalloutEntry * entry,
@@ -2226,7 +2240,84 @@ _gum_stalker_get_thread_pointer (void)
 }
 #endif
 
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
+const gchar *
+_gum_stalker_explain_unusable_thread_cell (const GumThreadCellLayout * layout)
+{
+  guint i;
+
+  if (gum_thread_exit_address == NULL)
+  {
+    return "no thread exit routine was provided through "
+        "gum_barebone_query_thread_exit_routine()";
+  }
+
+  switch (layout->anchor)
+  {
+    case GUM_BAREBONE_THREAD_ANCHOR_ARM64_SYSTEM_REGISTER:
+      if (layout->anchor_value > 0x7fff)
+      {
+        return "the system register is not encoded as by "
+            "GUM_BAREBONE_ARM64_SYSREG()";
+      }
+      if (layout->anchor_clear_bits != 0 &&
+          !gum_can_clear_bits_from_register (layout->anchor_clear_bits))
+      {
+        return "the bits to clear from the system register do not form a "
+            "logical immediate";
+      }
+      break;
+    case GUM_BAREBONE_THREAD_ANCHOR_ARM64_REGISTER:
+      if (layout->anchor_value != 18)
+      {
+        return "arm64 can only use x18 as the anchor register, as Stalker's "
+            "code uses the others";
+      }
+      if (layout->anchor_clear_bits != 0)
+        return "arm64 cannot clear bits from x18, as it never copies it";
+      break;
+    case GUM_BAREBONE_THREAD_ANCHOR_ADDRESS:
+      break;
+    default:
+      return "arm64 can only find the thread words through a system "
+          "register, x18 or a fixed address";
+  }
+
+  for (i = 0; i != layout->n_hops; i++)
+  {
+    const gint32 hop = layout->hops[i];
+
+    if (hop < -256 || hop >= GUM_LDR_OFFSET_LIMIT || hop % 8 != 0)
+      return "a hop to the thread words is not a multiple of 8 from -256 to "
+          "32760";
+  }
+
+  if (-layout->thread_pointer_bias >= GUM_SUB_IMM_LIMIT ||
+      layout->thread_pointer_bias % 8 != 0 ||
+      layout->value_offset >= GUM_LDR_OFFSET_LIMIT ||
+      layout->value_offset % 8 != 0)
+  {
+    return "a thread word is not at a multiple of 8 from -4088 to 32760";
+  }
+
+  return NULL;
+}
+
+static gboolean
+gum_can_clear_bits_from_register (guint64 bits)
+{
+  guint32 insn;
+  GumArm64Writer cw;
+  gboolean encodable;
+
+  gum_arm64_writer_init (&cw, &insn);
+  encodable = gum_arm64_writer_put_and_reg_reg_imm (&cw, ARM64_REG_X0,
+      ARM64_REG_X0, ~bits);
+  gum_arm64_writer_clear (&cw);
+
+  return encodable;
+}
+#elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE)
 gboolean
 _gum_stalker_can_use_thread_cell (const GumThreadCellLayout * layout)
 {
@@ -4165,7 +4256,15 @@ gum_write_load_thread_cells_base (const GumThreadCellLayout * layout,
 #if defined (HAVE_WINDOWS)
   return ARM64_REG_X18;
 #else
-# if defined (HAVE_DARWIN)
+# if defined (G_OS_NONE)
+  arm64_reg base;
+
+  base = gum_write_load_thread_words_base (layout, cw, reg);
+  if (layout->thread_pointer_bias == 0)
+    return base;
+  gum_arm64_writer_put_sub_reg_reg_imm (cw, reg, base,
+      -layout->thread_pointer_bias);
+# elif defined (HAVE_DARWIN)
   gum_arm64_writer_put_mrs (cw, reg, GUM_ARM64_SYSREG_TPIDRRO_EL0);
   gum_arm64_writer_put_and_reg_reg_imm (cw, reg, reg, (guint64) -8);
 # elif defined (HAVE_ANDROID)
@@ -4181,6 +4280,101 @@ gum_write_load_thread_cells_base (const GumThreadCellLayout * layout,
 #endif
 }
 
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
+
+static arm64_reg
+gum_write_load_thread_words_base (const GumThreadCellLayout * layout,
+                                  GumArm64Writer * cw,
+                                  arm64_reg reg)
+{
+  arm64_reg base;
+  guint i;
+
+  switch (layout->anchor)
+  {
+    case GUM_BAREBONE_THREAD_ANCHOR_ARM64_SYSTEM_REGISTER:
+      gum_arm64_writer_put_mrs (cw, reg, layout->anchor_value);
+      if (layout->anchor_clear_bits != 0)
+      {
+        gum_arm64_writer_put_and_reg_reg_imm (cw, reg, reg,
+            ~layout->anchor_clear_bits);
+      }
+      base = reg;
+      break;
+    case GUM_BAREBONE_THREAD_ANCHOR_ARM64_REGISTER:
+      base = ARM64_REG_X18;
+      break;
+    default:
+      gum_write_mov_reg_u64 (cw, reg,
+          layout->anchor_value & ~layout->anchor_clear_bits);
+      base = reg;
+      break;
+  }
+
+  for (i = 0; i != layout->n_hops; i++)
+  {
+    const gint32 hop = layout->hops[i];
+
+    if (hop < 0)
+      gum_arm64_writer_put_ldur_reg_reg_offset (cw, reg, base, hop);
+    else
+      gum_arm64_writer_put_ldr_reg_reg_offset (cw, reg, base, hop);
+    base = reg;
+  }
+
+  return base;
+}
+
+static void
+gum_write_mov_reg_u64 (GumArm64Writer * cw,
+                       arm64_reg reg,
+                       guint64 value)
+{
+  guint n_ones, shift, index;
+  guint16 fill;
+  gboolean first;
+
+  n_ones = 0;
+  for (shift = 0; shift != 64; shift += 16)
+  {
+    if (((value >> shift) & 0xffff) == 0xffff)
+      n_ones++;
+  }
+  fill = (n_ones > 2) ? 0xffff : 0x0000;
+
+  index = reg - ARM64_REG_X0;
+  first = TRUE;
+  for (shift = 0; shift != 64; shift += 16)
+  {
+    const guint16 chunk = (value >> shift) & 0xffff;
+    const guint32 hw = (shift / 16) << 21;
+
+    if (chunk == fill && !(first && shift == 48))
+      continue;
+
+    if (first)
+    {
+      if (fill == 0xffff)
+      {
+        gum_arm64_writer_put_instruction (cw, GUM_ARM64_MOVN_IMM | hw |
+            ((guint16) ~chunk << 5) | index);
+      }
+      else
+      {
+        gum_arm64_writer_put_instruction (cw, GUM_ARM64_MOVZ_IMM | hw |
+            (chunk << 5) | index);
+      }
+      first = FALSE;
+    }
+    else
+    {
+      gum_arm64_writer_put_movk_reg_imm (cw, reg, chunk, shift);
+    }
+  }
+}
+
+#endif
+
 gboolean
 _gum_stalker_generated_code_is_thread_agnostic (void)
 {
@@ -4190,7 +4384,11 @@ _gum_stalker_generated_code_is_thread_agnostic (void)
 gboolean
 _gum_stalker_can_cache_generated_code (GError ** error)
 {
+#ifdef G_OS_NONE
+  return _gum_exec_ctx_slot_check_layout (&_gum_stalker_exec_ctx_slot, error);
+#else
   return TRUE;
+#endif
 }
 
 GumMemoryAccess
@@ -7286,6 +7484,8 @@ gum_find_thread_exit_implementation (void)
   g_object_unref (ntdll);
 
   return GSIZE_TO_POINTER (result);
+#elif defined (G_OS_NONE)
+  return gum_strip_code_pointer (gum_barebone_query_thread_exit_routine ());
 #else
   return NULL;
 #endif
