@@ -89,12 +89,15 @@
 #define GUM_THUMB2_THREAD_WALK_SIZE_LIMIT \
     (GUM_INVALIDATE_STUB_SIZE - 12)
 #define GUM_KERNEL_CALL_ERROR_RETURN_OFFSET 4
+#define GUM_PSR_IT_MASK 0x0600fc00
+#define GUM_RUN_MAX_ATTEMPTS 100
 
 typedef enum _GumSuccession GumSuccession;
 typedef enum _GumLookupKeyForm GumLookupKeyForm;
 typedef enum _GumIcFallback GumIcFallback;
 typedef struct _GumInfectContext GumInfectContext;
 typedef struct _GumDisinfectContext GumDisinfectContext;
+typedef struct _GumRunHijack GumRunHijack;
 typedef struct _GumActivation GumActivation;
 typedef struct _GumCallProbe GumCallProbe;
 
@@ -156,6 +159,12 @@ struct _GumInfectContext
 };
 
 struct _GumDisinfectContext
+{
+  GumExecCtx * exec_ctx;
+  gboolean success;
+};
+
+struct _GumRunHijack
 {
   GumExecCtx * exec_ctx;
   gboolean success;
@@ -3180,19 +3189,31 @@ _gum_stalker_run_on_thread (GumStalker * self,
                             gpointer data)
 {
   GumExecCtx * ctx;
+  guint attempt;
 
   ctx = gum_stalker_create_exec_ctx (self, thread_id,
       GUM_EXEC_CTX_FOR_RUN_ON_THREAD, NULL, NULL);
   gum_exec_ctx_write_run_thunk (ctx, func, data);
 
-  if (!gum_process_modify_thread (thread_id, gum_exec_ctx_hijack_for_run, ctx,
-      GUM_MODIFY_THREAD_FLAGS_NONE))
+  for (attempt = 0; attempt != GUM_RUN_MAX_ATTEMPTS; attempt++)
   {
-    gum_stalker_destroy_exec_ctx (self, ctx);
-    return FALSE;
+    GumRunHijack hijack = { ctx, FALSE };
+
+    if (!gum_process_modify_thread (thread_id, gum_exec_ctx_hijack_for_run,
+        &hijack, GUM_MODIFY_THREAD_FLAGS_NONE))
+    {
+      break;
+    }
+
+    if (hijack.success)
+      return TRUE;
+
+    g_usleep (G_USEC_PER_SEC / 1000);
   }
 
-  return TRUE;
+  gum_stalker_destroy_exec_ctx (self, ctx);
+
+  return FALSE;
 }
 
 static void
@@ -3239,7 +3260,11 @@ gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
                              GumCpuContext * cpu_context,
                              gpointer user_data)
 {
-  GumExecCtx * ctx = user_data;
+  GumRunHijack * hijack = user_data;
+  GumExecCtx * ctx = hijack->exec_ctx;
+
+  if ((cpu_context->cpsr & GUM_PSR_IT_MASK) != 0)
+    return;
 
   gum_exec_ctx_seed_scratch_shadow_from_cpu_context (ctx, cpu_context);
   ctx->interrupted_context = *cpu_context;
@@ -3251,6 +3276,8 @@ gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
 
   cpu_context->cpsr &= ~GUM_PSR_T_BIT;
   cpu_context->pc = ctx->infect_body;
+
+  hijack->success = TRUE;
 }
 
 static void

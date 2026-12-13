@@ -470,6 +470,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (run_on_thread_should_keep_follow_attached)
     TESTENTRY (run_on_thread_should_preserve_followed_arm_state)
     TESTENTRY (run_on_thread_should_preserve_followed_thumb_state)
+    TESTENTRY (run_on_thread_should_preserve_it_block)
     TESTENTRY (run_on_thread_should_not_wait_for_compiling_target)
   TESTGROUP_END ()
 TESTLIST_END ()
@@ -480,6 +481,7 @@ typedef struct _CodePatcher CodePatcher;
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _BlockingRun BlockingRun;
 typedef struct _FollowingQuery FollowingQuery;
+typedef enum _SentinelLoopKind SentinelLoopKind;
 typedef struct _SentinelLoop SentinelLoop;
 typedef struct _Watchdog Watchdog;
 typedef void (* SentinelLoopFunc) (SentinelLoop * loop);
@@ -554,6 +556,13 @@ struct _Watchdog
   gboolean stopped;
   gint64 deadline;
   GThread * thread;
+};
+
+enum _SentinelLoopKind
+{
+  SENTINEL_LOOP_ARM,
+  SENTINEL_LOOP_THUMB,
+  SENTINEL_LOOP_THUMB_IT,
 };
 
 struct _SentinelLoop
@@ -987,13 +996,14 @@ static void await_run (WaitLoop * loop, volatile gint * runs);
 static void query_following (const GumCpuContext * cpu_context,
     gpointer user_data);
 static void check_sentinels_across_runs (TestArmStalkerFixture * fixture,
-    gboolean thumb);
-static void sentinel_loop_start (SentinelLoop * self, gboolean thumb);
+    SentinelLoopKind kind);
+static void sentinel_loop_start (SentinelLoop * self, SentinelLoopKind kind);
 static void write_arm_sentinel_loop (SentinelLoop * self, GumArmWriter * cw);
 static void write_thumb_sentinel_loop (SentinelLoop * self,
     GumThumbWriter * cw);
 static void put_thumb_branch_unless (GumThumbWriter * cw, arm_cc cc,
     gconstpointer label_id);
+static void write_thumb_it_loop (SentinelLoop * self, GumThumbWriter * cw);
 static gpointer run_sentinel_loop (gpointer data);
 static void sentinel_loop_await_progress (SentinelLoop * self);
 static void sentinel_loop_stop (SentinelLoop * self);
@@ -16744,17 +16754,50 @@ query_following (const GumCpuContext * cpu_context,
 
 TESTCASE (run_on_thread_should_preserve_followed_arm_state)
 {
-  check_sentinels_across_runs (fixture, FALSE);
+  check_sentinels_across_runs (fixture, SENTINEL_LOOP_ARM);
 }
 
 TESTCASE (run_on_thread_should_preserve_followed_thumb_state)
 {
-  check_sentinels_across_runs (fixture, TRUE);
+  check_sentinels_across_runs (fixture, SENTINEL_LOOP_THUMB);
+}
+
+TESTCASE (run_on_thread_should_preserve_it_block)
+{
+  SentinelLoop loop;
+  volatile gint runs;
+  guint i;
+  gint64 deadline;
+
+  if (!check_thumb2_support () || !check_thread_modification_support ())
+    return;
+
+  sentinel_loop_start (&loop, SENTINEL_LOOP_THUMB_IT);
+
+  runs = 0;
+  for (i = 0; i != 300; i++)
+  {
+    g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+        loop.thread_id, count_run, (gpointer) &runs));
+  }
+  sentinel_loop_await_progress (&loop);
+  g_assert_cmpuint (loop.failure, ==, SENTINEL_FAILURE_NONE);
+  g_assert_cmpint (runs, ==, 300);
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (fixture->stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    sentinel_loop_await_progress (&loop);
+  }
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+
+  sentinel_loop_stop (&loop);
 }
 
 static void
 check_sentinels_across_runs (TestArmStalkerFixture * fixture,
-                             gboolean thumb)
+                             SentinelLoopKind kind)
 {
   SentinelLoop loop;
   volatile gint runs;
@@ -16764,7 +16807,7 @@ check_sentinels_across_runs (TestArmStalkerFixture * fixture,
   if (!check_thread_modification_support ())
     return;
 
-  sentinel_loop_start (&loop, thumb);
+  sentinel_loop_start (&loop, kind);
 
   gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
       GUM_EVENT_SINK (fixture->sink));
@@ -16794,7 +16837,7 @@ check_sentinels_across_runs (TestArmStalkerFixture * fixture,
 
 static void
 sentinel_loop_start (SentinelLoop * self,
-                     gboolean thumb)
+                     SentinelLoopKind kind)
 {
   guint i;
 
@@ -16811,17 +16854,7 @@ sentinel_loop_start (SentinelLoop * self,
   self->code = gum_memory_allocate (NULL, self->code_size, self->code_size,
       GUM_PAGE_RW);
 
-  if (thumb)
-  {
-    GumThumbWriter cw;
-
-    gum_thumb_writer_init (&cw, self->code);
-    write_thumb_sentinel_loop (self, &cw);
-    gum_thumb_writer_clear (&cw);
-
-    self->entrypoint = self->code + 1;
-  }
-  else
+  if (kind == SENTINEL_LOOP_ARM)
   {
     GumArmWriter cw;
 
@@ -16830,6 +16863,19 @@ sentinel_loop_start (SentinelLoop * self,
     gum_arm_writer_clear (&cw);
 
     self->entrypoint = self->code;
+  }
+  else
+  {
+    GumThumbWriter cw;
+
+    gum_thumb_writer_init (&cw, self->code);
+    if (kind == SENTINEL_LOOP_THUMB)
+      write_thumb_sentinel_loop (self, &cw);
+    else
+      write_thumb_it_loop (self, &cw);
+    gum_thumb_writer_clear (&cw);
+
+    self->entrypoint = self->code + 1;
   }
 
   gum_memory_mark_code (self->code, self->code_size);
@@ -17129,6 +17175,59 @@ put_thumb_branch_unless (GumThumbWriter * cw,
   gum_thumb_writer_put_b_cond_label (cw, cc, skip);
   gum_thumb_writer_put_b_label (cw, label_id);
   gum_thumb_writer_put_label (cw, skip);
+}
+
+static void
+write_thumb_it_loop (SentinelLoop * self,
+                     GumThumbWriter * cw)
+{
+  const guint failure_slot = G_STRUCT_OFFSET (SentinelLoop, failure) / 4;
+  const guint iterations_slot = G_STRUCT_OFFSET (SentinelLoop, iterations) / 4;
+  const guint stop_slot = G_STRUCT_OFFSET (SentinelLoop, stop) / 4;
+  gconstpointer loop = "loop";
+  gconstpointer next = "next";
+  gconstpointer done = "done";
+  guint i;
+
+  gum_thumb_writer_put_instruction (cw, 0xb510); /* push {r4, lr} */
+  gum_thumb_writer_put_instruction (cw, 0x2400); /* movs r4, #0 */
+
+  gum_thumb_writer_put_label (cw, loop);
+
+  for (i = 0; i != 64; i++)
+  {
+    gum_thumb_writer_put_instruction (cw, 0x4280); /* cmp r0, r0 */
+    gum_thumb_writer_put_instruction (cw, 0xbf07); /* ittee eq */
+    gum_thumb_writer_put_instruction (cw, 0x3201); /* addeq r2, #1 */
+    gum_thumb_writer_put_instruction (cw, 0x3301); /* addeq r3, #1 */
+    gum_thumb_writer_put_instruction (cw, 0x3401); /* addne r4, #1 */
+    gum_thumb_writer_put_instruction (cw, 0x3401); /* addne r4, #1 */
+  }
+
+  gum_thumb_writer_put_instruction (cw, 0x2c00); /* cmp r4, #0 */
+  gum_thumb_writer_put_b_cond_label (cw, ARM_CC_EQ, next);
+  gum_thumb_writer_put_instruction (cw, 0x2100 |
+      SENTINEL_FAILURE_FLAGS); /* movs r1, #flags */
+  gum_thumb_writer_put_instruction (cw, 0x6001 |
+      (failure_slot << 6)); /* str r1, [r0, #failure] */
+  gum_thumb_writer_put_instruction (cw, 0x2400); /* movs r4, #0 */
+
+  gum_thumb_writer_put_label (cw, next);
+  gum_thumb_writer_put_instruction (cw, 0x6801 |
+      (iterations_slot << 6)); /* ldr r1, [r0, #iterations] */
+  gum_thumb_writer_put_instruction (cw, 0x3101); /* adds r1, #1 */
+  gum_thumb_writer_put_instruction (cw, 0x6001 |
+      (iterations_slot << 6)); /* str r1, [r0, #iterations] */
+  gum_thumb_writer_put_instruction (cw, 0x6801 |
+      (stop_slot << 6)); /* ldr r1, [r0, #stop] */
+  gum_thumb_writer_put_instruction (cw, 0x2900); /* cmp r1, #0 */
+  gum_thumb_writer_put_b_cond_label (cw, ARM_CC_NE, done);
+  gum_thumb_writer_put_b_label (cw, loop);
+
+  gum_thumb_writer_put_label (cw, done);
+  gum_thumb_writer_put_instruction (cw, 0xbd10); /* pop {r4, pc} */
+
+  gum_thumb_writer_flush (cw);
 }
 
 static gpointer
