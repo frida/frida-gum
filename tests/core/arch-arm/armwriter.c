@@ -415,6 +415,9 @@ TESTCASE (mrc)
 
   gum_arm_writer_put_mrc (&fixture->aw, 15, 0, ARM_REG_LR, 13, 0, 3);
   assert_output_n_equals (1, 0xee1def70);
+
+  gum_arm_writer_put_mrc (&fixture->aw, 15, 0, ARM_REG_R3, 13, 0, 4);
+  assert_output_n_equals (2, 0xee1d3f90);
 }
 
 TESTCASE (rev_reg_reg)

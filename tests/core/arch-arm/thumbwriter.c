@@ -1690,6 +1690,11 @@ TESTCASE (mrc)
   assert_output_n_equals (2, 0xee1d);
   assert_output_n_equals (3, 0x9f70);
 
+  g_assert_true (gum_thumb_writer_put_mrc (&fixture->tw, 15, 0, ARM_REG_R3,
+      13, 0, 4));
+  assert_output_n_equals (4, 0xee1d);
+  assert_output_n_equals (5, 0x3f90);
+
   g_assert_false (gum_thumb_writer_put_mrc (&fixture->tw, 15, 0, ARM_REG_SP,
       13, 0, 3));
 }

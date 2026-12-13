@@ -52,6 +52,7 @@ TESTLIST_BEGIN (arm64writer)
   TESTENTRY (eor_reg_reg_imm)
   TESTENTRY (tst_reg_imm)
   TESTENTRY (cmp_reg_reg)
+  TESTENTRY (mrs_reg_sysreg)
 
   TESTENTRY (call_reg)
 
@@ -568,6 +569,29 @@ TESTCASE (cmp_reg_reg)
 {
   gum_arm64_writer_put_cmp_reg_reg (&fixture->aw, ARM64_REG_X3, ARM64_REG_X5);
   assert_output_n_equals (0, 0xeb05007f);
+}
+
+TESTCASE (mrs_reg_sysreg)
+{
+  g_assert_true (gum_arm64_writer_put_mrs (&fixture->aw, ARM64_REG_X0,
+      GUM_ARM64_SYSREG_TPIDR_EL0));
+  assert_output_n_equals (0, 0xd53bd040);
+
+  g_assert_true (gum_arm64_writer_put_mrs (&fixture->aw, ARM64_REG_X3,
+      GUM_ARM64_SYSREG_TPIDRRO_EL0));
+  assert_output_n_equals (1, 0xd53bd063);
+
+  g_assert_true (gum_arm64_writer_put_mrs (&fixture->aw, ARM64_REG_X0,
+      GUM_ARM64_SYSREG (3, 0, 13, 0, 4)));
+  assert_output_n_equals (2, 0xd538d080);
+
+  g_assert_true (gum_arm64_writer_put_mrs (&fixture->aw, ARM64_REG_X0,
+      GUM_ARM64_SYSREG (3, 4, 13, 0, 2)));
+  assert_output_n_equals (3, 0xd53cd040);
+
+  g_assert_true (gum_arm64_writer_put_mrs (&fixture->aw, ARM64_REG_X17,
+      GUM_ARM64_SYSREG (3, 0, 4, 1, 0)));
+  assert_output_n_equals (4, 0xd5384111);
 }
 
 TESTCASE (reference_log)
