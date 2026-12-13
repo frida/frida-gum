@@ -15,6 +15,7 @@
 #define GUM_STALKER_UNLOCK(o) g_mutex_unlock (&(o)->mutex)
 
 #define GUM_EXEC_CTX_SLOT_MAX_CELLS 3
+#define GUM_THREAD_CELL_MAX_HOPS 2
 
 G_BEGIN_DECLS
 
@@ -70,6 +71,13 @@ struct _GumThreadCellLayout
 #ifdef HAVE_QNX
   guint32 cpupage;
 #endif
+#ifdef G_OS_NONE
+  guint32 anchor;
+  guint32 n_hops;
+  guint64 anchor_value;
+  guint64 anchor_clear_bits;
+  gint32 hops[GUM_THREAD_CELL_MAX_HOPS];
+#endif
 };
 
 struct _GumThreadCell
@@ -86,6 +94,9 @@ struct _GumExecCtxSlot
   guint n_cells;
   gboolean has_layout;
   GumThreadCell cells[GUM_EXEC_CTX_SLOT_MAX_CELLS];
+#ifdef G_OS_NONE
+  const gchar * obstacle;
+#endif
 };
 
 G_END_DECLS
@@ -113,6 +124,10 @@ G_GNUC_INTERNAL void _gum_exec_ctx_slot_set_value (const GumExecCtxSlot * self,
     guint cell, gpointer value);
 G_GNUC_INTERNAL gpointer _gum_exec_ctx_slot_get_value (
     const GumExecCtxSlot * self, guint cell);
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
+G_GNUC_INTERNAL gboolean _gum_exec_ctx_slot_check_layout (
+    const GumExecCtxSlot * self, GError ** error);
+#endif
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
 G_GNUC_INTERNAL gboolean _gum_exec_ctx_slot_attach (
     const GumExecCtxSlot * self);
@@ -168,6 +183,10 @@ G_GNUC_INTERNAL const guint8 * _gum_stalker_get_thread_pointer (void);
 #endif
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
 G_GNUC_INTERNAL gboolean _gum_stalker_can_use_thread_cell (
+    const GumThreadCellLayout * layout);
+#endif
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
+G_GNUC_INTERNAL const gchar * _gum_stalker_explain_unusable_thread_cell (
     const GumThreadCellLayout * layout);
 #endif
 G_GNUC_INTERNAL gpointer _gum_stalker_toggle_thread_cell_mask (gpointer value);
