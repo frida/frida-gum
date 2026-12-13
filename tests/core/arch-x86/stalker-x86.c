@@ -328,6 +328,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (run_on_thread_current_sync)
     TESTENTRY (run_on_thread_other)
     TESTENTRY (run_on_thread_other_sync)
+    TESTENTRY (unfollow_should_not_target_run_on_thread_in_progress)
     TESTENTRY (unfollow_should_cancel_follow_queued_behind_run_on_thread)
     TESTENTRY (unfollow_should_leave_lone_run_on_thread_alone)
     TESTENTRY (unfollow_should_not_target_pending_run_on_thread)
@@ -335,6 +336,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (unfollow_should_leave_lone_pending_run_alone)
     TESTENTRY (unfollow_should_keep_run_stacked_on_pending_follow)
     TESTENTRY (run_on_thread_should_keep_follow_attached)
+    TESTENTRY (run_on_thread_should_not_disturb_followed_thread)
   TESTGROUP_END ()
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
@@ -14838,6 +14840,33 @@ sleeping_dummy (gpointer data)
   return NULL;
 }
 
+TESTCASE (unfollow_should_not_target_run_on_thread_in_progress)
+{
+  WaitLoop loop;
+  GThread * thread;
+  BlockingRun run;
+  guint i;
+
+  start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
+
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+
+  blocking_run_init (&run);
+  blocking_run_start (&run, fixture->stalker, loop.thread_id);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+  blocking_run_release (&run);
+  drain_contexts (fixture->stalker, &loop);
+  g_assert_cmpint (g_atomic_int_get (&run.runs), ==, 1);
+
+  stop_looping_thread (&loop, thread);
+  blocking_run_clear (&run);
+}
+
 TESTCASE (unfollow_should_cancel_follow_queued_behind_run_on_thread)
 {
   WaitLoop loop;
@@ -15179,6 +15208,36 @@ query_following (const GumCpuContext * cpu_context,
   FollowingQuery * query = user_data;
 
   query->following = gum_stalker_is_following_me (query->stalker);
+}
+
+TESTCASE (run_on_thread_should_not_disturb_followed_thread)
+{
+  WaitLoop loop;
+  GThread * thread;
+  volatile gint runs;
+  guint i;
+
+  start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
+
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+
+  runs = 0;
+  for (i = 0; i != 500; i++)
+  {
+    g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+        loop.thread_id, count_run, (gpointer) &runs));
+  }
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+  drain_contexts (fixture->stalker, &loop);
+  g_assert_cmpint (g_atomic_int_get (&runs), ==, 500);
+
+  stop_looping_thread (&loop, thread);
 }
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
