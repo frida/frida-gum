@@ -3112,7 +3112,7 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
       GUM_ARG_ADDRESS, GUM_ADDRESS (data));
 
   gum_arm_writer_put_call_address_with_arguments (cw,
-      GUM_ADDRESS (gum_exec_ctx_unfollow), 2,
+      GUM_ADDRESS (gum_exec_ctx_retire), 2,
       GUM_ARG_ADDRESS, GUM_ADDRESS (ctx),
       GUM_ARG_ADDRESS, GUM_ADDRESS (pc));
 
