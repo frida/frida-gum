@@ -20,6 +20,13 @@
 # pragma GCC diagnostic ignored "-Warray-bounds"
 #endif
 
+#ifndef CONTEXT_EXCEPTION_REQUEST
+# define CONTEXT_EXCEPTION_ACTIVE    0x08000000
+# define CONTEXT_SERVICE_ACTIVE      0x10000000
+# define CONTEXT_EXCEPTION_REQUEST   0x40000000
+# define CONTEXT_EXCEPTION_REPORTING 0x80000000
+#endif
+
 typedef enum {
   GUM_THREAD_QUERY_BASIC_INFORMATION,
   GUM_THREAD_QUERY_SET_WIN32_START_ADDRESS = 9,
@@ -153,9 +160,10 @@ struct _GumSetHardwareWatchpointContext
 
 static void gum_deinit_libc_module (void);
 #if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
-static gboolean gum_windows_wait_for_thread_to_leave_transition (
-    HANDLE thread, CONTEXT * context);
+static gboolean gum_windows_get_modifiable_thread_context (HANDLE thread,
+    CONTEXT * context);
 static DWORD gum_windows_query_wow64_transition (void);
+static gboolean gum_windows_context_is_inside_wow64 (const CONTEXT * context);
 #endif
 static GumSystemProcessInformation * gum_windows_query_processes (void);
 static const GumSystemProcessInformation * gum_windows_find_current_process (
@@ -348,11 +356,11 @@ gum_process_modify_thread (GumThreadId thread_id,
 
   context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER |
       CONTEXT_FLOATING_POINT;
-  if (!GetThreadContext (thread, &context))
-    goto beach;
-
 #if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
-  if (!gum_windows_wait_for_thread_to_leave_transition (thread, &context))
+  if (!gum_windows_get_modifiable_thread_context (thread, &context))
+    goto beach;
+#else
+  if (!GetThreadContext (thread, &context))
     goto beach;
 #endif
 
@@ -381,28 +389,36 @@ beach:
 #if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
 
 static gboolean
-gum_windows_wait_for_thread_to_leave_transition (HANDLE thread,
-                                                 CONTEXT * context)
+gum_windows_get_modifiable_thread_context (HANDLE thread,
+                                           CONTEXT * context)
 {
   DWORD transition, context_flags;
 
   transition = gum_windows_query_wow64_transition ();
   context_flags = context->ContextFlags;
 
-  while (context->Eip == transition)
+  while (TRUE)
   {
+    context->ContextFlags = context_flags | CONTEXT_EXCEPTION_REQUEST;
+    if (!GetThreadContext (thread, context))
+      return FALSE;
+
+    if (context->Eip != transition &&
+        !gum_windows_context_is_inside_wow64 (context))
+    {
+      break;
+    }
+
     if (ResumeThread (thread) == (DWORD) -1)
       return FALSE;
 
-    SwitchToThread ();
+    Sleep (1);
 
     if (SuspendThread (thread) == (DWORD) -1)
       return FALSE;
-
-    context->ContextFlags = context_flags;
-    if (!GetThreadContext (thread, context))
-      return FALSE;
   }
+
+  context->ContextFlags = context_flags;
 
   return TRUE;
 }
@@ -426,6 +442,16 @@ gum_windows_query_wow64_transition (void)
   }
 
   return (DWORD) (cached_result - 1);
+}
+
+static gboolean
+gum_windows_context_is_inside_wow64 (const CONTEXT * context)
+{
+  const DWORD state_flags = CONTEXT_EXCEPTION_REPORTING |
+      CONTEXT_SERVICE_ACTIVE | CONTEXT_EXCEPTION_ACTIVE;
+
+  return (context->ContextFlags & state_flags) ==
+      (CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE);
 }
 
 #endif
