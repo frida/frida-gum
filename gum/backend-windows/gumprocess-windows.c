@@ -152,6 +152,11 @@ struct _GumSetHardwareWatchpointContext
 };
 
 static void gum_deinit_libc_module (void);
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+static gboolean gum_windows_wait_for_thread_to_leave_transition (
+    HANDLE thread, CONTEXT * context);
+static DWORD gum_windows_query_wow64_transition (void);
+#endif
 static GumSystemProcessInformation * gum_windows_query_processes (void);
 static const GumSystemProcessInformation * gum_windows_find_current_process (
     const GumSystemProcessInformation * processes);
@@ -346,6 +351,11 @@ gum_process_modify_thread (GumThreadId thread_id,
   if (!GetThreadContext (thread, &context))
     goto beach;
 
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+  if (!gum_windows_wait_for_thread_to_leave_transition (thread, &context))
+    goto beach;
+#endif
+
   gum_windows_parse_context (&context, &cpu_context);
 #if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
   cpu_context.xmm = (GumX86VectorReg *) &context.Xmm0;
@@ -367,6 +377,58 @@ beach:
 
   return success;
 }
+
+#if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+
+static gboolean
+gum_windows_wait_for_thread_to_leave_transition (HANDLE thread,
+                                                 CONTEXT * context)
+{
+  DWORD transition, context_flags;
+
+  transition = gum_windows_query_wow64_transition ();
+  context_flags = context->ContextFlags;
+
+  while (context->Eip == transition)
+  {
+    if (ResumeThread (thread) == (DWORD) -1)
+      return FALSE;
+
+    SwitchToThread ();
+
+    if (SuspendThread (thread) == (DWORD) -1)
+      return FALSE;
+
+    context->ContextFlags = context_flags;
+    if (!GetThreadContext (thread, context))
+      return FALSE;
+  }
+
+  return TRUE;
+}
+
+static DWORD
+gum_windows_query_wow64_transition (void)
+{
+  static gsize cached_result = 0;
+
+  if (g_once_init_enter (&cached_result))
+  {
+    const gpointer * slot;
+    DWORD transition = 0;
+
+    slot = GUM_FUNCPTR_TO_POINTER (GetProcAddress (
+        GetModuleHandleW (L"ntdll.dll"), "Wow64Transition"));
+    if (slot != NULL)
+      transition = (DWORD) GPOINTER_TO_SIZE (*slot);
+
+    g_once_init_leave (&cached_result, (gsize) transition + 1);
+  }
+
+  return (DWORD) (cached_result - 1);
+}
+
+#endif
 
 void
 _gum_process_enumerate_threads (GumFoundThreadFunc func,
