@@ -450,9 +450,6 @@ static void gum_exec_ctx_leave (GumExecCtx * ctx);
 #endif
 #ifdef HAVE_WINDOWS
 static gboolean gum_is_probably_in_system_call (const guint8 * pc);
-# if GLIB_SIZEOF_VOID_P == 4
-static gboolean gum_follows_wow64_transition_call (const guint8 * pc);
-# endif
 static gboolean gum_exec_ctx_deploy_breakpoint (GumExecCtx * ctx,
     const guint8 * pc);
 #endif
@@ -1840,41 +1837,9 @@ gum_is_probably_in_system_call (const guint8 * pc)
 # else
   return ((pc[0] == 0xc2 || pc[0] == 0xc3) &&
           pc[-2] == 0xff && (pc[-1] & 0xf8) == 0xd0) ||
-      gum_follows_wow64_transition_call (pc);
+      _gum_windows_follows_wow64_transition_call (pc);
 # endif
 }
-
-# if GLIB_SIZEOF_VOID_P == 4
-
-static gboolean
-gum_follows_wow64_transition_call (const guint8 * pc)
-{
-  static const guint8 wow64_transition_call[] =
-      { 0x64, 0xff, 0x15, 0xc0, 0x00, 0x00, 0x00 };
-  GumPageProtection prot;
-  guint i;
-
-  if (GPOINTER_TO_SIZE (pc) % gum_query_page_size () <
-          sizeof (wow64_transition_call) &&
-      !(gum_memory_query_protection (pc - sizeof (wow64_transition_call),
-          &prot) && (prot & GUM_PAGE_READ) != 0))
-  {
-    return FALSE;
-  }
-
-  for (i = 1; i <= sizeof (wow64_transition_call); i++)
-  {
-    if (*(pc - i) !=
-        wow64_transition_call[sizeof (wow64_transition_call) - i])
-    {
-      return FALSE;
-    }
-  }
-
-  return TRUE;
-}
-
-# endif
 
 static gboolean
 gum_exec_ctx_deploy_breakpoint (GumExecCtx * ctx,

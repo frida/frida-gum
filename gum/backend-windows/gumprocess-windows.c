@@ -454,6 +454,34 @@ gum_windows_context_is_inside_wow64 (const CONTEXT * context)
       (CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE);
 }
 
+gboolean
+_gum_windows_follows_wow64_transition_call (const guint8 * pc)
+{
+  static const guint8 wow64_transition_call[] =
+      { 0x64, 0xff, 0x15, 0xc0, 0x00, 0x00, 0x00 };
+  GumPageProtection prot;
+  guint i;
+
+  if (GPOINTER_TO_SIZE (pc) % gum_query_page_size () <
+          sizeof (wow64_transition_call) &&
+      !(gum_memory_query_protection (pc - sizeof (wow64_transition_call),
+          &prot) && (prot & GUM_PAGE_READ) != 0))
+  {
+    return FALSE;
+  }
+
+  for (i = 1; i <= sizeof (wow64_transition_call); i++)
+  {
+    if (*(pc - i) !=
+        wow64_transition_call[sizeof (wow64_transition_call) - i])
+    {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
 #endif
 
 void

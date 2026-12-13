@@ -22,6 +22,10 @@ G_GNUC_INTERNAL void _gum_process_enumerate_ranges (GumPageProtection prot,
 
 #ifdef HAVE_WINDOWS
 G_GNUC_INTERNAL gboolean _gum_windows_is_win7_wow64 (void);
+# if defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+G_GNUC_INTERNAL gboolean _gum_windows_follows_wow64_transition_call (
+    const guint8 * pc);
+# endif
 #else
 # define _gum_windows_is_win7_wow64() FALSE
 #endif
