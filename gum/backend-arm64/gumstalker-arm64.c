@@ -103,7 +103,6 @@
 typedef enum _GumSuccession GumSuccession;
 typedef struct _GumInfectContext GumInfectContext;
 typedef struct _GumDisinfectContext GumDisinfectContext;
-typedef struct _GumRunRequest GumRunRequest;
 typedef struct _GumActivation GumActivation;
 typedef struct _GumCallProbe GumCallProbe;
 
@@ -162,13 +161,6 @@ struct _GumDisinfectContext
 {
   GumExecCtx * exec_ctx;
   gboolean success;
-};
-
-struct _GumRunRequest
-{
-  GumStalker * stalker;
-  GumStalkerRunOnThreadFunc func;
-  gpointer data;
 };
 
 struct _GumActivation
@@ -440,8 +432,11 @@ static gboolean gum_exec_ctx_is_following (GumExecCtx * ctx);
 static GumCallProbe * gum_call_probe_ref (GumCallProbe * probe);
 static void gum_call_probe_unref (GumCallProbe * probe);
 
-static void gum_stalker_hijack_for_run (GumThreadId thread_id,
+static void gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
+    GumStalkerRunOnThreadFunc func, gpointer data);
+static void gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
+static void gum_exec_ctx_retire_run (GumExecCtx * ctx);
 
 static GumExecCtx * gum_stalker_create_exec_ctx (GumStalker * self,
     GumThreadId thread_id, GumExecCtxPurpose purpose,
@@ -2111,46 +2106,36 @@ _gum_stalker_run_on_thread (GumStalker * self,
                             GumStalkerRunOnThreadFunc func,
                             gpointer data)
 {
-  GumRunRequest request;
-
-  request.stalker = self;
-  request.func = func;
-  request.data = data;
-
-  return gum_process_modify_thread (thread_id, gum_stalker_hijack_for_run,
-      &request, GUM_MODIFY_THREAD_FLAGS_NONE);
-}
-
-static void
-gum_stalker_hijack_for_run (GumThreadId thread_id,
-                            GumCpuContext * cpu_context,
-                            gpointer user_data)
-{
-  GumRunRequest * request = user_data;
-  GumStalker * self = request->stalker;
   GumExecCtx * ctx;
-  GumAddress pc;
-  GumArm64Writer cw;
-  GumAddress cpu_context_copy;
 
   ctx = gum_stalker_create_exec_ctx (self, thread_id,
       GUM_EXEC_CTX_FOR_RUN_ON_THREAD, NULL, NULL);
-  gum_exec_ctx_seed_scratch_shadow (ctx,
-      &cpu_context->x[GUM_SCRATCH_REG_BOTTOM - ARM64_REG_X0]);
+  gum_exec_ctx_write_run_thunk (ctx, func, data);
 
-  pc = gum_strip_code_address (cpu_context->pc);
+  if (!gum_process_modify_thread (thread_id, gum_exec_ctx_hijack_for_run, ctx,
+      GUM_MODIFY_THREAD_FLAGS_NONE))
+  {
+    gum_stalker_destroy_exec_ctx (self, ctx);
+    return FALSE;
+  }
 
-  _gum_stalker_thaw (self, ctx->thunks, self->thunks_size);
+  return TRUE;
+}
+
+static void
+gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
+                              GumStalkerRunOnThreadFunc func,
+                              gpointer data)
+{
+  GumStalker * stalker = ctx->stalker;
+  GumArm64Writer cw;
+
+  _gum_stalker_thaw (stalker, ctx->thunks, stalker->thunks_size);
   gum_arm64_writer_init (&cw, NULL);
   gum_reset_code_writer (&cw, ctx->infect_thunk, ctx->thunks_writable_delta,
       NULL);
 
-  cpu_context_copy = cw.pc;
-  gum_arm64_writer_put_bytes (&cw, (guint8 *) cpu_context,
-      sizeof (GumCpuContext));
-
   ctx->infect_body = cw.pc;
-
 #ifdef HAVE_PTRAUTH
   ctx->infect_body = GPOINTER_TO_SIZE (ptrauth_sign_unauthenticated (
       GSIZE_TO_POINTER (ctx->infect_body),
@@ -2160,14 +2145,13 @@ gum_stalker_hijack_for_run (GumThreadId thread_id,
   gum_exec_ctx_write_thunk_prolog (ctx, &cw);
 
   gum_arm64_writer_put_call_address_with_arguments (&cw,
-      GUM_ADDRESS (request->func), 2,
-      GUM_ARG_ADDRESS, cpu_context_copy,
-      GUM_ARG_ADDRESS, GUM_ADDRESS (request->data));
+      GUM_ADDRESS (func), 2,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (&ctx->interrupted_context),
+      GUM_ARG_ADDRESS, GUM_ADDRESS (data));
 
   gum_arm64_writer_put_call_address_with_arguments (&cw,
-      GUM_ADDRESS (gum_exec_ctx_retire), 2,
-      GUM_ARG_ADDRESS, GUM_ADDRESS (ctx),
-      GUM_ARG_ADDRESS, pc);
+      GUM_ADDRESS (gum_exec_ctx_retire_run), 1,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (ctx));
 
   gum_exec_ctx_write_thunk_epilog (ctx, &cw);
 
@@ -2187,10 +2171,31 @@ gum_stalker_hijack_for_run (GumThreadId thread_id,
   gum_arm64_writer_put_br_reg_no_auth (&cw, ARM64_REG_X17);
 
   gum_arm64_writer_flush (&cw);
-  _gum_stalker_freeze (self, ctx->infect_thunk, gum_arm64_writer_offset (&cw));
+  _gum_stalker_freeze (stalker, ctx->infect_thunk,
+      gum_arm64_writer_offset (&cw));
   gum_arm64_writer_clear (&cw);
+}
+
+static void
+gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
+                             GumCpuContext * cpu_context,
+                             gpointer user_data)
+{
+  GumExecCtx * ctx = user_data;
+
+  gum_exec_ctx_seed_scratch_shadow (ctx,
+      &cpu_context->x[GUM_SCRATCH_REG_BOTTOM - ARM64_REG_X0]);
+  ctx->interrupted_context = *cpu_context;
+  ctx->departure_target =
+      GSIZE_TO_POINTER (gum_strip_code_address (cpu_context->pc));
 
   cpu_context->pc = ctx->infect_body;
+}
+
+static void
+gum_exec_ctx_retire_run (GumExecCtx * ctx)
+{
+  gum_exec_ctx_retire (ctx, ctx->departure_target);
 }
 
 static GumExecCtx *

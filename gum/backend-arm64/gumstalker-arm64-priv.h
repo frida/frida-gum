@@ -194,6 +194,7 @@ struct _GumExecCtx
   gpointer departure_thunk;
   gpointer infect_thunk;
   GumAddress infect_body;
+  GumCpuContext interrupted_context;
 
   /*
    * Stalker for AArch64 no longer makes use of a shadow stack for handling
