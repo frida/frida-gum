@@ -863,9 +863,14 @@ static gboolean gum_stalker_on_exception (GumExceptionDetails * details,
     gpointer user_data);
 static GumExecCtx * gum_stalker_find_exec_ctx_by_breakpoint (
     GumStalker * self, GumThreadId thread_id, GumNativeRegisterValue pc);
+# if GLIB_SIZEOF_VOID_P == 8
+static void gum_set_current_thread_debug_registers (const CONTEXT * tc);
+# endif
 static void gum_enable_hardware_breakpoint (GumNativeRegisterValue * dr7_reg,
     guint index);
-# if GLIB_SIZEOF_VOID_P == 4
+# if GLIB_SIZEOF_VOID_P == 8
+static gboolean gum_continue_ignores_debug_registers (void);
+# else
 static void gum_collect_export (GArray * impls, const WCHAR * module_name,
     const gchar * export_name);
 static void gum_collect_export_by_handle (GArray * impls,
@@ -1048,7 +1053,10 @@ gum_stalker_init (GumStalker * self)
   self->exceptor = gum_exceptor_obtain ();
   gum_exceptor_add (self->exceptor, gum_stalker_on_exception, self);
 
-# if GLIB_SIZEOF_VOID_P == 4
+# if GLIB_SIZEOF_VOID_P == 8
+  self->continue_ignores_debug_registers =
+      gum_continue_ignores_debug_registers ();
+# else
   {
     HMODULE ntmod, usermod;
     MODULEINFO mi;
@@ -9439,6 +9447,10 @@ gum_stalker_on_exception (GumExceptionDetails * details,
   {
     tc->Dr0 = pending_ctx->previous_dr0;
     tc->Dr7 = pending_ctx->previous_dr7;
+# if GLIB_SIZEOF_VOID_P == 8
+    if (self->continue_ignores_debug_registers)
+      gum_set_current_thread_debug_registers (tc);
+# endif
 
     pending_ctx->previous_pc = 0;
 
@@ -9544,6 +9556,32 @@ gum_stalker_find_exec_ctx_by_breakpoint (GumStalker * self,
   return ctx;
 }
 
+# if GLIB_SIZEOF_VOID_P == 8
+
+static void
+gum_set_current_thread_debug_registers (const CONTEXT * tc)
+{
+#ifdef _MSC_VER
+  __declspec (align (64))
+#endif
+      CONTEXT dc
+#ifndef _MSC_VER
+        __attribute__ ((aligned (64)))
+#endif
+        = { 0, };
+
+  dc.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+  dc.Dr0 = tc->Dr0;
+  dc.Dr1 = tc->Dr1;
+  dc.Dr2 = tc->Dr2;
+  dc.Dr3 = tc->Dr3;
+  dc.Dr7 = tc->Dr7;
+
+  SetThreadContext (GetCurrentThread (), &dc);
+}
+
+# endif
+
 static void
 gum_enable_hardware_breakpoint (GumNativeRegisterValue * dr7_reg,
                                 guint index)
@@ -9555,7 +9593,25 @@ gum_enable_hardware_breakpoint (GumNativeRegisterValue * dr7_reg,
   *dr7_reg |= (GumNativeRegisterValue) (1 << (2 * index));
 }
 
-# if GLIB_SIZEOF_VOID_P == 4
+# if GLIB_SIZEOF_VOID_P == 8
+
+static gboolean
+gum_continue_ignores_debug_registers (void)
+{
+  NTSTATUS (WINAPI * rtl_get_version) (PRTL_OSVERSIONINFOW info);
+  RTL_OSVERSIONINFOW info = { 0, };
+
+  rtl_get_version = (NTSTATUS (WINAPI *) (PRTL_OSVERSIONINFOW))
+      GetProcAddress (GetModuleHandleW (L"ntdll.dll"), "RtlGetVersion");
+
+  info.dwOSVersionInfoSize = sizeof (info);
+  rtl_get_version (&info);
+
+  return info.dwMajorVersion < 6 ||
+      (info.dwMajorVersion == 6 && info.dwMinorVersion < 2);
+}
+
+# else
 
 static void
 gum_collect_export (GArray * impls,

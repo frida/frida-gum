@@ -170,7 +170,9 @@ struct _GumStalker
 
 #ifdef HAVE_WINDOWS
   GumExceptor * exceptor;
-# if GLIB_SIZEOF_VOID_P == 4
+# if GLIB_SIZEOF_VOID_P == 8
+  gboolean continue_ignores_debug_registers;
+# else
   gpointer user32_start, user32_end;
   gpointer ki_user_callback_dispatcher_impl;
   GArray * wow_transition_impls;
