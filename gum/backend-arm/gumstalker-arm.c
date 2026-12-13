@@ -310,6 +310,12 @@ enum _GumExecCtxState
   GUM_EXEC_CTX_DESTROY_PENDING
 };
 
+enum _GumExecCtxPurpose
+{
+  GUM_EXEC_CTX_FOR_FOLLOW,
+  GUM_EXEC_CTX_FOR_RUN_ON_THREAD
+};
+
 struct _GumExecFrame
 {
   gpointer real_address;
@@ -530,8 +536,8 @@ static GumCallProbe * gum_call_probe_ref (GumCallProbe * probe);
 static void gum_call_probe_unref (GumCallProbe * probe);
 
 static GumExecCtx * gum_stalker_create_exec_ctx (GumStalker * self,
-    GumThreadId thread_id, GumStalkerTransformer * transformer,
-    GumEventSink * sink);
+    GumThreadId thread_id, GumExecCtxPurpose purpose,
+    GumStalkerTransformer * transformer, GumEventSink * sink);
 static void gum_stalker_destroy_exec_ctx (GumStalker * self, GumExecCtx * ctx);
 static void gum_stalker_attach_exec_ctx (GumExecCtx * ctx);
 static void gum_stalker_detach_exec_ctx (void);
@@ -2203,7 +2209,7 @@ _gum_stalker_do_follow_me (GumStalker * self,
   gpointer code_address;
 
   ctx = gum_stalker_create_exec_ctx (self, gum_process_get_current_thread_id (),
-      transformer, sink);
+      GUM_EXEC_CTX_FOR_FOLLOW, transformer, sink);
   gum_exec_ctx_seed_scratch_shadow (ctx, scratch_values);
   gum_stalker_attach_exec_ctx (ctx);
 
@@ -2282,8 +2288,8 @@ gum_stalker_follow (GumStalker * self,
   {
     GumInfectContext ctx;
 
-    ctx.exec_ctx = gum_stalker_create_exec_ctx (self, thread_id, transformer,
-        sink);
+    ctx.exec_ctx = gum_stalker_create_exec_ctx (self, thread_id,
+        GUM_EXEC_CTX_FOR_FOLLOW, transformer, sink);
 
     if (gum_stalker_queue_behind_departing_exec_ctx (self, ctx.exec_ctx))
       return;
@@ -2324,7 +2330,8 @@ gum_stalker_unfollow_exec_ctx (GumStalker * self,
       GUM_EXEC_CTX_UNFOLLOW_PENDING))
     return;
 
-  if (!gum_exec_ctx_has_executed (ctx))
+  if (ctx->purpose == GUM_EXEC_CTX_FOR_FOLLOW &&
+      !gum_exec_ctx_has_executed (ctx))
   {
     GumDisinfectContext dc;
 
@@ -3085,7 +3092,8 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
   GumArmWriter * cw;
   GumAddress cpu_context_copy, infect_body;
 
-  ctx = gum_stalker_create_exec_ctx (self, thread_id, NULL, NULL);
+  ctx = gum_stalker_create_exec_ctx (self, thread_id,
+      GUM_EXEC_CTX_FOR_RUN_ON_THREAD, NULL, NULL);
   gum_exec_ctx_seed_scratch_shadow_from_cpu_context (ctx, cpu_context);
 
   if ((cpu_context->cpsr & GUM_PSR_T_BIT) == 0)
@@ -3133,10 +3141,13 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
 static GumExecCtx *
 gum_stalker_create_exec_ctx (GumStalker * self,
                              GumThreadId thread_id,
+                             GumExecCtxPurpose purpose,
                              GumStalkerTransformer * transformer,
                              GumEventSink * sink)
 {
   GumExecCtx * ctx = gum_exec_ctx_new (self, thread_id, transformer, sink);
+
+  ctx->purpose = purpose;
 
   GUM_STALKER_LOCK (self);
   self->contexts = g_slist_prepend (self->contexts, ctx);
@@ -3385,6 +3396,7 @@ gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
     GumExecCtx * candidate = cur->data;
 
     if (candidate->thread_id == thread_id &&
+        candidate->purpose == GUM_EXEC_CTX_FOR_FOLLOW &&
         g_atomic_int_get (&candidate->state) < GUM_EXEC_CTX_DESTROY_PENDING)
     {
       ctx = candidate;

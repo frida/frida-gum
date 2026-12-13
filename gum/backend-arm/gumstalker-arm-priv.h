@@ -71,6 +71,7 @@ G_BEGIN_DECLS
 typedef struct _GumExecCtxFrame GumExecCtxFrame;
 typedef struct _GumExecFrame GumExecFrame;
 typedef struct _GumCacheImageStubTemplates GumCacheImageStubTemplates;
+typedef guint GumExecCtxPurpose;
 typedef enum _GumThumbStubState GumThumbStubState;
 
 struct _GumStalker
@@ -150,6 +151,7 @@ struct _GumExecCtx
 
   GumStalker * stalker;
   GumThreadId thread_id;
+  GumExecCtxPurpose purpose;
 
   GumStalkerTransformer * transformer;
   GumCodeStore * store;
