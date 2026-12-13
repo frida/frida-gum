@@ -525,7 +525,7 @@ gum_link_map_get_bias (const struct link_map * lm,
   }
 #endif
 
-  return lm->l_addr;
+  return GUM_ADDRESS (lm->l_addr);
 }
 
 static gboolean
