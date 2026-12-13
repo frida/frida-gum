@@ -7219,8 +7219,9 @@ TESTCASE (follow_with_js_transform_accepts_undeclared_region_if_marked)
 
   cache_workload_init (&workload);
 
-  follow_options = g_strdup_printf (CACHE_JS_COUNTER_FOLLOW_OPTIONS_TEMPLATE,
-      "iterator.markUncacheable();", "");
+  follow_options = g_strdup_printf (CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE,
+      "iterator.markUncacheable();" CACHE_JS_COUNTER_INCREMENT,
+      "key: 'counter'");
   for (i = 0; i != G_N_ELEMENTS (runs); i++)
     run_js_cache_workload (fixture, &workload, follow_options, NULL, &runs[i]);
   g_free (follow_options);
