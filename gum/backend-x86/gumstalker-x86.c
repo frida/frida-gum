@@ -1864,8 +1864,8 @@ gum_exec_ctx_deploy_breakpoint (GumExecCtx * ctx,
   gboolean deployed = FALSE;
   HANDLE thread;
 
-  thread = OpenThread (THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE,
-      ctx->thread_id);
+  thread = OpenThread (THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT |
+      THREAD_SET_CONTEXT, FALSE, ctx->thread_id);
   if (thread != NULL)
   {
 #ifdef _MSC_VER
@@ -1918,8 +1918,8 @@ gum_stalker_disinfect (GumThreadId thread_id,
   {
     HANDLE thread;
 
-    thread = OpenThread (THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE,
-        thread_id);
+    thread = OpenThread (THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT |
+        THREAD_SET_CONTEXT, FALSE, thread_id);
     if (thread != NULL)
     {
 #ifdef _MSC_VER
