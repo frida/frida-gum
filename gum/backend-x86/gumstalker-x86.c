@@ -442,6 +442,12 @@ static void gum_exec_ctx_write_unattached_prolog (GumExecCtx * ctx,
 static void gum_exec_ctx_attach_or_leave (GumExecCtx * ctx);
 static void gum_exec_ctx_leave (GumExecCtx * ctx);
 #endif
+#ifdef HAVE_WINDOWS
+static gboolean gum_is_probably_in_system_call (const guint8 * pc);
+# if GLIB_SIZEOF_VOID_P == 4
+static gboolean gum_follows_wow64_transition_call (const guint8 * pc);
+# endif
+#endif
 static void gum_stalker_disinfect (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
 static void gum_exec_ctx_request_departure (GumExecCtx * ctx);
@@ -1700,56 +1706,45 @@ gum_stalker_infect (GumThreadId thread_id,
   ctx->sink_started = TRUE;
 
 #ifdef HAVE_WINDOWS
+  if (gum_is_probably_in_system_call (pc))
   {
-    gboolean probably_in_syscall;
+    gboolean breakpoint_deployed = FALSE;
+    HANDLE thread;
 
-    probably_in_syscall =
-# if GLIB_SIZEOF_VOID_P == 8
-        pc[0] == 0xc3 && pc[-2] == 0x0f && pc[-1] == 0x05;
-# else
-        (pc[0] == 0xc2 || pc[0] == 0xc3) &&
-            pc[-2] == 0xff && (pc[-1] & 0xf8) == 0xd0;
-# endif
-    if (probably_in_syscall)
+    thread = OpenThread (THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE,
+        thread_id);
+    if (thread != NULL)
     {
-      gboolean breakpoint_deployed = FALSE;
-      HANDLE thread;
-
-      thread = OpenThread (THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE,
-          thread_id);
-      if (thread != NULL)
-      {
 #ifdef _MSC_VER
-        __declspec (align (64))
+      __declspec (align (64))
 #endif
-            CONTEXT tc
+          CONTEXT tc
 #ifndef _MSC_VER
-              __attribute__ ((aligned (64)))
+            __attribute__ ((aligned (64)))
 #endif
-              = { 0, };
+            = { 0, };
 
-        tc.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-        if (GetThreadContext (thread, &tc))
-        {
-          ctx->previous_pc = GPOINTER_TO_SIZE (pc);
-          ctx->previous_dr0 = tc.Dr0;
-          ctx->previous_dr7 = tc.Dr7;
+      tc.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+      if (GetThreadContext (thread, &tc))
+      {
+        ctx->previous_pc = GPOINTER_TO_SIZE (pc);
+        ctx->previous_dr0 = tc.Dr0;
+        ctx->previous_dr7 = tc.Dr7;
 
-          tc.Dr0 = GPOINTER_TO_SIZE (pc);
-          tc.Dr7 = 0x00000700;
-          gum_enable_hardware_breakpoint (&tc.Dr7, 0);
+        tc.Dr0 = GPOINTER_TO_SIZE (pc);
+        tc.Dr7 = 0x00000700;
+        gum_enable_hardware_breakpoint (&tc.Dr7, 0);
 
-          breakpoint_deployed = SetThreadContext (thread, &tc);
-        }
-
-        CloseHandle (thread);
+        breakpoint_deployed = SetThreadContext (thread, &tc);
       }
 
-      if (!breakpoint_deployed)
-        infect_context->exec_ctx = ctx;
-
-      return;
+      CloseHandle (thread);
     }
+
+    if (!breakpoint_deployed)
+      infect_context->exec_ctx = ctx;
+
+    return;
   }
 #endif
 
@@ -1842,6 +1837,54 @@ gum_exec_ctx_leave (GumExecCtx * ctx)
 {
   g_atomic_int_set (&ctx->state, GUM_EXEC_CTX_LEAVING);
 }
+
+#endif
+
+#ifdef HAVE_WINDOWS
+
+static gboolean
+gum_is_probably_in_system_call (const guint8 * pc)
+{
+# if GLIB_SIZEOF_VOID_P == 8
+  return pc[0] == 0xc3 && pc[-2] == 0x0f && pc[-1] == 0x05;
+# else
+  return ((pc[0] == 0xc2 || pc[0] == 0xc3) &&
+          pc[-2] == 0xff && (pc[-1] & 0xf8) == 0xd0) ||
+      gum_follows_wow64_transition_call (pc);
+# endif
+}
+
+# if GLIB_SIZEOF_VOID_P == 4
+
+static gboolean
+gum_follows_wow64_transition_call (const guint8 * pc)
+{
+  static const guint8 wow64_transition_call[] =
+      { 0x64, 0xff, 0x15, 0xc0, 0x00, 0x00, 0x00 };
+  GumPageProtection prot;
+  guint i;
+
+  if (GPOINTER_TO_SIZE (pc) % gum_query_page_size () <
+          sizeof (wow64_transition_call) &&
+      !(gum_memory_query_protection (pc - sizeof (wow64_transition_call),
+          &prot) && (prot & GUM_PAGE_READ) != 0))
+  {
+    return FALSE;
+  }
+
+  for (i = 1; i <= sizeof (wow64_transition_call); i++)
+  {
+    if (*(pc - i) !=
+        wow64_transition_call[sizeof (wow64_transition_call) - i])
+    {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+# endif
 
 #endif
 
