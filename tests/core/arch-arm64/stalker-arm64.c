@@ -68,6 +68,15 @@
     (TINY_CODE_RANGE_SIZE + (TINY_CODE_RANGE_SIZE / 2))
 #define DIRECT_BRANCH_REACH (128 * 1024 * 1024)
 #define NEAR_HOLE_DISTANCE (2 * DIRECT_BRANCH_REACH)
+#define REGISTER_PROBE_RUNNING 0
+#define REGISTER_PROBE_GO 1
+#define REGISTER_PROBE_MISMATCHES 2
+#define REGISTER_PROBE_PASSES 3
+#define REGISTER_PROBE_FD 4
+#define REGISTER_PROBE_BUFFER 5
+#define REGISTER_PROBE_N_FLAGS 6
+#define REGISTER_PROBE_NZCV 0xa0000000
+#define REGISTER_PROBE_N_RUNS 100
 #define RELAY_VALUE 1337
 #define RELAY_SLACK_SIZE 64
 #define PAD_FUNC_COUNT 64
@@ -318,6 +327,14 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (unfollow_should_leave_lone_run_on_thread_alone)
     TESTENTRY (unfollow_should_cancel_follow_queued_behind_pending_run)
     TESTENTRY (unfollow_should_leave_lone_pending_run_alone)
+    TESTENTRY (run_on_thread_should_preserve_registers)
+    TESTENTRY (run_on_thread_should_preserve_registers_while_followed)
+#if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+    TESTENTRY (run_on_thread_should_preserve_registers_across_blocking_syscall)
+#endif
+    TESTENTRY (unfollow_should_not_target_run_on_thread_in_progress)
+    TESTENTRY (unfollow_should_not_target_pending_run_on_thread)
+    TESTENTRY (run_on_thread_should_not_wait_for_compiling_target)
   TESTGROUP_END ()
 TESTLIST_END ()
 
@@ -386,6 +403,10 @@ typedef struct _Parking Parking;
 #endif
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _BlockingRun BlockingRun;
+typedef struct _Watchdog Watchdog;
+typedef void (* RegisterProbeFunc) (guint64 * flags);
+typedef struct _RegisterProbe RegisterProbe;
+typedef struct _RegisterSentinel RegisterSentinel;
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef enum _BlockingCallPhase BlockingCallPhase;
 typedef struct _BlockingCallLoop BlockingCallLoop;
@@ -693,6 +714,33 @@ struct _BlockingRun
   gboolean started;
   gboolean released;
   volatile gint runs;
+};
+
+struct _Watchdog
+{
+  GMutex mutex;
+  GCond cond;
+  gboolean stopped;
+  gint64 deadline;
+  GThread * thread;
+};
+
+struct _RegisterProbe
+{
+  gsize page_size;
+  guint8 * code;
+  RegisterProbeFunc probe;
+  GThread * thread;
+  volatile GumThreadId thread_id;
+  gboolean blocking;
+  gint fds[2];
+  guint64 flags[REGISTER_PROBE_N_FLAGS];
+};
+
+struct _RegisterSentinel
+{
+  arm64_reg reg;
+  guint64 value;
 };
 
 enum _BlockingCallPhase
@@ -1104,6 +1152,29 @@ static void blocking_run_clear (BlockingRun * self);
 static void count_run (const GumCpuContext * cpu_context,
     gpointer user_data);
 static void await_run (WaitLoop * loop, volatile gint * runs);
+static void watchdog_start (Watchdog * self, guint seconds);
+static gpointer watchdog_run (gpointer data);
+static void watchdog_stop (Watchdog * self);
+static void register_probe_start (RegisterProbe * self, gboolean blocking);
+static void put_register_probe (GumArm64Writer * cw, gboolean blocking);
+static gboolean register_probe_tracks (const RegisterSentinel * sentinel,
+    gboolean blocking);
+static gpointer register_probe_thread_main (gpointer data);
+static void register_probe_run_callbacks (RegisterProbe * self,
+    GumStalker * stalker);
+static void register_probe_await_passes (RegisterProbe * self, guint n);
+static void register_probe_wake_and_await_pass (RegisterProbe * self);
+static void register_probe_wake (RegisterProbe * self);
+static void register_probe_finish (RegisterProbe * self, GumStalker * stalker);
+
+static const RegisterSentinel register_probe_sentinels[] =
+{
+  { ARM64_REG_X10, G_GUINT64_CONSTANT (0x1010101010101010) },
+  { ARM64_REG_X16, G_GUINT64_CONSTANT (0x1616161616161616) },
+  { ARM64_REG_X17, G_GUINT64_CONSTANT (0x1717171717171717) },
+  { ARM64_REG_X21, G_GUINT64_CONSTANT (0x2121212121212121) },
+  { ARM64_REG_X22, G_GUINT64_CONSTANT (0x2222222222222222) },
+};
 
 static const guint32 flat_code[] = {
     GUINT32_TO_LE (0xcb000000), /* sub w0, w0, w0 */
@@ -11430,6 +11501,33 @@ sleeping_dummy (gpointer data)
   return NULL;
 }
 
+TESTCASE (unfollow_should_not_target_run_on_thread_in_progress)
+{
+  WaitLoop loop;
+  GThread * thread;
+  BlockingRun run;
+  guint i;
+
+  start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
+
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+
+  blocking_run_init (&run);
+  blocking_run_start (&run, fixture->stalker, loop.thread_id);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+  blocking_run_release (&run);
+  drain_contexts (fixture->stalker, &loop);
+  g_assert_cmpint (g_atomic_int_get (&run.runs), ==, 1);
+
+  stop_looping_thread (&loop, thread);
+  blocking_run_clear (&run);
+}
+
 TESTCASE (unfollow_should_cancel_follow_queued_behind_run_on_thread)
 {
   WaitLoop loop;
@@ -11482,6 +11580,33 @@ TESTCASE (unfollow_should_leave_lone_run_on_thread_alone)
 
   stop_looping_thread (&loop, thread);
   blocking_run_clear (&run);
+}
+
+TESTCASE (unfollow_should_not_target_pending_run_on_thread)
+{
+  WaitLoop loop;
+  GThread * thread;
+  volatile gint runs;
+  guint i;
+
+  start_looping_thread (&loop, TEST_WAIT_CONDITION, &thread);
+
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+
+  runs = 0;
+  g_assert_true (gum_stalker_run_on_thread (fixture->stalker, loop.thread_id,
+      count_run, (gpointer) &runs, NULL));
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+  await_run (&loop, &runs);
+  drain_contexts (fixture->stalker, &loop);
+  g_assert_cmpint (g_atomic_int_get (&runs), ==, 1);
+
+  stop_looping_thread (&loop, thread);
 }
 
 TESTCASE (unfollow_should_cancel_follow_queued_behind_pending_run)
@@ -11654,6 +11779,360 @@ await_run (WaitLoop * loop,
   {
     wait_loop_step (loop);
   }
+}
+
+TESTCASE (run_on_thread_should_not_wait_for_compiling_target)
+{
+  WaitLoop loop;
+  GThread * thread;
+  Watchdog watchdog;
+  volatile gint runs;
+  guint i;
+
+  start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
+
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+
+  watchdog_start (&watchdog, 30);
+  runs = 0;
+  for (i = 0; i != 1000; i++)
+  {
+    gum_stalker_invalidate_for_thread (fixture->stalker, loop.thread_id,
+        wait_loop_wait);
+    g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+        loop.thread_id, count_run, (gpointer) &runs));
+  }
+  watchdog_stop (&watchdog);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+  drain_contexts (fixture->stalker, &loop);
+  g_assert_cmpint (g_atomic_int_get (&runs), ==, 1000);
+
+  stop_looping_thread (&loop, thread);
+}
+
+static void
+watchdog_start (Watchdog * self,
+                guint seconds)
+{
+  g_mutex_init (&self->mutex);
+  g_cond_init (&self->cond);
+  self->stopped = FALSE;
+  self->deadline = g_get_monotonic_time () + (seconds * G_USEC_PER_SEC);
+  self->thread = g_thread_new ("watchdog", watchdog_run, self);
+}
+
+static gpointer
+watchdog_run (gpointer data)
+{
+  Watchdog * self = data;
+
+  g_mutex_lock (&self->mutex);
+  while (!self->stopped)
+  {
+    if (!g_cond_wait_until (&self->cond, &self->mutex, self->deadline))
+      g_error ("Watchdog expired");
+  }
+  g_mutex_unlock (&self->mutex);
+
+  return NULL;
+}
+
+static void
+watchdog_stop (Watchdog * self)
+{
+  g_mutex_lock (&self->mutex);
+  self->stopped = TRUE;
+  g_cond_signal (&self->cond);
+  g_mutex_unlock (&self->mutex);
+
+  g_thread_join (self->thread);
+
+  g_cond_clear (&self->cond);
+  g_mutex_clear (&self->mutex);
+}
+
+TESTCASE (run_on_thread_should_preserve_registers)
+{
+  RegisterProbe probe;
+
+  register_probe_start (&probe, FALSE);
+
+  register_probe_run_callbacks (&probe, fixture->stalker);
+
+  register_probe_finish (&probe, fixture->stalker);
+}
+
+TESTCASE (run_on_thread_should_preserve_registers_while_followed)
+{
+  RegisterProbe probe;
+
+  register_probe_start (&probe, FALSE);
+
+  gum_stalker_follow (fixture->stalker, probe.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  register_probe_run_callbacks (&probe, fixture->stalker);
+  gum_stalker_unfollow (fixture->stalker, probe.thread_id);
+
+  register_probe_finish (&probe, fixture->stalker);
+}
+
+#if defined (HAVE_DARWIN) || defined (HAVE_LINUX)
+
+TESTCASE (run_on_thread_should_preserve_registers_across_blocking_syscall)
+{
+  RegisterProbe probe;
+  volatile gint runs;
+  guint i;
+
+  register_probe_start (&probe, TRUE);
+
+  gum_stalker_follow (fixture->stalker, probe.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  register_probe_wake_and_await_pass (&probe);
+
+  runs = 0;
+  for (i = 0; i != 20; i++)
+  {
+    g_usleep (G_USEC_PER_SEC / 50);
+    g_assert_true (gum_stalker_run_on_thread (fixture->stalker,
+        probe.thread_id, count_run, (gpointer) &runs, NULL));
+    register_probe_wake_and_await_pass (&probe);
+    while (g_atomic_int_get (&runs) != (gint) i + 1)
+      g_usleep (1000);
+  }
+  g_assert_cmpuint (probe.flags[REGISTER_PROBE_MISMATCHES], ==, 0);
+
+  gum_stalker_unfollow (fixture->stalker, probe.thread_id);
+
+  register_probe_finish (&probe, fixture->stalker);
+}
+
+#endif
+
+static void
+register_probe_start (RegisterProbe * self,
+                      gboolean blocking)
+{
+  GumArm64Writer cw;
+
+  self->page_size = gum_query_page_size ();
+  self->code = gum_memory_allocate (NULL, self->page_size, self->page_size,
+      GUM_PAGE_RW);
+  self->blocking = blocking;
+  memset (self->flags, 0, sizeof (self->flags));
+#ifndef HAVE_WINDOWS
+  if (blocking)
+  {
+    g_assert_cmpint (pipe (self->fds), ==, 0);
+    self->flags[REGISTER_PROBE_FD] = self->fds[0];
+  }
+#endif
+
+  gum_arm64_writer_init (&cw, self->code);
+  put_register_probe (&cw, blocking);
+  gum_arm64_writer_flush (&cw);
+  gum_memory_mark_code (self->code, gum_arm64_writer_offset (&cw));
+  gum_arm64_writer_clear (&cw);
+
+  self->probe = GUM_POINTER_TO_FUNCPTR (RegisterProbeFunc,
+      gum_sign_code_pointer (self->code));
+  self->thread_id = 0;
+
+  self->thread = g_thread_new ("stalker-test-register-probe",
+      register_probe_thread_main, self);
+  while (g_atomic_pointer_get (&self->flags[REGISTER_PROBE_RUNNING]) == 0)
+    g_usleep (1000);
+}
+
+static void
+put_register_probe (GumArm64Writer * cw,
+                    gboolean blocking)
+{
+  gconstpointer reload = cw->code + 1;
+  gconstpointer check = cw->code + 2;
+  gconstpointer mismatch = cw->code + 3;
+  gconstpointer done = cw->code + 4;
+  guint i;
+
+  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
+  gum_arm64_writer_put_push_reg_reg (cw, ARM64_REG_X21, ARM64_REG_X22);
+  gum_arm64_writer_put_mov_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X0);
+
+  gum_arm64_writer_put_label (cw, reload);
+  for (i = 0; i != G_N_ELEMENTS (register_probe_sentinels); i++)
+  {
+    const RegisterSentinel * s = &register_probe_sentinels[i];
+
+    if (register_probe_tracks (s, blocking))
+      gum_arm64_writer_put_ldr_reg_u64 (cw, s->reg, s->value);
+  }
+  gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X9, REGISTER_PROBE_NZCV);
+  gum_arm64_writer_put_mov_nzcv_reg (cw, ARM64_REG_X9);
+  gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X9, 1);
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X9, ARM64_REG_X19,
+      REGISTER_PROBE_RUNNING * sizeof (guint64));
+
+  gum_arm64_writer_put_label (cw, check);
+  if (blocking)
+  {
+    gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X0, ARM64_REG_X19,
+        REGISTER_PROBE_FD * sizeof (guint64));
+    gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_X1, ARM64_REG_X19,
+        REGISTER_PROBE_BUFFER * sizeof (guint64));
+    gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X2, 1);
+#ifdef HAVE_DARWIN
+    gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X16, 3);
+    gum_arm64_writer_put_instruction (cw, 0xd4001001); /* svc #0x80 */
+#else
+    gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X8, 63);
+    gum_arm64_writer_put_instruction (cw, 0xd4000001); /* svc #0 */
+#endif
+  }
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X9, ARM64_REG_X19,
+      REGISTER_PROBE_PASSES * sizeof (guint64));
+  gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_X9, ARM64_REG_X9, 1);
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X9, ARM64_REG_X19,
+      REGISTER_PROBE_PASSES * sizeof (guint64));
+  for (i = 0; i != G_N_ELEMENTS (register_probe_sentinels); i++)
+  {
+    const RegisterSentinel * s = &register_probe_sentinels[i];
+
+    if (!register_probe_tracks (s, blocking))
+      continue;
+
+    gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X9, s->value);
+    gum_arm64_writer_put_eor_reg_reg_reg (cw, ARM64_REG_X9, ARM64_REG_X9,
+        s->reg);
+    gum_arm64_writer_put_cbnz_reg_label (cw, ARM64_REG_X9, mismatch);
+  }
+  if (!blocking)
+  {
+    gum_arm64_writer_put_mov_reg_nzcv (cw, ARM64_REG_X9);
+    gum_arm64_writer_put_ldr_reg_u64 (cw, ARM64_REG_X11, REGISTER_PROBE_NZCV);
+    gum_arm64_writer_put_eor_reg_reg_reg (cw, ARM64_REG_X9, ARM64_REG_X9,
+        ARM64_REG_X11);
+    gum_arm64_writer_put_cbnz_reg_label (cw, ARM64_REG_X9, mismatch);
+  }
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X9, ARM64_REG_X19,
+      REGISTER_PROBE_GO * sizeof (guint64));
+  gum_arm64_writer_put_cbz_reg_label (cw, ARM64_REG_X9, check);
+  gum_arm64_writer_put_b_label (cw, done);
+
+  gum_arm64_writer_put_label (cw, mismatch);
+  gum_arm64_writer_put_ldr_reg_reg_offset (cw, ARM64_REG_X9, ARM64_REG_X19,
+      REGISTER_PROBE_MISMATCHES * sizeof (guint64));
+  gum_arm64_writer_put_add_reg_reg_imm (cw, ARM64_REG_X9, ARM64_REG_X9, 1);
+  gum_arm64_writer_put_str_reg_reg_offset (cw, ARM64_REG_X9, ARM64_REG_X19,
+      REGISTER_PROBE_MISMATCHES * sizeof (guint64));
+  gum_arm64_writer_put_b_label (cw, reload);
+
+  gum_arm64_writer_put_label (cw, done);
+  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X21, ARM64_REG_X22);
+  gum_arm64_writer_put_pop_reg_reg (cw, ARM64_REG_X19, ARM64_REG_X30);
+  gum_arm64_writer_put_ret (cw);
+}
+
+static gboolean
+register_probe_tracks (const RegisterSentinel * sentinel,
+                       gboolean blocking)
+{
+#ifdef HAVE_DARWIN
+  return !(blocking && sentinel->reg == ARM64_REG_X16);
+#else
+  return TRUE;
+#endif
+}
+
+static gpointer
+register_probe_thread_main (gpointer data)
+{
+  RegisterProbe * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+  self->probe (self->flags);
+
+  return NULL;
+}
+
+static void
+register_probe_run_callbacks (RegisterProbe * self,
+                              GumStalker * stalker)
+{
+  guint i;
+
+  for (i = 0; i != REGISTER_PROBE_N_RUNS; i++)
+  {
+    g_assert_true (gum_stalker_run_on_thread_sync (stalker, self->thread_id,
+        noop_run_on_thread_func, NULL));
+    gum_stalker_garbage_collect (stalker);
+  }
+
+  register_probe_await_passes (self, 2);
+  g_assert_cmpuint (self->flags[REGISTER_PROBE_MISMATCHES], ==, 0);
+}
+
+static void
+register_probe_await_passes (RegisterProbe * self,
+                             guint n)
+{
+  guint64 target;
+
+  target = GPOINTER_TO_SIZE (g_atomic_pointer_get (
+      &self->flags[REGISTER_PROBE_PASSES])) + n;
+  while (GPOINTER_TO_SIZE (g_atomic_pointer_get (
+      &self->flags[REGISTER_PROBE_PASSES])) < target)
+    g_usleep (1000);
+}
+
+static void
+register_probe_wake_and_await_pass (RegisterProbe * self)
+{
+  guint64 passes;
+
+  passes = GPOINTER_TO_SIZE (g_atomic_pointer_get (
+      &self->flags[REGISTER_PROBE_PASSES]));
+  register_probe_wake (self);
+  while (GPOINTER_TO_SIZE (g_atomic_pointer_get (
+      &self->flags[REGISTER_PROBE_PASSES])) == passes)
+    g_usleep (1000);
+}
+
+static void
+register_probe_wake (RegisterProbe * self)
+{
+#ifndef HAVE_WINDOWS
+  const guint8 byte = 1;
+
+  g_assert_cmpint (write (self->fds[1], &byte, sizeof (byte)), ==,
+      sizeof (byte));
+#endif
+}
+
+static void
+register_probe_finish (RegisterProbe * self,
+                       GumStalker * stalker)
+{
+  if (self->blocking)
+    register_probe_wake_and_await_pass (self);
+  while (gum_stalker_garbage_collect (stalker))
+    g_usleep (1000);
+
+  g_atomic_pointer_set (&self->flags[REGISTER_PROBE_GO], 1);
+  if (self->blocking)
+    register_probe_wake (self);
+  g_thread_join (self->thread);
+  gum_memory_free (self->code, self->page_size);
+#ifndef HAVE_WINDOWS
+  if (self->blocking)
+  {
+    close (self->fds[0]);
+    close (self->fds[1]);
+  }
+#endif
 }
 
 #include "../stalker-exceptions.c"

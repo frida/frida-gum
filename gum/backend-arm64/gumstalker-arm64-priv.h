@@ -124,6 +124,9 @@ struct _GumStalker
   GMutex mutex;
   GSList * contexts;
   GSList * shared_stores;
+  GumSpinlock tail_lock;
+  GSList * tail_pages;
+  GumTailSlot * free_tails;
 
   GArray * exclusions;
   gint trust_threshold;
@@ -194,7 +197,18 @@ struct _GumExecCtx
   gpointer departure_thunk;
   gpointer infect_thunk;
   GumAddress infect_body;
+  gpointer tail_slot;
   GumCpuContext interrupted_context;
+  gpointer resume_pc;
+  gpointer run_target;
+  gpointer run_fallback;
+  gpointer fallback_target;
+  GumTailSlot * run_tail;
+  GumCodeStore * run_tail_store;
+  GumTailSlot * spare_tail;
+  GArray * run_neighbors;
+  GPtrArray * run_stores;
+  guint run_holds;
 
   /*
    * Stalker for AArch64 no longer makes use of a shadow stack for handling
