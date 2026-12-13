@@ -1958,7 +1958,7 @@ gum_stalker_observer_switch_callback (GumStalkerObserver * observer,
       target);
 }
 
-#if !defined (HAVE_I386) && !defined (HAVE_ARM64)
+#if !defined (HAVE_I386) && !defined (HAVE_ARM) && !defined (HAVE_ARM64)
 
 gboolean
 gum_stalker_get_current_stack_range (GumStalker * self,

@@ -533,6 +533,8 @@ static gint32 gum_thread_cell_get_frame_offset (
     const GumThreadCellLayout * layout);
 static GumExecCtx * gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
     GumThreadId thread_id);
+static GumExecCtx * gum_stalker_find_exec_ctx_by_stack_address (
+    GumStalker * self, GumThreadId thread_id, gsize address);
 
 static GumArmAddressing gum_stalker_choose_call_addressing (
     GumStalker * self, const GumCodeStoreKey * key);
@@ -3236,6 +3238,41 @@ _gum_stalker_toggle_thread_cell_mask (gpointer value)
   return GSIZE_TO_POINTER (GUINT32_SWAP_LE_BE (GPOINTER_TO_SIZE (value)));
 }
 
+gboolean
+gum_stalker_get_current_stack_range (GumStalker * self,
+                                     gpointer * base,
+                                     gpointer * top,
+                                     gpointer * suspended_sp)
+{
+  GumExecCtx * ctx;
+  volatile guint8 marker = 0;
+  gsize here;
+
+  if (g_type_class_peek (GUM_TYPE_STALKER) == NULL)
+    return FALSE;
+
+  here = GPOINTER_TO_SIZE (&marker);
+
+  ctx = gum_stalker_get_exec_ctx ();
+  if (ctx == NULL && self != NULL)
+  {
+    ctx = gum_stalker_find_exec_ctx_by_stack_address (self,
+        gum_process_get_current_thread_id (), here);
+  }
+  if (ctx == NULL)
+    return FALSE;
+
+  if (here < GPOINTER_TO_SIZE (ctx->stack_base) ||
+      here >= GPOINTER_TO_SIZE (ctx->stack_top))
+    return FALSE;
+
+  *base = ctx->stack_base;
+  *top = ctx->stack_top;
+  *suspended_sp = ctx->frame->app_stack;
+
+  return TRUE;
+}
+
 static GumExecCtx *
 gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
                                         GumThreadId thread_id)
@@ -3251,6 +3288,34 @@ gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
 
     if (candidate->thread_id == thread_id &&
         g_atomic_int_get (&candidate->state) < GUM_EXEC_CTX_DESTROY_PENDING)
+    {
+      ctx = candidate;
+      break;
+    }
+  }
+
+  GUM_STALKER_UNLOCK (self);
+
+  return ctx;
+}
+
+static GumExecCtx *
+gum_stalker_find_exec_ctx_by_stack_address (GumStalker * self,
+                                            GumThreadId thread_id,
+                                            gsize address)
+{
+  GumExecCtx * ctx = NULL;
+  GSList * cur;
+
+  GUM_STALKER_LOCK (self);
+
+  for (cur = self->contexts; cur != NULL; cur = cur->next)
+  {
+    GumExecCtx * candidate = cur->data;
+
+    if (candidate->thread_id == thread_id &&
+        address >= GPOINTER_TO_SIZE (candidate->stack_base) &&
+        address < GPOINTER_TO_SIZE (candidate->stack_top))
     {
       ctx = candidate;
       break;
