@@ -3002,18 +3002,22 @@ _gum_stalker_cache_hash_identity (gconstpointer identity,
                                   gsize size,
                                   guint8 * id)
 {
-  const guint64 * words = identity;
+  const guint8 * bytes = identity;
   guint64 h1 = 0;
   guint64 h2 = 0;
-  gsize i;
+  gsize offset;
 
-  for (i = 0; i != size / sizeof (guint64); i += 2)
+  for (offset = 0; offset < size; offset += sizeof (guint64[2]))
   {
-    h1 ^= gum_rotate_left (words[i] * GUM_STALKER_CACHE_IDENTITY_C1, 31) *
+    guint64 words[2] = { 0, 0 };
+
+    memcpy (words, bytes + offset, MIN (size - offset, sizeof (words)));
+
+    h1 ^= gum_rotate_left (words[0] * GUM_STALKER_CACHE_IDENTITY_C1, 31) *
         GUM_STALKER_CACHE_IDENTITY_C2;
     h1 = (gum_rotate_left (h1, 27) + h2) * 5 + 0x52dce729;
 
-    h2 ^= gum_rotate_left (words[i + 1] * GUM_STALKER_CACHE_IDENTITY_C2, 33) *
+    h2 ^= gum_rotate_left (words[1] * GUM_STALKER_CACHE_IDENTITY_C2, 33) *
         GUM_STALKER_CACHE_IDENTITY_C1;
     h2 = (gum_rotate_left (h2, 31) + h1) * 5 + 0x38495ab5;
   }
