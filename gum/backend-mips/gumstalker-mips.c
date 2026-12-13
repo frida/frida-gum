@@ -224,13 +224,13 @@ gum_stalker_remove_call_probe (GumStalker * self,
 {
 }
 
-void
-_gum_stalker_modify_to_run_on_thread (GumStalker * self,
-                                      GumThreadId thread_id,
-                                      GumCpuContext * cpu_context,
-                                      GumStalkerRunOnThreadFunc func,
-                                      gpointer data)
+gboolean
+_gum_stalker_run_on_thread (GumStalker * self,
+                            GumThreadId thread_id,
+                            GumStalkerRunOnThreadFunc func,
+                            gpointer data)
 {
+  return FALSE;
 }
 
 gboolean

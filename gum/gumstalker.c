@@ -16,7 +16,6 @@ typedef struct _GumRunOnThreadSyncCtx GumRunOnThreadSyncCtx;
 
 struct _GumRunOnThreadCtx
 {
-  GumStalker * stalker;
   GumStalkerRunOnThreadFunc func;
   gpointer data;
   GDestroyNotify data_destroy;
@@ -80,8 +79,6 @@ struct _GumCacheableStalkerTransformer
   GDestroyNotify restore_data_destroy;
 };
 
-static void gum_modify_to_run_on_thread (GumThreadId thread_id,
-    GumCpuContext * cpu_context, gpointer user_data);
 static void gum_do_run_on_thread (const GumCpuContext * cpu_context,
     gpointer user_data);
 static void gum_do_run_on_thread_sync (const GumCpuContext * cpu_context,
@@ -715,13 +712,12 @@ gum_stalker_run_on_thread (GumStalker * self,
     GumRunOnThreadCtx * rc;
 
     rc = g_slice_new (GumRunOnThreadCtx);
-    rc->stalker = self;
     rc->func = func;
     rc->data = data;
     rc->data_destroy = data_destroy;
 
-    accepted = gum_process_modify_thread (thread_id,
-        gum_modify_to_run_on_thread, rc, GUM_MODIFY_THREAD_FLAGS_NONE);
+    accepted = _gum_stalker_run_on_thread (self, thread_id,
+        gum_do_run_on_thread, rc);
     if (accepted)
       finished = FALSE;
     else
@@ -732,17 +728,6 @@ gum_stalker_run_on_thread (GumStalker * self,
     data_destroy (data);
 
   return accepted;
-}
-
-static void
-gum_modify_to_run_on_thread (GumThreadId thread_id,
-                             GumCpuContext * cpu_context,
-                             gpointer user_data)
-{
-  GumRunOnThreadCtx * rc = user_data;
-
-  _gum_stalker_modify_to_run_on_thread (rc->stalker, thread_id, cpu_context,
-      gum_do_run_on_thread, rc);
 }
 
 static void

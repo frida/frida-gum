@@ -95,6 +95,7 @@ typedef enum _GumLookupKeyForm GumLookupKeyForm;
 typedef enum _GumIcFallback GumIcFallback;
 typedef struct _GumInfectContext GumInfectContext;
 typedef struct _GumDisinfectContext GumDisinfectContext;
+typedef struct _GumRunRequest GumRunRequest;
 typedef struct _GumActivation GumActivation;
 typedef struct _GumCallProbe GumCallProbe;
 
@@ -159,6 +160,13 @@ struct _GumDisinfectContext
 {
   GumExecCtx * exec_ctx;
   gboolean success;
+};
+
+struct _GumRunRequest
+{
+  GumStalker * stalker;
+  GumStalkerRunOnThreadFunc func;
+  gpointer data;
 };
 
 struct _GumActivation
@@ -534,6 +542,9 @@ static void gum_stalker_invalidate_block_owned_by_thread (GumThreadId thread_id,
 
 static GumCallProbe * gum_call_probe_ref (GumCallProbe * probe);
 static void gum_call_probe_unref (GumCallProbe * probe);
+
+static void gum_stalker_hijack_for_run (GumThreadId thread_id,
+    GumCpuContext * cpu_context, gpointer user_data);
 
 static GumExecCtx * gum_stalker_create_exec_ctx (GumStalker * self,
     GumThreadId thread_id, GumExecCtxPurpose purpose,
@@ -3080,13 +3091,29 @@ gum_call_probe_unref (GumCallProbe * probe)
   }
 }
 
-void
-_gum_stalker_modify_to_run_on_thread (GumStalker * self,
-                                      GumThreadId thread_id,
-                                      GumCpuContext * cpu_context,
-                                      GumStalkerRunOnThreadFunc func,
-                                      gpointer data)
+gboolean
+_gum_stalker_run_on_thread (GumStalker * self,
+                            GumThreadId thread_id,
+                            GumStalkerRunOnThreadFunc func,
+                            gpointer data)
 {
+  GumRunRequest request;
+
+  request.stalker = self;
+  request.func = func;
+  request.data = data;
+
+  return gum_process_modify_thread (thread_id, gum_stalker_hijack_for_run,
+      &request, GUM_MODIFY_THREAD_FLAGS_NONE);
+}
+
+static void
+gum_stalker_hijack_for_run (GumThreadId thread_id,
+                            GumCpuContext * cpu_context,
+                            gpointer user_data)
+{
+  GumRunRequest * request = user_data;
+  GumStalker * self = request->stalker;
   GumExecCtx * ctx;
   guint32 pc;
   GumArmWriter * cw;
@@ -3115,9 +3142,9 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
   gum_exec_ctx_write_arm_prolog (ctx, cw, GUM_ARM_PROLOG_IN_PLACE);
 
   gum_arm_writer_put_call_address_with_arguments (cw,
-      GUM_ADDRESS (func), 2,
+      GUM_ADDRESS (request->func), 2,
       GUM_ARG_ADDRESS, GUM_ADDRESS (cpu_context_copy),
-      GUM_ARG_ADDRESS, GUM_ADDRESS (data));
+      GUM_ARG_ADDRESS, GUM_ADDRESS (request->data));
 
   gum_arm_writer_put_call_address_with_arguments (cw,
       GUM_ADDRESS (gum_exec_ctx_retire), 2,
