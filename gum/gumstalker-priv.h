@@ -14,7 +14,7 @@
 # define GUM_STALKER_SHARED_BRANCH_TARGET_INDEX_BITS  18
 
 # if defined (HAVE_GLIBC) || (defined (HAVE_ANDROID) && __ARM_ARCH >= 7) || \
-    defined (HAVE_QNX)
+    defined (HAVE_QNX) || defined (G_OS_NONE)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 #  define GUM_HAVE_SHARED_CODE_STORES 1
 # endif

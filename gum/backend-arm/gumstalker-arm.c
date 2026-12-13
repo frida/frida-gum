@@ -31,6 +31,9 @@
 # include <sys/storage.h>
 # include <sys/syspage.h>
 #endif
+#ifdef G_OS_NONE
+# include "gum/gumbarebone.h"
+#endif
 #ifdef HAVE_LINUX
 # include <unwind.h>
 # include <sys/syscall.h>
@@ -81,6 +84,10 @@
 #define GUM_EXEC_CTX_CELL 0
 #define GUM_THREAD_CELL_OFFSET_LIMIT 4096
 #define GUM_THUMB1_LOAD_OFFSET_LIMIT 128
+#define GUM_ARM_MVN_REG_REG 0xe1e00000
+#define GUM_THUMB2_MVN_REG_REG 0xea6f
+#define GUM_THUMB2_THREAD_WALK_SIZE_LIMIT \
+    (GUM_INVALIDATE_STUB_SIZE - 12)
 #define GUM_KERNEL_CALL_ERROR_RETURN_OFFSET 4
 
 typedef enum _GumSuccession GumSuccession;
@@ -696,16 +703,34 @@ static void gum_exec_ctx_write_thumb_load_frame_from_cell_in_arm (
 #endif
 static void gum_exec_ctx_write_thumb2_load_frame_from_cell (
     const GumThreadCellLayout * layout, GumThumbWriter * cw, arm_reg reg);
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
+static void gum_write_arm_load_thread_words_base (
+    const GumThreadCellLayout * layout, GumArmWriter * cw, arm_reg reg);
+static void gum_write_thumb2_load_thread_words_base (
+    const GumThreadCellLayout * layout, GumThumbWriter * cw, arm_reg reg);
+static void gum_write_thumb2_load_reg_reg_offset (GumThumbWriter * cw,
+    arm_reg reg, gint32 offset);
+#endif
 #if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (HAVE_QNX)
 static void gum_write_arm_load_tls_key_array (
     const GumThreadCellLayout * layout, GumArmWriter * cw, arm_reg reg);
-static guint32 gum_encode_arm_mov_wide (guint32 opcode, guint index,
-    guint16 imm);
 static void gum_write_thumb2_load_tls_key_array (
     const GumThreadCellLayout * layout, GumThumbWriter * cw, arm_reg reg);
+#endif
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && \
+    (defined (HAVE_QNX) || defined (G_OS_NONE))
+static void gum_write_arm_mov_reg_u32 (GumArmWriter * cw, arm_reg reg,
+    guint32 value);
+static guint32 gum_encode_arm_mov_wide (guint32 opcode, guint index,
+    guint16 imm);
+static void gum_write_thumb2_mov_reg_u32 (GumThumbWriter * cw, arm_reg reg,
+    guint32 value);
 static void gum_put_thumb2_mov_wide (GumThumbWriter * cw, guint16 opcode,
     guint index, guint16 imm);
 #endif
+static void gum_write_arm_unmask_cell_value (GumArmWriter * cw, arm_reg reg);
+static void gum_write_thumb_unmask_cell_value (GumThumbWriter * cw,
+    arm_reg reg);
 static void gum_exec_ctx_write_arm_embed_frame (GumExecCtx * ctx,
     GumArmWriter * cw, arm_reg reg);
 static void gum_exec_ctx_write_thumb_embed_frame (GumExecCtx * ctx,
@@ -3202,7 +3227,76 @@ _gum_stalker_get_thread_pointer (void)
 }
 #endif
 
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
+const gchar *
+_gum_stalker_explain_unusable_thread_cell (const GumThreadCellLayout * layout)
+{
+  const gint32 offset = gum_thread_cell_get_frame_offset (layout);
+  guint thumb2_size, i;
+
+  if (gum_thread_exit_address == NULL)
+  {
+    return "no thread exit routine was provided through "
+        "gum_barebone_query_thread_exit_routine()";
+  }
+
+  switch (layout->anchor)
+  {
+    case GUM_BAREBONE_THREAD_ANCHOR_ARM_COPROCESSOR:
+      if ((layout->anchor_value & ~G_GUINT64_CONSTANT (0xf7ff7)) != 0)
+      {
+        return "the coprocessor register is not encoded as by "
+            "GUM_BAREBONE_ARM_CP15()";
+      }
+      if (layout->anchor_clear_bits != 0)
+      {
+        return "32-bit ARM cannot clear bits from a coprocessor register "
+            "in the space its stubs leave";
+      }
+      thumb2_size = 4;
+      break;
+    case GUM_BAREBONE_THREAD_ANCHOR_ADDRESS:
+      if ((layout->anchor_value & ~layout->anchor_clear_bits) > G_MAXUINT32)
+        return "the thread words' anchor address is beyond 4 GiB";
+      thumb2_size = 8;
+      break;
+    default:
+      return "32-bit ARM can only find the thread words through a "
+          "coprocessor register or a fixed address";
+  }
+
+  for (i = 0; i != layout->n_hops; i++)
+  {
+    const gint32 hop = layout->hops[i];
+
+    if (hop <= -GUM_THREAD_CELL_OFFSET_LIMIT ||
+        hop >= GUM_THREAD_CELL_OFFSET_LIMIT ||
+        hop % 4 != 0)
+    {
+      return "a hop to the thread words is not a multiple of 4 from -4092 "
+          "to 4092";
+    }
+
+    thumb2_size += (hop < 0) ? 8 : 4;
+  }
+
+  if (offset <= -GUM_THREAD_CELL_OFFSET_LIMIT ||
+      offset >= GUM_THREAD_CELL_OFFSET_LIMIT ||
+      offset % 4 != 0)
+  {
+    return "a thread word is not at a multiple of 4 from -4092 to 4092";
+  }
+
+  thumb2_size += ((offset < 0) ? 8 : 4) + 4;
+  if (thumb2_size > GUM_THUMB2_THREAD_WALK_SIZE_LIMIT)
+  {
+    return "the walk to the thread words takes more Thumb-2 code than "
+        "Stalker's stubs leave room for";
+  }
+
+  return NULL;
+}
+#elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE)
 gboolean
 _gum_stalker_can_use_thread_cell (const GumThreadCellLayout * layout)
 {
@@ -3225,7 +3319,7 @@ _gum_stalker_can_use_thread_cell (const GumThreadCellLayout * layout)
 static gint32
 gum_thread_cell_get_frame_offset (const GumThreadCellLayout * layout)
 {
-#if defined (HAVE_GLIBC)
+#if defined (HAVE_GLIBC) || defined (G_OS_NONE)
   return layout->thread_pointer_bias + (gint32) layout->value_offset;
 #else
   return layout->value_offset;
@@ -3235,7 +3329,11 @@ gum_thread_cell_get_frame_offset (const GumThreadCellLayout * layout)
 gpointer
 _gum_stalker_toggle_thread_cell_mask (gpointer value)
 {
+#ifdef G_OS_NONE
+  return GSIZE_TO_POINTER (~GPOINTER_TO_SIZE (value));
+#else
   return GSIZE_TO_POINTER (GUINT32_SWAP_LE_BE (GPOINTER_TO_SIZE (value)));
+#endif
 }
 
 gboolean
@@ -3504,7 +3602,10 @@ _gum_stalker_generated_code_is_thread_agnostic (void)
 gboolean
 _gum_stalker_can_cache_generated_code (GError ** error)
 {
-#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && !defined (HAVE_QNX)
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
+  if (!_gum_exec_ctx_slot_check_layout (&_gum_stalker_exec_ctx_slot, error))
+    return FALSE;
+#elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && !defined (HAVE_QNX)
   if (!gum_cpu_has_thread_register ())
   {
     g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
@@ -6723,7 +6824,9 @@ gum_exec_ctx_write_arm_load_frame_from_cell (const GumThreadCellLayout * layout,
                                              GumArmWriter * cw,
                                              arm_reg reg)
 {
-#if defined (HAVE_QNX)
+#if defined (G_OS_NONE)
+  gum_write_arm_load_thread_words_base (layout, cw, reg);
+#elif defined (HAVE_QNX)
   gum_write_arm_load_tls_key_array (layout, cw, reg);
 #else
   gum_arm_writer_put_mrc (cw, 15, 0, reg, 13, 0, 3);
@@ -6734,7 +6837,7 @@ gum_exec_ctx_write_arm_load_frame_from_cell (const GumThreadCellLayout * layout,
 #endif
   gum_arm_writer_put_ldr_reg_reg_offset (cw, reg, reg,
       gum_thread_cell_get_frame_offset (layout));
-  gum_arm_writer_put_rev_reg_reg (cw, reg, reg);
+  gum_write_arm_unmask_cell_value (cw, reg);
 }
 
 #ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
@@ -6783,7 +6886,11 @@ gum_exec_ctx_write_thumb2_load_frame_from_cell (
     GumThumbWriter * cw,
     arm_reg reg)
 {
-#if defined (HAVE_QNX)
+#if defined (G_OS_NONE)
+  gum_write_thumb2_load_thread_words_base (layout, cw, reg);
+  gum_write_thumb2_load_reg_reg_offset (cw, reg,
+      gum_thread_cell_get_frame_offset (layout));
+#elif defined (HAVE_QNX)
   gum_write_thumb2_load_tls_key_array (layout, cw, reg);
   gum_thumb_writer_put_ldr_reg_reg_offset (cw, reg, reg,
       gum_thread_cell_get_frame_offset (layout));
@@ -6800,8 +6907,72 @@ gum_exec_ctx_write_thumb2_load_frame_from_cell (
   gum_thumb_writer_put_ldr_reg_reg_offset (cw, reg, reg,
       gum_thread_cell_get_frame_offset (layout));
 #endif
-  gum_thumb_writer_put_rev_reg_reg (cw, reg, reg);
+  gum_write_thumb_unmask_cell_value (cw, reg);
 }
+
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
+
+static void
+gum_write_arm_load_thread_words_base (const GumThreadCellLayout * layout,
+                                      GumArmWriter * cw,
+                                      arm_reg reg)
+{
+  const guint32 value = layout->anchor_value & ~layout->anchor_clear_bits;
+  guint i;
+
+  if (layout->anchor == GUM_BAREBONE_THREAD_ANCHOR_ARM_COPROCESSOR)
+  {
+    gum_arm_writer_put_mrc (cw, (value >> 16) & 0xf, (value >> 12) & 0x7,
+        reg, (value >> 8) & 0xf, (value >> 4) & 0xf, value & 0x7);
+  }
+  else
+  {
+    gum_write_arm_mov_reg_u32 (cw, reg, value);
+  }
+
+  for (i = 0; i != layout->n_hops; i++)
+    gum_arm_writer_put_ldr_reg_reg_offset (cw, reg, reg, layout->hops[i]);
+}
+
+static void
+gum_write_thumb2_load_thread_words_base (const GumThreadCellLayout * layout,
+                                         GumThumbWriter * cw,
+                                         arm_reg reg)
+{
+  const guint32 value = layout->anchor_value & ~layout->anchor_clear_bits;
+  guint i;
+
+  if (layout->anchor == GUM_BAREBONE_THREAD_ANCHOR_ARM_COPROCESSOR)
+  {
+    gum_thumb_writer_put_mrc (cw, (value >> 16) & 0xf, (value >> 12) & 0x7,
+        reg, (value >> 8) & 0xf, (value >> 4) & 0xf, value & 0x7);
+  }
+  else
+  {
+    gum_write_thumb2_mov_reg_u32 (cw, reg, value);
+  }
+
+  for (i = 0; i != layout->n_hops; i++)
+    gum_write_thumb2_load_reg_reg_offset (cw, reg, layout->hops[i]);
+}
+
+static void
+gum_write_thumb2_load_reg_reg_offset (GumThumbWriter * cw,
+                                      arm_reg reg,
+                                      gint32 offset)
+{
+  if (offset < 0)
+  {
+    gum_thumb_writer_put_subw_reg_reg_imm (cw, reg, reg, -offset);
+    gum_thumb_writer_put_ldr_reg_reg (cw, reg, reg);
+  }
+  else
+  {
+    gum_thumb_writer_put_ldr_reg_reg_offset (cw, reg, reg, offset);
+  }
+}
+
+#endif
 
 #if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (HAVE_QNX)
 
@@ -6810,7 +6981,35 @@ gum_write_arm_load_tls_key_array (const GumThreadCellLayout * layout,
                                   GumArmWriter * cw,
                                   arm_reg reg)
 {
-  const guint32 cpupage = layout->cpupage;
+  gum_write_arm_mov_reg_u32 (cw, reg, layout->cpupage);
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, reg, reg,
+      G_STRUCT_OFFSET (struct cpupage_entry, tls));
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, reg, reg,
+      G_STRUCT_OFFSET (struct _thread_local_storage, __keydata));
+}
+
+static void
+gum_write_thumb2_load_tls_key_array (const GumThreadCellLayout * layout,
+                                     GumThumbWriter * cw,
+                                     arm_reg reg)
+{
+  gum_write_thumb2_mov_reg_u32 (cw, reg, layout->cpupage);
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, reg, reg,
+      G_STRUCT_OFFSET (struct cpupage_entry, tls));
+  gum_thumb_writer_put_ldr_reg_reg_offset (cw, reg, reg,
+      G_STRUCT_OFFSET (struct _thread_local_storage, __keydata));
+}
+
+#endif
+
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && \
+    (defined (HAVE_QNX) || defined (G_OS_NONE))
+
+static void
+gum_write_arm_mov_reg_u32 (GumArmWriter * cw,
+                           arm_reg reg,
+                           guint32 value)
+{
   GumArmRegInfo ri;
 
   gum_arm_reg_describe (reg, &ri);
@@ -6818,23 +7017,17 @@ gum_write_arm_load_tls_key_array (const GumThreadCellLayout * layout,
   if ((cw->cpu_features & GUM_CPU_THUMB2) != 0)
   {
     gum_arm_writer_put_instruction (cw, gum_encode_arm_mov_wide (0xe3000000,
-        ri.index, cpupage & 0xffff)); /* movw reg, #lo */
+        ri.index, value & 0xffff)); /* movw reg, #lo */
     gum_arm_writer_put_instruction (cw, gum_encode_arm_mov_wide (0xe3400000,
-        ri.index, cpupage >> 16)); /* movt reg, #hi */
+        ri.index, value >> 16)); /* movt reg, #hi */
   }
   else
   {
     gum_arm_writer_put_instruction (cw,
         0xe59f0000 | (ri.index << 12)); /* ldr reg, [pc] */
     gum_arm_writer_put_instruction (cw, 0xea000000); /* b .+8 */
-    gum_arm_writer_put_bytes (cw, (const guint8 *) &cpupage,
-        sizeof (cpupage));
+    gum_arm_writer_put_bytes (cw, (const guint8 *) &value, sizeof (value));
   }
-
-  gum_arm_writer_put_ldr_reg_reg_offset (cw, reg, reg,
-      G_STRUCT_OFFSET (struct cpupage_entry, tls));
-  gum_arm_writer_put_ldr_reg_reg_offset (cw, reg, reg,
-      G_STRUCT_OFFSET (struct _thread_local_storage, __keydata));
 }
 
 static guint32
@@ -6846,23 +7039,18 @@ gum_encode_arm_mov_wide (guint32 opcode,
 }
 
 static void
-gum_write_thumb2_load_tls_key_array (const GumThreadCellLayout * layout,
-                                     GumThumbWriter * cw,
-                                     arm_reg reg)
+gum_write_thumb2_mov_reg_u32 (GumThumbWriter * cw,
+                              arm_reg reg,
+                              guint32 value)
 {
-  const guint32 cpupage = layout->cpupage;
   GumArmRegInfo ri;
 
   gum_arm_reg_describe (reg, &ri);
 
   gum_put_thumb2_mov_wide (cw, 0xf240, ri.index,
-      cpupage & 0xffff); /* movw reg, #lo */
+      value & 0xffff); /* movw reg, #lo */
   gum_put_thumb2_mov_wide (cw, 0xf2c0, ri.index,
-      cpupage >> 16); /* movt reg, #hi */
-  gum_thumb_writer_put_ldr_reg_reg_offset (cw, reg, reg,
-      G_STRUCT_OFFSET (struct cpupage_entry, tls));
-  gum_thumb_writer_put_ldr_reg_reg_offset (cw, reg, reg,
-      G_STRUCT_OFFSET (struct _thread_local_storage, __keydata));
+      value >> 16); /* movt reg, #hi */
 }
 
 static void
@@ -6877,6 +7065,38 @@ gum_put_thumb2_mov_wide (GumThumbWriter * cw,
 }
 
 #endif
+
+static void
+gum_write_arm_unmask_cell_value (GumArmWriter * cw,
+                                 arm_reg reg)
+{
+#ifdef G_OS_NONE
+  GumArmRegInfo ri;
+
+  gum_arm_reg_describe (reg, &ri);
+
+  gum_arm_writer_put_instruction (cw,
+      GUM_ARM_MVN_REG_REG | (ri.index << 12) | ri.index);
+#else
+  gum_arm_writer_put_rev_reg_reg (cw, reg, reg);
+#endif
+}
+
+static void
+gum_write_thumb_unmask_cell_value (GumThumbWriter * cw,
+                                   arm_reg reg)
+{
+#ifdef G_OS_NONE
+  GumArmRegInfo ri;
+
+  gum_arm_reg_describe (reg, &ri);
+
+  gum_thumb_writer_put_instruction_wide (cw, GUM_THUMB2_MVN_REG_REG,
+      (ri.index << 8) | ri.index);
+#else
+  gum_thumb_writer_put_rev_reg_reg (cw, reg, reg);
+#endif
+}
 
 static void
 gum_exec_ctx_write_arm_embed_frame (GumExecCtx * ctx,
@@ -12395,6 +12615,8 @@ gum_find_thread_exit_implementation (void)
   return GSIZE_TO_POINTER (gum_module_find_export_by_name (
         gum_process_get_libc_module (),
         "pthread_exit"));
+#elif defined (G_OS_NONE)
+  return gum_barebone_query_thread_exit_routine ();
 #else
   return NULL;
 #endif
