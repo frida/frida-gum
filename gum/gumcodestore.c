@@ -47,6 +47,8 @@ static void gum_code_store_ensure_data_capacity (GumCodeStore * store,
 static void gum_code_store_summon_image_blocks (GumCodeStore * store);
 static GumStoreImage * gum_code_store_find_image_block (GumCodeStore * store,
     gconstpointer address, guint * index);
+static gboolean gum_tail_slot_can_reach (gconstpointer code, gsize size,
+    gconstpointer target);
 static gboolean gum_code_store_is_excluding (GumCodeStore * store,
     gconstpointer address);
 static gboolean gum_code_store_has_exclusions (GumCodeStore * store);
@@ -247,6 +249,8 @@ gum_code_store_new (GumStalker * stalker,
 
   gum_metal_array_init (&store->pending_activations,
       sizeof (GumPendingActivation));
+  store->tails = NULL;
+  store->free_tails = NULL;
 
 #ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
   gum_address_map_init (&store->excluded_calls, store);
@@ -396,7 +400,13 @@ void
 _gum_code_store_leave (GumStalker * stalker,
                        GumExecCtx * ctx)
 {
-  GumCodeStore * store = ctx->store;
+  _gum_code_store_unref (stalker, ctx->store);
+}
+
+void
+_gum_code_store_unref (GumStalker * stalker,
+                       GumCodeStore * store)
+{
   gboolean was_last_user;
 
   GUM_STALKER_LOCK (stalker);
@@ -472,6 +482,14 @@ gum_code_store_free (GumCodeStore * store)
   gum_code_store_key_clear (&store->key);
 
   gum_metal_array_free (&store->pending_activations);
+
+  while (store->tails != NULL)
+  {
+    GumTailSlot * slot = store->tails;
+
+    store->tails = slot->sibling;
+    g_free (slot);
+  }
 
   _gum_code_store_writers_clear (&store->writers);
 
@@ -850,6 +868,91 @@ _gum_code_store_contains (GumCodeStore * store,
   {
     if (_gum_store_range_contains_code (range, address))
       return TRUE;
+  }
+
+  return FALSE;
+}
+
+GumTailSlot *
+_gum_code_store_try_take_tail (GumCodeStore * store,
+                               gconstpointer target,
+                               gsize size,
+                               GumTailSlot ** spare)
+{
+  GumTailSlot ** link, * slot;
+  GumSlab * slab;
+
+  for (link = &store->free_tails; *link != NULL; link = &(*link)->next)
+  {
+    slot = *link;
+
+    if (gum_tail_slot_can_reach (slot->code, size, target))
+    {
+      *link = slot->next;
+      return slot;
+    }
+  }
+
+  for (slab = &store->code_slab->slab; slab != NULL; slab = slab->next)
+  {
+    GumCodeSlab * code_slab = (GumCodeSlab *) slab;
+    guint8 * cursor = _gum_slab_cursor (slab);
+    gsize padding = GUM_ALIGN_SIZE (GPOINTER_TO_SIZE (cursor), 8) -
+        GPOINTER_TO_SIZE (cursor);
+
+    if (_gum_slab_available (slab) < padding + size ||
+        _gum_slab_available (&code_slab->pool->slab) < padding + size ||
+        !gum_tail_slot_can_reach (cursor + padding, size, target))
+    {
+      continue;
+    }
+
+    slot = g_steal_pointer (spare);
+    slot->next = NULL;
+    slot->sibling = store->tails;
+    slot->code = (guint8 *) _gum_slab_reserve (slab, padding + size) + padding;
+    slot->writable_delta = slab->writable_delta;
+    store->tails = slot;
+
+    return slot;
+  }
+
+  return NULL;
+}
+
+static gboolean
+gum_tail_slot_can_reach (gconstpointer code,
+                         gsize size,
+                         gconstpointer target)
+{
+  return _gum_stalker_can_jump (GUM_ADDRESS (code), GUM_ADDRESS (target)) &&
+      _gum_stalker_can_jump (GUM_ADDRESS (code) + size, GUM_ADDRESS (target));
+}
+
+void
+_gum_code_store_give_back_tail (GumCodeStore * store,
+                                GumTailSlot * slot)
+{
+  gum_spinlock_acquire (&store->code_lock);
+  slot->next = store->free_tails;
+  store->free_tails = slot;
+  gum_spinlock_release (&store->code_lock);
+}
+
+gboolean
+_gum_code_store_has_tail_at (GumCodeStore * store,
+                             gconstpointer address,
+                             gsize size)
+{
+  GumTailSlot * slot;
+
+  for (slot = store->tails; slot != NULL; slot = slot->sibling)
+  {
+    if ((const guint8 *) address >= (const guint8 *) slot->code &&
+        (const guint8 *) address < (const guint8 *) slot->code + size)
+    {
+      return TRUE;
+    }
   }
 
   return FALSE;

@@ -28,6 +28,7 @@ typedef struct _GumThreadCellLayout GumThreadCellLayout;
 typedef struct _GumThreadCell GumThreadCell;
 typedef struct _GumExecCtxSlot GumExecCtxSlot;
 typedef struct _GumCodeStore GumCodeStore;
+typedef struct _GumTailSlot GumTailSlot;
 typedef struct _GumCodeStoreKey GumCodeStoreKey;
 typedef struct _GumCodeStoreWriters GumCodeStoreWriters;
 typedef struct _GumExecBlock GumExecBlock;

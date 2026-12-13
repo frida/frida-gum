@@ -151,6 +151,8 @@ struct _GumCodeStore
   GumExecBlock * block_list;
 
   GumMetalArray pending_activations;
+  GumTailSlot * tails;
+  GumTailSlot * free_tails;
 
 #ifdef GUM_HAVE_UNWIND_PC_TRANSLATION
   GumAddressMap excluded_calls;
@@ -166,6 +168,14 @@ struct _GumPendingActivation
 {
   GumExecCtx * ctx;
   gconstpointer target;
+};
+
+struct _GumTailSlot
+{
+  GumTailSlot * next;
+  GumTailSlot * sibling;
+  gpointer code;
+  gssize writable_delta;
 };
 
 struct _GumStoreRange
@@ -403,6 +413,8 @@ G_GNUC_INTERNAL void _gum_code_store_join (GumStalker * stalker,
     GumExecCtx * ctx, GumCodeStoreKey * key);
 G_GNUC_INTERNAL void _gum_code_store_leave (GumStalker * stalker,
     GumExecCtx * ctx);
+G_GNUC_INTERNAL void _gum_code_store_unref (GumStalker * stalker,
+    GumCodeStore * store);
 G_GNUC_INTERNAL const GumStalkerCacheUnit * _gum_code_store_find_cache_unit (
     GumCodeStore * store, GumExecCtx * ctx, gconstpointer real_start,
     GumExecBlockFlags flags);
@@ -437,6 +449,13 @@ G_GNUC_INTERNAL gboolean _gum_code_store_is_replacing_block (
     GumCodeStore * store, GumExecBlock * block, GumExecBlock * replaced);
 G_GNUC_INTERNAL gboolean _gum_code_store_contains (GumCodeStore * store,
     gconstpointer address);
+G_GNUC_INTERNAL GumTailSlot * _gum_code_store_try_take_tail (
+    GumCodeStore * store, gconstpointer target, gsize size,
+    GumTailSlot ** spare);
+G_GNUC_INTERNAL void _gum_code_store_give_back_tail (GumCodeStore * store,
+    GumTailSlot * slot);
+G_GNUC_INTERNAL gboolean _gum_code_store_has_tail_at (GumCodeStore * store,
+    gconstpointer address, gsize size);
 G_GNUC_INTERNAL gboolean _gum_code_store_is_excluding_call (
     GumCodeStore * store, gconstpointer target);
 G_GNUC_INTERNAL GumIcEntry * _gum_code_store_obtain_excluded_call_target (
