@@ -314,6 +314,10 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (run_on_thread_current_sync)
     TESTENTRY (run_on_thread_other)
     TESTENTRY (run_on_thread_other_sync)
+    TESTENTRY (unfollow_should_cancel_follow_queued_behind_run_on_thread)
+    TESTENTRY (unfollow_should_leave_lone_run_on_thread_alone)
+    TESTENTRY (unfollow_should_cancel_follow_queued_behind_pending_run)
+    TESTENTRY (unfollow_should_leave_lone_pending_run_alone)
   TESTGROUP_END ()
 TESTLIST_END ()
 
@@ -381,6 +385,7 @@ typedef struct _ParkedRun ParkedRun;
 typedef struct _Parking Parking;
 #endif
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
+typedef struct _BlockingRun BlockingRun;
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef enum _BlockingCallPhase BlockingCallPhase;
 typedef struct _BlockingCallLoop BlockingCallLoop;
@@ -679,6 +684,15 @@ struct _TestThreadSyncData
   gboolean started;
   GumThreadId thread_id;
   gboolean * done;
+};
+
+struct _BlockingRun
+{
+  GMutex mutex;
+  GCond cond;
+  gboolean started;
+  gboolean released;
+  volatile gint runs;
 };
 
 enum _BlockingCallPhase
@@ -1076,6 +1090,20 @@ static void run_on_thread (const GumCpuContext * cpu_context,
 static GThread * create_sleeping_dummy_thread_sync (gboolean * done,
     GumThreadId * thread_id);
 static gpointer sleeping_dummy (gpointer data);
+static void start_looping_thread (WaitLoop * loop, TestWaitKind kind,
+    GThread ** thread);
+static void blocking_run_init (BlockingRun * self);
+static void blocking_run_start (BlockingRun * self, GumStalker * stalker,
+    GumThreadId thread_id);
+static void run_blocking (const GumCpuContext * cpu_context,
+    gpointer user_data);
+static void blocking_run_release (BlockingRun * self);
+static void drain_contexts (GumStalker * stalker, WaitLoop * loop);
+static void stop_looping_thread (WaitLoop * loop, GThread * thread);
+static void blocking_run_clear (BlockingRun * self);
+static void count_run (const GumCpuContext * cpu_context,
+    gpointer user_data);
+static void await_run (WaitLoop * loop, volatile gint * runs);
 
 static const guint32 flat_code[] = {
     GUINT32_TO_LE (0xcb000000), /* sub w0, w0, w0 */
@@ -11400,6 +11428,232 @@ sleeping_dummy (gpointer data)
     g_thread_yield ();
 
   return NULL;
+}
+
+TESTCASE (unfollow_should_cancel_follow_queued_behind_run_on_thread)
+{
+  WaitLoop loop;
+  GThread * thread;
+  BlockingRun run;
+  volatile gint n_blocks;
+  GumStalkerTransformer * transformer;
+  guint i;
+
+  start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
+
+  blocking_run_init (&run);
+  blocking_run_start (&run, fixture->stalker, loop.thread_id);
+
+  n_blocks = 0;
+  transformer = make_block_counter (&n_blocks);
+  gum_stalker_follow (fixture->stalker, loop.thread_id, transformer,
+      GUM_EVENT_SINK (fixture->sink));
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+  blocking_run_release (&run);
+  drain_contexts (fixture->stalker, &loop);
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+  g_assert_cmpint (g_atomic_int_get (&n_blocks), ==, 0);
+  g_assert_cmpint (g_atomic_int_get (&run.runs), ==, 1);
+
+  stop_looping_thread (&loop, thread);
+  blocking_run_clear (&run);
+  g_object_unref (transformer);
+}
+
+TESTCASE (unfollow_should_leave_lone_run_on_thread_alone)
+{
+  WaitLoop loop;
+  GThread * thread;
+  BlockingRun run;
+
+  start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
+
+  blocking_run_init (&run);
+  blocking_run_start (&run, fixture->stalker, loop.thread_id);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+  blocking_run_release (&run);
+  drain_contexts (fixture->stalker, &loop);
+  g_assert_cmpint (g_atomic_int_get (&run.runs), ==, 1);
+
+  stop_looping_thread (&loop, thread);
+  blocking_run_clear (&run);
+}
+
+TESTCASE (unfollow_should_cancel_follow_queued_behind_pending_run)
+{
+  WaitLoop loop;
+  GThread * thread;
+  volatile gint runs, n_blocks;
+  GumStalkerTransformer * transformer;
+  gint n;
+  guint i;
+
+  start_looping_thread (&loop, TEST_WAIT_CONDITION, &thread);
+
+  runs = 0;
+  g_assert_true (gum_stalker_run_on_thread (fixture->stalker, loop.thread_id,
+      count_run, (gpointer) &runs, NULL));
+
+  n_blocks = 0;
+  transformer = make_block_counter (&n_blocks);
+  gum_stalker_follow (fixture->stalker, loop.thread_id, transformer,
+      GUM_EVENT_SINK (fixture->sink));
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+  await_run (&loop, &runs);
+  drain_contexts (fixture->stalker, &loop);
+  n = g_atomic_int_get (&n_blocks);
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+  g_assert_cmpint (g_atomic_int_get (&n_blocks), ==, n);
+  g_assert_cmpint (g_atomic_int_get (&runs), ==, 1);
+
+  stop_looping_thread (&loop, thread);
+  g_object_unref (transformer);
+}
+
+TESTCASE (unfollow_should_leave_lone_pending_run_alone)
+{
+  WaitLoop loop;
+  GThread * thread;
+  volatile gint runs;
+
+  start_looping_thread (&loop, TEST_WAIT_CONDITION, &thread);
+
+  runs = 0;
+  g_assert_true (gum_stalker_run_on_thread (fixture->stalker, loop.thread_id,
+      count_run, (gpointer) &runs, NULL));
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+  await_run (&loop, &runs);
+  drain_contexts (fixture->stalker, &loop);
+  g_assert_cmpint (g_atomic_int_get (&runs), ==, 1);
+
+  stop_looping_thread (&loop, thread);
+}
+
+static void
+start_looping_thread (WaitLoop * loop,
+                      TestWaitKind kind,
+                      GThread ** thread)
+{
+  wait_loop_init (loop, kind);
+
+  *thread = g_thread_new ("stalker-test-loop", run_wait_loop, loop);
+  while (loop->thread_id == 0)
+    g_thread_yield ();
+}
+
+static void
+blocking_run_init (BlockingRun * self)
+{
+  g_mutex_init (&self->mutex);
+  g_cond_init (&self->cond);
+  self->started = FALSE;
+  self->released = FALSE;
+  self->runs = 0;
+}
+
+static void
+blocking_run_start (BlockingRun * self,
+                    GumStalker * stalker,
+                    GumThreadId thread_id)
+{
+  g_assert_true (gum_stalker_run_on_thread (stalker, thread_id, run_blocking,
+      self, NULL));
+
+  g_mutex_lock (&self->mutex);
+  while (!self->started)
+    g_cond_wait (&self->cond, &self->mutex);
+  g_mutex_unlock (&self->mutex);
+}
+
+static void
+run_blocking (const GumCpuContext * cpu_context,
+              gpointer user_data)
+{
+  BlockingRun * self = user_data;
+
+  g_mutex_lock (&self->mutex);
+  self->started = TRUE;
+  g_cond_broadcast (&self->cond);
+  while (!self->released)
+    g_cond_wait (&self->cond, &self->mutex);
+  g_mutex_unlock (&self->mutex);
+
+  g_atomic_int_inc (&self->runs);
+}
+
+static void
+blocking_run_release (BlockingRun * self)
+{
+  g_mutex_lock (&self->mutex);
+  self->released = TRUE;
+  g_cond_broadcast (&self->cond);
+  g_mutex_unlock (&self->mutex);
+}
+
+static void
+drain_contexts (GumStalker * stalker,
+                WaitLoop * loop)
+{
+  gint64 deadline;
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    wait_loop_step (loop);
+  }
+  g_assert_false (gum_stalker_garbage_collect (stalker));
+}
+
+static void
+stop_looping_thread (WaitLoop * loop,
+                     GThread * thread)
+{
+  loop->stop = TRUE;
+  wait_loop_wake (loop);
+  g_thread_join (thread);
+
+  wait_loop_clear (loop);
+}
+
+static void
+blocking_run_clear (BlockingRun * self)
+{
+  g_cond_clear (&self->cond);
+  g_mutex_clear (&self->mutex);
+}
+
+static void
+count_run (const GumCpuContext * cpu_context,
+           gpointer user_data)
+{
+  volatile gint * runs = user_data;
+
+  g_atomic_int_inc (runs);
+}
+
+static void
+await_run (WaitLoop * loop,
+           volatile gint * runs)
+{
+  gint64 deadline;
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (g_atomic_int_get (runs) == 0 &&
+      g_get_monotonic_time () < deadline)
+  {
+    wait_loop_step (loop);
+  }
 }
 
 #include "../stalker-exceptions.c"

@@ -65,6 +65,7 @@
 G_BEGIN_DECLS
 
 typedef struct _GumCacheImageStubTemplates GumCacheImageStubTemplates;
+typedef guint GumExecCtxPurpose;
 
 struct _GumStalker
 {
@@ -154,6 +155,7 @@ struct _GumExecCtx
 
   GumStalker * stalker;
   GumThreadId thread_id;
+  GumExecCtxPurpose purpose;
 
   GumStalkerTransformer * transformer;
   GumCodeStore * store;
