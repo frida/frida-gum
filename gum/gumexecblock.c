@@ -19,17 +19,14 @@ _gum_exec_block_build (GumExecCtx * ctx,
                        GumExecBlockFlags flags)
 {
   GumExecBlock * block;
-#ifdef GUM_HAVE_STALKER_CACHE
   const GumStalkerCacheUnit * unit;
   GumImageAdoption adoption;
   GumExecBlock * image_block;
   GumCachedBlockLookup lookup;
-#endif
 
   flags |= gum_exec_block_query_inherited_flags (ctx->store->block_list,
       real_address);
 
-#ifdef GUM_HAVE_STALKER_CACHE
   unit = _gum_code_store_find_cache_unit (ctx->store, ctx, real_address,
       flags);
   adoption = (unit != NULL)
@@ -76,11 +73,6 @@ _gum_exec_block_build (GumExecCtx * ctx,
     if (adoption != GUM_IMAGE_ADOPTION_UNAVAILABLE)
       _gum_exec_block_forward (image_block, block);
   }
-#else
-  block = _gum_exec_block_new (ctx, real_address, flags);
-  _gum_exec_ctx_compile_new_block (ctx, block);
-  _gum_exec_block_commit (block);
-#endif
 
   gum_exec_block_propagate_exclusive_access_state (block);
 
@@ -198,7 +190,6 @@ _gum_exec_block_get_trampoline (GumExecBlock * block)
   return block->code_start - GUM_STALKER_TRAMPOLINE_SIZE;
 }
 
-#ifdef GUM_HAVE_STALKER_CACHE
 void
 _gum_exec_block_forward (GumExecBlock * block,
                          GumExecBlock * target)
@@ -207,7 +198,6 @@ _gum_exec_block_forward (GumExecBlock * block,
   block->invalidated = FALSE;
   _gum_exec_block_update_patch_point (block);
 }
-#endif
 
 void
 _gum_exec_block_update_patch_point (GumExecBlock * block)
@@ -269,10 +259,8 @@ gum_exec_block_propagate_exclusive_access_state (GumExecBlock * block)
   {
     _gum_exec_block_add_flags (cur, GUM_EXEC_BLOCK_USES_EXCLUSIVE_ACCESS);
     _gum_exec_block_invalidate (cur);
-#ifdef GUM_HAVE_STALKER_CACHE
     _gum_code_store_withhold_block (cur->store, cur);
     _gum_code_store_spread_exclusive_access (cur->store, cur);
-#endif
 
     if (cur == block_containing_load)
       break;
@@ -402,7 +390,6 @@ _gum_exec_block_add_excluded_call (GumExecBlock * block,
   _gum_address_map_insert (&store->excluded_calls,
       GSIZE_TO_POINTER (return_address), real_return_address);
 
-#ifdef GUM_HAVE_STALKER_CACHE
   if (store->recorder.active)
   {
     GumCachedExcludedCall * call;
@@ -411,11 +398,9 @@ _gum_exec_block_add_excluded_call (GumExecBlock * block,
     call->code_offset = code_offset;
     call->real_offset = (guint8 *) real_return_address - block->real_start;
   }
-#endif
 }
 #endif
 
-#ifdef GUM_HAVE_STALKER_CACHE
 GumStalkerRestoreResult
 _gum_exec_block_restore (GumExecBlock * block,
                          GumExecCtx * ctx,
@@ -508,7 +493,6 @@ _gum_exec_block_get_entry (GumExecBlock * block)
   return GSIZE_TO_POINTER (_gum_stalker_encode_code_address (
       GUM_ADDRESS (block->code_start), block->flags));
 }
-#endif
 
 gconstpointer
 _gum_exec_block_get_real_address (GumExecBlock * block)

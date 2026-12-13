@@ -70,9 +70,7 @@ G_BEGIN_DECLS
 
 typedef guint GumExecCtxMode;
 typedef struct _GumEmbeddedCells GumEmbeddedCells;
-#ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _GumCacheImageStubTemplates GumCacheImageStubTemplates;
-#endif
 #ifdef HAVE_WINDOWS
 # if GLIB_SIZEOF_VOID_P == 8
 typedef DWORD64 GumNativeRegisterValue;
@@ -149,7 +147,6 @@ struct _GumStalker
   GumCodeWriteMode code_write_mode;
   gboolean uses_thread_cells;
   gboolean forces_slotted_code;
-#ifdef GUM_HAVE_STALKER_CACHE
   gchar * cache_dir;
   GumStalkerCache * cache;
   gsize cache_image_span_size;
@@ -158,7 +155,6 @@ struct _GumStalker
   GumStalkerCacheLoadMode cache_load_mode;
   GumStalkerCacheObstacle cache_obstacle;
   volatile gint cached_block_loads;
-#endif
 
   GMutex mutex;
   GSList * contexts;
@@ -266,10 +262,8 @@ struct _GumCodeStoreWriters
   struct _GumDataSlab * pool;
   guint pool_scope;
 
-#ifdef GUM_HAVE_STALKER_CACHE
   GumMetalArray code_references;
   GumMetalArray slow_references;
-#endif
 };
 
 enum
@@ -283,8 +277,6 @@ enum
   GUM_HELPER_EXCLUDED_CALL,
 };
 
-#ifdef GUM_HAVE_STALKER_CACHE
-
 struct _GumCacheImageStubTemplates
 {
   guint8 trampoline[GUM_STALKER_TRAMPOLINE_SIZE];
@@ -296,8 +288,6 @@ struct _GumCacheImageStubTemplates
   guint32 late_link_stub_cell_loads[2];
   guint32 late_link_stub_miss;
 };
-
-#endif
 
 G_END_DECLS
 

@@ -69,10 +69,8 @@ G_BEGIN_DECLS
 
 typedef struct _GumExecCtxFrame GumExecCtxFrame;
 typedef struct _GumExecFrame GumExecFrame;
-#ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _GumCacheImageStubTemplates GumCacheImageStubTemplates;
 typedef enum _GumThumbStubState GumThumbStubState;
-#endif
 
 struct _GumStalker
 {
@@ -123,7 +121,6 @@ struct _GumStalker
 
   GArray * exclusions;
   gint trust_threshold;
-#ifdef GUM_HAVE_STALKER_CACHE
   gchar * cache_dir;
   GumStalkerCache * cache;
   gsize cache_image_span_size;
@@ -132,7 +129,6 @@ struct _GumStalker
   GumStalkerCacheLoadMode cache_load_mode;
   GumStalkerCacheObstacle cache_obstacle;
   volatile gint cached_block_loads;
-#endif
   volatile gboolean any_probes_attached;
   volatile gint last_probe_id;
   GumSpinlock probe_lock;
@@ -197,12 +193,10 @@ struct _GumCodeStoreWriters
 
   GumArmAddressing call_addressing;
 
-#ifdef GUM_HAVE_STALKER_CACHE
   GumMetalArray code_references;
   GumMetalArray slow_references;
   GumMetalArray pending_references;
   GumMetalArray marked_literals;
-#endif
 };
 
 enum
@@ -221,8 +215,6 @@ enum
   GUM_INVALIDATOR_THUMB,
 };
 
-#ifdef GUM_HAVE_STALKER_CACHE
-
 enum _GumThumbStubState
 {
   GUM_THUMB_STUB_IN_THUMB,
@@ -235,8 +227,6 @@ struct _GumCacheImageStubTemplates
   guint8 thumb_trampoline[GUM_STALKER_TRAMPOLINE_SIZE];
   GumThumbStubState thumb_stub_state;
 };
-
-#endif
 
 G_END_DECLS
 

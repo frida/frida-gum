@@ -273,6 +273,13 @@ _gum_stalker_iterator_note_address (GumStalkerIterator * self,
   return TRUE;
 }
 
+gboolean
+_gum_stalker_iterator_find_uncacheable_address (GumStalkerIterator * self,
+                                                GumAddress * address)
+{
+  return FALSE;
+}
+
 void
 gum_stalker_iterator_put_chaining_jump (GumStalkerIterator * self,
                                         gconstpointer target)

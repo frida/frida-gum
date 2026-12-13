@@ -18,11 +18,6 @@
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 #  define GUM_HAVE_SHARED_CODE_STORES 1
 # endif
-# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX) || \
-    defined (G_OS_NONE)
-#  define GUM_HAVE_STALKER_CACHE 1
-# endif
 #endif
 
 #ifdef HAVE_ARM64
@@ -32,11 +27,6 @@
 # if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
     defined (HAVE_GLIBC) || defined (HAVE_ANDROID) || defined (HAVE_FREEBSD)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
-# endif
-# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX) || \
-    defined (G_OS_NONE)
-#  define GUM_HAVE_STALKER_CACHE 1
 # endif
 # define GUM_HAVE_SHARED_CODE_STORES 1
 # define GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS 1
@@ -58,11 +48,6 @@
     defined (HAVE_GLIBC) || defined (HAVE_FREEBSD)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
-# if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX) || \
-    defined (G_OS_NONE)
-#  define GUM_HAVE_STALKER_CACHE 1
-# endif
 # define GUM_HAVE_SHARED_CODE_STORES 1
 #endif
 
@@ -70,7 +55,6 @@
 
 G_BEGIN_DECLS
 
-#ifdef GUM_HAVE_STALKER_CACHE
 typedef enum {
   GUM_STALKER_CACHE_LOAD_AUTOMATIC,
   GUM_STALKER_CACHE_LOAD_COPY,
@@ -94,7 +78,6 @@ struct _GumStalkerCacheSpanDetails
   guint32 size;
   gboolean mapped;
 };
-#endif
 
 G_GNUC_INTERNAL void _gum_stalker_modify_to_run_on_thread (GumStalker * self,
     GumThreadId thread_id, GumCpuContext * cpu_context,
@@ -190,7 +173,6 @@ G_GNUC_INTERNAL gboolean _gum_stalker_generated_code_is_thread_agnostic (
     void);
 #endif
 
-#ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL void _gum_stalker_finalize_cache (GumStalker * self);
 G_GNUC_INTERNAL void _gum_stalker_flush_caches (GumStalker * self);
 G_GNUC_INTERNAL void _gum_stalker_set_cache_image_span_size (
@@ -212,7 +194,6 @@ G_GNUC_INTERNAL guint _gum_stalker_count_summoned_image_blocks (
     GumStalker * self, GumThreadId thread_id, guint * n_blocks);
 G_GNUC_INTERNAL void _gum_stalker_enumerate_current_cache_spans (
     GumFoundStalkerCacheSpanFunc func, gpointer user_data);
-#endif
 
 G_GNUC_INTERNAL gboolean _gum_stalker_shares_code_stores (GumStalker * self);
 

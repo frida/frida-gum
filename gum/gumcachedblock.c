@@ -8,8 +8,6 @@
 
 #include <string.h>
 
-#ifdef GUM_HAVE_STALKER_CACHE
-
 typedef struct _GumCacheLoad GumCacheLoad;
 
 struct _GumCacheLoad
@@ -616,5 +614,3 @@ _gum_cached_fixup_measure (const GumCachedFixup * self)
 
   return _gum_stalker_measure_fixup_form (self->form);
 }
-
-#endif

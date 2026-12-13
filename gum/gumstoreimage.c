@@ -10,8 +10,6 @@
 
 #include <string.h>
 
-#ifdef GUM_HAVE_STALKER_CACHE
-
 struct _GumStoreImageDataGroup
 {
   guint32 first_block;
@@ -1495,5 +1493,3 @@ gum_store_image_span_init (GumStoreImageSpan * self,
   code_slab->next = head->next;
   head->next = code_slab;
 }
-
-#endif

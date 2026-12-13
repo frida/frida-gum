@@ -7,7 +7,7 @@
 #include "gumstalker.h"
 
 #include "gumstalker-priv.h"
-#if defined (GUM_HAVE_SHARED_CODE_STORES) || defined (GUM_HAVE_STALKER_CACHE)
+#ifndef HAVE_MIPS
 # include "gumcodestore-priv.h"
 #endif
 
@@ -87,7 +87,7 @@ static void gum_do_run_on_thread (const GumCpuContext * cpu_context,
 static void gum_do_run_on_thread_sync (const GumCpuContext * cpu_context,
     gpointer user_data);
 
-#ifdef GUM_HAVE_STALKER_CACHE
+#ifndef HAVE_MIPS
 static gboolean gum_stalker_identify_own_cache_unit (GumStalker * self,
     GError ** error);
 #endif
@@ -827,7 +827,7 @@ gum_do_run_on_thread_sync (const GumCpuContext * cpu_context,
   g_mutex_unlock (&rc->mutex);
 }
 
-#ifdef GUM_HAVE_STALKER_CACHE
+#ifndef HAVE_MIPS
 
 const gchar *
 gum_stalker_get_cache_dir (GumStalker * self)

@@ -9,9 +9,7 @@
 
 #include "gumstalker-priv.h"
 #include "gumtls.h"
-#ifdef GUM_HAVE_STALKER_CACHE
-# include "gumstalkercache-priv.h"
-#endif
+#include "gumstalkercache-priv.h"
 
 #define GUM_STALKER_LOCK(o) g_mutex_lock (&(o)->mutex)
 #define GUM_STALKER_UNLOCK(o) g_mutex_unlock (&(o)->mutex)
@@ -21,11 +19,9 @@
 G_BEGIN_DECLS
 
 typedef guint GumCodeWriteMode;
-#ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _GumCodeReference GumCodeReference;
 typedef guint GumCodeReferenceKind;
 typedef struct _GumCodeReferenceMark GumCodeReferenceMark;
-#endif
 typedef struct _GumExecCtx GumExecCtx;
 typedef struct _GumThreadCellLayout GumThreadCellLayout;
 typedef struct _GumThreadCell GumThreadCell;
@@ -40,13 +36,9 @@ typedef struct _GumCodeWriteBatch GumCodeWriteBatch;
 typedef struct _GumCodeSlab GumCodeSlab;
 typedef struct _GumIcEntry GumIcEntry;
 typedef struct _GumExcludedCallReturn GumExcludedCallReturn;
-#ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _GumCacheRecipe GumCacheRecipe;
 typedef guint GumCachedFixupForm;
 typedef struct _GumCacheImageTemplates GumCacheImageTemplates;
-#endif
-
-#ifdef GUM_HAVE_STALKER_CACHE
 
 struct _GumCodeReference
 {
@@ -70,8 +62,6 @@ enum _GumCodeReferenceKind
   GUM_CODE_REFERENCE_INTEGER,
   GUM_CODE_REFERENCE_PC_RELATIVE,
 };
-
-#endif
 
 struct _GumThreadCellLayout
 {
@@ -186,15 +176,12 @@ G_GNUC_INTERNAL GumAddress _gum_stalker_decode_code_address (
 G_GNUC_INTERNAL GumAddress _gum_stalker_encode_code_address (
     GumAddress address, GumExecBlockFlags mode);
 
-#ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL GumCpuFeatures _gum_stalker_query_code_features (
     GumStalker * self);
 G_GNUC_INTERNAL GumAddress _gum_stalker_get_recompile_impl (void);
 G_GNUC_INTERNAL gboolean _gum_stalker_has_call_probes_at (GumStalker * self,
     gconstpointer address);
-#endif
 
-#ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL void _gum_code_store_writers_init_logs (
     GumCodeStoreWriters * self);
 G_GNUC_INTERNAL void _gum_code_store_writers_clear_logs (
@@ -212,17 +199,13 @@ G_GNUC_INTERNAL void _gum_code_store_collect_references_since (
     GumMetalArray * references);
 G_GNUC_INTERNAL void _gum_code_store_log_address (GumCodeStore * self,
     GumAddress field, GumAddress target);
-#endif
 
-#ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL guint _gum_stalker_measure_fixup_form (GumCachedFixupForm form);
 G_GNUC_INTERNAL gboolean _gum_stalker_apply_fixup_form (GumCachedFixupForm form,
     guint8 * field, GumAddress field_address, GumAddress target);
 G_GNUC_INTERNAL GumAddress _gum_stalker_decode_jump (guint32 value,
     GumAddress field);
-#endif
 
-#ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL void _gum_exec_ctx_restore_blocks (GumExecCtx * ctx,
     const GumStalkerCachedBlock * available_blocks, guint n_blocks,
     const GumStalkerCachedBlock * requested_block,
@@ -230,9 +213,7 @@ G_GNUC_INTERNAL void _gum_exec_ctx_restore_blocks (GumExecCtx * ctx,
 G_GNUC_INTERNAL gboolean _gum_exec_ctx_may_link_image (GumExecCtx * ctx);
 G_GNUC_INTERNAL gboolean _gum_exec_block_enters_through (GumExecBlock * block,
     gconstpointer target);
-#endif
 
-#ifdef GUM_HAVE_STALKER_CACHE
 G_GNUC_INTERNAL void _gum_cache_image_write_templates (
     const GumCacheRecipe * recipe, GumCacheImageTemplates * templates);
 G_GNUC_INTERNAL void _gum_cache_image_put_late_link_stub (
@@ -244,7 +225,6 @@ G_GNUC_INTERNAL void _gum_cache_image_put_far_link_stub (
 G_GNUC_INTERNAL gboolean _gum_cache_image_put_trampoline (
     const GumCacheImageTemplates * self, guint8 * code, GumAddress pc,
     GumAddress literal, GumAddress helpers, GumExecBlockFlags mode);
-#endif
 
 G_END_DECLS
 

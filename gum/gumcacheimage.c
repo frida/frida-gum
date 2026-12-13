@@ -6,8 +6,6 @@
 
 #include "gumcodestore-priv.h"
 
-#ifdef GUM_HAVE_STALKER_CACHE
-
 #ifdef GUM_HAVE_SLOTS_IN_CODE
 # define GUM_DATA_RUN_ALIGNMENT GUM_STALKER_SLOT_ALIGNMENT
 #else
@@ -447,5 +445,3 @@ gum_cache_image_link_stubs_are_valid (const GumCacheImageHeader * header)
 
   return code_end <= header->sections[GUM_CACHE_IMAGE_SECTION_CODE].size;
 }
-
-#endif

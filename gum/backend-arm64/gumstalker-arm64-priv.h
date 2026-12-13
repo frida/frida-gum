@@ -58,9 +58,7 @@
 
 G_BEGIN_DECLS
 
-#ifdef GUM_HAVE_STALKER_CACHE
 typedef struct _GumCacheImageStubTemplates GumCacheImageStubTemplates;
-#endif
 
 struct _GumStalker
 {
@@ -122,7 +120,6 @@ struct _GumStalker
 
   GArray * exclusions;
   gint trust_threshold;
-#ifdef GUM_HAVE_STALKER_CACHE
   gchar * cache_dir;
   GumStalkerCache * cache;
   gsize cache_image_span_size;
@@ -131,7 +128,6 @@ struct _GumStalker
   GumStalkerCacheLoadMode cache_load_mode;
   GumStalkerCacheObstacle cache_obstacle;
   volatile gint cached_block_loads;
-#endif
   volatile gboolean any_probes_attached;
   volatile gint last_probe_id;
   volatile gint entry_gate_visits;
@@ -204,11 +200,9 @@ struct _GumCodeStoreWriters
   GumArm64Writer code_writer;
   GumArm64Writer slow_writer;
   GumArm64Relocator relocator;
-#ifdef GUM_HAVE_STALKER_CACHE
   GumMetalArray code_references;
   GumMetalArray slow_references;
   GumMetalArray pending_references;
-#endif
 };
 
 enum
@@ -220,8 +214,6 @@ enum
   GUM_HELPER_INVALIDATOR,
 };
 
-#ifdef GUM_HAVE_STALKER_CACHE
-
 struct _GumCacheImageStubTemplates
 {
   guint8 far_link_stub[GUM_STALKER_FAR_LINK_STUB_MAX_SIZE];
@@ -230,8 +222,6 @@ struct _GumCacheImageStubTemplates
   guint32 late_link_stub_cell_load;
   guint32 late_link_stub_miss;
 };
-
-#endif
 
 G_END_DECLS
 

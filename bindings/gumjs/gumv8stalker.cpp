@@ -1260,7 +1260,6 @@ static gboolean
 gum_v8_callback_transformer_check_cacheable (GumV8CallbackTransformer * self,
                                              GumStalkerIterator * iterator)
 {
-#ifdef GUM_HAVE_STALKER_CACHE
   GumAddress address;
   if (!_gum_stalker_iterator_find_uncacheable_address (iterator, &address))
     return TRUE;
@@ -1274,9 +1273,6 @@ gum_v8_callback_transformer_check_cacheable (GumV8CallbackTransformer * self,
   g_free (message);
 
   return FALSE;
-#else
-  return TRUE;
-#endif
 }
 
 static void

@@ -1256,7 +1256,6 @@ static gboolean
 gum_quick_transformer_check_cacheable (GumQuickTransformer * self,
                                        GumStalkerIterator * iterator)
 {
-#ifdef GUM_HAVE_STALKER_CACHE
   GumAddress address;
 
   if (!_gum_stalker_iterator_find_uncacheable_address (iterator, &address))
@@ -1267,9 +1266,6 @@ gum_quick_transformer_check_cacheable (GumQuickTransformer * self,
       "region covering it in cache.regions, or call "
       "iterator.markUncacheable() first", address);
   return FALSE;
-#else
-  return TRUE;
-#endif
 }
 
 static void

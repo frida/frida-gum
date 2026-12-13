@@ -8,8 +8,6 @@
 
 #include <string.h>
 
-#ifdef GUM_HAVE_STALKER_CACHE
-
 #define GUM_CACHE_CONSTANT_LIMIT (1024 * 1024)
 
 static guint gum_count_matching_references (GumMetalArray * references,
@@ -940,5 +938,3 @@ _gum_block_recorder_maybe_store (GumBlockRecorder * self,
 
   self->record.length = 0;
 }
-
-#endif

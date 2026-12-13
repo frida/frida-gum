@@ -9,24 +9,22 @@
 
 #include "gumstalkerbackend-priv.h"
 
-#ifdef GUM_HAVE_STALKER_CACHE
-
-# define GUM_CACHED_BLOCK_FORMAT_VERSION 17
-# define GUM_CACHED_BLOCK_MAX_UNITS      32
-# define GUM_CACHED_BLOCK_MAX_REGIONS    32
-# define GUM_CACHED_BLOCK_NO_CALLOUT     G_MAXUINT32
-# define GUM_N_CODE_PARTS                3
-# define GUM_CACHE_IMAGE_MAGIC           0x6d696773
-# define GUM_CACHE_IMAGE_FORMAT_VERSION  15
-# define GUM_CACHE_IMAGE_PAGE_SIZE       (16 * 1024)
-# define GUM_CACHE_IMAGE_MAX_UNITS       64
-# define GUM_CACHE_IMAGE_MAX_REGIONS     64
-# define GUM_CACHE_SLOT_SIZE             GLIB_SIZEOF_VOID_P
-# define GUM_CACHE_N_SLOT_KINDS          (GUM_CACHED_FIXUP_N_TARGETS * 2)
-# define GUM_CACHE_SLOT_KIND(target, form) \
+#define GUM_CACHED_BLOCK_FORMAT_VERSION 17
+#define GUM_CACHED_BLOCK_MAX_UNITS      32
+#define GUM_CACHED_BLOCK_MAX_REGIONS    32
+#define GUM_CACHED_BLOCK_NO_CALLOUT     G_MAXUINT32
+#define GUM_N_CODE_PARTS                3
+#define GUM_CACHE_IMAGE_MAGIC           0x6d696773
+#define GUM_CACHE_IMAGE_FORMAT_VERSION  15
+#define GUM_CACHE_IMAGE_PAGE_SIZE       (16 * 1024)
+#define GUM_CACHE_IMAGE_MAX_UNITS       64
+#define GUM_CACHE_IMAGE_MAX_REGIONS     64
+#define GUM_CACHE_SLOT_SIZE             GLIB_SIZEOF_VOID_P
+#define GUM_CACHE_N_SLOT_KINDS          (GUM_CACHED_FIXUP_N_TARGETS * 2)
+#define GUM_CACHE_SLOT_KIND(target, form) \
     (((target) << 1) | ((form) == GUM_CACHED_FIXUP_FORM_SIGNED_SLOT))
-# define GUM_CACHE_SLOT_KIND_TARGET(kind) ((kind) >> 1)
-# define GUM_CACHE_SLOT_KIND_IS_SIGNED(kind) (((kind) & 1) != 0)
+#define GUM_CACHE_SLOT_KIND_TARGET(kind) ((kind) >> 1)
+#define GUM_CACHE_SLOT_KIND_IS_SIGNED(kind) (((kind) & 1) != 0)
 
 G_BEGIN_DECLS
 
@@ -319,7 +317,5 @@ G_GNUC_INTERNAL gboolean _gum_cache_image_builder_build_image (
     guint n_entries, GumStalkerCacheImage * image);
 
 G_END_DECLS
-
-#endif
 
 #endif

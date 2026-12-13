@@ -13,9 +13,7 @@
 #include "gumarmwriter-priv.h"
 #include "gumcodestore-priv.h"
 #include "gummemory.h"
-#ifdef GUM_HAVE_STALKER_CACHE
-# include "gummemory-priv.h"
-#endif
+#include "gummemory-priv.h"
 #include "gumunwindbroker-priv.h"
 #ifdef HAVE_GLIBC
 # include "backend-linux/gumlinux-priv.h"
@@ -251,7 +249,6 @@ static const arm_reg gum_scratch_regs[GUM_SCRATCH_REG_COUNT] = {
   ARM_REG_R3, ARM_REG_R6, ARM_REG_R9, ARM_REG_R11
 };
 
-#ifdef GUM_HAVE_STALKER_CACHE
 static const guint32 gum_cache_image_far_link_stub[] = {
   0xe59f3010, /* ldr r3, [pc, #16] */
   0xe08f3003, /* add r3, pc, r3    */
@@ -281,7 +278,6 @@ static const guint32 gum_cache_image_late_link_stub[] = {
   0x00000000, /* cell offset             */
   0x00000000, /* miss offset             */
 };
-#endif
 
 struct _GumExecCtxFrame
 {
@@ -479,12 +475,10 @@ struct _GumBackpatch
   GumPrologState opened_prolog;
 };
 
-#ifdef GUM_HAVE_STALKER_CACHE
 enum _GumArmFixupForm
 {
   GUM_ARM_FIXUP_FORM_UNRELOCATABLE = GUM_CACHED_FIXUP_FORM_BACKEND_FIRST,
 };
-#endif
 
 static void gum_stalker_unwind_translator_iface_init (gpointer iface,
     gpointer iface_data);
@@ -535,23 +529,19 @@ static void gum_stalker_destroy_exec_ctx (GumStalker * self, GumExecCtx * ctx);
 static void gum_stalker_attach_exec_ctx (GumExecCtx * ctx);
 static void gum_stalker_detach_exec_ctx (void);
 static GumExecCtx * gum_stalker_get_exec_ctx (void);
-#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) || defined (GUM_HAVE_STALKER_CACHE)
 static gint32 gum_thread_cell_get_frame_offset (
     const GumThreadCellLayout * layout);
-#endif
 static GumExecCtx * gum_stalker_find_exec_ctx_by_thread_id (GumStalker * self,
     GumThreadId thread_id);
 
 static GumArmAddressing gum_stalker_choose_call_addressing (
     GumStalker * self, const GumCodeStoreKey * key);
-#ifdef GUM_HAVE_STALKER_CACHE
 static void gum_copy_arm_references (GumMetalArray * references,
     GumMetalArray * log, guint start);
 static void gum_remove_matching_arm_reference (GumMetalArray * references,
     const GumArmReference * reference);
 static void gum_append_code_references (GumMetalArray * references,
     GumMetalArray * log, guint start);
-#endif
 
 static GumAddress gum_stalker_translate_unwind_pc (
     GumUnwindPcTranslator * translator, GumAddress code_address);
@@ -694,16 +684,16 @@ static void gum_exec_ctx_write_arm_load_frame (GumExecCtx * ctx,
     GumArmWriter * cw, arm_reg reg);
 static void gum_exec_ctx_write_thumb_load_frame (GumExecCtx * ctx,
     GumThumbWriter * cw, arm_reg reg);
-#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) || defined (GUM_HAVE_STALKER_CACHE)
 static void gum_exec_ctx_write_arm_load_frame_from_cell (
     const GumThreadCellLayout * layout, GumArmWriter * cw, arm_reg reg);
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
 static void gum_exec_ctx_write_thumb_load_frame_from_cell (
     const GumThreadCellLayout * layout, GumThumbWriter * cw, arm_reg reg);
 static void gum_exec_ctx_write_thumb_load_frame_from_cell_in_arm (
     const GumThreadCellLayout * layout, GumThumbWriter * cw, arm_reg reg);
+#endif
 static void gum_exec_ctx_write_thumb2_load_frame_from_cell (
     const GumThreadCellLayout * layout, GumThumbWriter * cw, arm_reg reg);
-#endif
 #if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (HAVE_QNX)
 static void gum_write_arm_load_tls_key_array (
     const GumThreadCellLayout * layout, GumArmWriter * cw, arm_reg reg);
@@ -757,8 +747,7 @@ static void gum_exec_ctx_thumb_load_real_register_into (GumExecCtx * ctx,
 
 static void gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
     GumThumbWriter * cw);
-#if (defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) || \
-    defined (GUM_HAVE_STALKER_CACHE)) && __ARM_ARCH_ISA_THUMB < 2
+#if __ARM_ARCH_ISA_THUMB < 2
 static void gum_write_thumb_cell_invalidate_stub_in_arm (
     const GumThreadCellLayout * layout, GumThumbWriter * cw,
     GumAddress invalidator);
@@ -777,7 +766,6 @@ static guint16 gum_exec_block_compute_thumb_resting_entry (
 static gpointer gum_exec_block_encode_instruction_pointer (
     const GumExecBlock * block, gpointer ptr);
 
-#ifdef GUM_HAVE_STALKER_CACHE
 static void gum_cache_image_write_helpers (const GumCacheRecipe * recipe,
     GumCacheImageTemplates * templates);
 static void gum_cache_image_write_invalidator (GumExecCtx * ctx,
@@ -792,7 +780,6 @@ static gboolean gum_encode_thumb_bl (guint32 * insn, GumAddress pc,
     GumAddress target);
 static void gum_put_pc_relative_word (guint8 * code, GumAddress pc,
     gsize offset, gsize base, GumAddress target);
-#endif
 static void gum_exec_ctx_backpatch_arm_branch_to_current (GumExecBlock * block,
     GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn,
     gsize code_offset);
@@ -1913,11 +1900,9 @@ gum_stalker_init (GumStalker * self)
   self->shared_code_range_size = GUM_SHARED_CODE_RANGE_SIZE;
   self->private_code_range_size = GUM_PRIVATE_CODE_RANGE_SIZE;
   self->entry_reach = G_MAXSIZE;
-#ifdef GUM_HAVE_STALKER_CACHE
   self->cache_image_span_size = GUM_CACHE_IMAGE_SPAN_SIZE;
   self->cache_image_growth_limit = G_MAXSIZE;
   self->cache_load_mode = GUM_STALKER_CACHE_LOAD_AUTOMATIC;
-#endif
   self->range_header_size = GUM_ALIGN_SIZE (sizeof (GumStoreRange), page_size);
   self->store_header_size = GUM_ALIGN_SIZE (sizeof (GumCodeStore), page_size);
 
@@ -1971,9 +1956,7 @@ gum_stalker_finalize (GObject * object)
 
   g_array_free (self->exclusions, TRUE);
 
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_stalker_finalize_cache (self);
-#endif
 
   g_assert (self->contexts == NULL);
   g_mutex_clear (&self->mutex);
@@ -2088,9 +2071,7 @@ gum_stalker_flush (GumStalker * self)
 
   GUM_STALKER_LOCK (self);
 
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_stalker_flush_caches (self);
-#endif
 
   sinks = NULL;
   for (cur = self->contexts; cur != NULL; cur = cur->next)
@@ -2886,9 +2867,7 @@ gum_stalker_do_invalidate (GumExecCtx * ctx,
 {
   GumCodeStore * store = ctx->store;
   GumExecBlock * block;
-#ifdef GUM_HAVE_STALKER_CACHE
   GumExecBlock * image_block;
-#endif
 
   gum_spinlock_acquire (&store->code_lock);
 
@@ -2897,11 +2876,9 @@ gum_stalker_do_invalidate (GumExecCtx * ctx,
     gum_stalker_invalidate_block (ctx, block, activation);
   _gum_code_store_forget_detached_block (store, address);
 
-#ifdef GUM_HAVE_STALKER_CACHE
   image_block = _gum_code_store_lookup_image_block (store, address);
   if (image_block != NULL && image_block != block)
     gum_stalker_invalidate_block (ctx, image_block, activation);
-#endif
 
   _gum_code_store_unlock (store);
 }
@@ -3243,17 +3220,15 @@ _gum_stalker_can_use_thread_cell (const GumThreadCellLayout * layout)
 }
 #endif
 
-#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) || defined (GUM_HAVE_STALKER_CACHE)
 static gint32
 gum_thread_cell_get_frame_offset (const GumThreadCellLayout * layout)
 {
-# if defined (HAVE_GLIBC)
+#if defined (HAVE_GLIBC)
   return layout->thread_pointer_bias + (gint32) layout->value_offset;
-# else
+#else
   return layout->value_offset;
-# endif
-}
 #endif
+}
 
 gpointer
 _gum_stalker_toggle_thread_cell_mask (gpointer value)
@@ -3461,12 +3436,10 @@ _gum_stalker_generated_code_is_thread_agnostic (void)
   return _gum_stalker_exec_ctx_slot.has_layout;
 }
 
-#ifdef GUM_HAVE_STALKER_CACHE
-
 gboolean
 _gum_stalker_can_cache_generated_code (GError ** error)
 {
-# if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && !defined (HAVE_QNX)
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && !defined (HAVE_QNX)
   if (!gum_cpu_has_thread_register ())
   {
     g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
@@ -3474,12 +3447,10 @@ _gum_stalker_can_cache_generated_code (GError ** error)
         "register (ARMv6K or newer)");
     return FALSE;
   }
-# endif
+#endif
 
   return TRUE;
 }
-
-#endif
 
 void
 _gum_stalker_force_thumb1_code (GumStalker * self)
@@ -3636,15 +3607,11 @@ gum_stalker_choose_call_addressing (GumStalker * self,
   if (self->forces_absolute_addressing)
     return GUM_ARM_ADDRESSING_ABSOLUTE;
 
-#ifdef GUM_HAVE_STALKER_CACHE
   if (key->cache != NULL && key->cache_key != NULL)
     return GUM_ARM_ADDRESSING_ABSOLUTE;
-#endif
 
   return GUM_ARM_ADDRESSING_RELATIVE;
 }
-
-#ifdef GUM_HAVE_STALKER_CACHE
 
 void
 _gum_code_store_writers_init_logs (GumCodeStoreWriters * self)
@@ -3836,8 +3803,6 @@ _gum_code_store_log_address (GumCodeStore * self,
   reference->pc = field;
   reference->target = target;
 }
-
-#endif
 
 static GumAddress
 gum_stalker_translate_unwind_pc (GumUnwindPcTranslator * translator,
@@ -4446,7 +4411,6 @@ static gboolean
 gum_exec_ctx_revive_block (GumExecCtx * ctx,
                            GumExecBlock * block)
 {
-#ifdef GUM_HAVE_STALKER_CACHE
   gboolean compiled;
 
   if (_gum_code_store_reconsider_image_block (block->store, block, ctx,
@@ -4454,7 +4418,6 @@ gum_exec_ctx_revive_block (GumExecCtx * ctx,
   {
     return compiled;
   }
-#endif
 
   gum_exec_ctx_do_recompile_block (ctx, block);
 
@@ -4546,9 +4509,7 @@ gum_exec_ctx_build_block (GumExecCtx * ctx,
     _gum_address_map_insert (&ctx->store->mappings, real_address, block);
   }
 
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_block_recorder_maybe_store (&ctx->store->recorder, block);
-#endif
 
   return block;
 }
@@ -4796,9 +4757,7 @@ gum_exec_ctx_compile_arm_block (GumExecCtx * ctx,
 
   if (gc.continuation_real_address != NULL)
   {
-#ifdef GUM_HAVE_STALKER_CACHE
     block->store->recorder.cacheable = FALSE;
-#endif
 
     gum_generator_context_release_borrowed_regs (block, &gc);
     gum_exec_block_write_arm_continuation (block,
@@ -4888,9 +4847,7 @@ gum_exec_ctx_compile_thumb_block (GumExecCtx * ctx,
 
   if (gc.continuation_real_address != NULL)
   {
-#ifdef GUM_HAVE_STALKER_CACHE
     block->store->recorder.cacheable = FALSE;
-#endif
 
     gum_generator_context_release_borrowed_regs (block, &gc);
     gum_exec_block_write_thumb_continuation (block,
@@ -5161,19 +5118,15 @@ gum_stalker_iterator_keep (GumStalkerIterator * self)
   else if (gum_is_exclusive_store_insn (insn))
     self->exec_block->flags |= GUM_EXEC_BLOCK_HAS_EXCLUSIVE_STORE;
 
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_block_recorder_begin_kept_instruction (
       &self->exec_block->store->recorder);
-#endif
 
   if (gc->is_thumb)
     gum_stalker_iterator_thumb_keep (self);
   else
     gum_stalker_iterator_arm_keep (self);
 
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_block_recorder_end_kept_instruction (&self->exec_block->store->recorder);
-#endif
 }
 
 GumMemoryAccess
@@ -5184,7 +5137,6 @@ gum_stalker_iterator_get_memory_access (GumStalkerIterator * self)
       : GUM_MEMORY_ACCESS_OPEN;
 }
 
-#ifdef GUM_HAVE_STALKER_CACHE
 gboolean
 _gum_stalker_iterator_find_uncacheable_address (GumStalkerIterator * self,
                                                 GumAddress * address)
@@ -5192,7 +5144,6 @@ _gum_stalker_iterator_find_uncacheable_address (GumStalkerIterator * self,
   return _gum_block_recorder_find_uncacheable_address (
       &self->exec_block->store->recorder, address);
 }
-#endif
 
 static void
 gum_stalker_iterator_arm_keep (GumStalkerIterator * self)
@@ -5991,10 +5942,8 @@ gum_stalker_iterator_put_callout (GumStalkerIterator * self,
   entry->data_destroy = data_destroy;
   entry->pc = gc->instruction->start;
   entry->next = block->last_callout;
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_block_recorder_note_callout (&block->store->recorder,
       GUM_ADDRESS (entry), entry);
-#endif
 
   block->last_callout = entry;
 
@@ -6070,13 +6019,9 @@ gboolean
 _gum_stalker_iterator_note_address (GumStalkerIterator * self,
                                     gconstpointer * field)
 {
-#ifdef GUM_HAVE_STALKER_CACHE
   return _gum_block_recorder_note_address (
       &self->exec_block->store->recorder, GUM_ADDRESS (field),
       GUM_ADDRESS (*field));
-#else
-  return TRUE;
-#endif
 }
 
 void
@@ -6162,18 +6107,14 @@ gum_stalker_iterator_set_cache_data (GumStalkerIterator * self,
                                      gconstpointer data,
                                      gsize size)
 {
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_block_recorder_set_cache_data (&self->exec_block->store->recorder,
       data, size);
-#endif
 }
 
 void
 gum_stalker_iterator_mark_uncacheable (GumStalkerIterator * self)
 {
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_block_recorder_mark_uncacheable (&self->exec_block->store->recorder);
-#endif
 }
 
 csh
@@ -6712,26 +6653,26 @@ gum_exec_ctx_write_thumb_load_frame (GumExecCtx * ctx,
   gum_exec_ctx_write_thumb_embed_frame (ctx, cw, reg);
 }
 
-#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) || defined (GUM_HAVE_STALKER_CACHE)
-
 static void
 gum_exec_ctx_write_arm_load_frame_from_cell (const GumThreadCellLayout * layout,
                                              GumArmWriter * cw,
                                              arm_reg reg)
 {
-# if defined (HAVE_QNX)
+#if defined (HAVE_QNX)
   gum_write_arm_load_tls_key_array (layout, cw, reg);
-# else
+#else
   gum_arm_writer_put_mrc (cw, 15, 0, reg, 13, 0, 3);
-# endif
-# ifdef HAVE_ANDROID
+#endif
+#ifdef HAVE_ANDROID
   gum_arm_writer_put_ldr_reg_reg_offset (cw, reg, reg,
       GUM_STALKER_BIONIC_TLS_SLOT_OFFSET);
-# endif
+#endif
   gum_arm_writer_put_ldr_reg_reg_offset (cw, reg, reg,
       gum_thread_cell_get_frame_offset (layout));
   gum_arm_writer_put_rev_reg_reg (cw, reg, reg);
 }
+
+#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
 
 static void
 gum_exec_ctx_write_thumb_load_frame_from_cell (
@@ -6769,33 +6710,33 @@ gum_exec_ctx_write_thumb_load_frame_from_cell_in_arm (
   gum_arm_writer_clear (&aw);
 }
 
+#endif
+
 static void
 gum_exec_ctx_write_thumb2_load_frame_from_cell (
     const GumThreadCellLayout * layout,
     GumThumbWriter * cw,
     arm_reg reg)
 {
-# if defined (HAVE_QNX)
+#if defined (HAVE_QNX)
   gum_write_thumb2_load_tls_key_array (layout, cw, reg);
   gum_thumb_writer_put_ldr_reg_reg_offset (cw, reg, reg,
       gum_thread_cell_get_frame_offset (layout));
-# elif defined (HAVE_GLIBC)
+#elif defined (HAVE_GLIBC)
   gum_thumb_writer_put_mrc (cw, 15, 0, reg, 13, 0, 3);
   gum_thumb_writer_put_subw_reg_reg_imm (cw, reg, reg,
       -gum_thread_cell_get_frame_offset (layout));
   gum_thumb_writer_put_ldr_reg_reg (cw, reg, reg);
-# else
+#else
   gum_thumb_writer_put_mrc (cw, 15, 0, reg, 13, 0, 3);
   gum_thumb_writer_put_subw_reg_reg_imm (cw, reg, reg,
       -GUM_STALKER_BIONIC_TLS_SLOT_OFFSET);
   gum_thumb_writer_put_ldr_reg_reg (cw, reg, reg);
   gum_thumb_writer_put_ldr_reg_reg_offset (cw, reg, reg,
       gum_thread_cell_get_frame_offset (layout));
-# endif
+#endif
   gum_thumb_writer_put_rev_reg_reg (cw, reg, reg);
 }
-
-#endif
 
 #if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (HAVE_QNX)
 
@@ -7760,8 +7701,7 @@ gum_exec_block_write_thumb_invalidate_stub (GumExecBlock * block,
     gum_thumb_writer_put_nop (cw);
 }
 
-#if (defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) || \
-    defined (GUM_HAVE_STALKER_CACHE)) && __ARM_ARCH_ISA_THUMB < 2
+#if __ARM_ARCH_ISA_THUMB < 2
 
 static void
 gum_write_thumb_cell_invalidate_stub_in_arm (const GumThreadCellLayout * layout,
@@ -7988,8 +7928,6 @@ _gum_stalker_encode_code_address (GumAddress address,
 {
   return ((mode & GUM_EXEC_BLOCK_THUMB) != 0) ? address | 1 : address;
 }
-
-#ifdef GUM_HAVE_STALKER_CACHE
 
 void
 _gum_stalker_enumerate_current_cache_spans (GumFoundStalkerCacheSpanFunc func,
@@ -8446,8 +8384,6 @@ gum_put_pc_relative_word (guint8 * code,
 
   memcpy (code + offset, &word, sizeof (word));
 }
-
-#endif
 
 static void
 gum_exec_ctx_backpatch_arm_branch_to_current (GumExecBlock * block,
@@ -10146,9 +10082,7 @@ gum_exec_block_new_ic_table (GumExecBlock * block,
 
   table = _gum_code_store_new_ic_table (store);
   block->ic_entries = table;
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_block_recorder_note_ic_table (&store->recorder, table);
-#endif
 
   *n = store->stalker->ic_entries;
 
@@ -11841,10 +11775,8 @@ gum_exec_block_note_link (GumExecBlock * block,
                           gsize link_offset,
                           gconstpointer target)
 {
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_block_recorder_note_link (&block->store->recorder, block,
       GUM_ADDRESS (block->code_start) + link_offset, target);
-#endif
 }
 
 static void
@@ -12248,9 +12180,7 @@ gum_exec_block_maybe_write_call_probe_code (GumExecBlock * block,
   if (g_hash_table_contains (stalker->probe_array_by_address,
           gum_exec_block_encode_instruction_pointer (block, block->real_start)))
   {
-#ifdef GUM_HAVE_STALKER_CACHE
     block->store->recorder.cacheable = FALSE;
-#endif
 
     if ((block->flags & GUM_EXEC_BLOCK_THUMB) != 0)
       gum_exec_block_write_thumb_call_probe_code (block, gc);

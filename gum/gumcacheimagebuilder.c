@@ -11,8 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef GUM_HAVE_STALKER_CACHE
-
 #define GUM_CACHE_IMAGE_ENTRY_LEAD \
     ((GUM_STALKER_FIELD_ALIGNMENT - ((GUM_STALKER_TRAMPOLINE_SIZE + \
         GUM_STALKER_ENTRY_FIELD_OFFSET) % GUM_STALKER_FIELD_ALIGNMENT)) % \
@@ -3005,5 +3003,3 @@ gum_cache_image_plan_map_arg (const GumCacheImagePlan * self,
       return 0;
   }
 }
-
-#endif
