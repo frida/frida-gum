@@ -10,6 +10,7 @@
 
 #include "gumv8script.h"
 
+#include <optional>
 #include <v8.h>
 
 struct GumV8Core;
@@ -50,7 +51,7 @@ private:
   gboolean IsolateIsOnStalkerStack () const;
 
   v8::Isolate * isolate;
-  gboolean active;
+  std::optional<v8::Isolate::SecondaryStackScope> secondary_stack;
   GumV8StackLimitScope * outer;
 };
 

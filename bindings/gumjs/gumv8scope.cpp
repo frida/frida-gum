@@ -225,7 +225,6 @@ ScriptStalkerScope::~ScriptStalkerScope ()
 
 GumV8StackLimitScope::GumV8StackLimitScope (GumV8Script * script)
   : isolate (script->isolate),
-    active (FALSE),
     outer (NULL)
 {
   gsize thread_limit;
@@ -247,9 +246,10 @@ GumV8StackLimitScope::GumV8StackLimitScope (GumV8Script * script)
 
 GumV8StackLimitScope::~GumV8StackLimitScope ()
 {
-  if (!active)
+  if (!secondary_stack.has_value ())
     return;
 
+  secondary_stack.reset ();
   isolate->SetStackLimit (
       GPOINTER_TO_SIZE (g_private_get (&gum_v8_thread_stack_limit)));
   g_private_set (&gum_v8_stalker_stack_scopes, outer);
@@ -270,10 +270,10 @@ GumV8StackLimitScope::EnterStalkerStack (GumStalker * stalker)
   if (gum_v8_query_thread_stack_limit () == 0)
     return;
 
+  secondary_stack.emplace (isolate, top, base, suspended_sp);
   isolate->SetStackLimit (GPOINTER_TO_SIZE (base) + GUM_V8_STACK_MARGIN);
   outer = (GumV8StackLimitScope *) g_private_get (&gum_v8_stalker_stack_scopes);
   g_private_set (&gum_v8_stalker_stack_scopes, this);
-  active = TRUE;
 }
 
 gboolean

@@ -530,8 +530,13 @@ TESTLIST_BEGIN (script)
     TESTENTRY (stack_overflow_can_be_caught_after_transform_on_js_thread)
     TESTENTRY (transform_can_call_native_callback)
     TESTENTRY (transform_can_call_native_callback_of_other_script)
+    TESTENTRY (callout_can_collect_garbage_on_other_thread)
+    TESTENTRY (callout_can_throw_on_other_thread)
+    TESTENTRY (callout_can_collect_garbage_during_native_function_call)
 #endif
 #if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
+    TESTENTRY (transform_can_collect_garbage_on_other_thread)
+    TESTENTRY (transform_can_throw_on_other_thread)
     TESTENTRY (follow_with_default_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
@@ -6549,6 +6554,284 @@ run_stalked_through_nested_functions (gpointer data)
   sdc_await_finish_confirmation (channel);
 
   return NULL;
+}
+
+#define MAKE_GARBAGE_CODE \
+    "function makeGarbage() {" \
+    "  const items = [];" \
+    "  for (let i = 0; i !== 2000; i++)" \
+    "    items.push({ i, s: 'item' + i });" \
+    "  return items.length;" \
+    "}"
+
+TESTCASE (transform_can_collect_garbage_on_other_thread)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_hooked_function, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const targetThreadId = %" G_GSIZE_FORMAT ";"
+      "let transforms = 0;"
+
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.follow(targetThreadId, {"
+      "  transform(iterator) {"
+      "    transforms++;"
+      "    makeGarbage();"
+      "    if (transforms === 2)"
+      "      gc();"
+      "    while (iterator.next() !== null)"
+      "      iterator.keep();"
+      "  }"
+      "});"
+
+      "recv('stop', message => {"
+      "  Stalker.unfollow(targetThreadId);"
+      "  send(transforms > 2);"
+      "});"
+
+      MAKE_GARBAGE_CODE
+
+      "send('ready');",
+
+      thread_id);
+  EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
+
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("true");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_put_finish_confirmation (&channel);
+
+  g_thread_join (thread);
+
+  sdc_finalize (&channel);
+}
+
+TESTCASE (callout_can_collect_garbage_on_other_thread)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_hooked_function, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const targetThreadId = %" G_GSIZE_FORMAT ";"
+      "let callouts = 0;"
+
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.follow(targetThreadId, {"
+      "  transform(iterator) {"
+      "    iterator.next();"
+      "    iterator.putCallout(onBlock);"
+      "    do {"
+      "      iterator.keep();"
+      "    } while (iterator.next() !== null);"
+      "  }"
+      "});"
+
+      "function onBlock() {"
+      "  callouts++;"
+      "  makeGarbage();"
+      "  if (callouts === 2)"
+      "    gc();"
+      "}"
+
+      "recv('stop', message => {"
+      "  Stalker.unfollow(targetThreadId);"
+      "  send(callouts > 2);"
+      "});"
+
+      MAKE_GARBAGE_CODE
+
+      "send('ready');",
+
+      thread_id);
+  EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
+
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("true");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_put_finish_confirmation (&channel);
+
+  g_thread_join (thread);
+
+  sdc_finalize (&channel);
+}
+
+TESTCASE (transform_can_throw_on_other_thread)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_hooked_function, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const targetThreadId = %" G_GSIZE_FORMAT ";"
+      "let transforms = 0;"
+
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.follow(targetThreadId, {"
+      "  transform(iterator) {"
+      "    transforms++;"
+      "    if (transforms === 2)"
+      "      throw new Error('second block');"
+      "    while (iterator.next() !== null)"
+      "      iterator.keep();"
+      "  }"
+      "});"
+
+      "recv('stop', message => {"
+      "  send(transforms);"
+      "});"
+
+      "send('ready');",
+
+      thread_id);
+  EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
+
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: second block");
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("2");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_put_finish_confirmation (&channel);
+
+  g_thread_join (thread);
+
+  sdc_finalize (&channel);
+}
+
+TESTCASE (callout_can_throw_on_other_thread)
+{
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_hooked_function, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const targetThreadId = %" G_GSIZE_FORMAT ";"
+      "let callouts = 0;"
+
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.follow(targetThreadId, {"
+      "  transform(iterator) {"
+      "    iterator.next();"
+      "    iterator.putCallout(onBlock);"
+      "    do {"
+      "      iterator.keep();"
+      "    } while (iterator.next() !== null);"
+      "  }"
+      "});"
+
+      "function onBlock() {"
+      "  callouts++;"
+      "  if (callouts === 2)"
+      "    throw new Error('second callout');"
+      "}"
+
+      "recv('stop', message => {"
+      "  Stalker.unfollow(targetThreadId);"
+      "  send(callouts > 2);"
+      "});"
+
+      "send('ready');",
+
+      thread_id);
+  EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
+
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: second callout");
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("true");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_put_finish_confirmation (&channel);
+
+  g_thread_join (thread);
+
+  sdc_finalize (&channel);
+}
+
+TESTCASE (callout_can_collect_garbage_during_native_function_call)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
+          "{ traps: 'all' });"
+      "const kept = [];"
+      "for (let i = 0; i !== 100; i++)"
+      "  kept.push({ i, s: 'kept' + i });"
+      "let callouts = 0;"
+
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.follow({"
+      "  transform(iterator) {"
+      "    iterator.next();"
+      "    iterator.putCallout(onBlock);"
+      "    do {"
+      "      iterator.keep();"
+      "    } while (iterator.next() !== null);"
+      "  }"
+      "});"
+      "const parsed = JSON.parse('{\"a\":{\"b\":[1,2,3]},\"c\":\"d\"}',"
+      "    (key, value) => {"
+      "      if (key === 'b')"
+      "        a(42);"
+      "      return value;"
+      "    });"
+      "Stalker.unfollow();"
+
+      "function onBlock() {"
+      "  callouts++;"
+      "  makeGarbage();"
+      "  gc();"
+      "}"
+
+      MAKE_GARBAGE_CODE
+
+      "send(callouts > 0);"
+      "send(parsed.a.b.join() + parsed.c);"
+      "send(kept.every((item, i) => item.i === i && item.s === 'kept' + i));",
+
+      target_function_nested_a);
+  EXPECT_SEND_MESSAGE_WITH ("true");
+  EXPECT_SEND_MESSAGE_WITH ("\"1,2,3d\"");
+  EXPECT_SEND_MESSAGE_WITH ("true");
+  EXPECT_NO_MESSAGES ();
 }
 
 #endif
