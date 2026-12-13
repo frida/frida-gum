@@ -1015,9 +1015,7 @@ static void prefetch_read_blocks (int fd, GHashTable * table);
 static GHashTable * prefetch_compiled = NULL;
 static GHashTable * prefetch_executed = NULL;
 #endif
-#ifdef GUM_HAVE_STALKER_CACHE
 GumStalkerCacheLoadMode cache_load_mode = GUM_STALKER_CACHE_LOAD_AUTOMATIC;
-#endif
 
 static void gum_test_stalker_observer_iface_init (gpointer g_iface,
     gpointer iface_data);
@@ -10379,9 +10377,7 @@ measure_cold_workload_with_cache (const GumMemoryRange * runner_range,
   stalker = gum_stalker_new ();
   test_util_exclude_runner_code (stalker);
   gum_stalker_set_trust_threshold (stalker, 0);
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_stalker_set_cache_load_mode (stalker, cache_load_mode);
-#endif
   g_assert_true (gum_stalker_set_cache_dir (stalker, cache_dir, NULL));
 
   timer = g_timer_new ();

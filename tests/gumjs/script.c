@@ -531,7 +531,7 @@ TESTLIST_BEGIN (script)
     TESTENTRY (transform_can_call_native_callback)
     TESTENTRY (transform_can_call_native_callback_of_other_script)
 #endif
-#ifdef GUM_HAVE_STALKER_CACHE
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
     TESTENTRY (follow_with_default_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
@@ -838,7 +838,7 @@ static gpointer run_stalked_until_finish_confirmation (gpointer data);
 static gpointer run_stalked_through_target_function (gpointer data);
 static gpointer run_stalked_through_nested_functions (gpointer data);
 #endif
-#ifdef GUM_HAVE_STALKER_CACHE
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
 static void cache_workload_init (TestCacheWorkload * self);
 static void cache_workload_finalize (TestCacheWorkload * self);
 static gpointer load_data_module_copy (const gchar * name,
@@ -6553,7 +6553,7 @@ run_stalked_through_nested_functions (gpointer data)
 
 #endif
 
-#ifdef GUM_HAVE_STALKER_CACHE
+#if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
 
 #define CACHE_WORKLOAD_INPUT_SIZE (64 * 1024)
 #define CACHE_WORKLOAD_STREAM_END 1

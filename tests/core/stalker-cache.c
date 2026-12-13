@@ -91,114 +91,109 @@
 # define CACHE_HAVE_RESERVED_THREAD_CELLS 1
 #endif
 
-#ifdef GUM_HAVE_STALKER_CACHE
-
-# define CACHE_WORKLOAD_ITERATIONS 100
-# define EXCLUSIVE_WORKLOAD_ITERATIONS 1000
-# define EXCLUSIVE_WORKLOAD_TIMEOUT 30
-# define CACHE_TEST_FRAME_SIZE (128 + 32)
-# define CACHE_HELPER_DIR_ENV "GUM_STALKER_CACHE_TEST_DIR"
-# define CACHE_HELPER_LZMA_DIR_ENV "GUM_STALKER_CACHE_TEST_LZMA_DIR"
-# define CACHE_HELPER_WARM_ENV "GUM_STALKER_CACHE_TEST_WARM"
-# define CACHE_HELPER_MODULE_ENV "GUM_STALKER_CACHE_TEST_MODULE"
-# define CACHE_HELPER_PRESET_ENV "GUM_STALKER_CACHE_TEST_PRESET"
-# define CACHE_HELPER_MAP_ENV "GUM_STALKER_CACHE_TEST_MAP"
-# define CACHE_HELPER_DUPLICATE_ENV "GUM_STALKER_CACHE_TEST_DUPLICATE"
-# define CACHE_HELPER_THRESHOLD_ENV "GUM_STALKER_CACHE_TEST_THRESHOLD"
-# define CACHE_HELPER_STATIC_TLS_ENV "GUM_STALKER_CACHE_TEST_STATIC_TLS"
-# define CACHE_HELPER_LOCK_ENV "GUM_STALKER_CACHE_TEST_LOCK"
-# define CACHE_HELPER_ABANDON_ENV "GUM_STALKER_CACHE_TEST_ABANDON"
-# define CACHE_LOCK_HELPER_IDLE 0
-# define CACHE_LOCK_HELPER_WAITING 1
-# define CACHE_LOCK_HELPER_ACQUIRED 2
-# define CACHE_LOCK_HELPER_TIMEOUT (10 * G_USEC_PER_SEC)
-# define CACHE_LOCK_CONTENTION_TIME (100 * G_TIME_SPAN_MILLISECOND)
-# define CACHE_RECORDS_SUFFIX ".journal"
-# define CACHE_HEAD_SUFFIX ".head"
-# define CACHE_HEAD_MAGIC 0x64616568
-# define CACHE_HEAD_VERSION 1
-# define CACHE_HEAD_SLOT_STRIDE 512
-# define CACHE_HEAD_N_SLOTS 2
-# define CACHE_RECORD_MAGIC 0x64726372
-# define CACHE_INDEX_MAGIC 0x78646e69
-# define CACHE_IMAGE_SUFFIX ".image"
-# define CACHE_IMAGE_SECTION_CODE 16
-# define CACHE_IMAGE_BLOCK_DEAD (1 << 3)
-# define CACHE_IMAGE_BLOCK_THUMB (1 << 4)
-# define CACHE_IMAGE_SPAN_SIZE (128 * 1024)
-# define CACHE_FAR_ENTRY_REACH 4
-# define CACHE_BASE_PRESET 1
-# define CACHE_DELTA_PRESET (4 | LZMA_PRESET_EXTREME)
-# define CACHE_EXTRA_PRESET 0
-# define CACHE_KEEP_JOURNAL G_MAXSIZE
-# define CACHE_FILE_RELEASE_TIMEOUT G_USEC_PER_SEC
-# define CACHE_BUILD_IMAGES 0
-# define KUSER_HELPER_ITERATIONS 100
-# define CACHE_HELPER_RESULT_FORMAT "lzma_transforms=%u transforms=%u " \
+#define CACHE_WORKLOAD_ITERATIONS 100
+#define EXCLUSIVE_WORKLOAD_ITERATIONS 1000
+#define EXCLUSIVE_WORKLOAD_TIMEOUT 30
+#define CACHE_TEST_FRAME_SIZE (128 + 32)
+#define CACHE_HELPER_DIR_ENV "GUM_STALKER_CACHE_TEST_DIR"
+#define CACHE_HELPER_LZMA_DIR_ENV "GUM_STALKER_CACHE_TEST_LZMA_DIR"
+#define CACHE_HELPER_WARM_ENV "GUM_STALKER_CACHE_TEST_WARM"
+#define CACHE_HELPER_MODULE_ENV "GUM_STALKER_CACHE_TEST_MODULE"
+#define CACHE_HELPER_PRESET_ENV "GUM_STALKER_CACHE_TEST_PRESET"
+#define CACHE_HELPER_MAP_ENV "GUM_STALKER_CACHE_TEST_MAP"
+#define CACHE_HELPER_DUPLICATE_ENV "GUM_STALKER_CACHE_TEST_DUPLICATE"
+#define CACHE_HELPER_THRESHOLD_ENV "GUM_STALKER_CACHE_TEST_THRESHOLD"
+#define CACHE_HELPER_STATIC_TLS_ENV "GUM_STALKER_CACHE_TEST_STATIC_TLS"
+#define CACHE_HELPER_LOCK_ENV "GUM_STALKER_CACHE_TEST_LOCK"
+#define CACHE_HELPER_ABANDON_ENV "GUM_STALKER_CACHE_TEST_ABANDON"
+#define CACHE_LOCK_HELPER_IDLE 0
+#define CACHE_LOCK_HELPER_WAITING 1
+#define CACHE_LOCK_HELPER_ACQUIRED 2
+#define CACHE_LOCK_HELPER_TIMEOUT (10 * G_USEC_PER_SEC)
+#define CACHE_LOCK_CONTENTION_TIME (100 * G_TIME_SPAN_MILLISECOND)
+#define CACHE_RECORDS_SUFFIX ".journal"
+#define CACHE_HEAD_SUFFIX ".head"
+#define CACHE_HEAD_MAGIC 0x64616568
+#define CACHE_HEAD_VERSION 1
+#define CACHE_HEAD_SLOT_STRIDE 512
+#define CACHE_HEAD_N_SLOTS 2
+#define CACHE_RECORD_MAGIC 0x64726372
+#define CACHE_INDEX_MAGIC 0x78646e69
+#define CACHE_IMAGE_SUFFIX ".image"
+#define CACHE_IMAGE_SECTION_CODE 16
+#define CACHE_IMAGE_BLOCK_DEAD (1 << 3)
+#define CACHE_IMAGE_BLOCK_THUMB (1 << 4)
+#define CACHE_IMAGE_SPAN_SIZE (128 * 1024)
+#define CACHE_FAR_ENTRY_REACH 4
+#define CACHE_BASE_PRESET 1
+#define CACHE_DELTA_PRESET (4 | LZMA_PRESET_EXTREME)
+#define CACHE_EXTRA_PRESET 0
+#define CACHE_KEEP_JOURNAL G_MAXSIZE
+#define CACHE_FILE_RELEASE_TIMEOUT G_USEC_PER_SEC
+#define CACHE_BUILD_IMAGES 0
+#define KUSER_HELPER_ITERATIONS 100
+#define CACHE_HELPER_RESULT_FORMAT "lzma_transforms=%u transforms=%u " \
     "blocks=%" G_GUINT64_FORMAT " callouts=%" G_GUINT64_FORMAT
-# define CACHE_MODULE_HELPER_RESULT_FORMAT "module_transforms=%u"
-# define CACHE_STATIC_TLS_HELPER_RESULT "private_stores"
-# define STATIC_TLS_N_THREADS 4
-# define STATIC_TLS_GARBAGE G_GUINT64_CONSTANT (0xa5a5a5a5a5a5a5a5)
-# define CACHE_MAP_HELPER_RESULT_FORMAT "result=%u spans=%u mapped_spans=%u"
-# define CACHE_DUPLICATE_HELPER_RESULT_FORMAT "copy_transforms=%u,%u"
-# if defined (HAVE_WINDOWS)
-#  define CACHE_DUPLICATE_FILENAME "stalker-cache-target.dll"
-# elif defined (HAVE_DARWIN)
-#  define CACHE_DUPLICATE_FILENAME "stalker-cache-target.dylib"
-# else
-#  define CACHE_DUPLICATE_FILENAME "stalker-cache-target.so"
-# endif
-# define CACHE_DUPLICATE_FUNCTION "stalker_cache_target_get_counter"
-# define CACHE_DUPLICATE_N_COPIES 2
-# define PAGEMAP_PRESENT (G_GUINT64_CONSTANT (1) << 63)
-# define PAGEMAP_FILE (G_GUINT64_CONSTANT (1) << 61)
-# define CACHE_DOOR_STRESS_PASSES 50
-# define CACHE_DOOR_STRESS_INVALIDATIONS 1000
-# if defined (HAVE_WINDOWS)
-#  define CACHE_TARGET_FILENAME "stalker-cache-target-without-build-id.dll"
-#  define MODIFICATION_TIME_UNITS_PER_SECOND G_GUINT64_CONSTANT (10000000)
-# elif defined (HAVE_QNX)
-#  define CACHE_TARGET_FILENAME "stalker-cache-target-without-build-id.so"
-#  define MODIFICATION_TIME_UNITS_PER_SECOND G_GUINT64_CONSTANT (1)
-# else
-#  define CACHE_TARGET_FILENAME "stalker-cache-target-without-build-id.so"
-#  define MODIFICATION_TIME_UNITS_PER_SECOND G_GUINT64_CONSTANT (1000000000)
-# endif
-# define CACHE_TARGET_FUNCTION "stalker_cache_target_function"
-# if defined (HAVE_I386)
-#  define CACHE_IMAGE_CPU_TYPE GUM_CPU_AMD64
-#  define CACHE_IMAGE_ELF_MACHINE GUM_ELF_MACHINE_X86_64
-#  define CACHE_IMAGE_N_HELPERS 7
-#  define CACHE_TEST_MAX_INSN_SIZE 15
-# elif defined (HAVE_ARM64)
-#  define CACHE_IMAGE_CPU_TYPE GUM_CPU_ARM64
-#  define CACHE_IMAGE_ELF_MACHINE GUM_ELF_MACHINE_AARCH64
-#  define CACHE_IMAGE_N_HELPERS 5
-#  define CACHE_TEST_MAX_INSN_SIZE 4
-# elif defined (HAVE_ARM)
-#  define CACHE_IMAGE_CPU_TYPE GUM_CPU_ARM
-#  define CACHE_IMAGE_ELF_MACHINE GUM_ELF_MACHINE_ARM
-#  define CACHE_IMAGE_N_HELPERS 6
-#  define CACHE_TEST_MAX_INSN_SIZE 4
-#  define CACHE_IMAGE_CODE_HOLDS_SLOTS 1
-# endif
-# ifdef CACHE_IMAGE_CODE_HOLDS_SLOTS
-#  define CACHE_INVALIDATION_DATA_WORDS 1
-# else
-#  define CACHE_INVALIDATION_DATA_WORDS 0
-# endif
-# if defined (HAVE_ARM) && defined (__GNUC__) && !defined (__clang__) && \
+#define CACHE_MODULE_HELPER_RESULT_FORMAT "module_transforms=%u"
+#define CACHE_STATIC_TLS_HELPER_RESULT "private_stores"
+#define STATIC_TLS_N_THREADS 4
+#define STATIC_TLS_GARBAGE G_GUINT64_CONSTANT (0xa5a5a5a5a5a5a5a5)
+#define CACHE_MAP_HELPER_RESULT_FORMAT "result=%u spans=%u mapped_spans=%u"
+#define CACHE_DUPLICATE_HELPER_RESULT_FORMAT "copy_transforms=%u,%u"
+#if defined (HAVE_WINDOWS)
+# define CACHE_DUPLICATE_FILENAME "stalker-cache-target.dll"
+#elif defined (HAVE_DARWIN)
+# define CACHE_DUPLICATE_FILENAME "stalker-cache-target.dylib"
+#else
+# define CACHE_DUPLICATE_FILENAME "stalker-cache-target.so"
+#endif
+#define CACHE_DUPLICATE_FUNCTION "stalker_cache_target_get_counter"
+#define CACHE_DUPLICATE_N_COPIES 2
+#define PAGEMAP_PRESENT (G_GUINT64_CONSTANT (1) << 63)
+#define PAGEMAP_FILE (G_GUINT64_CONSTANT (1) << 61)
+#define CACHE_DOOR_STRESS_PASSES 50
+#define CACHE_DOOR_STRESS_INVALIDATIONS 1000
+#if defined (HAVE_WINDOWS)
+# define CACHE_TARGET_FILENAME "stalker-cache-target-without-build-id.dll"
+# define MODIFICATION_TIME_UNITS_PER_SECOND G_GUINT64_CONSTANT (10000000)
+#elif defined (HAVE_QNX)
+# define CACHE_TARGET_FILENAME "stalker-cache-target-without-build-id.so"
+# define MODIFICATION_TIME_UNITS_PER_SECOND G_GUINT64_CONSTANT (1)
+#else
+# define CACHE_TARGET_FILENAME "stalker-cache-target-without-build-id.so"
+# define MODIFICATION_TIME_UNITS_PER_SECOND G_GUINT64_CONSTANT (1000000000)
+#endif
+#define CACHE_TARGET_FUNCTION "stalker_cache_target_function"
+#if defined (HAVE_I386)
+# define CACHE_IMAGE_CPU_TYPE GUM_CPU_AMD64
+# define CACHE_IMAGE_ELF_MACHINE GUM_ELF_MACHINE_X86_64
+# define CACHE_IMAGE_N_HELPERS 7
+# define CACHE_TEST_MAX_INSN_SIZE 15
+#elif defined (HAVE_ARM64)
+# define CACHE_IMAGE_CPU_TYPE GUM_CPU_ARM64
+# define CACHE_IMAGE_ELF_MACHINE GUM_ELF_MACHINE_AARCH64
+# define CACHE_IMAGE_N_HELPERS 5
+# define CACHE_TEST_MAX_INSN_SIZE 4
+#elif defined (HAVE_ARM)
+# define CACHE_IMAGE_CPU_TYPE GUM_CPU_ARM
+# define CACHE_IMAGE_ELF_MACHINE GUM_ELF_MACHINE_ARM
+# define CACHE_IMAGE_N_HELPERS 6
+# define CACHE_TEST_MAX_INSN_SIZE 4
+# define CACHE_IMAGE_CODE_HOLDS_SLOTS 1
+#endif
+#ifdef CACHE_IMAGE_CODE_HOLDS_SLOTS
+# define CACHE_INVALIDATION_DATA_WORDS 1
+#else
+# define CACHE_INVALIDATION_DATA_WORDS 0
+#endif
+#if defined (HAVE_ARM) && defined (__GNUC__) && !defined (__clang__) && \
     __GNUC__ < 5
-#  define COMPILER_EMITS_INDIRECT_SIBLING_CALLS 0
-# else
-#  define COMPILER_EMITS_INDIRECT_SIBLING_CALLS 1
-# endif
-
+# define COMPILER_EMITS_INDIRECT_SIBLING_CALLS 0
+#else
+# define COMPILER_EMITS_INDIRECT_SIBLING_CALLS 1
 #endif
 
 TESTLIST_BEGIN (stalker_cache)
-#ifdef GUM_HAVE_STALKER_CACHE
   TESTENTRY (cached_compile_performance)
 
   TESTGROUP_BEGIN ("Cache")
@@ -371,10 +366,7 @@ TESTLIST_BEGIN (stalker_cache)
         static_tls_exhaustion_helper)
 #endif
   TESTGROUP_END ()
-#endif
 TESTLIST_END ()
-
-#ifdef GUM_HAVE_STALKER_CACHE
 
 typedef struct _OwnUnitMatch OwnUnitMatch;
 typedef struct _CacheTestState CacheTestState;
@@ -392,22 +384,22 @@ typedef struct _CacheHelperRun CacheHelperRun;
 typedef struct _HeapReferenceState HeapReferenceState;
 typedef struct _UncacheableAddressState UncacheableAddressState;
 typedef struct _OutsideBranchState OutsideBranchState;
-# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 typedef struct _SegmentGapSearch SegmentGapSearch;
-# endif
-# ifdef HAVE_LINUX
+#endif
+#ifdef HAVE_LINUX
 typedef struct _KernelTimespec KernelTimespec;
-# endif
-# ifdef HAVE_FREEBSD
+#endif
+#ifdef HAVE_FREEBSD
 typedef struct _FileIdentityCheck FileIdentityCheck;
 typedef struct _PrivatePageCount PrivatePageCount;
-# endif
-# ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
+#endif
+#ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
 typedef struct _LateStaticTlsThread LateStaticTlsThread;
 typedef struct _RecycledTlsThread RecycledTlsThread;
 typedef guint8 * (* StaticTlsBlockFunc) (void);
 typedef guint (* StaticTlsSizeFunc) (void);
-# endif
+#endif
 typedef struct _CacheHeadSlot CacheHeadSlot;
 typedef struct _CacheRecordsHeader CacheRecordsHeader;
 typedef struct _CacheRecordHeader CacheRecordHeader;
@@ -439,11 +431,11 @@ typedef void (* CacheTestFunc) (TestCacheFixture * fixture,
     gconstpointer data);
 typedef void (* CacheHeadDamageFunc) (const gchar * prefix);
 typedef gint * (* CounterFunc) (void);
-# if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
     defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 typedef void (* ModuleChangeFunc) (const gchar * path);
 typedef gint (* DataModuleFunc) (void);
-# endif
+#endif
 
 struct _OwnUnitMatch
 {
@@ -569,23 +561,23 @@ struct _OutsideBranchState
   guint n_found;
 };
 
-# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 struct _SegmentGapSearch
 {
   GumAddress code;
   gpointer page;
 };
-# endif
+#endif
 
-# ifdef HAVE_LINUX
+#ifdef HAVE_LINUX
 struct _KernelTimespec
 {
   glong tv_sec;
   glong tv_nsec;
 };
-# endif
+#endif
 
-# ifdef HAVE_FREEBSD
+#ifdef HAVE_FREEBSD
 struct _FileIdentityCheck
 {
   GumAddress address;
@@ -599,9 +591,9 @@ struct _PrivatePageCount
   gsize page_size;
   guint n;
 };
-# endif
+#endif
 
-# ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
+#ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
 struct _LateStaticTlsThread
 {
   GumStalker * stalker;
@@ -623,7 +615,7 @@ struct _RecycledTlsThread
   gboolean followed_after;
   guint result;
 };
-# endif
+#endif
 
 struct _CacheHeadSlot
 {
@@ -960,11 +952,11 @@ static void run_outside_branch_workload (const gchar * cache_dir,
     OutsideBranchState * state);
 static void keep_and_find_outside_branch (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
-# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 static gpointer allocate_page_in_segment_gap (gconstpointer code);
 static int find_segment_gap (struct dl_phdr_info * info, size_t size,
     void * data);
-# endif
+#endif
 static void run_cache_helper (const gchar * cache_dir,
     const gchar * lzma_cache_dir, gboolean warm, CacheHelperResult * result);
 static gpointer run_cold_cache_helper (gpointer data);
@@ -998,12 +990,12 @@ static GumStalkerTransformer * make_itrace_transformer (CacheTestState * state,
     const GumStalkerCacheRegion * region, GumStalkerUserDataUse user_data_use);
 static void transform_itrace_style (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
-# ifdef HAVE_ARM
+#ifdef HAVE_ARM
 static void put_arm_itrace_count (GumArmWriter * cw, arm_reg reg,
     CacheTestState * state, const cs_insn * insn);
 static void put_thumb_itrace_count (GumThumbWriter * cw, arm_reg reg,
     CacheTestState * state, const cs_insn * insn);
-# endif
+#endif
 static void count_itrace_callout (GumCpuContext * cpu_context,
     gpointer user_data);
 static void restore_itrace_blocks (
@@ -1089,14 +1081,14 @@ static void cache_worker_serve (CacheWorker * self);
 static void cache_worker_stop (CacheWorker * self);
 static gpointer run_cache_worker (gpointer data);
 static void serve_cache_workloads (CacheWorker * self);
-# ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
+#ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
 static void test_exclusive_access_events (gsize journal_threshold);
 static void assert_sinks_equal (GumFakeEventSink * actual,
     GumFakeEventSink * expected);
 static guint64 run_exclusive_workload (const gchar * cache_dir,
     gsize journal_threshold, GumStalkerTransformer * transformer,
     GumEventSink * sink, guint32 abort);
-# endif
+#endif
 static guint64 exclusive_workload (guint n, guint32 abort);
 static void exclusive_increment (guint64 * value, guint32 abort);
 static guint return_site_workload (guint n);
@@ -1131,7 +1123,7 @@ static void check_own_unit_match (const GumStalkerCacheModule * module,
     gpointer user_data);
 static void assert_cache_dir_refused (GumStalkerCacheObstacle obstacle,
     const gchar * reason);
-# ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
+#ifdef CACHE_HAVE_RESERVED_THREAD_CELLS
 static void get_reserved_cell_range (gssize * start, gssize * end);
 static gssize load_late_static_tls (GumStalker * stalker, gssize cells_start,
     gssize cells_end);
@@ -1139,7 +1131,7 @@ static gpointer fill_late_static_tls_while_followed (gpointer data);
 static gpointer scribble_on_reserved_cells (gpointer data);
 static gpointer follow_on_recycled_block (gpointer data);
 static guint static_tls_workload (void);
-# endif
+#endif
 static void test_cache_of_duplicated_module (gsize journal_threshold);
 static void copy_duplicated_module (const gchar * directory);
 static gchar * make_duplicate_path (const gchar * directory, guint index);
@@ -1191,14 +1183,14 @@ static void read_cache_journal_header (const gchar * path,
     CacheRecordsHeader * header);
 static GHashTable * collect_cache_journal_keys (const gchar * path,
     guint64 start, guint64 end);
-# ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
+#ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
 static GHashTable * collect_cache_residue_keys (const gchar * path);
-# endif
+#endif
 static GHashTable * collect_cache_appended_keys (const gchar * path);
-# ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
+#ifdef GUM_HAVE_EXCLUSIVE_ACCESS_REGIONS
 static void append_cache_record (const gchar * path, guint64 key,
     gconstpointer data, gsize size);
-# endif
+#endif
 static GumStalkerCache * open_record_cache (const gchar * cache_dir,
     GumStalkerCacheRecipe ** recipe, const GumStalkerCacheUnit ** unit);
 static void assert_cache_record_absent (GumStalkerCache * cache,
@@ -1299,7 +1291,7 @@ static void cache_image_snapshot_free (CacheImageSnapshot * snapshot);
 static void compare_cache_image_snapshots (GHashTable * before,
     GHashTable * after, guint * n_identical, guint * n_changed);
 static void assert_cache_images_are_wrapped (const gchar * cache_dir);
-# ifdef HAVE_DARWIN
+#ifdef HAVE_DARWIN
 static void read_cache_image_signature (const guint8 * file, gsize size,
     CacheImageSignature * signature);
 static guint64 attach_cache_image_signature (const gchar * path,
@@ -1322,7 +1314,7 @@ static void assert_cache_image_function_starts (GumMachoModule * module,
 static gboolean collect_function_starts (
     const GumMachoFunctionStartsDetails * details, gpointer user_data);
 static gint compare_function_starts (gconstpointer a, gconstpointer b);
-# else
+#else
 static gchar * read_cache_image_id (const gchar * path);
 static GBytes * read_cache_image_note (const gchar * path,
     const gchar * section_name, const gchar * owner, guint32 type);
@@ -1347,7 +1339,7 @@ static const gchar * cache_image_block_mapping_symbol (
     const CacheImageBlock * block);
 static const gchar * mapping_symbol_at (GArray * symbols,
     GumAddress address);
-# endif
+#endif
 static goffset measure_cache_records (const gchar * cache_dir);
 static goffset measure_cache_files (const gchar * cache_dir,
     const gchar * suffix);
@@ -1363,17 +1355,17 @@ static void mark_leaf_and_keep (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void count_marked_run (GumCpuContext * cpu_context, gpointer user_data);
 static gboolean skip_if_cache_is_unavailable (void);
-# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 static gboolean own_module_has_identity (void);
 static gboolean module_has_build_id (GumModule * module);
 static gboolean find_build_id_section (const GumSectionDetails * details,
     gpointer user_data);
 static gboolean mapping_has_file_identity (GumAddress address);
-# endif
-# ifdef HAVE_FREEBSD
+#endif
+#ifdef HAVE_FREEBSD
 static gboolean check_vm_entry_file_identity (
     const struct kinfo_vmentry * entry, gpointer user_data);
-# endif
+#endif
 static gboolean skip_if_cache_is_unsupported (void);
 static void assert_cache_refusal_is_explained (const GError * error);
 #if defined (HAVE_ARM) && __ARM_ARCH < 7
@@ -1383,42 +1375,42 @@ static gboolean skip_if_threads_cannot_be_modified (void);
 static gpointer park_until_released (gpointer data);
 static void leave_thread_unmodified (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
-# if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
+#if defined (HAVE_WINDOWS) || defined (HAVE_LINUX) || \
     defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 static void test_cache_of_module_copy (ModuleChangeFunc change);
 static gchar * copy_module_without_build_id (const gchar * directory);
-#  if defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX)
+# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 static gboolean skip_if_file_identity_is_unavailable (const gchar * path);
-#  endif
+# endif
 static void test_cache_of_module_file (const gchar * module_path,
     ModuleChangeFunc change);
 static guint run_cache_module_helper (const gchar * cache_dir,
     const gchar * module_path);
 static void replace_module_with_copy (const gchar * path);
 static guint64 query_modification_time (const gchar * path);
-#  ifdef HAVE_WINDOWS
+# ifdef HAVE_WINDOWS
 static HANDLE open_file_attributes (const gchar * path, DWORD access);
-#  endif
+# endif
 static void set_modification_time (const gchar * path, guint64 mtime);
 static void append_to_module (const gchar * path);
 static void touch_module (const gchar * path);
 static GumModule * load_module (const gchar * path);
 static guint run_module_helper_workload (const gchar * cache_dir,
     GumModule * module);
-# endif
-# if (defined (HAVE_LINUX) && !defined (HAVE_ANDROID)) || \
+#endif
+#if (defined (HAVE_LINUX) && !defined (HAVE_ANDROID)) || \
     (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))
 static gint create_anonymous_file (const gchar * name);
 static GumModule * load_module_from_fd (gint fd);
-# endif
-# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX)
+#endif
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD) || defined (HAVE_QNX)
 static void test_cache_of_module (GumModule * module,
     const gchar * function_name, gboolean expect_cached);
 static GArray * run_data_module_workload (const gchar * cache_dir,
     DataModuleFunc func, gint expected_result);
 static void test_cache_of_data_module (const gchar * filename,
     const gchar * function_name, gboolean expect_cached);
-# endif
+#endif
 
 static volatile guint excluded_call_leaf_calls;
 
@@ -6391,7 +6383,7 @@ keep_and_find_outside_branch (GumStalkerIterator * iterator,
     state->n_found++;
 }
 
-# if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
+#if defined (HAVE_LINUX) || defined (HAVE_FREEBSD)
 
 static gpointer
 allocate_page_in_segment_gap (gconstpointer code)
@@ -6466,7 +6458,7 @@ find_segment_gap (struct dl_phdr_info * info,
   return 1;
 }
 
-# endif
+#endif
 
 static void
 run_cache_helper (const gchar * cache_dir,
@@ -12559,7 +12551,5 @@ test_cache_of_data_module (const gchar * filename,
   g_free (path);
   g_free (data_dir);
 }
-
-#endif
 
 #endif

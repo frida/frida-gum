@@ -364,6 +364,4 @@ gdouble measure_cold_workload_with_cache (
     const gchar * cache_dir);
 gchar * run_test_helper (const gchar * test_path, gchar ** envp);
 
-#ifdef GUM_HAVE_STALKER_CACHE
 extern GumStalkerCacheLoadMode cache_load_mode;
-#endif

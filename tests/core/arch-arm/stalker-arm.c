@@ -464,9 +464,7 @@ TESTLIST_BEGIN (stalker)
   TESTGROUP_END ()
 TESTLIST_END ()
 
-#ifdef GUM_HAVE_STALKER_CACHE
 GumStalkerCacheLoadMode cache_load_mode = GUM_STALKER_CACHE_LOAD_AUTOMATIC;
-#endif
 
 typedef struct _CodePatcher CodePatcher;
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
@@ -7552,9 +7550,7 @@ measure_cold_workload_with_cache (const GumMemoryRange * runner_range,
   stalker = gum_stalker_new ();
   test_util_exclude_runner_code (stalker);
   gum_stalker_set_trust_threshold (stalker, 0);
-#ifdef GUM_HAVE_STALKER_CACHE
   _gum_stalker_set_cache_load_mode (stalker, cache_load_mode);
-#endif
   g_assert_true (gum_stalker_set_cache_dir (stalker, cache_dir, NULL));
 
   timer = g_timer_new ();
