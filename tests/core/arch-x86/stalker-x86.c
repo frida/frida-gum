@@ -338,6 +338,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (run_on_thread_should_keep_follow_attached)
     TESTENTRY (run_on_thread_should_not_disturb_followed_thread)
     TESTENTRY (run_on_thread_should_not_wait_for_compiling_target)
+    TESTENTRY (run_on_thread_should_preserve_followed_x86_state)
   TESTGROUP_END ()
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
@@ -356,6 +357,11 @@ TESTLIST_BEGIN (stalker)
 TESTLIST_END ()
 
 #define STACK_RANGE_HELPER_ENV "GUM_STALKER_STACK_RANGE_TEST_HELPER"
+#define SENTINEL_N_REGS 16
+#define SENTINEL_STACK_POINTER_INDEX 4
+#define SENTINEL_BASE_INDEX 3
+#define SENTINEL_N_CANARIES 128
+#define SENTINEL_CANARY 0x5ca1ab1eU
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
 # define SEGMENT_BASE_HELPER_ENV "GUM_STALKER_SEGMENT_BASE_TEST_HELPER"
 # define SEGMENT_BASE_SENTINEL G_GUINT64_CONSTANT (0x5e65ba5e5e65ba5e)
@@ -394,6 +400,8 @@ typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _BlockingRun BlockingRun;
 typedef struct _FollowingQuery FollowingQuery;
 typedef struct _Watchdog Watchdog;
+typedef enum _SentinelFailure SentinelFailure;
+typedef struct _SentinelLoop SentinelLoop;
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef enum _BlockingCallPhase BlockingCallPhase;
 typedef struct _BlockingCallLoop BlockingCallLoop;
@@ -456,6 +464,26 @@ struct _Watchdog
   gboolean stopped;
   gint64 deadline;
   GThread * thread;
+};
+
+enum _SentinelFailure
+{
+  SENTINEL_FAILURE_NONE,
+  SENTINEL_FAILURE_FLAGS,
+  SENTINEL_FAILURE_REGISTER,
+  SENTINEL_FAILURE_STACK,
+};
+
+struct _SentinelLoop
+{
+  gsize expected[SENTINEL_N_REGS];
+  volatile guint32 failure;
+  volatile guint32 iterations;
+  volatile guint32 stop;
+  guint8 * code;
+  gsize code_size;
+  GThread * thread;
+  volatile GumThreadId thread_id;
 };
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
@@ -816,6 +844,12 @@ static void query_following (const GumCpuContext * cpu_context,
 static void watchdog_start (Watchdog * self, guint seconds);
 static gpointer watchdog_run (gpointer data);
 static void watchdog_stop (Watchdog * self);
+static void sentinel_loop_start (SentinelLoop * self);
+static void write_x86_sentinel_loop (SentinelLoop * self, GumX86Writer * cw);
+static guint sentinel_loop_count_regs (GumX86Writer * cw);
+static gpointer run_sentinel_loop (gpointer data);
+static void sentinel_loop_await_progress (SentinelLoop * self);
+static void sentinel_loop_stop (SentinelLoop * self);
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
 static void prepare_context_from_before_follow (SegmentBaseContexts * contexts,
     void (* func) (void));
@@ -15285,6 +15319,224 @@ TESTCASE (run_on_thread_should_not_wait_for_compiling_target)
   g_assert_cmpint (g_atomic_int_get (&runs), ==, 1000);
 
   stop_looping_thread (&loop, thread);
+}
+
+TESTCASE (run_on_thread_should_preserve_followed_x86_state)
+{
+  SentinelLoop loop;
+  volatile gint runs;
+  guint i;
+  gint64 deadline;
+
+  sentinel_loop_start (&loop);
+
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  sentinel_loop_await_progress (&loop);
+
+  runs = 0;
+  for (i = 0; i != 300; i++)
+  {
+    g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+        loop.thread_id, count_run, (gpointer) &runs));
+  }
+  sentinel_loop_await_progress (&loop);
+  g_assert_cmpuint (loop.failure, ==, SENTINEL_FAILURE_NONE);
+  g_assert_cmpint (runs, ==, 300);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (fixture->stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    sentinel_loop_await_progress (&loop);
+  }
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+
+  sentinel_loop_stop (&loop);
+}
+
+static void
+sentinel_loop_start (SentinelLoop * self)
+{
+  GumX86Writer cw;
+  guint i;
+
+  memset (self, 0, sizeof (SentinelLoop));
+
+  for (i = 0; i != G_N_ELEMENTS (self->expected); i++)
+  {
+#if GLIB_SIZEOF_VOID_P == 8
+    self->expected[i] = G_GUINT64_CONSTANT (0x1111111111111111) * (i + 1);
+#else
+    self->expected[i] = 0x11111111U * (i + 1);
+#endif
+  }
+  self->expected[SENTINEL_BASE_INDEX] = GPOINTER_TO_SIZE (self);
+
+  self->code_size = 4 * gum_query_page_size ();
+  self->code = gum_memory_allocate (NULL, self->code_size, self->code_size,
+      GUM_PAGE_RW);
+
+  gum_x86_writer_init (&cw, self->code);
+  write_x86_sentinel_loop (self, &cw);
+  gum_x86_writer_clear (&cw);
+
+  gum_memory_mark_code (self->code, self->code_size);
+
+  self->thread = g_thread_new ("sentinel-loop", run_sentinel_loop, self);
+  sentinel_loop_await_progress (self);
+}
+
+static void
+write_x86_sentinel_loop (SentinelLoop * self,
+                         GumX86Writer * cw)
+{
+  gconstpointer loop = self->code + 1;
+  gconstpointer flags_failed = self->code + 2;
+  gconstpointer register_failed = self->code + 3;
+  gconstpointer stack_failed = self->code + 4;
+  gconstpointer next = self->code + 5;
+  GumX86Reg first_reg;
+  guint n_regs, i;
+
+  first_reg = (cw->target_cpu == GUM_CPU_AMD64) ? GUM_X86_RAX : GUM_X86_EAX;
+  n_regs = sentinel_loop_count_regs (cw);
+
+  for (i = 0; i != n_regs; i++)
+  {
+    if (i != SENTINEL_STACK_POINTER_INDEX)
+      gum_x86_writer_put_push_reg (cw, first_reg + i);
+  }
+
+  gum_x86_writer_put_label (cw, loop);
+
+  for (i = 1; i <= SENTINEL_N_CANARIES; i++)
+  {
+    gum_x86_writer_put_mov_reg_offset_ptr_u32 (cw, GUM_X86_XSP,
+        -(gssize) (i * 4), SENTINEL_CANARY);
+  }
+
+  gum_x86_writer_put_mov_reg_u32 (cw, GUM_X86_EAX, 0x7fffffff);
+  gum_x86_writer_put_add_reg_imm (cw, GUM_X86_EAX, 1);
+  gum_x86_writer_put_stc (cw);
+
+  for (i = 0; i != n_regs; i++)
+  {
+    if (i != SENTINEL_STACK_POINTER_INDEX)
+    {
+      gum_x86_writer_put_mov_reg_address (cw, first_reg + i,
+          self->expected[i]);
+    }
+  }
+
+  for (i = 0; i != 128; i++)
+    gum_x86_writer_put_nop (cw);
+
+  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JAE, flags_failed,
+      GUM_NO_HINT);
+  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JE, flags_failed,
+      GUM_NO_HINT);
+  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JNS, flags_failed,
+      GUM_NO_HINT);
+  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JNO, flags_failed,
+      GUM_NO_HINT);
+  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JNP, flags_failed,
+      GUM_NO_HINT);
+
+  for (i = 0; i != n_regs; i++)
+  {
+    if (i == SENTINEL_STACK_POINTER_INDEX)
+      continue;
+
+    gum_x86_writer_put_cmp_reg_offset_ptr_reg (cw, GUM_X86_XBX,
+        G_STRUCT_OFFSET (SentinelLoop, expected) + i * sizeof (gsize),
+        first_reg + i);
+    gum_x86_writer_put_jcc_near_label (cw, X86_INS_JNE, register_failed,
+        GUM_NO_HINT);
+  }
+
+  for (i = 1; i <= SENTINEL_N_CANARIES; i++)
+  {
+    gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_EAX, GUM_X86_XSP,
+        -(gssize) (i * 4));
+    gum_x86_writer_put_cmp_reg_i32 (cw, GUM_X86_EAX, (gint32) SENTINEL_CANARY);
+    gum_x86_writer_put_jcc_near_label (cw, X86_INS_JNE, stack_failed,
+        GUM_NO_HINT);
+  }
+
+  gum_x86_writer_put_label (cw, next);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_EAX, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SentinelLoop, iterations));
+  gum_x86_writer_put_add_reg_imm (cw, GUM_X86_EAX, 1);
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SentinelLoop, iterations), GUM_X86_EAX);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_EAX, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SentinelLoop, stop));
+  gum_x86_writer_put_test_reg_reg (cw, GUM_X86_EAX, GUM_X86_EAX);
+  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JE, loop, GUM_NO_HINT);
+
+  for (i = n_regs; i != 0; i--)
+  {
+    if (i - 1 != SENTINEL_STACK_POINTER_INDEX)
+      gum_x86_writer_put_pop_reg (cw, first_reg + i - 1);
+  }
+  gum_x86_writer_put_ret (cw);
+
+  gum_x86_writer_put_label (cw, flags_failed);
+  gum_x86_writer_put_mov_reg_offset_ptr_u32 (cw, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SentinelLoop, failure), SENTINEL_FAILURE_FLAGS);
+  gum_x86_writer_put_jmp_near_label (cw, next);
+
+  gum_x86_writer_put_label (cw, register_failed);
+  gum_x86_writer_put_mov_reg_offset_ptr_u32 (cw, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SentinelLoop, failure), SENTINEL_FAILURE_REGISTER);
+  gum_x86_writer_put_jmp_near_label (cw, next);
+
+  gum_x86_writer_put_label (cw, stack_failed);
+  gum_x86_writer_put_mov_reg_offset_ptr_u32 (cw, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SentinelLoop, failure), SENTINEL_FAILURE_STACK);
+  gum_x86_writer_put_jmp_near_label (cw, next);
+
+  gum_x86_writer_flush (cw);
+}
+
+static guint
+sentinel_loop_count_regs (GumX86Writer * cw)
+{
+  return (cw->target_cpu == GUM_CPU_AMD64) ? 16 : 8;
+}
+
+static gpointer
+run_sentinel_loop (gpointer data)
+{
+  SentinelLoop * self = data;
+  void (* body) (void);
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  body = GUM_POINTER_TO_FUNCPTR (void (*) (void), self->code);
+  body ();
+
+  return NULL;
+}
+
+static void
+sentinel_loop_await_progress (SentinelLoop * self)
+{
+  guint32 iterations = self->iterations;
+
+  while (self->iterations == iterations)
+    g_usleep (1000);
+}
+
+static void
+sentinel_loop_stop (SentinelLoop * self)
+{
+  self->stop = TRUE;
+  g_thread_join (self->thread);
+
+  gum_memory_free (self->code, self->code_size);
 }
 
 static void
