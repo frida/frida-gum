@@ -5720,7 +5720,9 @@ run_stalked_through_redirected_function (gpointer data)
 
 TESTCASE (execution_can_be_traced_with_custom_transformer)
 {
-  GumThreadId test_thread_id;
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
 
 #if defined (HAVE_QNX) || defined (__ARM_PCS_VFP)
   if (!g_test_slow ())
@@ -5730,7 +5732,11 @@ TESTCASE (execution_can_be_traced_with_custom_transformer)
   }
 #endif
 
-  test_thread_id = gum_process_get_current_thread_id ();
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_until_finish_confirmation, &channel);
+  thread_id = sdc_await_thread_id (&channel);
 
   COMPILE_AND_LOAD_SCRIPT (
       EXCLUDE_TEST_RUNNER_CODE
@@ -5743,7 +5749,8 @@ TESTCASE (execution_can_be_traced_with_custom_transformer)
       "    while ((instruction = iterator.next()) !== null) {"
       "      if (instructionsSeen === 0) {"
       "        send(typeof iterator.memoryAccess);"
-      "        iterator.putCallout(onBeforeFirstInstruction);"
+      "        if (iterator.memoryAccess === 'open')"
+      "          iterator.putCallout(onBeforeFirstInstruction);"
       "      }"
 
       "      iterator.keep();"
@@ -5762,15 +5769,24 @@ TESTCASE (execution_can_be_traced_with_custom_transformer)
       "  send(instructionsSeen > 0);"
       "});",
 
-      test_thread_id,
-      test_thread_id);
-  g_usleep (1);
+      thread_id,
+      thread_id);
+
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
   EXPECT_SEND_MESSAGE_WITH ("\"string\"");
   EXPECT_NO_MESSAGES ();
 
   POST_MESSAGE ("{\"type\":\"stop\"}");
   EXPECT_SEND_MESSAGE_WITH ("true");
   EXPECT_NO_MESSAGES ();
+
+  sdc_put_finish_confirmation (&channel);
+
+  g_thread_join (thread);
+
+  sdc_finalize (&channel);
 }
 
 TESTCASE (execution_can_be_traced_with_faulty_transformer)
@@ -8618,26 +8634,40 @@ TESTCASE (follow_with_js_transform_keeps_callout_data_per_script)
 TESTCASE (follow_with_js_transform_rejects_uncacheable_callout_data)
 {
   TestCacheWorkload workload;
-#ifdef HAVE_QNX
-  TestCacheWorkloadFunc compress;
-  guint32 checksum;
-#endif
+  TestCacheWorker worker;
+  GThread * thread;
+  GumThreadId thread_id;
 
   if (skip_if_cache_is_unavailable ())
     return;
 
   cache_workload_init (&workload);
 
-#ifdef HAVE_QNX
+  sdc_init (&worker.channel);
+  worker.workload = &workload;
+  worker.checksum = 0;
+
+  thread = g_thread_new ("cache-workload", run_cache_workload_in_worker,
+      &worker);
+  thread_id = sdc_await_thread_id (&worker.channel);
+
   COMPILE_AND_LOAD_SCRIPT (
-      EXCLUDE_TEST_RUNNER_CODE
       "Stalker.cacheDir = '%s';"
       "const entry = " GUM_PTR_CONST CACHE_JS_STRIP_CODE_POINTER ";"
+      "const workloadModule = Process.getModuleByAddress(entry);"
+      "Process.enumerateModules()"
+      "    .filter(m => !m.base.equals(workloadModule.base))"
+      "    .forEach(m => Stalker.exclude(m));"
+      "let entrySeen = false;"
+      "let transformsAfterEntry = 0;"
       "function onBlock() {}"
       "Stalker.follow(%" G_GSIZE_FORMAT ", {"
       "  transform(iterator) {"
+      "    if (entrySeen)"
+      "      transformsAfterEntry++;"
       "    let insn = iterator.next();"
       "    if (insn.address.equals(entry)) {"
+      "      entrySeen = true;"
       "      const buffer = Memory.alloc(8);"
       "      try {"
       "        iterator.putCallout(onBlock, { buffer });"
@@ -8651,36 +8681,18 @@ TESTCASE (follow_with_js_transform_rejects_uncacheable_callout_data)
       "    } while ((insn = iterator.next()) !== null);"
       "  },"
       "  cache: { key: 'rejecting', callouts: { onBlock } }"
+      "});"
+      "recv('stop', () => {"
+      "  send(transformsAfterEntry);"
       "});",
       workload.escaped_cache_dir,
       workload.compress,
-      gum_process_get_current_thread_id ());
-  compress = GUM_POINTER_TO_FUNCPTR (TestCacheWorkloadFunc,
-      gum_sign_code_pointer (workload.compress));
-  compress (workload.input, workload.input_size, 1,
-      test_util_get_workload_allocator (), &checksum);
-#else
-  COMPILE_AND_LOAD_SCRIPT (
-      EXCLUDE_TEST_RUNNER_CODE
-      "Stalker.cacheDir = '%s';"
-      "function onBlock() {}"
-      "Stalker.follow(%" G_GSIZE_FORMAT ", {"
-      "  transform(iterator) {"
-      "    iterator.next();"
-      "    const buffer = Memory.alloc(8);"
-      "    try {"
-      "      iterator.putCallout(onBlock, { buffer });"
-      "    } catch (e) {"
-      "      send(e.message.replace(buffer.toString(), '$buffer'));"
-      "    }"
-      "    iterator.putCallout(onBlock, { callback() {} });"
-      "  },"
-      "  cache: { key: 'rejecting', callouts: { onBlock } }"
-      "});",
-      workload.escaped_cache_dir,
-      gum_process_get_current_thread_id ());
-  g_usleep (1);
-#endif
+      thread_id);
+
+  test_util_workload_arena_reset (workload.arena);
+  sdc_put_follow_confirmation (&worker.channel);
+  sdc_await_run_confirmation (&worker.channel);
+
   EXPECT_SEND_MESSAGE_WITH ("\"pointer $buffer in callout data would make "
       "this block uncacheable: declare a region covering it in "
       "cache.regions, or call iterator.markUncacheable() first\"");
@@ -8690,8 +8702,16 @@ TESTCASE (follow_with_js_transform_rejects_uncacheable_callout_data)
       "as is");
   EXPECT_NO_MESSAGES ();
 
-  g_assert_false (
-      gum_stalker_is_following_me (gum_script_get_stalker (fixture->script)));
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("0");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_put_unfollow_confirmation (&worker.channel);
+  g_thread_join (thread);
+
+  g_assert_cmpuint (worker.checksum, ==, workload.expected_checksum);
+
+  sdc_finalize (&worker.channel);
 
   UNLOAD_SCRIPT ();
 
