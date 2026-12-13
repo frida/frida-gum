@@ -45,7 +45,7 @@
 #  define GUM_HAVE_SEGMENT_BASE_CELLS 1
 # endif
 # if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN) || \
-    defined (HAVE_GLIBC) || defined (HAVE_FREEBSD)
+    defined (HAVE_GLIBC) || defined (HAVE_FREEBSD) || defined (G_OS_NONE)
 #  define GUM_HAVE_THREAD_AGNOSTIC_CODE 1
 # endif
 # define GUM_HAVE_SHARED_CODE_STORES 1

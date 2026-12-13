@@ -181,12 +181,11 @@ G_GNUC_INTERNAL gpointer _gum_stalker_resolve_indirect_jump (
     (defined (HAVE_FREEBSD) && !defined (HAVE_PROSPERO))
 G_GNUC_INTERNAL const guint8 * _gum_stalker_get_thread_pointer (void);
 #endif
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
-G_GNUC_INTERNAL gboolean _gum_stalker_can_use_thread_cell (
-    const GumThreadCellLayout * layout);
-#endif
 #if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
 G_GNUC_INTERNAL const gchar * _gum_stalker_explain_unusable_thread_cell (
+    const GumThreadCellLayout * layout);
+#elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE)
+G_GNUC_INTERNAL gboolean _gum_stalker_can_use_thread_cell (
     const GumThreadCellLayout * layout);
 #endif
 G_GNUC_INTERNAL gpointer _gum_stalker_toggle_thread_cell_mask (gpointer value);

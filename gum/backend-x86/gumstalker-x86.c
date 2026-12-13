@@ -47,6 +47,9 @@
 # include <sys/ucontext.h>
 # include <machine/sysarch.h>
 #endif
+#ifdef G_OS_NONE
+# include "gum/gumbarebone.h"
+#endif
 
 #define GUM_CODE_SLAB_SIZE_INITIAL  (128 * 1024)
 #define GUM_STALKER_STACK_SIZE      (256 * 1024)
@@ -111,7 +114,6 @@
     ((defined (HAVE_GLIBC) || \
       (defined (HAVE_FREEBSD) && !defined (GUM_HAVE_SEGMENT_BASE_CELLS))) && \
      GLIB_SIZEOF_VOID_P == 8)
-# define GUM_THREAD_SEGMENT_IS_FS 1
 # define GUM_THREAD_SEGMENT X86_REG_FS
 #else
 # define GUM_THREAD_SEGMENT X86_REG_GS
@@ -577,8 +579,8 @@ static void gum_exec_ctx_write_save_user_data_reg (GumExecCtx * ctx,
     GumX86Reg reg, GumX86Writer * cw);
 static void gum_exec_ctx_write_restore_user_data_reg (GumExecCtx * ctx,
     GumX86Reg reg, GumX86Writer * cw);
-static guint32 gum_thread_cell_offset (const GumExecCtxSlot * slot,
-    GumExecCtxCell cell);
+static const GumThreadCellLayout * gum_thread_cell_layout (
+    const GumExecCtxSlot * slot, GumExecCtxCell cell);
 
 static void gum_exec_ctx_write_prolog (GumExecCtx * ctx, GumPrologType type,
     GumStackPolicy policy, GumX86Writer * cw);
@@ -664,8 +666,8 @@ static void gum_cache_image_write_far_link_stub (
     const GumCacheRecipe * recipe, GumCacheImageTemplates * templates);
 static void gum_cache_image_write_late_link_stub (const GumCacheRecipe * recipe,
     GumCacheImageTemplates * templates);
-static guint32 gum_recipe_cell_offset (const GumCacheRecipe * recipe,
-    GumExecCtxCell cell);
+static const GumThreadCellLayout * gum_recipe_cell_layout (
+    const GumCacheRecipe * recipe, GumExecCtxCell cell);
 
 static void gum_exec_block_backpatch_call (GumExecBlock * block,
     GumExecCtx * ctx, GumExecBlock * from, gpointer from_insn,
@@ -822,10 +824,15 @@ static void gum_exec_block_close_prolog (GumExecBlock * block,
 
 static void gum_write_segment_prefix (uint8_t segment, GumX86Writer * cw);
 static void gum_write_mov_reg_thread_ptr (GumX86Writer * cw, GumX86Reg reg,
-    guint32 offset);
-static void gum_write_mov_thread_ptr_reg (GumX86Writer * cw, guint32 offset,
-    GumX86Reg reg);
-static void gum_write_jmp_thread_ptr (GumX86Writer * cw, guint32 offset);
+    const GumThreadCellLayout * cell);
+static void gum_write_mov_thread_ptr_reg (GumX86Writer * cw,
+    const GumThreadCellLayout * cell, GumX86Reg reg);
+static void gum_write_jmp_thread_ptr (GumX86Writer * cw,
+    const GumThreadCellLayout * cell);
+static void gum_write_thread_segment_prefix (const GumThreadCellLayout * cell,
+    GumX86Writer * cw);
+static x86_reg gum_thread_cell_segment (const GumThreadCellLayout * cell);
+static guint32 gum_thread_cell_displacement (const GumThreadCellLayout * cell);
 static GumAddress gum_write_jmp_field (GumX86Writer * cw, GumAddress target);
 static void gum_write_jmp_rel32 (GumX86Writer * cw, GumAddress target);
 static void gum_log_reference (GumX86Writer * cw, GumX86ReferenceKind kind,
@@ -2662,7 +2669,58 @@ _gum_stalker_get_thread_pointer (void)
 }
 #endif
 
-#ifdef GUM_HAVE_THREAD_AGNOSTIC_CODE
+#if defined (GUM_HAVE_THREAD_AGNOSTIC_CODE) && defined (G_OS_NONE)
+const gchar *
+_gum_stalker_explain_unusable_thread_cell (const GumThreadCellLayout * layout)
+{
+  const gint64 offset =
+      (gint64) layout->thread_pointer_bias + layout->value_offset;
+  guint64 address;
+
+  if (_gum_thread_exit_impl == NULL)
+  {
+    return "no thread exit routine was provided through "
+        "gum_barebone_query_thread_exit_routine()";
+  }
+
+  switch (layout->anchor)
+  {
+    case GUM_BAREBONE_THREAD_ANCHOR_X86_FS:
+    case GUM_BAREBONE_THREAD_ANCHOR_X86_GS:
+      if (layout->anchor_clear_bits != 0)
+      {
+        return "x86 cannot clear bits from a segment base, as the code "
+            "never reads it";
+      }
+      break;
+    case GUM_BAREBONE_THREAD_ANCHOR_ADDRESS:
+      address = (layout->anchor_value & ~layout->anchor_clear_bits) +
+          (guint64) offset;
+# if GLIB_SIZEOF_VOID_P == 8
+      if ((gint64) address != (gint32) address)
+      {
+        return "the thread words are not within the lowest or the highest "
+            "2 GiB, which x86_64 code cannot address without a register";
+      }
+# else
+      if (address > G_MAXUINT32)
+        return "the thread words are beyond 4 GiB";
+# endif
+      break;
+    default:
+      return "x86 can only find the thread words through FS, GS or a fixed "
+          "address";
+  }
+
+  if (layout->n_hops != 0)
+  {
+    return "x86 can only find the thread words without hops, as FS, GS or a "
+        "fixed address must lead straight to them";
+  }
+
+  return NULL;
+}
+#elif defined (GUM_HAVE_THREAD_AGNOSTIC_CODE)
 gboolean
 _gum_stalker_can_use_thread_cell (const GumThreadCellLayout * layout)
 {
@@ -3016,7 +3074,9 @@ _gum_stalker_generated_code_is_thread_agnostic (void)
 gboolean
 _gum_stalker_can_cache_generated_code (GError ** error)
 {
-#if GLIB_SIZEOF_VOID_P == 8
+#if GLIB_SIZEOF_VOID_P == 8 && defined (G_OS_NONE)
+  return _gum_exec_ctx_slot_check_layout (&_gum_stalker_exec_ctx_slot, error);
+#elif GLIB_SIZEOF_VOID_P == 8
   return TRUE;
 #else
   g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
@@ -3233,10 +3293,10 @@ gum_stalker_create_departure_gate (GumStalker * self)
     gum_x86_writer_put_mov_reg_ptr_u32 (&cw, GUM_X86_XAX,
         GUM_EXEC_CTX_DEPARTED);
     gum_write_mov_reg_thread_ptr (&cw, GUM_X86_XAX,
-        gum_thread_cell_offset (&_gum_stalker_exec_ctx_slot,
+        gum_thread_cell_layout (&_gum_stalker_exec_ctx_slot,
             GUM_EXEC_CTX_CELL_SPILL));
     gum_write_jmp_thread_ptr (&cw,
-        gum_thread_cell_offset (&_gum_stalker_exec_ctx_slot,
+        gum_thread_cell_layout (&_gum_stalker_exec_ctx_slot,
             GUM_EXEC_CTX_CELL_USER_DATA_SAVE));
   }
 
@@ -3518,7 +3578,7 @@ gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx)
     gum_stalker_obtain_departure_gate (stalker);
 
     gum_write_mov_thread_ptr_reg (cw,
-        gum_thread_cell_offset (ctx->store->ctx_slot,
+        gum_thread_cell_layout (ctx->store->ctx_slot,
             GUM_EXEC_CTX_CELL_SPILL), GUM_X86_XAX);
     if (!gum_x86_writer_put_mov_reg_near_ptr (cw, GUM_X86_XAX,
         GUM_ADDRESS (&ctx->departure_target)))
@@ -3526,7 +3586,7 @@ gum_exec_ctx_write_departure_thunk (GumExecCtx * ctx)
       g_assert_not_reached ();
     }
     gum_write_mov_thread_ptr_reg (cw,
-        gum_thread_cell_offset (ctx->store->ctx_slot,
+        gum_thread_cell_layout (ctx->store->ctx_slot,
             GUM_EXEC_CTX_CELL_USER_DATA_SAVE),
         GUM_X86_XAX);
     gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XAX,
@@ -5155,7 +5215,7 @@ gum_exec_ctx_write_save_user_data_reg (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_mov_thread_ptr_reg (cw,
-        gum_thread_cell_offset (ctx->store->ctx_slot,
+        gum_thread_cell_layout (ctx->store->ctx_slot,
             GUM_EXEC_CTX_CELL_USER_DATA_SAVE), reg);
   }
   else if (!gum_x86_writer_put_mov_near_ptr_reg (cw,
@@ -5174,7 +5234,7 @@ gum_exec_ctx_write_restore_user_data_reg (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_mov_reg_thread_ptr (cw, reg,
-        gum_thread_cell_offset (ctx->store->ctx_slot,
+        gum_thread_cell_layout (ctx->store->ctx_slot,
             GUM_EXEC_CTX_CELL_USER_DATA_SAVE));
   }
   else if (!gum_x86_writer_put_mov_reg_near_ptr (cw, reg,
@@ -5185,13 +5245,11 @@ gum_exec_ctx_write_restore_user_data_reg (GumExecCtx * ctx,
   }
 }
 
-static guint32
-gum_thread_cell_offset (const GumExecCtxSlot * slot,
+static const GumThreadCellLayout *
+gum_thread_cell_layout (const GumExecCtxSlot * slot,
                         GumExecCtxCell cell)
 {
-  const GumThreadCellLayout * layout = &slot->cells[cell].layout;
-
-  return layout->thread_pointer_bias + layout->value_offset;
+  return &slot->cells[cell].layout;
 }
 
 csh
@@ -5325,7 +5383,7 @@ gum_exec_ctx_write_load_frame (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_mov_reg_thread_ptr (cw, reg,
-        gum_thread_cell_offset (ctx->store->ctx_slot,
+        gum_thread_cell_layout (ctx->store->ctx_slot,
             GUM_EXEC_CTX_CELL_FRAME));
     gum_x86_writer_put_bswap_reg (cw, reg);
   }
@@ -5415,7 +5473,7 @@ gum_exec_ctx_write_spill (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_mov_thread_ptr_reg (cw,
-        gum_thread_cell_offset (ctx->store->ctx_slot,
+        gum_thread_cell_layout (ctx->store->ctx_slot,
             GUM_EXEC_CTX_CELL_SPILL), reg);
   }
   else if (!gum_x86_writer_put_mov_near_ptr_reg (cw,
@@ -5433,7 +5491,7 @@ gum_exec_ctx_write_unspill (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_mov_reg_thread_ptr (cw, reg,
-        gum_thread_cell_offset (ctx->store->ctx_slot,
+        gum_thread_cell_layout (ctx->store->ctx_slot,
             GUM_EXEC_CTX_CELL_SPILL));
   }
   else if (!gum_x86_writer_put_mov_reg_near_ptr (cw, reg,
@@ -5450,7 +5508,7 @@ gum_exec_ctx_write_jmp_spilled (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_jmp_thread_ptr (cw,
-        gum_thread_cell_offset (ctx->store->ctx_slot,
+        gum_thread_cell_layout (ctx->store->ctx_slot,
             GUM_EXEC_CTX_CELL_SPILL));
   }
   else
@@ -5467,7 +5525,7 @@ gum_exec_ctx_write_jmp_user_data_saved (GumExecCtx * ctx,
   if (ctx->stalker->uses_thread_cells)
   {
     gum_write_jmp_thread_ptr (cw,
-        gum_thread_cell_offset (ctx->store->ctx_slot,
+        gum_thread_cell_layout (ctx->store->ctx_slot,
             GUM_EXEC_CTX_CELL_USER_DATA_SAVE));
   }
   else
@@ -5514,9 +5572,11 @@ gum_write_relocated_insn (GumExecCtx * ctx,
 {
   if (ctx->stalker->uses_thread_cells)
   {
-    _gum_x86_relocator_write_one_no_label_spilling_to (rl, GUM_THREAD_SEGMENT,
-        gum_thread_cell_offset (ctx->store->ctx_slot,
-            GUM_EXEC_CTX_CELL_SPILL));
+    const GumThreadCellLayout * spill = gum_thread_cell_layout (
+        ctx->store->ctx_slot, GUM_EXEC_CTX_CELL_SPILL);
+
+    _gum_x86_relocator_write_one_no_label_spilling_to (rl,
+        gum_thread_cell_segment (spill), gum_thread_cell_displacement (spill));
   }
   else
   {
@@ -6248,7 +6308,7 @@ _gum_exec_block_write_trampoline (GumExecBlock * block)
   if (store->stalker->uses_thread_cells)
   {
     gum_write_mov_thread_ptr_reg (cw,
-        gum_thread_cell_offset (block->store->ctx_slot,
+        gum_thread_cell_layout (block->store->ctx_slot,
             GUM_EXEC_CTX_CELL_SPILL), GUM_X86_XAX);
   }
   else
@@ -6714,7 +6774,7 @@ gum_cache_image_write_trampoline (const GumCacheRecipe * recipe,
   cw.pc = 0;
 
   gum_write_mov_thread_ptr_reg (&cw,
-      gum_recipe_cell_offset (recipe, GUM_EXEC_CTX_CELL_SPILL), GUM_X86_RAX);
+      gum_recipe_cell_layout (recipe, GUM_EXEC_CTX_CELL_SPILL), GUM_X86_RAX);
   gum_x86_writer_put_bytes (&cw, mov_rax_rip, sizeof (mov_rax_rip));
   stubs->trampoline_literal_reference =
       gum_x86_writer_offset (&cw) - sizeof (guint32);
@@ -6733,12 +6793,12 @@ gum_cache_image_write_far_link_stub (const GumCacheRecipe * recipe,
                                      GumCacheImageTemplates * templates)
 {
   GumCacheImageStubTemplates * stubs = &templates->stubs;
-  const guint32 spill = gum_recipe_cell_offset (recipe,
+  const GumThreadCellLayout * spill = gum_recipe_cell_layout (recipe,
       GUM_EXEC_CTX_CELL_SPILL);
   const guint8 mov_rcx_rip[] = { 0x48, 0x8b, 0x0d, 0x00, 0x00, 0x00, 0x00 };
   const guint8 mov_rcx_rcx_ptr[] = { 0x48, 0x8b, 0x09 };
   const guint8 xchg_rcx_sib_disp32[] = { 0x48, 0x87, 0x0c, 0x25 };
-  const guint32 spill_le = GUINT32_TO_LE (spill);
+  const guint32 spill_le = GUINT32_TO_LE (gum_thread_cell_displacement (spill));
   GumX86Writer cw;
 
   gum_x86_writer_init (&cw, stubs->far_link_stub);
@@ -6749,7 +6809,7 @@ gum_cache_image_write_far_link_stub (const GumCacheRecipe * recipe,
   stubs->far_link_stub_reference =
       gum_x86_writer_offset (&cw) - sizeof (guint32);
   gum_x86_writer_put_bytes (&cw, mov_rcx_rcx_ptr, sizeof (mov_rcx_rcx_ptr));
-  gum_write_segment_prefix (GUM_THREAD_SEGMENT, &cw);
+  gum_write_thread_segment_prefix (spill, &cw);
   gum_x86_writer_put_bytes (&cw, xchg_rcx_sib_disp32,
       sizeof (xchg_rcx_sib_disp32));
   gum_x86_writer_put_bytes (&cw, (const guint8 *) &spill_le,
@@ -6768,7 +6828,7 @@ gum_cache_image_write_late_link_stub (const GumCacheRecipe * recipe,
                                       GumCacheImageTemplates * templates)
 {
   GumCacheImageStubTemplates * stubs = &templates->stubs;
-  const guint32 spill = gum_recipe_cell_offset (recipe,
+  const GumThreadCellLayout * spill = gum_recipe_cell_layout (recipe,
       GUM_EXEC_CTX_CELL_SPILL);
   const guint8 mov_rcx_rip[] = { 0x48, 0x8b, 0x0d, 0x00, 0x00, 0x00, 0x00 };
   const guint8 jmp_rip[] = { 0xff, 0x25, 0x00, 0x00, 0x00, 0x00 };
@@ -6802,13 +6862,11 @@ gum_cache_image_write_late_link_stub (const GumCacheRecipe * recipe,
   gum_x86_writer_clear (&cw);
 }
 
-static guint32
-gum_recipe_cell_offset (const GumCacheRecipe * recipe,
+static const GumThreadCellLayout *
+gum_recipe_cell_layout (const GumCacheRecipe * recipe,
                         GumExecCtxCell cell)
 {
-  const GumThreadCellLayout * layout = &recipe->exec_ctx_cells[cell];
-
-  return layout->thread_pointer_bias + layout->value_offset;
+  return &recipe->exec_ctx_cells[cell];
 }
 
 void
@@ -9043,38 +9101,98 @@ gum_write_segment_prefix (uint8_t segment,
 static void
 gum_write_mov_reg_thread_ptr (GumX86Writer * cw,
                               GumX86Reg reg,
-                              guint32 offset)
+                              const GumThreadCellLayout * cell)
 {
-#ifdef GUM_THREAD_SEGMENT_IS_FS
-  gum_x86_writer_put_mov_reg_fs_u32_ptr (cw, reg, offset);
-#else
-  gum_x86_writer_put_mov_reg_gs_u32_ptr (cw, reg, offset);
-#endif
+  const guint32 displacement = gum_thread_cell_displacement (cell);
+
+  switch (gum_thread_cell_segment (cell))
+  {
+    case X86_REG_FS:
+      gum_x86_writer_put_mov_reg_fs_u32_ptr (cw, reg, displacement);
+      break;
+    case X86_REG_GS:
+      gum_x86_writer_put_mov_reg_gs_u32_ptr (cw, reg, displacement);
+      break;
+    default:
+      gum_x86_writer_put_mov_reg_u32_ptr (cw, reg, displacement);
+      break;
+  }
 }
 
 static void
 gum_write_mov_thread_ptr_reg (GumX86Writer * cw,
-                              guint32 offset,
+                              const GumThreadCellLayout * cell,
                               GumX86Reg reg)
 {
-#ifdef GUM_THREAD_SEGMENT_IS_FS
-  gum_x86_writer_put_mov_fs_u32_ptr_reg (cw, offset, reg);
-#else
-  gum_x86_writer_put_mov_gs_u32_ptr_reg (cw, offset, reg);
-#endif
+  const guint32 displacement = gum_thread_cell_displacement (cell);
+
+  switch (gum_thread_cell_segment (cell))
+  {
+    case X86_REG_FS:
+      gum_x86_writer_put_mov_fs_u32_ptr_reg (cw, displacement, reg);
+      break;
+    case X86_REG_GS:
+      gum_x86_writer_put_mov_gs_u32_ptr_reg (cw, displacement, reg);
+      break;
+    default:
+      gum_x86_writer_put_mov_u32_ptr_reg (cw, displacement, reg);
+      break;
+  }
 }
 
 static void
 gum_write_jmp_thread_ptr (GumX86Writer * cw,
-                          guint32 offset)
+                          const GumThreadCellLayout * cell)
 {
   const guint8 jmp_sib_disp32[] = { 0xff, 0x24, 0x25 };
-  const guint32 offset_le = GUINT32_TO_LE (offset);
+  const guint32 displacement_le =
+      GUINT32_TO_LE (gum_thread_cell_displacement (cell));
 
-  gum_write_segment_prefix (GUM_THREAD_SEGMENT, cw);
+  gum_write_thread_segment_prefix (cell, cw);
   gum_x86_writer_put_bytes (cw, jmp_sib_disp32, sizeof (jmp_sib_disp32));
-  gum_x86_writer_put_bytes (cw, (const guint8 *) &offset_le,
-      sizeof (offset_le));
+  gum_x86_writer_put_bytes (cw, (const guint8 *) &displacement_le,
+      sizeof (displacement_le));
+}
+
+static void
+gum_write_thread_segment_prefix (const GumThreadCellLayout * cell,
+                                 GumX86Writer * cw)
+{
+  const x86_reg segment = gum_thread_cell_segment (cell);
+
+  if (segment != X86_REG_DS)
+    gum_write_segment_prefix (segment, cw);
+}
+
+static x86_reg
+gum_thread_cell_segment (const GumThreadCellLayout * cell)
+{
+#ifdef G_OS_NONE
+  switch (cell->anchor)
+  {
+    case GUM_BAREBONE_THREAD_ANCHOR_X86_FS:
+      return X86_REG_FS;
+    case GUM_BAREBONE_THREAD_ANCHOR_X86_GS:
+      return X86_REG_GS;
+    default:
+      return X86_REG_DS;
+  }
+#else
+  return GUM_THREAD_SEGMENT;
+#endif
+}
+
+static guint32
+gum_thread_cell_displacement (const GumThreadCellLayout * cell)
+{
+  guint32 displacement = cell->thread_pointer_bias + cell->value_offset;
+
+#ifdef G_OS_NONE
+  if (cell->anchor == GUM_BAREBONE_THREAD_ANCHOR_ADDRESS)
+    displacement += (guint32) (cell->anchor_value & ~cell->anchor_clear_bits);
+#endif
+
+  return displacement;
 }
 
 static GumAddress
@@ -9523,6 +9641,8 @@ gum_find_thread_exit_implementation (void)
   g_object_unref (ntdll);
 
   return GSIZE_TO_POINTER (result);
+#elif defined (G_OS_NONE)
+  return gum_barebone_query_thread_exit_routine ();
 #else
   return NULL;
 #endif
