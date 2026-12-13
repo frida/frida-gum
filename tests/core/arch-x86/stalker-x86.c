@@ -337,6 +337,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (unfollow_should_keep_run_stacked_on_pending_follow)
     TESTENTRY (run_on_thread_should_keep_follow_attached)
     TESTENTRY (run_on_thread_should_not_disturb_followed_thread)
+    TESTENTRY (run_on_thread_should_not_wait_for_compiling_target)
   TESTGROUP_END ()
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
@@ -392,6 +393,7 @@ typedef struct _StalkedLoop StalkedLoop;
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _BlockingRun BlockingRun;
 typedef struct _FollowingQuery FollowingQuery;
+typedef struct _Watchdog Watchdog;
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef enum _BlockingCallPhase BlockingCallPhase;
 typedef struct _BlockingCallLoop BlockingCallLoop;
@@ -445,6 +447,15 @@ struct _FollowingQuery
 {
   GumStalker * stalker;
   gboolean following;
+};
+
+struct _Watchdog
+{
+  GMutex mutex;
+  GCond cond;
+  gboolean stopped;
+  gint64 deadline;
+  GThread * thread;
 };
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
@@ -802,6 +813,9 @@ static void count_run (const GumCpuContext * cpu_context,
 static void await_run (WaitLoop * loop, volatile gint * runs);
 static void query_following (const GumCpuContext * cpu_context,
     gpointer user_data);
+static void watchdog_start (Watchdog * self, guint seconds);
+static gpointer watchdog_run (gpointer data);
+static void watchdog_stop (Watchdog * self);
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
 static void prepare_context_from_before_follow (SegmentBaseContexts * contexts,
     void (* func) (void));
@@ -15238,6 +15252,80 @@ TESTCASE (run_on_thread_should_not_disturb_followed_thread)
   g_assert_cmpint (g_atomic_int_get (&runs), ==, 500);
 
   stop_looping_thread (&loop, thread);
+}
+
+TESTCASE (run_on_thread_should_not_wait_for_compiling_target)
+{
+  WaitLoop loop;
+  GThread * thread;
+  Watchdog watchdog;
+  volatile gint runs;
+  guint i;
+
+  start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
+
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+
+  watchdog_start (&watchdog, 30);
+  runs = 0;
+  for (i = 0; i != 1000; i++)
+  {
+    gum_stalker_invalidate_for_thread (fixture->stalker, loop.thread_id,
+        wait_loop_wait);
+    g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+        loop.thread_id, count_run, (gpointer) &runs));
+  }
+  watchdog_stop (&watchdog);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+  drain_contexts (fixture->stalker, &loop);
+  g_assert_cmpint (g_atomic_int_get (&runs), ==, 1000);
+
+  stop_looping_thread (&loop, thread);
+}
+
+static void
+watchdog_start (Watchdog * self,
+                guint seconds)
+{
+  g_mutex_init (&self->mutex);
+  g_cond_init (&self->cond);
+  self->stopped = FALSE;
+  self->deadline = g_get_monotonic_time () + (seconds * G_USEC_PER_SEC);
+  self->thread = g_thread_new ("watchdog", watchdog_run, self);
+}
+
+static gpointer
+watchdog_run (gpointer data)
+{
+  Watchdog * self = data;
+
+  g_mutex_lock (&self->mutex);
+  while (!self->stopped)
+  {
+    if (!g_cond_wait_until (&self->cond, &self->mutex, self->deadline))
+      g_error ("Watchdog expired");
+  }
+  g_mutex_unlock (&self->mutex);
+
+  return NULL;
+}
+
+static void
+watchdog_stop (Watchdog * self)
+{
+  g_mutex_lock (&self->mutex);
+  self->stopped = TRUE;
+  g_cond_signal (&self->cond);
+  g_mutex_unlock (&self->mutex);
+
+  g_thread_join (self->thread);
+
+  g_cond_clear (&self->cond);
+  g_mutex_clear (&self->mutex);
 }
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS

@@ -122,7 +122,6 @@
 typedef enum _GumSuccession GumSuccession;
 typedef struct _GumInfectContext GumInfectContext;
 typedef struct _GumDisinfectContext GumDisinfectContext;
-typedef struct _GumRunRequest GumRunRequest;
 typedef struct _GumActivation GumActivation;
 typedef struct _GumCallProbe GumCallProbe;
 
@@ -185,13 +184,6 @@ struct _GumDisinfectContext
 {
   GumExecCtx * exec_ctx;
   gboolean success;
-};
-
-struct _GumRunRequest
-{
-  GumStalker * stalker;
-  GumStalkerRunOnThreadFunc func;
-  gpointer data;
 };
 
 struct _GumActivation
@@ -489,8 +481,13 @@ static void gum_stalker_invalidate_block_owned_by_thread (GumThreadId thread_id,
 static GumCallProbe * gum_call_probe_ref (GumCallProbe * probe);
 static void gum_call_probe_unref (GumCallProbe * probe);
 
-static void gum_stalker_hijack_for_run (GumThreadId thread_id,
+static void gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
+    GumStalkerRunOnThreadFunc func, gpointer data);
+static void gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
+#ifndef GUM_HAVE_SEGMENT_BASE_CELLS
+static void gum_exec_ctx_retire_run (GumExecCtx * ctx);
+#endif
 
 static GumExecCtx * gum_stalker_create_exec_ctx (GumStalker * self,
     GumThreadId thread_id, GumExecCtxPurpose purpose,
@@ -1435,8 +1432,7 @@ gum_stalker_is_resuming_into (GumStalker * self,
     if (other != ctx &&
         other->thread_id == ctx->thread_id &&
         other->purpose == GUM_EXEC_CTX_FOR_RUN_ON_THREAD &&
-        other->infect_body != 0 &&
-        gum_exec_ctx_is_in_use_by (ctx, other->infect_thunk))
+        gum_exec_ctx_is_in_use_by (ctx, &other->interrupted_context))
     {
       return TRUE;
     }
@@ -2624,61 +2620,32 @@ _gum_stalker_run_on_thread (GumStalker * self,
                             GumStalkerRunOnThreadFunc func,
                             gpointer data)
 {
-  GumRunRequest request;
-
-  request.stalker = self;
-  request.func = func;
-  request.data = data;
-
-  return gum_process_modify_thread (thread_id, gum_stalker_hijack_for_run,
-      &request, GUM_MODIFY_THREAD_FLAGS_NONE);
-}
-
-static void
-gum_stalker_hijack_for_run (GumThreadId thread_id,
-                            GumCpuContext * cpu_context,
-                            gpointer user_data)
-{
-  GumRunRequest * request = user_data;
-  GumStalker * self = request->stalker;
   GumExecCtx * ctx;
-  guint8 * pc;
-  gpointer resume_at;
-  GumX86Writer * cw;
-  GumAddress cpu_context_copy;
 
   ctx = gum_stalker_create_exec_ctx (self, thread_id,
       GUM_EXEC_CTX_FOR_RUN_ON_THREAD, NULL, NULL);
+  gum_exec_ctx_write_run_thunk (ctx, func, data);
 
-  pc = GSIZE_TO_POINTER (GUM_CPU_CONTEXT_XIP (cpu_context));
-
-#ifdef HAVE_LINUX
-  if (memcmp (&pc[-sizeof (gum_int80_code)], gum_int80_code,
-        sizeof (gum_int80_code)) == 0)
+  if (!gum_process_modify_thread (thread_id, gum_exec_ctx_hijack_for_run, ctx,
+      GUM_MODIFY_THREAD_FLAGS_NONE))
   {
-    resume_at = &pc[-sizeof (gum_int80_code)];
+    gum_stalker_destroy_exec_ctx (self, ctx);
+    return FALSE;
   }
-  else if (memcmp (&pc[-sizeof (gum_syscall_code)], gum_syscall_code,
-        sizeof (gum_syscall_code)) == 0)
-  {
-    resume_at = &pc[-sizeof (gum_syscall_code)];
-  }
-  else
-  {
-    resume_at = pc;
-  }
-#else
-  resume_at = pc;
-#endif
 
-  gum_spinlock_acquire (&ctx->store->code_lock);
+  return TRUE;
+}
 
-  _gum_stalker_thaw (self, ctx->thunks, self->thunks_size);
-  cw = &ctx->store->writers.code_writer;
-  gum_x86_writer_reset (cw, ctx->infect_thunk);
+static void
+gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
+                              GumStalkerRunOnThreadFunc func,
+                              gpointer data)
+{
+  GumStalker * stalker = ctx->stalker;
+  GumX86Writer cw;
 
-  cpu_context_copy = GUM_ADDRESS (gum_x86_writer_cur (cw));
-  gum_x86_writer_put_bytes (cw, (guint8 *) cpu_context, sizeof (GumCpuContext));
+  _gum_stalker_thaw (stalker, ctx->thunks, stalker->thunks_size);
+  gum_x86_writer_init (&cw, ctx->infect_thunk);
 
 #ifdef HAVE_LINUX
   /*
@@ -2686,45 +2653,62 @@ gum_stalker_hijack_for_run (GumThreadId thread_id,
    * NOPs so that when we restart, we don't re-attempt the syscall. We will
    * drop ourselves back to the syscall once we are done.
    */
-  gum_x86_writer_put_nop_padding (cw, MAX (sizeof (gum_int80_code),
+  gum_x86_writer_put_nop_padding (&cw, MAX (sizeof (gum_int80_code),
       sizeof (gum_syscall_code)));
 #endif
 
-  ctx->infect_body = GUM_ADDRESS (gum_x86_writer_cur (cw));
+  ctx->infect_body = GUM_ADDRESS (gum_x86_writer_cur (&cw));
+  gum_exec_ctx_write_unattached_prolog (ctx, &cw);
+  gum_x86_writer_put_call_address_with_aligned_arguments (&cw, GUM_CALL_CAPI,
+      GUM_ADDRESS (func), 2,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (&ctx->interrupted_context),
+      GUM_ARG_ADDRESS, GUM_ADDRESS (data));
+  gum_x86_writer_put_call_address_with_aligned_arguments (&cw, GUM_CALL_CAPI,
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
-  ctx->thunk_target = resume_at;
-  gum_exec_ctx_write_unattached_prolog (ctx, cw);
-  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
-      GUM_ADDRESS (request->func), 2,
-      GUM_ARG_ADDRESS, GUM_ADDRESS (cpu_context_copy),
-      GUM_ARG_ADDRESS, GUM_ADDRESS (request->data));
-  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
       GUM_ADDRESS (gum_exec_ctx_leave), 1,
+#else
+      GUM_ADDRESS (gum_exec_ctx_retire_run), 1,
+#endif
       GUM_ARG_ADDRESS, GUM_ADDRESS (ctx));
   gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_MINIMAL,
-      GUM_STACK_SWITCH_TO_LITERAL_FRAME, cw);
+      GUM_STACK_SWITCH_TO_LITERAL_FRAME, &cw);
 
-  gum_x86_writer_put_jmp_near_ptr (cw, GUM_ADDRESS (&ctx->thunk_target));
+  gum_x86_writer_put_jmp_near_ptr (&cw, GUM_ADDRESS (&ctx->departure_target));
+
+  gum_x86_writer_flush (&cw);
+  _gum_stalker_freeze (stalker, cw.base, gum_x86_writer_offset (&cw));
+  gum_x86_writer_clear (&cw);
+}
+
+static void
+gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
+                             GumCpuContext * cpu_context,
+                             gpointer user_data)
+{
+  GumExecCtx * ctx = user_data;
+  guint8 * pc;
+
+  pc = GSIZE_TO_POINTER (GUM_CPU_CONTEXT_XIP (cpu_context));
+
+  ctx->interrupted_context = *cpu_context;
+#ifdef HAVE_LINUX
+  if (memcmp (&pc[-sizeof (gum_int80_code)], gum_int80_code,
+        sizeof (gum_int80_code)) == 0)
+  {
+    ctx->departure_target = &pc[-sizeof (gum_int80_code)];
+  }
+  else if (memcmp (&pc[-sizeof (gum_syscall_code)], gum_syscall_code,
+        sizeof (gum_syscall_code)) == 0)
+  {
+    ctx->departure_target = &pc[-sizeof (gum_syscall_code)];
+  }
+  else
+  {
+    ctx->departure_target = pc;
+  }
 #else
-  gum_exec_ctx_write_unattached_prolog (ctx, cw);
-  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
-      GUM_ADDRESS (request->func), 2,
-      GUM_ARG_ADDRESS, GUM_ADDRESS (cpu_context_copy),
-      GUM_ARG_ADDRESS, GUM_ADDRESS (request->data));
-  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
-      GUM_ADDRESS (gum_exec_ctx_retire), 2,
-      GUM_ARG_ADDRESS, GUM_ADDRESS (ctx),
-      GUM_ARG_ADDRESS, GUM_ADDRESS (resume_at));
-  gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_MINIMAL,
-      GUM_STACK_SWITCH_TO_LITERAL_FRAME, cw);
-
-  gum_x86_writer_put_jmp_near_ptr (cw, GUM_ADDRESS (&ctx->departure_target));
+  ctx->departure_target = pc;
 #endif
-
-  gum_x86_writer_flush (cw);
-  _gum_stalker_freeze (self, cw->base, gum_x86_writer_offset (cw));
-
-  _gum_code_store_unlock (ctx->store);
 
 #if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 4
   if (gum_is_probably_in_system_call (pc) &&
@@ -2736,6 +2720,16 @@ gum_stalker_hijack_for_run (GumThreadId thread_id,
 
   GUM_CPU_CONTEXT_XIP (cpu_context) = ctx->infect_body;
 }
+
+#ifndef GUM_HAVE_SEGMENT_BASE_CELLS
+
+static void
+gum_exec_ctx_retire_run (GumExecCtx * ctx)
+{
+  gum_exec_ctx_retire (ctx, ctx->departure_target);
+}
+
+#endif
 
 static GumExecCtx *
 gum_stalker_create_exec_ctx (GumStalker * self,

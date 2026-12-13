@@ -244,6 +244,7 @@ struct _GumExecCtx
   gpointer infect_thunk;
   GumAddress infect_body;
   GumEmbeddedCells thunk_cells;
+  GumCpuContext interrupted_context;
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
   gpointer thunk_target;
 #endif
