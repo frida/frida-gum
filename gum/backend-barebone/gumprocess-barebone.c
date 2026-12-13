@@ -32,6 +32,33 @@ gum_barebone_query_stack_size (void)
   return 0;
 }
 
+/**
+ * gum_barebone_query_thread_exit_routine:
+ *
+ * Asks the integrator for the routine that ends the calling thread. When a
+ * thread that Stalker follows reaches it, by a call or a jump, Stalker stops
+ * following the thread and lets the routine run uninstrumented, releasing
+ * its state for the thread while the thread still exists. The routine must
+ * not return.
+ *
+ * Gum calls this once per process, when the first #GumStalker is created.
+ * Return the address in the form a C function pointer to the routine
+ * holds; on 32-bit ARM, with the low bit set if the routine is Thumb code.
+ *
+ * Stalker only shares generated code between threads, and only offers its
+ * code cache, if this returns non-%NULL and
+ * gum_barebone_query_thread_words() describes the threads' words.
+ *
+ * The default implementation returns %NULL.
+ *
+ * Returns: (nullable): the routine's address, or %NULL if there is none
+ */
+G_GNUC_WEAK gpointer
+gum_barebone_query_thread_exit_routine (void)
+{
+  return NULL;
+}
+
 GumModule *
 gum_process_get_libc_module (void)
 {
