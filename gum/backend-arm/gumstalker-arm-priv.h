@@ -182,6 +182,8 @@ struct _GumExecCtx
   gpointer thunks;
   gpointer departure_thunk;
   gpointer infect_thunk;
+  GumCpuContext interrupted_context;
+  gpointer * departure_literal;
 };
 
 struct _GumCodeStoreWriters

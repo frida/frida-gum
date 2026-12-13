@@ -468,6 +468,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (unfollow_should_cancel_follow_queued_behind_pending_run)
     TESTENTRY (unfollow_should_leave_lone_pending_run_alone)
     TESTENTRY (run_on_thread_should_keep_follow_attached)
+    TESTENTRY (run_on_thread_should_preserve_followed_arm_state)
   TESTGROUP_END ()
 TESTLIST_END ()
 
@@ -477,6 +478,8 @@ typedef struct _CodePatcher CodePatcher;
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _BlockingRun BlockingRun;
 typedef struct _FollowingQuery FollowingQuery;
+typedef struct _SentinelLoop SentinelLoop;
+typedef void (* SentinelLoopFunc) (SentinelLoop * loop);
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef struct _BlockingCallLoop BlockingCallLoop;
 typedef enum _TestFollowHistory TestFollowHistory;
@@ -526,6 +529,33 @@ struct _FollowingQuery
 {
   GumStalker * stalker;
   gboolean following;
+};
+
+#define SENTINEL_N_CORE_REGS 14
+#define SENTINEL_N_SLOTS (SENTINEL_N_CORE_REGS + 4)
+#define SENTINEL_N_CANARIES 16
+#define SENTINEL_CANARY 0x5ca1ab1eU
+
+enum _SentinelFailure
+{
+  SENTINEL_FAILURE_NONE,
+  SENTINEL_FAILURE_FLAGS,
+  SENTINEL_FAILURE_REGISTER,
+  SENTINEL_FAILURE_STACK,
+};
+
+struct _SentinelLoop
+{
+  guint32 observed[SENTINEL_N_SLOTS];
+  volatile guint32 failure;
+  volatile guint32 iterations;
+  volatile guint32 stop;
+
+  guint32 expected[SENTINEL_N_SLOTS];
+  guint8 * code;
+  gsize code_size;
+  GThread * thread;
+  volatile GumThreadId thread_id;
 };
 
 struct _BlockingCallLoop
@@ -942,6 +972,11 @@ static void count_run (const GumCpuContext * cpu_context,
 static void await_run (WaitLoop * loop, volatile gint * runs);
 static void query_following (const GumCpuContext * cpu_context,
     gpointer user_data);
+static void sentinel_loop_start (SentinelLoop * self);
+static void write_arm_sentinel_loop (SentinelLoop * self, GumArmWriter * cw);
+static gpointer run_sentinel_loop (gpointer data);
+static void sentinel_loop_await_progress (SentinelLoop * self);
+static void sentinel_loop_stop (SentinelLoop * self);
 
 TESTCASE (trust_should_be_one_by_default)
 {
@@ -16682,6 +16717,227 @@ query_following (const GumCpuContext * cpu_context,
   FollowingQuery * query = user_data;
 
   query->following = gum_stalker_is_following_me (query->stalker);
+}
+
+TESTCASE (run_on_thread_should_preserve_followed_arm_state)
+{
+  SentinelLoop loop;
+  volatile gint runs;
+  guint i;
+  gint64 deadline;
+
+  sentinel_loop_start (&loop);
+
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  sentinel_loop_await_progress (&loop);
+
+  runs = 0;
+  for (i = 0; i != 300; i++)
+  {
+    g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+        loop.thread_id, count_run, (gpointer) &runs));
+  }
+  sentinel_loop_await_progress (&loop);
+  g_assert_cmpuint (loop.failure, ==, SENTINEL_FAILURE_NONE);
+  g_assert_cmpint (runs, ==, 300);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (fixture->stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    sentinel_loop_await_progress (&loop);
+  }
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+
+  sentinel_loop_stop (&loop);
+}
+
+static void
+sentinel_loop_start (SentinelLoop * self)
+{
+  GumArmWriter cw;
+  guint i;
+
+  memset (self, 0, sizeof (SentinelLoop));
+
+  self->expected[0] = GPOINTER_TO_SIZE (self);
+  for (i = 1; i != SENTINEL_N_SLOTS; i++)
+    self->expected[i] = 0x11111111U * i;
+  self->expected[1] = 0x7fffffffU;
+  self->expected[2] = 0xffffffffU;
+
+  self->code_size = gum_query_page_size ();
+  self->code = gum_memory_allocate (NULL, self->code_size, self->code_size,
+      GUM_PAGE_RW);
+
+  gum_arm_writer_init (&cw, self->code);
+  write_arm_sentinel_loop (self, &cw);
+  gum_arm_writer_clear (&cw);
+
+  gum_memory_mark_code (self->code, self->code_size);
+
+  self->thread = g_thread_new ("sentinel-loop", run_sentinel_loop, self);
+  sentinel_loop_await_progress (self);
+}
+
+static void
+write_arm_sentinel_loop (SentinelLoop * self,
+                         GumArmWriter * cw)
+{
+  const gboolean has_vfp = (gum_query_cpu_features () & GUM_CPU_VFP2) != 0;
+  gconstpointer loop = "loop";
+  gconstpointer flags_failed = "flags_failed";
+  gconstpointer register_failed = "register_failed";
+  gconstpointer stack_failed = "stack_failed";
+  gconstpointer failed = "failed";
+  gconstpointer next = "next";
+  guint n_slots, i;
+
+  n_slots = has_vfp ? SENTINEL_N_SLOTS : SENTINEL_N_CORE_REGS;
+
+  gum_arm_writer_put_push_regs (cw, 9, ARM_REG_R4, ARM_REG_R5, ARM_REG_R6,
+      ARM_REG_R7, ARM_REG_R8, ARM_REG_R9, ARM_REG_R10, ARM_REG_R11,
+      ARM_REG_LR);
+
+  gum_arm_writer_put_label (cw, loop);
+
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R1, SENTINEL_CANARY);
+  for (i = 1; i <= SENTINEL_N_CANARIES; i++)
+  {
+    gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_SP,
+        -(gssize) (i * 4));
+  }
+
+  for (i = 1; i != 13; i++)
+  {
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R0 + i,
+        self->expected[i]);
+  }
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_LR, self->expected[13]);
+
+  if (has_vfp)
+  {
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R1, self->expected[14]);
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R2, self->expected[15]);
+    gum_arm_writer_put_instruction (cw, 0xec421b10); /* vmov d0, r1, r2 */
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R1, self->expected[16]);
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R2, self->expected[17]);
+    gum_arm_writer_put_instruction (cw, 0xec421b17); /* vmov d7, r1, r2 */
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R1, self->expected[1]);
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R2, self->expected[2]);
+  }
+
+  gum_arm_writer_put_instruction (cw, 0xe1510002); /* cmp r1, r2 */
+
+  for (i = 0; i != 128; i++)
+    gum_arm_writer_put_nop (cw);
+
+  gum_arm_writer_put_b_cond_label (cw, ARM_CC_PL, flags_failed);
+  gum_arm_writer_put_b_cond_label (cw, ARM_CC_EQ, flags_failed);
+  gum_arm_writer_put_b_cond_label (cw, ARM_CC_HS, flags_failed);
+  gum_arm_writer_put_b_cond_label (cw, ARM_CC_VC, flags_failed);
+
+  gum_arm_writer_put_instruction (cw, 0xe8805fff); /* stm r0, {r0-r12, lr} */
+
+  if (has_vfp)
+  {
+    gum_arm_writer_put_instruction (cw, 0xec521b10); /* vmov r1, r2, d0 */
+    gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R0,
+        14 * 4);
+    gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R2, ARM_REG_R0,
+        15 * 4);
+    gum_arm_writer_put_instruction (cw, 0xec521b17); /* vmov r1, r2, d7 */
+    gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R0,
+        16 * 4);
+    gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R2, ARM_REG_R0,
+        17 * 4);
+  }
+
+  for (i = 0; i != n_slots; i++)
+  {
+    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R0, i * 4);
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R2, self->expected[i]);
+    gum_arm_writer_put_instruction (cw, 0xe1510002); /* cmp r1, r2 */
+    gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, register_failed);
+  }
+
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R2, SENTINEL_CANARY);
+  for (i = 1; i <= SENTINEL_N_CANARIES; i++)
+  {
+    gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_SP,
+        -(gssize) (i * 4));
+    gum_arm_writer_put_instruction (cw, 0xe1510002); /* cmp r1, r2 */
+    gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, stack_failed);
+  }
+
+  gum_arm_writer_put_label (cw, next);
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R0,
+      G_STRUCT_OFFSET (SentinelLoop, iterations));
+  gum_arm_writer_put_add_reg_reg_imm (cw, ARM_REG_R1, ARM_REG_R1, 1);
+  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R0,
+      G_STRUCT_OFFSET (SentinelLoop, iterations));
+  gum_arm_writer_put_ldr_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R0,
+      G_STRUCT_OFFSET (SentinelLoop, stop));
+  gum_arm_writer_put_cmp_reg_imm (cw, ARM_REG_R1, 0);
+  gum_arm_writer_put_b_cond_label (cw, ARM_CC_EQ, loop);
+  gum_arm_writer_put_pop_regs (cw, 9, ARM_REG_R4, ARM_REG_R5, ARM_REG_R6,
+      ARM_REG_R7, ARM_REG_R8, ARM_REG_R9, ARM_REG_R10, ARM_REG_R11,
+      ARM_REG_PC);
+
+  gum_arm_writer_put_label (cw, flags_failed);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R1,
+      SENTINEL_FAILURE_FLAGS);
+  gum_arm_writer_put_b_label (cw, failed);
+
+  gum_arm_writer_put_label (cw, register_failed);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R1,
+      SENTINEL_FAILURE_REGISTER);
+  gum_arm_writer_put_b_label (cw, failed);
+
+  gum_arm_writer_put_label (cw, stack_failed);
+  gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R1,
+      SENTINEL_FAILURE_STACK);
+
+  gum_arm_writer_put_label (cw, failed);
+  gum_arm_writer_put_str_reg_reg_offset (cw, ARM_REG_R1, ARM_REG_R0,
+      G_STRUCT_OFFSET (SentinelLoop, failure));
+  gum_arm_writer_put_b_label (cw, next);
+
+  gum_arm_writer_flush (cw);
+}
+
+static gpointer
+run_sentinel_loop (gpointer data)
+{
+  SentinelLoop * self = data;
+  SentinelLoopFunc func;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  func = GUM_POINTER_TO_FUNCPTR (SentinelLoopFunc, self->code);
+  func (self);
+
+  return NULL;
+}
+
+static void
+sentinel_loop_await_progress (SentinelLoop * self)
+{
+  guint iterations = self->iterations;
+
+  while (self->iterations == iterations)
+    g_usleep (1000);
+}
+
+static void
+sentinel_loop_stop (SentinelLoop * self)
+{
+  self->stop = TRUE;
+  g_thread_join (self->thread);
+
+  gum_memory_free (self->code, self->code_size);
 }
 
 #define STACK_PROBE_OFFSET 0x90
