@@ -5,6 +5,7 @@
  */
 
 #include "gumx86relocator.h"
+#include "gumx86relocator-priv.h"
 
 #include "gummemory.h"
 #include "testutil.h"

@@ -816,7 +816,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   mod = 2;
   rm = rip_reg - GUM_X86_RAX;
 
-  if (ctx->spill_slot != NULL)
+  if (ctx->spill_segment != X86_REG_INVALID || ctx->spill_slot != NULL)
   {
     if (insn->id == X86_INS_PUSH)
       gum_x86_writer_put_push_reg (cw, GUM_X86_RAX);
@@ -1104,6 +1104,9 @@ gum_code_gen_ctx_put_spill (GumCodeGenCtx * ctx,
     case X86_REG_GS:
       gum_x86_writer_put_mov_gs_u32_ptr_reg (cw, offset, reg);
       break;
+    case X86_REG_DS:
+      gum_x86_writer_put_mov_u32_ptr_reg (cw, offset, reg);
+      break;
     default:
       if (!gum_x86_writer_put_mov_near_ptr_reg (cw,
           GUM_ADDRESS (ctx->spill_slot), reg))
@@ -1128,6 +1131,9 @@ gum_code_gen_ctx_put_unspill (GumCodeGenCtx * ctx,
       break;
     case X86_REG_GS:
       gum_x86_writer_put_mov_reg_gs_u32_ptr (cw, reg, offset);
+      break;
+    case X86_REG_DS:
+      gum_x86_writer_put_mov_reg_u32_ptr (cw, reg, offset);
       break;
     default:
       if (!gum_x86_writer_put_mov_reg_near_ptr (cw, reg,

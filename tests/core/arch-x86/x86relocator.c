@@ -48,6 +48,8 @@ TESTLIST_BEGIN (x86relocator)
   TESTENTRY (rip_relative_call)
   TESTENTRY (rip_relative_adjust_offset)
   TESTENTRY (rip_relative_move_should_log_reference)
+  TESTENTRY (rip_relative_move_spilling_to_absolute_address)
+  TESTENTRY (rip_relative_move_spilling_to_segment_start)
   TESTENTRY (rip_relative_move_with_absolute_addressing)
   TESTENTRY (rip_relative_call_with_absolute_addressing)
   TESTENTRY (rip_relative_with_rex_b_and_absolute_addressing)
@@ -1083,6 +1085,56 @@ TESTCASE (rip_relative_move_should_log_reference)
 
   fixture->cw.reference_log = NULL;
   gum_metal_array_free (&log);
+}
+
+TESTCASE (rip_relative_move_spilling_to_absolute_address)
+{
+  static guint8 input[] = {
+    0x8b, 0x15, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rip + 1]       */
+  };
+  guint8 expected_output[] = {
+    0x48, 0x89, 0x04, 0x25, 0x40, 0x10, /* mov [0xffffffff80001040], */
+          0x00, 0x80,                   /*     rax                   */
+    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>           */
+                0xff, 0xff, 0xff, 0xff,
+    0x8b, 0x90, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rax + 1]       */
+    0x48, 0x8b, 0x04, 0x25, 0x40, 0x10, /* mov rax,                  */
+          0x00, 0x80,                   /*     [0xffffffff80001040]  */
+  };
+
+  *((gpointer *) (expected_output + 10)) = (gpointer) (input + 6);
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  _gum_x86_relocator_write_one_no_label_spilling_to (&fixture->rl,
+      X86_REG_DS, 0x80001040);
+  assert_output_equals (expected_output);
+}
+
+TESTCASE (rip_relative_move_spilling_to_segment_start)
+{
+  static guint8 input[] = {
+    0x8b, 0x15, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rip + 1]       */
+  };
+  guint8 expected_output[] = {
+    0x65, 0x48, 0x89, 0x04, 0x25, 0x00, /* mov gs:[0], rax          */
+          0x00, 0x00, 0x00,
+    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>           */
+                0xff, 0xff, 0xff, 0xff,
+    0x8b, 0x90, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rax + 1]       */
+    0x65, 0x48, 0x8b, 0x04, 0x25, 0x00, /* mov rax, gs:[0]          */
+          0x00, 0x00, 0x00,
+  };
+
+  *((gpointer *) (expected_output + 11)) = (gpointer) (input + 6);
+
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  _gum_x86_relocator_write_one_no_label_spilling_to (&fixture->rl,
+      X86_REG_GS, 0);
+  assert_output_equals (expected_output);
 }
 
 TESTCASE (rip_relative_move_with_absolute_addressing)
