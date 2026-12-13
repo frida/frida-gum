@@ -534,6 +534,7 @@ TESTLIST_BEGIN (script)
 #if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
     TESTENTRY (transform_can_collect_garbage_on_other_thread)
     TESTENTRY (callout_can_collect_garbage_on_other_thread)
+    TESTENTRY (transform_can_throw_on_later_block_of_js_thread)
     TESTENTRY (transform_can_throw_on_other_thread)
     TESTENTRY (callout_can_throw_on_other_thread)
     TESTENTRY (callout_can_collect_garbage_during_native_function_call)
@@ -576,6 +577,9 @@ TESTLIST_BEGIN (script)
     TESTENTRY (follow_with_js_transform_keeps_callout_data_per_script)
     TESTENTRY (follow_with_js_transform_rejects_uncacheable_callout_data)
     TESTENTRY (follow_with_js_transform_accepts_callout_data_if_marked)
+    TESTENTRY (cached_transform_can_throw_on_first_block_of_js_thread)
+    TESTENTRY (cached_transform_can_throw_on_later_block_of_js_thread)
+    TESTENTRY (cached_transform_can_throw_on_other_thread)
     TESTENTRY (follow_with_cache_callouts_is_validated)
     TESTENTRY (cache_dir_should_be_refused_without_exec_ctx_slot_layout)
     TESTENTRY (cache_dir_should_be_refused_without_own_unit)
@@ -847,6 +851,9 @@ static gpointer run_stalked_through_block_invalidated_by_request (
 static gpointer run_stalked_until_finish_confirmation (gpointer data);
 static gpointer run_stalked_through_target_function (gpointer data);
 static gpointer run_stalked_through_nested_functions (gpointer data);
+static void run_transform_throwing_on_js_thread (
+    TestScriptFixture * fixture, const gchar * throw_condition,
+    const gchar * cache_dir);
 static void call_hooked_function_from_callout (GumCpuContext * cpu_context,
     gpointer user_data);
 static void call_hooked_function_from_transform (GumStalkerIterator * iterator,
@@ -6704,6 +6711,74 @@ TESTCASE (callout_can_collect_garbage_on_other_thread)
   sdc_finalize (&channel);
 }
 
+TESTCASE (transform_can_throw_on_later_block_of_js_thread)
+{
+  run_transform_throwing_on_js_thread (fixture, "insn.address.equals(site)",
+      NULL);
+}
+
+static void
+run_transform_throwing_on_js_thread (TestScriptFixture * fixture,
+                                     const gchar * throw_condition,
+                                     const gchar * cache_dir)
+{
+  gpointer site;
+  gchar * cache_setup;
+  const gchar * cache_option;
+
+#ifdef HAVE_ARM
+  site = GSIZE_TO_POINTER (GPOINTER_TO_SIZE (target_function_nested_b) & ~1);
+#else
+  site = gum_strip_code_pointer (target_function_nested_b);
+#endif
+
+  cache_setup = (cache_dir != NULL)
+      ? g_strdup_printf ("Stalker.cacheDir = '%s';", cache_dir)
+      : g_strdup ("");
+  cache_option = (cache_dir != NULL) ? "cache: { key: 'throwing' }" : "";
+
+  COMPILE_AND_LOAD_SCRIPT (
+      EXCLUDE_TEST_RUNNER_CODE
+      "%s"
+      "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
+          "{ traps: 'all' });"
+      "const site = " GUM_PTR_CONST ";"
+      "let transforms = 0;"
+      "let transformsAfterThrow = 0;"
+      "let thrown = false;"
+      "Stalker.follow({"
+      "  transform(iterator) {"
+      "    if (thrown)"
+      "      transformsAfterThrow++;"
+      "    transforms++;"
+      "    let insn = iterator.next();"
+      "    if (%s) {"
+      "      thrown = true;"
+      "      throw new Error('transform failed');"
+      "    }"
+      "    do {"
+      "      iterator.keep();"
+      "    } while ((insn = iterator.next()) !== null);"
+      "  },"
+      "  %s"
+      "});"
+      "const result = a(42);"
+      "Stalker.unfollow();"
+      "send(`${result} ${transformsAfterThrow}`);",
+      cache_setup,
+      target_function_nested_a,
+      site,
+      throw_condition,
+      cache_option);
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: transform failed");
+  EXPECT_SEND_MESSAGE_WITH ("\"%d 0\"", target_function_nested_a (42));
+  EXPECT_NO_MESSAGES ();
+
+  UNLOAD_SCRIPT ();
+
+  g_free (cache_setup);
+}
+
 TESTCASE (transform_can_throw_on_other_thread)
 {
   StalkerDummyChannel channel;
@@ -8745,6 +8820,105 @@ TESTCASE (follow_with_js_transform_accepts_callout_data_if_marked)
   g_assert_cmpuint (runs[1].transforms, >, 0);
   g_assert_cmpuint (runs[1].callouts, ==, 1);
   g_assert_cmpuint (runs[1].mismatches, ==, 0);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (cached_transform_can_throw_on_first_block_of_js_thread)
+{
+  TestCacheWorkload workload;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  run_transform_throwing_on_js_thread (fixture, "transforms === 1",
+      workload.escaped_cache_dir);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (cached_transform_can_throw_on_later_block_of_js_thread)
+{
+  TestCacheWorkload workload;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  run_transform_throwing_on_js_thread (fixture, "insn.address.equals(site)",
+      workload.escaped_cache_dir);
+
+  cache_workload_finalize (&workload);
+}
+
+TESTCASE (cached_transform_can_throw_on_other_thread)
+{
+  TestCacheWorkload workload;
+  StalkerDummyChannel channel;
+  GThread * thread;
+  GumThreadId thread_id;
+
+  if (skip_if_cache_is_unavailable ())
+    return;
+
+  cache_workload_init (&workload);
+
+  sdc_init (&channel);
+
+  thread = g_thread_new ("stalker-test-target",
+      run_stalked_through_hooked_function, &channel);
+  thread_id = sdc_await_thread_id (&channel);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.cacheDir = '%s';"
+      "const site = " GUM_PTR_CONST CACHE_JS_STRIP_CODE_POINTER ";"
+      "let transforms = 0;"
+      "let transformsAfterThrow = 0;"
+      "let thrown = false;"
+      "Stalker.follow(%" G_GSIZE_FORMAT ", {"
+      "  transform(iterator) {"
+      "    if (thrown)"
+      "      transformsAfterThrow++;"
+      "    transforms++;"
+      "    let insn = iterator.next();"
+      "    if (insn.address.equals(site)) {"
+      "      thrown = true;"
+      "      throw new Error('transform failed');"
+      "    }"
+      "    do {"
+      "      iterator.keep();"
+      "    } while ((insn = iterator.next()) !== null);"
+      "  },"
+      "  cache: { key: 'throwing' }"
+      "});"
+      "recv('stop', () => {"
+      "  send(`${transforms > 1} ${transformsAfterThrow}`);"
+      "});"
+      "send('ready');",
+      workload.escaped_cache_dir,
+      target_function_nested_a,
+      thread_id);
+  EXPECT_SEND_MESSAGE_WITH ("\"ready\"");
+
+  sdc_put_follow_confirmation (&channel);
+  sdc_await_run_confirmation (&channel);
+
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: transform failed");
+  POST_MESSAGE ("{\"type\":\"stop\"}");
+  EXPECT_SEND_MESSAGE_WITH ("\"true 0\"");
+  EXPECT_NO_MESSAGES ();
+
+  sdc_put_finish_confirmation (&channel);
+
+  g_thread_join (thread);
+
+  sdc_finalize (&channel);
+
+  UNLOAD_SCRIPT ();
 
   cache_workload_finalize (&workload);
 }
