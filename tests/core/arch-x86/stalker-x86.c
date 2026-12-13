@@ -328,6 +328,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (run_on_thread_current_sync)
     TESTENTRY (run_on_thread_other)
     TESTENTRY (run_on_thread_other_sync)
+    TESTENTRY (run_on_thread_should_keep_follow_attached)
   TESTGROUP_END ()
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
@@ -381,6 +382,7 @@ struct _PrefetchBackpatchContext
 typedef enum _TestStubKind TestStubKind;
 typedef struct _StalkedLoop StalkedLoop;
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
+typedef struct _FollowingQuery FollowingQuery;
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef enum _BlockingCallPhase BlockingCallPhase;
 typedef struct _BlockingCallLoop BlockingCallLoop;
@@ -419,6 +421,12 @@ struct _TestThreadSyncData
   gboolean started;
   GumThreadId thread_id;
   gboolean * done;
+};
+
+struct _FollowingQuery
+{
+  GumStalker * stalker;
+  gboolean following;
 };
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
@@ -760,6 +768,8 @@ static void run_on_thread (const GumCpuContext * cpu_context,
 static GThread * create_sleeping_dummy_thread_sync (gboolean * done,
     GumThreadId * thread_id);
 static gpointer sleeping_dummy (gpointer data);
+static void query_following (const GumCpuContext * cpu_context,
+    gpointer user_data);
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
 static void prepare_context_from_before_follow (SegmentBaseContexts * contexts,
     void (* func) (void));
@@ -14796,6 +14806,71 @@ sleeping_dummy (gpointer data)
     g_thread_yield ();
 
   return NULL;
+}
+
+TESTCASE (run_on_thread_should_keep_follow_attached)
+{
+  WaitLoop loop;
+  GThread * thread;
+  volatile gint n_blocks;
+  GumStalkerTransformer * transformer;
+  FollowingQuery query;
+  gint n;
+  guint i;
+  gint64 deadline;
+
+  wait_loop_init (&loop, TEST_WAIT_NONE);
+  thread = g_thread_new ("stalker-test-loop", run_wait_loop, &loop);
+  while (loop.thread_id == 0)
+    g_thread_yield ();
+
+  n_blocks = 0;
+  transformer = make_block_counter (&n_blocks);
+  gum_stalker_follow (fixture->stalker, loop.thread_id, transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+
+  query.stalker = fixture->stalker;
+  query.following = FALSE;
+  g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+      loop.thread_id, query_following, &query));
+  g_assert_true (query.following);
+
+  n = g_atomic_int_get (&n_blocks);
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+  g_assert_cmpint (g_atomic_int_get (&n_blocks), >, n);
+
+  query.following = FALSE;
+  g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+      loop.thread_id, query_following, &query));
+  g_assert_true (query.following);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (fixture->stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    wait_loop_step (&loop);
+  }
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+
+  loop.stop = TRUE;
+  wait_loop_wake (&loop);
+  g_thread_join (thread);
+
+  wait_loop_clear (&loop);
+  g_object_unref (transformer);
+}
+
+static void
+query_following (const GumCpuContext * cpu_context,
+                 gpointer user_data)
+{
+  FollowingQuery * query = user_data;
+
+  query->following = gum_stalker_is_following_me (query->stalker);
 }
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS

@@ -2615,7 +2615,7 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
       GUM_ARG_ADDRESS, GUM_ADDRESS (cpu_context_copy),
       GUM_ARG_ADDRESS, GUM_ADDRESS (data));
   gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
-      GUM_ADDRESS (gum_exec_ctx_unfollow), 2,
+      GUM_ADDRESS (gum_exec_ctx_retire), 2,
       GUM_ARG_ADDRESS, GUM_ADDRESS (ctx),
       GUM_ARG_ADDRESS, GUM_ADDRESS (resume_at));
   gum_exec_ctx_write_epilog (ctx, GUM_PROLOG_MINIMAL,
