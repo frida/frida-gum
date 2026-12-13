@@ -126,11 +126,10 @@ if host_os_family == 'linux'
   )
 endif
 
-if host_os_family == 'windows'
-  stalker_cache_target_link_args = []
-  if cc.get_argument_syntax() == 'msvc'
-    stalker_cache_target_link_args += '/DEBUG:NONE'
-  endif
+if cc.get_argument_syntax() == 'msvc'
+  stalker_cache_target_link_args = '/DEBUG:NONE'
+elif host_os_family == 'windows'
+  stalker_cache_target_link_args = '-Wl,--strip-debug'
 elif host_os_family in ['linux', 'freebsd', 'qnx']
   stalker_cache_target_link_args = '-Wl,--build-id=none'
 endif
