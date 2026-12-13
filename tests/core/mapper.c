@@ -703,7 +703,7 @@ TESTCASE (code_is_shared_section_view)
   g_assert_cmphex (mbi.Type, ==, MEM_MAPPED);
 
   query_working_set_ex = GSIZE_TO_POINTER (GetProcAddress (
-      GetModuleHandleW (L"kernel32.dll"), "K32QueryWorkingSetEx"));
+      GetModuleHandleW (L"psapi.dll"), "QueryWorkingSetEx"));
   page.VirtualAddress = sum;
   g_assert_true (query_working_set_ex (GetCurrentProcess (), &page,
       sizeof (page)));

@@ -9314,7 +9314,7 @@ count_private_pages (gconstpointer start,
   gsize offset;
 
   query_working_set_ex = GSIZE_TO_POINTER (GetProcAddress (
-      GetModuleHandleW (L"kernel32.dll"), "K32QueryWorkingSetEx"));
+      GetModuleHandleW (L"psapi.dll"), "QueryWorkingSetEx"));
 
   for (offset = 0; offset != size; offset += page_size)
   {
