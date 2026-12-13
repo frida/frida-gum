@@ -420,7 +420,7 @@ gum_memory_read (gconstpointer address,
 
     if (n == -1 && errno == ENOSYS)
       kernel_feature_likely_enabled = FALSE;
-    else
+    else if (n != -1 || errno != EPERM)
       still_pending = FALSE;
   }
 
@@ -461,7 +461,7 @@ _gum_memory_read_page_into (gconstpointer address,
   gssize n;
 
   n = gum_libc_process_vm_readv (getpid (), &local, 1, &remote, 1, 0);
-  if (n == -1 && errno == ENOSYS)
+  if (n == -1 && (errno == ENOSYS || errno == EPERM))
   {
     gsize readable_size;
     GumPageProtection prot;
@@ -508,7 +508,7 @@ gum_memory_write (gpointer address,
 
     if (n == -1 && errno == ENOSYS)
       kernel_feature_likely_enabled = FALSE;
-    else
+    else if (n != -1 || errno != EPERM)
       still_pending = FALSE;
   }
 
