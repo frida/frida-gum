@@ -447,6 +447,8 @@ static gboolean gum_is_probably_in_system_call (const guint8 * pc);
 # if GLIB_SIZEOF_VOID_P == 4
 static gboolean gum_follows_wow64_transition_call (const guint8 * pc);
 # endif
+static gboolean gum_exec_ctx_deploy_breakpoint (GumExecCtx * ctx,
+    const guint8 * pc);
 #endif
 static void gum_stalker_disinfect (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
@@ -859,6 +861,8 @@ static GumX86Reg gum_x86_meta_reg_from_real_reg (GumX86Reg reg);
 #ifdef HAVE_WINDOWS
 static gboolean gum_stalker_on_exception (GumExceptionDetails * details,
     gpointer user_data);
+static GumExecCtx * gum_stalker_find_exec_ctx_by_breakpoint (
+    GumStalker * self, GumThreadId thread_id, GumNativeRegisterValue pc);
 static void gum_enable_hardware_breakpoint (GumNativeRegisterValue * dr7_reg,
     guint index);
 # if GLIB_SIZEOF_VOID_P == 4
@@ -1708,40 +1712,7 @@ gum_stalker_infect (GumThreadId thread_id,
 #ifdef HAVE_WINDOWS
   if (gum_is_probably_in_system_call (pc))
   {
-    gboolean breakpoint_deployed = FALSE;
-    HANDLE thread;
-
-    thread = OpenThread (THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE,
-        thread_id);
-    if (thread != NULL)
-    {
-#ifdef _MSC_VER
-      __declspec (align (64))
-#endif
-          CONTEXT tc
-#ifndef _MSC_VER
-            __attribute__ ((aligned (64)))
-#endif
-            = { 0, };
-
-      tc.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-      if (GetThreadContext (thread, &tc))
-      {
-        ctx->previous_pc = GPOINTER_TO_SIZE (pc);
-        ctx->previous_dr0 = tc.Dr0;
-        ctx->previous_dr7 = tc.Dr7;
-
-        tc.Dr0 = GPOINTER_TO_SIZE (pc);
-        tc.Dr7 = 0x00000700;
-        gum_enable_hardware_breakpoint (&tc.Dr7, 0);
-
-        breakpoint_deployed = SetThreadContext (thread, &tc);
-      }
-
-      CloseHandle (thread);
-    }
-
-    if (!breakpoint_deployed)
+    if (!gum_exec_ctx_deploy_breakpoint (ctx, pc))
       infect_context->exec_ctx = ctx;
 
     return;
@@ -1886,6 +1857,49 @@ gum_follows_wow64_transition_call (const guint8 * pc)
 
 # endif
 
+static gboolean
+gum_exec_ctx_deploy_breakpoint (GumExecCtx * ctx,
+                                const guint8 * pc)
+{
+  gboolean deployed = FALSE;
+  HANDLE thread;
+
+  thread = OpenThread (THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE,
+      ctx->thread_id);
+  if (thread != NULL)
+  {
+#ifdef _MSC_VER
+    __declspec (align (64))
+#endif
+        CONTEXT tc
+#ifndef _MSC_VER
+          __attribute__ ((aligned (64)))
+#endif
+          = { 0, };
+
+    tc.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (GetThreadContext (thread, &tc))
+    {
+      ctx->previous_dr0 = tc.Dr0;
+      ctx->previous_dr7 = tc.Dr7;
+
+      tc.Dr0 = GPOINTER_TO_SIZE (pc);
+      tc.Dr7 = 0x00000700;
+      gum_enable_hardware_breakpoint (&tc.Dr7, 0);
+
+      if (SetThreadContext (thread, &tc))
+      {
+        ctx->previous_pc = GPOINTER_TO_SIZE (pc);
+        deployed = TRUE;
+      }
+    }
+
+    CloseHandle (thread);
+  }
+
+  return deployed;
+}
+
 #endif
 
 static void
@@ -1898,7 +1912,7 @@ gum_stalker_disinfect (GumThreadId thread_id,
   gboolean infection_not_active_yet;
 
 #ifdef HAVE_WINDOWS
-  infection_not_active_yet =
+  infection_not_active_yet = ctx->sink_started &&
       GUM_CPU_CONTEXT_XIP (cpu_context) == ctx->previous_pc;
   if (infection_not_active_yet)
   {
@@ -2606,6 +2620,14 @@ _gum_stalker_modify_to_run_on_thread (GumStalker * self,
   _gum_stalker_freeze (self, cw->base, gum_x86_writer_offset (cw));
 
   _gum_code_store_unlock (ctx->store);
+
+#if defined (HAVE_WINDOWS) && GLIB_SIZEOF_VOID_P == 4
+  if (gum_is_probably_in_system_call (pc) &&
+      gum_exec_ctx_deploy_breakpoint (ctx, pc))
+  {
+    return;
+  }
+#endif
 
   GUM_CPU_CONTEXT_XIP (cpu_context) = ctx->infect_body;
 }
@@ -9406,18 +9428,15 @@ gum_stalker_on_exception (GumExceptionDetails * details,
   GumStalker * self = GUM_STALKER (user_data);
   GumCpuContext * cpu_context = &details->context;
   CONTEXT * tc = details->native_context;
-  GumExecCtx * candidate_ctx;
+  GumExecCtx * pending_ctx;
 
   if (details->type != GUM_EXCEPTION_SINGLE_STEP)
     return FALSE;
 
-  candidate_ctx =
-      gum_stalker_find_exec_ctx_by_thread_id (self, details->thread_id);
-  if (candidate_ctx != NULL &&
-      GUM_CPU_CONTEXT_XIP (cpu_context) == candidate_ctx->previous_pc)
+  pending_ctx = gum_stalker_find_exec_ctx_by_breakpoint (self,
+      details->thread_id, GUM_CPU_CONTEXT_XIP (cpu_context));
+  if (pending_ctx != NULL)
   {
-    GumExecCtx * pending_ctx = candidate_ctx;
-
     tc->Dr0 = pending_ctx->previous_dr0;
     tc->Dr7 = pending_ctx->previous_dr7;
 
@@ -9497,6 +9516,32 @@ gum_stalker_on_exception (GumExceptionDetails * details,
     return TRUE;
   }
 #endif
+}
+
+static GumExecCtx *
+gum_stalker_find_exec_ctx_by_breakpoint (GumStalker * self,
+                                         GumThreadId thread_id,
+                                         GumNativeRegisterValue pc)
+{
+  GumExecCtx * ctx = NULL;
+  GSList * cur;
+
+  GUM_STALKER_LOCK (self);
+
+  for (cur = self->contexts; cur != NULL; cur = cur->next)
+  {
+    GumExecCtx * candidate = cur->data;
+
+    if (candidate->thread_id == thread_id && candidate->previous_pc == pc)
+    {
+      ctx = candidate;
+      break;
+    }
+  }
+
+  GUM_STALKER_UNLOCK (self);
+
+  return ctx;
 }
 
 static void
