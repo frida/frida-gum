@@ -182,6 +182,7 @@ struct _GumExecCtx
   gpointer thunks;
   gpointer departure_thunk;
   gpointer infect_thunk;
+  GumAddress infect_body;
   GumCpuContext interrupted_context;
   gpointer * departure_literal;
 };
