@@ -530,18 +530,18 @@ TESTLIST_BEGIN (script)
     TESTENTRY (stack_overflow_can_be_caught_after_transform_on_js_thread)
     TESTENTRY (transform_can_call_native_callback)
     TESTENTRY (transform_can_call_native_callback_of_other_script)
-    TESTENTRY (callout_can_collect_garbage_on_other_thread)
-    TESTENTRY (callout_can_throw_on_other_thread)
-    TESTENTRY (callout_can_collect_garbage_during_native_function_call)
-    TESTENTRY (callout_can_trigger_listener)
-    TESTENTRY (callout_can_trigger_listener_of_other_script)
 #endif
 #if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
     TESTENTRY (transform_can_collect_garbage_on_other_thread)
+    TESTENTRY (callout_can_collect_garbage_on_other_thread)
     TESTENTRY (transform_can_throw_on_other_thread)
+    TESTENTRY (callout_can_throw_on_other_thread)
+    TESTENTRY (callout_can_collect_garbage_during_native_function_call)
+    TESTENTRY (callout_can_trigger_listener)
     TESTENTRY (native_callout_can_trigger_listener)
     TESTENTRY (transform_can_trigger_listener)
     TESTENTRY (native_transform_can_trigger_listener)
+    TESTENTRY (callout_can_trigger_listener_of_other_script)
     TESTENTRY (follow_with_default_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
@@ -6647,7 +6647,8 @@ TESTCASE (callout_can_collect_garbage_on_other_thread)
       "Stalker.follow(targetThreadId, {"
       "  transform(iterator) {"
       "    iterator.next();"
-      "    iterator.putCallout(onBlock);"
+      "    if (iterator.memoryAccess === 'open')"
+      "      iterator.putCallout(onBlock);"
       "    do {"
       "      iterator.keep();"
       "    } while (iterator.next() !== null);"
@@ -6758,7 +6759,8 @@ TESTCASE (callout_can_throw_on_other_thread)
       "Stalker.follow(targetThreadId, {"
       "  transform(iterator) {"
       "    iterator.next();"
-      "    iterator.putCallout(onBlock);"
+      "    if (iterator.memoryAccess === 'open')"
+      "      iterator.putCallout(onBlock);"
       "    do {"
       "      iterator.keep();"
       "    } while (iterator.next() !== null);"
@@ -6810,7 +6812,8 @@ TESTCASE (callout_can_collect_garbage_during_native_function_call)
       "Stalker.follow({"
       "  transform(iterator) {"
       "    iterator.next();"
-      "    iterator.putCallout(onBlock);"
+      "    if (iterator.memoryAccess === 'open')"
+      "      iterator.putCallout(onBlock);"
       "    do {"
       "      iterator.keep();"
       "    } while (iterator.next() !== null);"
@@ -6870,7 +6873,8 @@ TESTCASE (callout_can_trigger_listener)
       "Stalker.follow({"
       "  transform(iterator) {"
       "    iterator.next();"
-      "    iterator.putCallout(onBlock);"
+      "    if (iterator.memoryAccess === 'open')"
+      "      iterator.putCallout(onBlock);"
       "    do {"
       "      iterator.keep();"
       "    } while (iterator.next() !== null);"
@@ -7008,7 +7012,8 @@ TESTCASE (callout_can_trigger_listener_of_other_script)
       "Stalker.follow({"
       "  transform(iterator) {"
       "    iterator.next();"
-      "    iterator.putCallout(onBlock);"
+      "    if (iterator.memoryAccess === 'open')"
+      "      iterator.putCallout(onBlock);"
       "    do {"
       "      iterator.keep();"
       "    } while (iterator.next() !== null);"
