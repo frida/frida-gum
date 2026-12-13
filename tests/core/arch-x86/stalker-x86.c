@@ -14645,13 +14645,14 @@ TESTCASE (stack_range_should_be_unavailable_before_stalker_exists)
 void
 test_stalker_stack_range_helper (void)
 {
-  gpointer base, top;
+  gpointer base, top, suspended_sp;
 
   if (g_getenv (STACK_RANGE_HELPER_ENV) == NULL)
     return;
 
   g_assert_null (g_type_class_peek (GUM_TYPE_STALKER));
-  g_assert_false (gum_stalker_get_current_stack_range (NULL, &base, &top));
+  g_assert_false (gum_stalker_get_current_stack_range (NULL, &base, &top,
+      &suspended_sp));
 
   g_print ("<stack_range=unavailable> ");
 }

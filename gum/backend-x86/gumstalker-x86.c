@@ -2686,7 +2686,8 @@ _gum_stalker_toggle_thread_cell_mask (gpointer value)
 gboolean
 gum_stalker_get_current_stack_range (GumStalker * self,
                                      gpointer * base,
-                                     gpointer * top)
+                                     gpointer * top,
+                                     gpointer * suspended_sp)
 {
   GumExecCtx * ctx;
   volatile guint8 marker = 0;
@@ -2712,6 +2713,7 @@ gum_stalker_get_current_stack_range (GumStalker * self,
 
   *base = ctx->stack_base;
   *top = ctx->stack_top;
+  *suspended_sp = *ctx->frame;
 
   return TRUE;
 }

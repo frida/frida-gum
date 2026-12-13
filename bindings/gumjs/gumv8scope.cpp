@@ -258,12 +258,13 @@ GumV8StackLimitScope::~GumV8StackLimitScope ()
 void
 GumV8StackLimitScope::EnterStalkerStack (GumStalker * stalker)
 {
-  gpointer base, top;
+  gpointer base, top, suspended_sp;
 
   if (IsolateIsOnStalkerStack ())
     return;
 
-  if (!gum_stalker_get_current_stack_range (stalker, &base, &top))
+  if (!gum_stalker_get_current_stack_range (stalker, &base, &top,
+      &suspended_sp))
     return;
 
   if (gum_v8_query_thread_stack_limit () == 0)

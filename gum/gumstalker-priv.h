@@ -94,7 +94,7 @@ G_GNUC_INTERNAL gboolean _gum_stalker_iterator_note_address (
     GumStalkerIterator * self, gconstpointer * field);
 
 G_GNUC_INTERNAL gboolean gum_stalker_get_current_stack_range (GumStalker * self,
-    gpointer * base, gpointer * top);
+    gpointer * base, gpointer * top, gpointer * suspended_sp);
 
 #ifdef HAVE_ARM
 G_GNUC_INTERNAL void _gum_stalker_enumerate_code (GumStalker * self,

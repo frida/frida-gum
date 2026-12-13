@@ -1963,7 +1963,8 @@ gum_stalker_observer_switch_callback (GumStalkerObserver * observer,
 gboolean
 gum_stalker_get_current_stack_range (GumStalker * self,
                                      gpointer * base,
-                                     gpointer * top)
+                                     gpointer * top,
+                                     gpointer * suspended_sp)
 {
   return FALSE;
 }
