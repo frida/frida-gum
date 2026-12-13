@@ -69,6 +69,7 @@
 G_BEGIN_DECLS
 
 typedef guint GumExecCtxMode;
+typedef guint GumExecCtxPurpose;
 typedef struct _GumEmbeddedCells GumEmbeddedCells;
 typedef struct _GumCacheImageStubTemplates GumCacheImageStubTemplates;
 #ifdef HAVE_WINDOWS
@@ -198,6 +199,7 @@ struct _GumExecCtx
 
   GumStalker * stalker;
   GumThreadId thread_id;
+  GumExecCtxPurpose purpose;
 #ifdef HAVE_WINDOWS
   GumNativeRegisterValue previous_pc;
   GumNativeRegisterValue previous_dr0;
