@@ -14,6 +14,7 @@
 #include <v8.h>
 
 struct GumV8Core;
+struct GumV8ThreadState;
 
 class ScriptInterceptorScope
 {
@@ -48,7 +49,7 @@ public:
   void EnterStalkerStack (GumStalker * stalker);
 
 private:
-  gboolean IsolateIsOnStalkerStack () const;
+  gboolean IsolateIsOnStalkerStack (const GumV8ThreadState * state) const;
 
   v8::Isolate * isolate;
   std::optional<v8::Isolate::SecondaryStackScope> secondary_stack;

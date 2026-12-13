@@ -17,11 +17,18 @@
 
 using namespace v8;
 
-static gsize gum_v8_query_thread_stack_limit (void);
+struct GumV8ThreadState
+{
+  gsize primed_isolate;
+  gsize stack_base;
+  gsize stack_top;
+  GumV8StackLimitScope * stalker_stack_scopes;
+};
 
-static GPrivate gum_v8_primed_isolate;
-static GPrivate gum_v8_stalker_stack_scopes;
-static GPrivate gum_v8_thread_stack_limit;
+static GumV8ThreadState * gum_v8_get_thread_state (void);
+
+static GPrivate gum_v8_thread_state =
+    G_PRIVATE_INIT_WITH_FLAGS (g_free, G_PRIVATE_DESTROY_LATE);
 
 ScriptScope::ScriptScope (GumV8Script * parent)
   : parent (parent),
@@ -227,62 +234,70 @@ GumV8StackLimitScope::GumV8StackLimitScope (GumV8Script * script)
   : isolate (script->isolate),
     outer (NULL)
 {
-  gsize thread_limit;
+  GumV8ThreadState * state = gum_v8_get_thread_state ();
+  gsize here = GPOINTER_TO_SIZE (&state);
 
-  if (GPOINTER_TO_SIZE (g_private_get (&gum_v8_primed_isolate)) ==
-      script->isolate_serial)
+  if (state->stack_top == 0)
     return;
 
-  g_private_set (&gum_v8_primed_isolate,
-      GSIZE_TO_POINTER (script->isolate_serial));
+  if (state->primed_isolate != script->isolate_serial)
+  {
+    state->primed_isolate = script->isolate_serial;
 
-  if (IsolateIsOnStalkerStack ())
+    if (!IsolateIsOnStalkerStack (state))
+      isolate->SetStackLimit (state->stack_base + GUM_V8_STACK_MARGIN);
+  }
+
+  if (here >= state->stack_base && here < state->stack_top)
     return;
 
-  thread_limit = gum_v8_query_thread_stack_limit ();
-  if (thread_limit != 0)
-    isolate->SetStackLimit (thread_limit);
+  EnterStalkerStack (NULL);
 }
 
 GumV8StackLimitScope::~GumV8StackLimitScope ()
 {
+  GumV8ThreadState * state;
+
   if (!secondary_stack.has_value ())
     return;
 
+  state = gum_v8_get_thread_state ();
+
   secondary_stack.reset ();
-  isolate->SetStackLimit (
-      GPOINTER_TO_SIZE (g_private_get (&gum_v8_thread_stack_limit)));
-  g_private_set (&gum_v8_stalker_stack_scopes, outer);
+  isolate->SetStackLimit (state->stack_base + GUM_V8_STACK_MARGIN);
+  state->stalker_stack_scopes = outer;
 }
 
 void
 GumV8StackLimitScope::EnterStalkerStack (GumStalker * stalker)
 {
+  GumV8ThreadState * state;
   gpointer base, top, suspended_sp;
 
-  if (IsolateIsOnStalkerStack ())
+  state = gum_v8_get_thread_state ();
+  if (state->stack_top == 0)
+    return;
+
+  if (IsolateIsOnStalkerStack (state))
     return;
 
   if (!gum_stalker_get_current_stack_range (stalker, &base, &top,
       &suspended_sp))
     return;
 
-  if (gum_v8_query_thread_stack_limit () == 0)
-    return;
-
   secondary_stack.emplace (isolate, top, base, suspended_sp);
   isolate->SetStackLimit (GPOINTER_TO_SIZE (base) + GUM_V8_STACK_MARGIN);
-  outer = (GumV8StackLimitScope *) g_private_get (&gum_v8_stalker_stack_scopes);
-  g_private_set (&gum_v8_stalker_stack_scopes, this);
+  outer = state->stalker_stack_scopes;
+  state->stalker_stack_scopes = this;
 }
 
 gboolean
-GumV8StackLimitScope::IsolateIsOnStalkerStack () const
+GumV8StackLimitScope::IsolateIsOnStalkerStack (
+    const GumV8ThreadState * state) const
 {
   GumV8StackLimitScope * scope;
 
-  for (scope = (GumV8StackLimitScope *)
-          g_private_get (&gum_v8_stalker_stack_scopes);
+  for (scope = state->stalker_stack_scopes;
       scope != NULL;
       scope = scope->outer)
   {
@@ -293,23 +308,25 @@ GumV8StackLimitScope::IsolateIsOnStalkerStack () const
   return FALSE;
 }
 
-static gsize
-gum_v8_query_thread_stack_limit (void)
+static GumV8ThreadState *
+gum_v8_get_thread_state (void)
 {
-  gsize limit;
+  GumV8ThreadState * state;
   GumMemoryRange thread_stack;
 
-  limit = GPOINTER_TO_SIZE (g_private_get (&gum_v8_thread_stack_limit));
-  if (limit != 0)
-    return limit;
+  state = (GumV8ThreadState *) g_private_get (&gum_v8_thread_state);
+  if (state != NULL)
+    return state;
 
-  if (gum_thread_try_get_ranges (&thread_stack, 1) == 0)
-    return 0;
+  state = g_new0 (GumV8ThreadState, 1);
+  if (gum_thread_try_get_ranges (&thread_stack, 1) != 0)
+  {
+    state->stack_base = thread_stack.base_address;
+    state->stack_top = thread_stack.base_address + thread_stack.size;
+  }
+  g_private_set (&gum_v8_thread_state, state);
 
-  limit = thread_stack.base_address + GUM_V8_STACK_MARGIN;
-  g_private_set (&gum_v8_thread_stack_limit, GSIZE_TO_POINTER (limit));
-
-  return limit;
+  return state;
 }
 
 ScriptUnlocker::ScriptUnlocker (GumV8Core * core)

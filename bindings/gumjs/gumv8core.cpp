@@ -4031,7 +4031,6 @@ gum_v8_native_callback_invoke (ffi_cif * cif,
 
   auto self = (GumV8NativeCallback *) user_data;
   ScriptScope scope (self->core->script);
-  scope.UseStalkerStack (NULL);
   auto isolate = self->core->isolate;
   auto context = isolate->GetCurrentContext ();
 

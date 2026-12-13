@@ -533,10 +533,15 @@ TESTLIST_BEGIN (script)
     TESTENTRY (callout_can_collect_garbage_on_other_thread)
     TESTENTRY (callout_can_throw_on_other_thread)
     TESTENTRY (callout_can_collect_garbage_during_native_function_call)
+    TESTENTRY (callout_can_trigger_listener)
+    TESTENTRY (callout_can_trigger_listener_of_other_script)
 #endif
 #if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
     TESTENTRY (transform_can_collect_garbage_on_other_thread)
     TESTENTRY (transform_can_throw_on_other_thread)
+    TESTENTRY (native_callout_can_trigger_listener)
+    TESTENTRY (transform_can_trigger_listener)
+    TESTENTRY (native_transform_can_trigger_listener)
     TESTENTRY (follow_with_default_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
@@ -842,6 +847,10 @@ static gpointer run_stalked_through_block_invalidated_by_request (
 static gpointer run_stalked_until_finish_confirmation (gpointer data);
 static gpointer run_stalked_through_target_function (gpointer data);
 static gpointer run_stalked_through_nested_functions (gpointer data);
+static void call_hooked_function_from_callout (GumCpuContext * cpu_context,
+    gpointer user_data);
+static void call_hooked_function_from_transform (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 #endif
 #if defined (HAVE_I386) || defined (HAVE_ARM) || defined (HAVE_ARM64)
 static void cache_workload_init (TestCacheWorkload * self);
@@ -6832,6 +6841,223 @@ TESTCASE (callout_can_collect_garbage_during_native_function_call)
   EXPECT_SEND_MESSAGE_WITH ("\"1,2,3d\"");
   EXPECT_SEND_MESSAGE_WITH ("true");
   EXPECT_NO_MESSAGES ();
+}
+
+#define HOOK_WITH_GARBAGE_COLLECTING_LISTENER_CODE \
+    "let hits = 0;" \
+    "Interceptor.attach(" GUM_PTR_CONST ", {" \
+    "  onEnter() {" \
+    "    hits++;" \
+    "    makeGarbage();" \
+    "    gc();" \
+    "    if (hits === 2)" \
+    "      throw new Error('listener');" \
+    "  }" \
+    "});" \
+    MAKE_GARBAGE_CODE
+
+TESTCASE (callout_can_trigger_listener)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      HOOK_WITH_GARBAGE_COLLECTING_LISTENER_CODE
+
+      "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
+          "{ traps: 'all' });"
+      "const f = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int']);"
+      "let calls = 0;"
+
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.follow({"
+      "  transform(iterator) {"
+      "    iterator.next();"
+      "    iterator.putCallout(onBlock);"
+      "    do {"
+      "      iterator.keep();"
+      "    } while (iterator.next() !== null);"
+      "  }"
+      "});"
+      "a(42);"
+      "Stalker.unfollow();"
+
+      "function onBlock() {"
+      "  if (calls !== 2)"
+      "    f(++calls);"
+      "}"
+
+      "send(hits);",
+
+      target_function_int, target_function_nested_a, target_function_int);
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: listener");
+  EXPECT_SEND_MESSAGE_WITH ("2");
+  EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (native_callout_can_trigger_listener)
+{
+  gint calls = 0;
+
+  COMPILE_AND_LOAD_SCRIPT (
+      HOOK_WITH_GARBAGE_COLLECTING_LISTENER_CODE
+
+      "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
+          "{ traps: 'all' });"
+
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.follow({"
+      "  transform(iterator) {"
+      "    iterator.next();"
+      "    iterator.putCallout(" GUM_PTR_CONST ", " GUM_PTR_CONST ");"
+      "    do {"
+      "      iterator.keep();"
+      "    } while (iterator.next() !== null);"
+      "  }"
+      "});"
+      "a(42);"
+      "Stalker.unfollow();"
+
+      "send(hits);",
+
+      target_function_int, target_function_nested_a,
+      call_hooked_function_from_callout, &calls);
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: listener");
+  EXPECT_SEND_MESSAGE_WITH ("2");
+  EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (transform_can_trigger_listener)
+{
+  COMPILE_AND_LOAD_SCRIPT (
+      HOOK_WITH_GARBAGE_COLLECTING_LISTENER_CODE
+
+      "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
+          "{ traps: 'all' });"
+      "const f = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int']);"
+      "let calls = 0;"
+
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.follow({"
+      "  transform(iterator) {"
+      "    if (calls !== 2)"
+      "      f(++calls);"
+      "    while (iterator.next() !== null)"
+      "      iterator.keep();"
+      "  }"
+      "});"
+      "a(42);"
+      "Stalker.unfollow();"
+
+      "send(hits);",
+
+      target_function_int, target_function_nested_a, target_function_int);
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: listener");
+  EXPECT_SEND_MESSAGE_WITH ("2");
+  EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (native_transform_can_trigger_listener)
+{
+  gint calls = 0;
+
+  COMPILE_AND_LOAD_SCRIPT (
+      HOOK_WITH_GARBAGE_COLLECTING_LISTENER_CODE
+
+      "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
+          "{ traps: 'all' });"
+
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.follow({"
+      "  transform: " GUM_PTR_CONST ","
+      "  data: " GUM_PTR_CONST
+      "});"
+      "a(42);"
+      "Stalker.unfollow();"
+
+      "send(hits);",
+
+      target_function_int, target_function_nested_a,
+      call_hooked_function_from_transform, &calls);
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: listener");
+  EXPECT_SEND_MESSAGE_WITH ("2");
+  EXPECT_NO_MESSAGES ();
+}
+
+TESTCASE (callout_can_trigger_listener_of_other_script)
+{
+  GumScript * other_script;
+  gchar * source;
+  GError * error = NULL;
+
+  source = g_strdup_printf (HOOK_WITH_GARBAGE_COLLECTING_LISTENER_CODE
+      "recv('hits', () => { send(hits); });",
+      GPOINTER_TO_SIZE (target_function_int));
+  other_script = gum_script_backend_create_sync (fixture->backend, "other",
+      source, NULL, NULL, &error);
+  g_assert_nonnull (other_script);
+  g_assert_null (error);
+  gum_script_set_message_handler (other_script,
+      test_script_fixture_store_message, fixture, NULL);
+  gum_script_load_sync (other_script, NULL);
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const a = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int'], "
+          "{ traps: 'all' });"
+      "const f = new NativeFunction(" GUM_PTR_CONST ", 'int', ['int']);"
+      "let calls = 0;"
+
+      EXCLUDE_TEST_RUNNER_CODE
+      "Stalker.follow({"
+      "  transform(iterator) {"
+      "    iterator.next();"
+      "    iterator.putCallout(onBlock);"
+      "    do {"
+      "      iterator.keep();"
+      "    } while (iterator.next() !== null);"
+      "  }"
+      "});"
+      "a(42);"
+      "Stalker.unfollow();"
+
+      "function onBlock() {"
+      "  if (calls !== 2)"
+      "    f(++calls);"
+      "}"
+
+      "send(calls);",
+
+      target_function_nested_a, target_function_int);
+  EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, "Error: listener");
+  EXPECT_SEND_MESSAGE_WITH ("2");
+  gum_script_post (other_script, "{\"type\":\"hits\"}", NULL);
+  EXPECT_SEND_MESSAGE_WITH ("2");
+  EXPECT_NO_MESSAGES ();
+
+  gum_script_unload_sync (other_script, NULL);
+  g_object_unref (other_script);
+  g_free (source);
+}
+
+static void
+call_hooked_function_from_callout (GumCpuContext * cpu_context,
+                                   gpointer user_data)
+{
+  gint * calls = user_data;
+
+  if (*calls != 2)
+    target_function_int (++(*calls));
+}
+
+static void
+call_hooked_function_from_transform (GumStalkerIterator * iterator,
+                                     GumStalkerOutput * output,
+                                     gpointer user_data)
+{
+  gint * calls = user_data;
+
+  if (*calls != 2)
+    target_function_int (++(*calls));
+
+  while (gum_stalker_iterator_next (iterator, NULL))
+    gum_stalker_iterator_keep (iterator);
 }
 
 #endif
