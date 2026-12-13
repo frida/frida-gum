@@ -164,6 +164,8 @@ static gboolean gum_windows_get_modifiable_thread_context (HANDLE thread,
     CONTEXT * context);
 static DWORD gum_windows_query_wow64_transition (void);
 static gboolean gum_windows_context_is_inside_wow64 (const CONTEXT * context);
+static gboolean gum_windows_context_may_be_in_wow64_transit (
+    const CONTEXT * context);
 #endif
 static GumSystemProcessInformation * gum_windows_query_processes (void);
 static const GumSystemProcessInformation * gum_windows_find_current_process (
@@ -392,19 +394,29 @@ static gboolean
 gum_windows_get_modifiable_thread_context (HANDLE thread,
                                            CONTEXT * context)
 {
-  DWORD transition, context_flags;
+  DWORD transition, context_flags, previous_eip, previous_esp;
 
   transition = gum_windows_query_wow64_transition ();
   context_flags = context->ContextFlags;
+  previous_eip = 0;
+  previous_esp = 0;
 
   while (TRUE)
   {
+    gboolean in_transit;
+
     context->ContextFlags = context_flags | CONTEXT_EXCEPTION_REQUEST;
     if (!GetThreadContext (thread, context))
       return FALSE;
 
+    in_transit = gum_windows_context_may_be_in_wow64_transit (context) &&
+        (context->Eip != previous_eip || context->Esp != previous_esp);
+    previous_eip = context->Eip;
+    previous_esp = context->Esp;
+
     if (context->Eip != transition &&
-        !gum_windows_context_is_inside_wow64 (context))
+        !gum_windows_context_is_inside_wow64 (context) &&
+        !in_transit)
     {
       break;
     }
@@ -452,6 +464,14 @@ gum_windows_context_is_inside_wow64 (const CONTEXT * context)
 
   return (context->ContextFlags & state_flags) ==
       (CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE);
+}
+
+static gboolean
+gum_windows_context_may_be_in_wow64_transit (const CONTEXT * context)
+{
+  return (context->ContextFlags & CONTEXT_EXCEPTION_REPORTING) == 0 &&
+      _gum_windows_follows_wow64_transition_call (
+          GSIZE_TO_POINTER (context->Eip));
 }
 
 gboolean
