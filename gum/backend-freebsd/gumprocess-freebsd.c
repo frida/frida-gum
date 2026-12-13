@@ -13,11 +13,6 @@
 #include "gumfreebsd-priv.h"
 #ifdef HAVE_PROSPERO
 # include "gumprocess-prospero.h"
-# define gum_ptrace _gum_prospero_ptrace
-# define gum_interrupt_thread(pid, tid) kill (pid, SIGSTOP)
-#else
-# define gum_ptrace ptrace
-# define gum_interrupt_thread(pid, tid) thr_kill2 (pid, tid, SIGSTOP)
 #endif
 
 #include <dlfcn.h>
@@ -29,6 +24,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/thr.h>
 #include <sys/types.h>
@@ -39,11 +35,41 @@
     ({ \
       gssize __result; \
       \
-      do __result = (gssize) (expression); \
-      while (__result == -1 && errno == EINTR); \
+      do __result = (expression); \
+      while (__result == -EINTR); \
       \
       __result; \
     })
+
+#define gum_sys_fork() gum_freebsd_syscall (SYS_fork, 0, 0, 0, 0)
+#define gum_sys_exit(status) gum_freebsd_syscall (SYS_exit, status, 0, 0, 0)
+#define gum_sys_socketpair(domain, type, protocol, fds) \
+    gum_freebsd_syscall (SYS_socketpair, domain, type, protocol, \
+        GPOINTER_TO_SIZE (fds))
+#define gum_sys_read(fd, buffer, length) \
+    gum_freebsd_syscall (SYS_read, fd, GPOINTER_TO_SIZE (buffer), length, 0)
+#define gum_sys_write(fd, buffer, length) \
+    gum_freebsd_syscall (SYS_write, fd, GPOINTER_TO_SIZE (buffer), length, 0)
+#define gum_sys_close(fd) gum_freebsd_syscall (SYS_close, fd, 0, 0, 0)
+#define gum_sys_waitpid(pid, status) \
+    gum_freebsd_syscall (SYS_wait4, pid, GPOINTER_TO_SIZE (status), 0, 0)
+#ifdef HAVE_PROSPERO
+# define gum_sys_ptrace(request, pid, addr, data) \
+    ({ \
+      gssize __result = _gum_prospero_ptrace (request, pid, \
+          (caddr_t) (addr), data); \
+      \
+      (__result == -1) ? -errno : __result; \
+    })
+# define gum_sys_interrupt_thread(pid, tid) \
+    gum_freebsd_syscall (SYS_kill, pid, SIGSTOP, 0, 0)
+#else
+# define gum_sys_ptrace(request, pid, addr, data) \
+    gum_freebsd_syscall (SYS_ptrace, request, pid, GPOINTER_TO_SIZE (addr), \
+        data)
+# define gum_sys_interrupt_thread(pid, tid) \
+    gum_freebsd_syscall (SYS_thr_kill2, pid, tid, SIGSTOP, 0)
+#endif
 
 typedef struct _GumModifyThreadContext GumModifyThreadContext;
 typedef struct _GumEmitRangesContext GumEmitRangesContext;
@@ -66,6 +92,7 @@ struct _GumEmitRangesContext
 static void gum_deinit_libc_module (void);
 
 static void gum_do_modify_thread (GumModifyThreadContext * ctx);
+static gboolean gum_regs_differ (const struct reg * a, const struct reg * b);
 static void gum_apply_modified_regs (lwpid_t thread,
     const struct reg * observed, const struct reg * modified);
 static void gum_merge_regs (struct reg * current, const struct reg * observed,
@@ -73,6 +100,8 @@ static void gum_merge_regs (struct reg * current, const struct reg * observed,
 static gboolean gum_read_chunk (gint fd, gpointer buffer, gsize length);
 static gboolean gum_write_chunk (gint fd, gconstpointer buffer, gsize length);
 static gboolean gum_wait_for_child_signal (pid_t pid, gint expected_signal);
+static gssize gum_freebsd_syscall (gsize n, gsize a, gsize b, gsize c,
+    gsize d);
 
 static gchar * gum_query_program_path_for_target (int target, GError ** error);
 
@@ -232,45 +261,50 @@ gum_process_modify_thread (GumThreadId thread_id,
   else
   {
     GumModifyThreadContext ctx;
-    gint child, fd;
+    gssize child;
+    gint fd;
+    struct reg regs;
     GumCpuContext cpu_context;
     guint i;
     guint8 close_ack;
-    ssize_t n;
+    gssize n;
     int status;
 
-    if (socketpair (AF_UNIX, SOCK_STREAM, 0, ctx.fd) != 0)
+    if (gum_sys_socketpair (AF_UNIX, SOCK_STREAM, 0, ctx.fd) != 0)
       return FALSE;
     ctx.pid = getpid ();
     ctx.target_thread = thread_id;
     ctx.interruptible_thread = pthread_getthreadid_np ();
 
-    child = fork ();
-    if (child == -1)
+    child = gum_sys_fork ();
+    if (child < 0)
       goto beach;
     if (child == 0)
     {
       gum_do_modify_thread (&ctx);
-      _Exit (0);
+      gum_sys_exit (0);
     }
 
     fd = ctx.fd[0];
-    close (ctx.fd[1]);
+    gum_sys_close (ctx.fd[1]);
     ctx.fd[1] = -1;
 
-    if (!gum_read_chunk (fd, &cpu_context, sizeof (GumCpuContext)))
+    if (!gum_read_chunk (fd, &regs, sizeof (regs)))
       goto beach;
 
+    gum_freebsd_parse_regs (&regs, &cpu_context);
     func (thread_id, &cpu_context, user_data);
+    gum_freebsd_unparse_regs (&cpu_context, &regs);
 
-    if (!gum_write_chunk (fd, &cpu_context, sizeof (GumCpuContext)))
+    if (!gum_write_chunk (fd, &regs, sizeof (regs)))
       goto beach;
 
-    n = GUM_TEMP_FAILURE_RETRY (read (fd, &close_ack, sizeof (close_ack)));
+    n = GUM_TEMP_FAILURE_RETRY (
+        gum_sys_read (fd, &close_ack, sizeof (close_ack)));
     if (n != 0)
       goto beach;
 
-    waitpid (child, &status, 0);
+    GUM_TEMP_FAILURE_RETRY (gum_sys_waitpid (child, &status));
 
     success = TRUE;
 
@@ -279,7 +313,7 @@ beach:
     {
       gint sockfd = ctx.fd[i];
       if (sockfd != -1)
-        close (sockfd);
+        gum_sys_close (sockfd);
     }
   }
 
@@ -292,40 +326,36 @@ gum_do_modify_thread (GumModifyThreadContext * ctx)
   const gint fd = ctx->fd[1];
   gboolean attached;
   struct reg observed, modified;
-  GumCpuContext cpu_context;
 
   attached = FALSE;
 
-  close (ctx->fd[0]);
+  gum_sys_close (ctx->fd[0]);
   ctx->fd[0] = -1;
 
-  if (gum_ptrace (PT_ATTACH, ctx->pid, NULL, 0) != 0)
+  if (gum_sys_ptrace (PT_ATTACH, ctx->pid, NULL, 0) != 0)
     goto beach;
   attached = TRUE;
   if (!gum_wait_for_child_signal (ctx->pid, SIGSTOP))
     goto beach;
 
-  if (gum_ptrace (PT_GETREGS, ctx->target_thread, (caddr_t) &observed, 0) != 0)
+  if (gum_sys_ptrace (PT_GETREGS, ctx->target_thread, &observed, 0) != 0)
     goto beach;
-  if (gum_ptrace (PT_SUSPEND, ctx->target_thread, NULL, 0) != 0)
+  if (gum_sys_ptrace (PT_SUSPEND, ctx->target_thread, NULL, 0) != 0)
     goto beach;
-  if (gum_ptrace (PT_CONTINUE, ctx->pid, GSIZE_TO_POINTER (1), 0) != 0)
-    goto beach;
-
-  gum_freebsd_parse_regs (&observed, &cpu_context);
-  if (!gum_write_chunk (fd, &cpu_context, sizeof (GumCpuContext)))
+  if (gum_sys_ptrace (PT_CONTINUE, ctx->pid, GSIZE_TO_POINTER (1), 0) != 0)
     goto beach;
 
-  if (!gum_read_chunk (fd, &cpu_context, sizeof (GumCpuContext)))
+  if (!gum_write_chunk (fd, &observed, sizeof (observed)))
     goto beach;
-  modified = observed;
-  gum_freebsd_unparse_regs (&cpu_context, &modified);
 
-  if (gum_interrupt_thread (ctx->pid, ctx->interruptible_thread) != 0)
+  if (!gum_read_chunk (fd, &modified, sizeof (modified)))
+    goto beach;
+
+  if (gum_sys_interrupt_thread (ctx->pid, ctx->interruptible_thread) != 0)
     goto beach;
   if (!gum_wait_for_child_signal (ctx->pid, SIGSTOP))
     goto beach;
-  if (memcmp (&modified, &observed, sizeof (struct reg)) != 0)
+  if (gum_regs_differ (&modified, &observed))
     gum_apply_modified_regs (ctx->target_thread, &observed, &modified);
 
   goto beach;
@@ -333,12 +363,29 @@ gum_do_modify_thread (GumModifyThreadContext * ctx)
 beach:
   {
     if (attached)
-      gum_ptrace (PT_DETACH, ctx->pid, NULL, 0);
+      gum_sys_ptrace (PT_DETACH, ctx->pid, NULL, 0);
 
-    close (fd);
+    gum_sys_close (fd);
 
     return;
   }
+}
+
+static gboolean
+gum_regs_differ (const struct reg * a,
+                 const struct reg * b)
+{
+  const guint8 * x = (const guint8 *) a;
+  const guint8 * y = (const guint8 *) b;
+  gsize i;
+
+  for (i = 0; i != sizeof (struct reg); i++)
+  {
+    if (x[i] != y[i])
+      return TRUE;
+  }
+
+  return FALSE;
 }
 
 static void
@@ -348,11 +395,11 @@ gum_apply_modified_regs (lwpid_t thread,
 {
   struct reg regs;
 
-  if (gum_ptrace (PT_GETREGS, thread, (caddr_t) &regs, 0) != 0)
+  if (gum_sys_ptrace (PT_GETREGS, thread, &regs, 0) != 0)
     return;
 
   gum_merge_regs (&regs, observed, modified);
-  gum_ptrace (PT_SETREGS, thread, (caddr_t) &regs, 0);
+  gum_sys_ptrace (PT_SETREGS, thread, &regs, 0);
 }
 
 static void
@@ -384,7 +431,7 @@ gum_read_chunk (gint fd,
   {
     ssize_t n;
 
-    n = GUM_TEMP_FAILURE_RETRY (read (fd, cursor, remaining));
+    n = GUM_TEMP_FAILURE_RETRY (gum_sys_read (fd, cursor, remaining));
     if (n <= 0)
       return FALSE;
 
@@ -407,7 +454,7 @@ gum_write_chunk (gint fd,
   {
     ssize_t n;
 
-    n = GUM_TEMP_FAILURE_RETRY (write (fd, cursor, remaining));
+    n = GUM_TEMP_FAILURE_RETRY (gum_sys_write (fd, cursor, remaining));
     if (n <= 0)
       return FALSE;
 
@@ -424,13 +471,90 @@ gum_wait_for_child_signal (pid_t pid,
 {
   int status;
 
-  if (waitpid (pid, &status, 0) == -1)
+  if (GUM_TEMP_FAILURE_RETRY (gum_sys_waitpid (pid, &status)) < 0)
     return FALSE;
 
   if (!WIFSTOPPED (status))
     return FALSE;
 
   return WSTOPSIG (status) == expected_signal;
+}
+
+static gssize
+gum_freebsd_syscall (gsize n,
+                     gsize a,
+                     gsize b,
+                     gsize c,
+                     gsize d)
+{
+  gssize result;
+
+#if defined (HAVE_PROSPERO)
+  result = syscall (n, a, b, c, d);
+  if (result == -1)
+    result = -errno;
+#elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 4
+  asm volatile (
+      "pushl %%edx\n\t"
+      "pushl %%ecx\n\t"
+      "pushl %%edi\n\t"
+      "pushl %%esi\n\t"
+      "pushl %%eax\n\t"
+      "int $0x80\n\t"
+      "jnc 1f\n\t"
+      "negl %%eax\n\t"
+      "1:\n\t"
+      "addl $20, %%esp\n\t"
+      : "=a" (result),
+        "+c" (c),
+        "+d" (d)
+      : "0" (n),
+        "S" (a),
+        "D" (b)
+      : "memory", "cc"
+  );
+#elif defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
+  register gsize r10 asm ("r10") = d;
+
+  asm volatile (
+      "syscall\n\t"
+      "jnc 1f\n\t"
+      "negq %%rax\n\t"
+      "1:\n\t"
+      : "=a" (result),
+        "+D" (a),
+        "+S" (b),
+        "+d" (c),
+        "+r" (r10)
+      : "0" (n)
+      : "rcx", "r8", "r9", "r11", "memory", "cc"
+  );
+#elif defined (HAVE_ARM64)
+  register gsize x8 asm ("x8") = n;
+  register gsize x0 asm ("x0") = a;
+  register gsize x1 asm ("x1") = b;
+  register gsize x2 asm ("x2") = c;
+  register gsize x3 asm ("x3") = d;
+
+  asm volatile (
+      "svc 0\n\t"
+      "b.cc 1f\n\t"
+      "neg x0, x0\n\t"
+      "1:\n\t"
+      : "+r" (x0),
+        "+r" (x1),
+        "+r" (x2),
+        "+r" (x3)
+      : "r" (x8)
+      : "memory", "cc"
+  );
+
+  result = x0;
+#else
+# error FIXME
+#endif
+
+  return result;
 }
 
 void
