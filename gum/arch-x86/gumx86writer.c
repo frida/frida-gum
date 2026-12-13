@@ -2510,8 +2510,8 @@ gum_x86_writer_put_mov_near_ptr_reg (GumX86Writer * self,
   return TRUE;
 }
 
-static gboolean
-gum_x86_writer_put_mov_reg_imm_ptr (GumX86Writer * self,
+gboolean
+gum_x86_writer_put_mov_reg_u32_ptr (GumX86Writer * self,
                                     GumX86Reg dst_reg,
                                     guint32 address)
 {
@@ -2533,8 +2533,8 @@ gum_x86_writer_put_mov_reg_imm_ptr (GumX86Writer * self,
   return TRUE;
 }
 
-static gboolean
-gum_x86_writer_put_mov_imm_ptr_reg (GumX86Writer * self,
+gboolean
+gum_x86_writer_put_mov_u32_ptr_reg (GumX86Writer * self,
                                     guint32 address,
                                     GumX86Reg src_reg)
 {
@@ -2562,7 +2562,7 @@ gum_x86_writer_put_mov_fs_u32_ptr_reg (GumX86Writer * self,
                                        GumX86Reg src_reg)
 {
   gum_x86_writer_put_u8 (self, 0x64);
-  return gum_x86_writer_put_mov_imm_ptr_reg (self, fs_offset, src_reg);
+  return gum_x86_writer_put_mov_u32_ptr_reg (self, fs_offset, src_reg);
 }
 
 gboolean
@@ -2571,7 +2571,7 @@ gum_x86_writer_put_mov_reg_fs_u32_ptr (GumX86Writer * self,
                                        guint32 fs_offset)
 {
   gum_x86_writer_put_u8 (self, 0x64);
-  return gum_x86_writer_put_mov_reg_imm_ptr (self, dst_reg, fs_offset);
+  return gum_x86_writer_put_mov_reg_u32_ptr (self, dst_reg, fs_offset);
 }
 
 void
@@ -2598,7 +2598,7 @@ gum_x86_writer_put_mov_gs_u32_ptr_reg (GumX86Writer * self,
                                        GumX86Reg src_reg)
 {
   gum_x86_writer_put_u8 (self, 0x65);
-  return gum_x86_writer_put_mov_imm_ptr_reg (self, fs_offset, src_reg);
+  return gum_x86_writer_put_mov_u32_ptr_reg (self, fs_offset, src_reg);
 }
 
 gboolean
@@ -2607,7 +2607,7 @@ gum_x86_writer_put_mov_reg_gs_u32_ptr (GumX86Writer * self,
                                        guint32 fs_offset)
 {
   gum_x86_writer_put_u8 (self, 0x65);
-  return gum_x86_writer_put_mov_reg_imm_ptr (self, dst_reg, fs_offset);
+  return gum_x86_writer_put_mov_reg_u32_ptr (self, dst_reg, fs_offset);
 }
 
 void

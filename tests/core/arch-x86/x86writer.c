@@ -66,6 +66,9 @@ TESTLIST_BEGIN (x86writer)
   TESTENTRY (bswap_eax)
   TESTENTRY (bswap_rax)
   TESTENTRY (bswap_r10)
+  TESTENTRY (mov_r10_u32_ptr)
+  TESTENTRY (mov_u32_ptr_r13)
+  TESTENTRY (mov_eax_u32_ptr_for_ia32)
   TESTENTRY (mov_r10_gs_u32_ptr)
   TESTENTRY (mov_fs_u32_ptr_r13)
   TESTENTRY (mov_fs_rcx_ptr_rax)
@@ -723,6 +726,40 @@ TESTCASE (bswap_r10)
 {
   const guint8 expected_code[] = { 0x49, 0x0f, 0xca };
   gum_x86_writer_put_bswap_reg (&fixture->cw, GUM_X86_R10);
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_r10_u32_ptr)
+{
+  const guint8 expected_code[] = {
+    0x4c, 0x8b, 0x14, 0x25, 0x40, 0x10, 0x00, 0x80
+  };
+  g_assert_true (gum_x86_writer_put_mov_reg_u32_ptr (&fixture->cw,
+      GUM_X86_R10, 0x80001040));
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_u32_ptr_r13)
+{
+  const guint8 expected_code[] = {
+    0x4c, 0x89, 0x2c, 0x25, 0x40, 0x10, 0x00, 0x80
+  };
+  g_assert_true (gum_x86_writer_put_mov_u32_ptr_reg (&fixture->cw,
+      0x80001040, GUM_X86_R13));
+  assert_output_equals (expected_code);
+}
+
+TESTCASE (mov_eax_u32_ptr_for_ia32)
+{
+  const guint8 expected_code[] = {
+    0x8b, 0x04, 0x25, 0x40, 0x10, 0x00, 0xc0,
+    0x89, 0x0c, 0x25, 0x48, 0x10, 0x00, 0xc0
+  };
+  gum_x86_writer_set_target_cpu (&fixture->cw, GUM_CPU_IA32);
+  g_assert_true (gum_x86_writer_put_mov_reg_u32_ptr (&fixture->cw,
+      GUM_X86_EAX, 0xc0001040));
+  g_assert_true (gum_x86_writer_put_mov_u32_ptr_reg (&fixture->cw,
+      0xc0001048, GUM_X86_ECX));
   assert_output_equals (expected_code);
 }
 

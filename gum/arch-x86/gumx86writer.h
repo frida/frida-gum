@@ -313,6 +313,10 @@ GUM_API gboolean gum_x86_writer_put_mov_reg_near_ptr (GumX86Writer * self,
 GUM_API gboolean gum_x86_writer_put_mov_near_ptr_reg (GumX86Writer * self,
     GumAddress dst_address, GumX86Reg src_reg);
 
+GUM_API gboolean gum_x86_writer_put_mov_reg_u32_ptr (GumX86Writer * self,
+    GumX86Reg dst_reg, guint32 address);
+GUM_API gboolean gum_x86_writer_put_mov_u32_ptr_reg (GumX86Writer * self,
+    guint32 address, GumX86Reg src_reg);
 GUM_API gboolean gum_x86_writer_put_mov_fs_u32_ptr_reg (GumX86Writer * self,
     guint32 fs_offset, GumX86Reg src_reg);
 GUM_API gboolean gum_x86_writer_put_mov_reg_fs_u32_ptr (GumX86Writer * self,
