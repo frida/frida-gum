@@ -458,6 +458,10 @@ static gboolean gum_exec_ctx_deploy_breakpoint (GumExecCtx * ctx,
 #endif
 static void gum_stalker_disinfect (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
+#ifdef HAVE_WINDOWS
+static GumExecCtx * gum_stalker_find_exec_ctx_stacked_on (GumStalker * self,
+    GumExecCtx * ctx);
+#endif
 static void gum_exec_ctx_request_departure (GumExecCtx * ctx);
 static void gum_exec_ctx_hold_imminent_departure (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
@@ -1931,7 +1935,21 @@ gum_stalker_disinfect (GumThreadId thread_id,
       GUM_CPU_CONTEXT_XIP (cpu_context) == ctx->previous_pc;
   if (infection_not_active_yet)
   {
+    GumExecCtx * stacked;
     HANDLE thread;
+
+    stacked = gum_stalker_find_exec_ctx_stacked_on (ctx->stalker, ctx);
+    if (stacked != NULL)
+    {
+      stacked->previous_dr0 = ctx->previous_dr0;
+      stacked->previous_dr7 = ctx->previous_dr7;
+
+      ctx->previous_pc = 0;
+
+      disinfect_context->success = TRUE;
+
+      return;
+    }
 
     thread = OpenThread (THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT |
         THREAD_SET_CONTEXT, FALSE, thread_id);
@@ -1972,6 +1990,35 @@ gum_stalker_disinfect (GumThreadId thread_id,
   }
 #endif
 }
+
+#ifdef HAVE_WINDOWS
+
+static GumExecCtx *
+gum_stalker_find_exec_ctx_stacked_on (GumStalker * self,
+                                      GumExecCtx * ctx)
+{
+  GumExecCtx * stacked = NULL;
+  GSList * cur;
+
+  GUM_STALKER_LOCK (self);
+
+  for (cur = self->contexts; cur->data != ctx; cur = cur->next)
+  {
+    GumExecCtx * candidate = cur->data;
+
+    if (candidate->thread_id == ctx->thread_id &&
+        candidate->previous_pc == ctx->previous_pc)
+    {
+      stacked = candidate;
+    }
+  }
+
+  GUM_STALKER_UNLOCK (self);
+
+  return stacked;
+}
+
+#endif
 
 static void
 gum_exec_ctx_request_departure (GumExecCtx * ctx)

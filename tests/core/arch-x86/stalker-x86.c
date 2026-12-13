@@ -333,6 +333,7 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (unfollow_should_not_target_pending_run_on_thread)
     TESTENTRY (unfollow_should_cancel_follow_queued_behind_pending_run)
     TESTENTRY (unfollow_should_leave_lone_pending_run_alone)
+    TESTENTRY (unfollow_should_keep_run_stacked_on_pending_follow)
     TESTENTRY (run_on_thread_should_keep_follow_attached)
   TESTGROUP_END ()
 
@@ -14959,6 +14960,31 @@ TESTCASE (unfollow_should_leave_lone_pending_run_alone)
   volatile gint runs;
 
   start_looping_thread (&loop, TEST_WAIT_CONDITION, &thread);
+
+  runs = 0;
+  g_assert_true (gum_stalker_run_on_thread (fixture->stalker, loop.thread_id,
+      count_run, (gpointer) &runs, NULL));
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+  await_run (&loop, &runs);
+  drain_contexts (fixture->stalker, &loop);
+  g_assert_cmpint (g_atomic_int_get (&runs), ==, 1);
+
+  stop_looping_thread (&loop, thread);
+}
+
+TESTCASE (unfollow_should_keep_run_stacked_on_pending_follow)
+{
+  WaitLoop loop;
+  GThread * thread;
+  volatile gint runs;
+
+  start_looping_thread (&loop, TEST_WAIT_CONDITION, &thread);
+  wait_loop_step (&loop);
+
+  gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
 
   runs = 0;
   g_assert_true (gum_stalker_run_on_thread (fixture->stalker, loop.thread_id,
