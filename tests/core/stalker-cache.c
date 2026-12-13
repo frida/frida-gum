@@ -1173,6 +1173,10 @@ static gchar * find_cache_prefix (const gchar * cache_dir, gconstpointer code);
 static guint64 read_cache_generation (const gchar * prefix);
 static void assert_cache_generation_exists (const gchar * prefix,
     guint64 generation, gboolean exists);
+static void assert_cache_generation_superseded (const gchar * prefix,
+    guint64 generation, guint64 oldest_generation,
+    gboolean journal_still_mapped);
+static gboolean cache_can_remove_mapped_files (const gchar * directory);
 static void pad_current_cache_journal (const gchar * prefix);
 static void damage_cache_head_slot (const gchar * path, guint index);
 static void read_file_at (const gchar * path, goffset offset, gpointer buffer,
@@ -3823,7 +3827,7 @@ TESTCASE (cache_should_advance_generations)
       CACHE_IMAGE_SPAN_SIZE, CACHE_DELTA_PRESET, transformer, &input), ==,
       compress_with_preset (&input, CACHE_DELTA_PRESET));
   g_assert_cmpuint (read_cache_generation (prefix), ==, first + 1);
-  assert_cache_generation_exists (prefix, first, FALSE);
+  assert_cache_generation_superseded (prefix, first, first, FALSE);
   assert_cache_generation_exists (prefix, first + 1, TRUE);
 
   pad_current_cache_journal (prefix);
@@ -3831,7 +3835,9 @@ TESTCASE (cache_should_advance_generations)
       CACHE_EXTRA_PRESET, transformer, NULL, &input), ==,
       compress_with_preset (&input, CACHE_EXTRA_PRESET));
   g_assert_cmpuint (read_cache_generation (prefix), ==, first + 2);
-  assert_cache_generation_exists (prefix, first + 1, FALSE);
+  assert_cache_generation_exists (prefix, first, FALSE);
+  assert_cache_generation_superseded (prefix, first + 1, first + 1,
+      FALSE);
   assert_cache_generation_exists (prefix, first + 2, TRUE);
 
   g_object_unref (transformer);
@@ -3883,7 +3889,7 @@ TESTCASE (cache_should_retry_failed_generation_removal)
   g_assert_cmpuint (slot.generation, ==, first + 1);
   g_assert_cmpuint (slot.oldest_generation, ==, first - 1);
   g_assert_true (g_file_test (blocker_path, G_FILE_TEST_IS_DIR));
-  assert_cache_generation_exists (prefix, first, FALSE);
+  assert_cache_generation_superseded (prefix, first, first - 1, FALSE);
   assert_cache_generation_exists (prefix, first + 1, TRUE);
 
   remove_blocker_dir (blocker_path);
@@ -3895,7 +3901,9 @@ TESTCASE (cache_should_retry_failed_generation_removal)
   g_assert_cmpuint (slot.generation, ==, first + 2);
   g_assert_cmpuint (slot.oldest_generation, ==, first + 1);
   assert_cache_generation_exists (prefix, first - 1, FALSE);
-  assert_cache_generation_exists (prefix, first + 1, FALSE);
+  assert_cache_generation_exists (prefix, first, FALSE);
+  assert_cache_generation_superseded (prefix, first + 1, first + 1,
+      FALSE);
   assert_cache_generation_exists (prefix, first + 2, TRUE);
 
   g_object_unref (transformer);
@@ -3945,7 +3953,7 @@ TESTCASE (cache_should_carry_blocks_across_generations)
 
   run_cache_preset_helper (cache_dir, CACHE_DELTA_PRESET);
   g_assert_cmpuint (read_cache_generation (prefix), ==, opened + 1);
-  assert_cache_generation_exists (prefix, opened, FALSE);
+  assert_cache_generation_superseded (prefix, opened, opened, TRUE);
 
   gum_stalker_follow_me (stalker, transformer, NULL);
   g_assert_cmpuint (compress_with_preset (&input, CACHE_EXTRA_PRESET), !=, 0);
@@ -4112,7 +4120,8 @@ TESTCASE (cache_should_fall_back_to_older_head_slot)
       &input), ==, expected_checksum);
   g_object_unref (transformer);
   g_assert_cmpuint (read_cache_generation (prefix), ==, published + 1);
-  assert_cache_generation_exists (prefix, published, FALSE);
+  assert_cache_generation_superseded (prefix, published, published,
+      FALSE);
   assert_cache_generation_exists (prefix, published + 1, TRUE);
 
   n_transforms_third = 0;
@@ -8624,6 +8633,72 @@ assert_cache_generation_exists (const gchar * prefix,
 
   g_free (journal_path);
   g_free (image_path);
+}
+
+static void
+assert_cache_generation_superseded (const gchar * prefix,
+                                    guint64 generation,
+                                    guint64 oldest_generation,
+                                    gboolean journal_still_mapped)
+{
+  gchar * directory, * image_path, * journal_path, * head_path;
+  gboolean removal_is_immediate;
+  CacheHeadSlot slot;
+
+  directory = g_path_get_dirname (prefix);
+  removal_is_immediate = cache_can_remove_mapped_files (directory);
+  g_free (directory);
+
+  if (removal_is_immediate)
+  {
+    assert_cache_generation_exists (prefix, generation, FALSE);
+    return;
+  }
+
+  image_path = make_cache_file_path (prefix, generation, CACHE_IMAGE_SUFFIX);
+  journal_path = make_cache_file_path (prefix, generation,
+      CACHE_RECORDS_SUFFIX);
+  head_path = g_strconcat (prefix, CACHE_HEAD_SUFFIX, NULL);
+
+  g_assert_true (g_file_test (image_path, G_FILE_TEST_EXISTS));
+  g_assert_true (g_file_test (journal_path, G_FILE_TEST_EXISTS) ==
+      journal_still_mapped);
+  read_cache_head (head_path, &slot);
+  g_assert_cmpuint (slot.oldest_generation, ==, oldest_generation);
+
+  g_free (head_path);
+  g_free (journal_path);
+  g_free (image_path);
+}
+
+static gboolean
+cache_can_remove_mapped_files (const gchar * directory)
+{
+  static gsize cached_result = 0;
+
+  if (g_once_init_enter (&cached_result))
+  {
+    gchar * path;
+    GMappedFile * file;
+    gboolean removed;
+
+    path = g_build_filename (directory, "mapped-file-removal-probe", NULL);
+    test_util_set_file_contents (path, "probe", -1);
+
+    file = g_mapped_file_new (path, FALSE, NULL);
+    g_assert_nonnull (file);
+    g_remove (path);
+    removed = !g_file_test (path, G_FILE_TEST_EXISTS);
+    g_mapped_file_unref (file);
+
+    if (!removed)
+      g_assert_cmpint (g_remove (path), ==, 0);
+    g_free (path);
+
+    g_once_init_leave (&cached_result, removed + 1);
+  }
+
+  return cached_result - 1;
 }
 
 static void
