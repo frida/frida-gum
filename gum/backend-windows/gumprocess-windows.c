@@ -346,8 +346,8 @@ gum_process_modify_thread (GumThreadId thread_id,
         = { 0, };
   GumCpuContext cpu_context;
 
-  thread = OpenThread (THREAD_GET_CONTEXT | THREAD_SET_CONTEXT |
-      THREAD_SUSPEND_RESUME, FALSE, thread_id);
+  thread = OpenThread (THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT |
+      THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, thread_id);
   if (thread == NULL)
     goto beach;
 
