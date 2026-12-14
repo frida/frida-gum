@@ -1742,7 +1742,8 @@ gum_exec_ctx_hold_imminent_departure (GumThreadId thread_id,
 static gboolean
 gum_is_next_to_system_call (const guint32 * pc)
 {
-  return gum_is_system_call (pc[-1]) || gum_is_system_call (pc[0]);
+  return gum_is_system_call (GUINT32_FROM_LE (pc[-1])) ||
+      gum_is_system_call (GUINT32_FROM_LE (pc[0]));
 }
 
 static gboolean
