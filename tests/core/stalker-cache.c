@@ -10945,8 +10945,7 @@ assert_cache_image_is_elf_shared_object (const gchar * path)
       CACHE_IMAGE_ELF_MACHINE);
   g_assert_cmpuint (gum_elf_module_get_pointer_size (module), ==,
       sizeof (gpointer));
-  g_assert_cmpint (gum_elf_module_get_byte_order (module), ==,
-      G_LITTLE_ENDIAN);
+  g_assert_cmpint (gum_elf_module_get_byte_order (module), ==, G_BYTE_ORDER);
 
   segments = g_array_new (FALSE, FALSE, sizeof (GumElfSegmentDetails));
   gum_elf_module_enumerate_segments (module, collect_cache_image_segment,
