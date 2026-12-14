@@ -10181,14 +10181,14 @@ cache_image_view_find_stub_literal (const CacheImageView * self,
   gint64 pages;
 
   reference = stub;
-  while ((*((const guint32 *) (self->code + reference)) & 0x9f000000) !=
-      0x90000000)
+  while ((GUINT32_FROM_LE (*((const guint32 *) (self->code + reference))) &
+      0x9f000000) != 0x90000000)
   {
     reference += 4;
   }
 
-  adrp = *((const guint32 *) (self->code + reference));
-  ldr = *((const guint32 *) (self->code + reference + 4));
+  adrp = GUINT32_FROM_LE (*((const guint32 *) (self->code + reference)));
+  ldr = GUINT32_FROM_LE (*((const guint32 *) (self->code + reference + 4)));
 
   pages = (((gint64) ((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3));
   pages = (pages << 43) >> 43;
