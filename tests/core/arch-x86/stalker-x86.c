@@ -339,6 +339,11 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (run_on_thread_should_not_disturb_followed_thread)
     TESTENTRY (run_on_thread_should_not_wait_for_compiling_target)
     TESTENTRY (run_on_thread_should_preserve_followed_x86_state)
+#ifdef HAVE_LINUX
+    TESTENTRY (run_on_thread_should_not_repeat_completed_system_call)
+    TESTENTRY (run_on_thread_should_restart_interrupted_read)
+    TESTENTRY (run_on_thread_should_restart_interrupted_sleep)
+#endif
   TESTGROUP_END ()
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
@@ -358,6 +363,9 @@ TESTLIST_END ()
 
 #define STACK_RANGE_HELPER_ENV "GUM_STALKER_STACK_RANGE_TEST_HELPER"
 #define SENTINEL_N_REGS 16
+#define KERNEL_ERESTARTSYS 512
+#define KERNEL_ERESTART_RESTARTBLOCK 516
+#define BLOCKING_SLEEP_USEC 300000
 #define SENTINEL_STACK_POINTER_INDEX 4
 #define SENTINEL_BASE_INDEX 3
 #define SENTINEL_N_CANARIES 128
@@ -402,6 +410,11 @@ typedef struct _FollowingQuery FollowingQuery;
 typedef struct _Watchdog Watchdog;
 typedef enum _SentinelFailure SentinelFailure;
 typedef struct _SentinelLoop SentinelLoop;
+#ifdef HAVE_LINUX
+typedef struct _SystemCallLoop SystemCallLoop;
+typedef enum _BlockingCallKind BlockingCallKind;
+typedef struct _BlockingCall BlockingCall;
+#endif
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef enum _BlockingCallPhase BlockingCallPhase;
 typedef struct _BlockingCallLoop BlockingCallLoop;
@@ -485,6 +498,40 @@ struct _SentinelLoop
   GThread * thread;
   volatile GumThreadId thread_id;
 };
+
+#ifdef HAVE_LINUX
+
+struct _SystemCallLoop
+{
+  gsize expected;
+  gsize unexpected;
+  volatile guint32 iterations;
+  volatile guint32 stop;
+  gpointer code;
+  gsize code_size;
+  GThread * thread;
+  volatile GumThreadId thread_id;
+};
+
+enum _BlockingCallKind
+{
+  BLOCKING_CALL_READ,
+  BLOCKING_CALL_SLEEP
+};
+
+struct _BlockingCall
+{
+  BlockingCallKind kind;
+  int fds[2];
+  GThread * thread;
+  volatile GumThreadId thread_id;
+  gssize interrupted_result;
+  gssize result;
+  gchar byte;
+  gint64 elapsed;
+};
+
+#endif
 
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
 
@@ -850,6 +897,19 @@ static guint sentinel_loop_count_regs (GumX86Writer * cw);
 static gpointer run_sentinel_loop (gpointer data);
 static void sentinel_loop_await_progress (SentinelLoop * self);
 static void sentinel_loop_stop (SentinelLoop * self);
+#ifdef HAVE_LINUX
+static void system_call_loop_start (SystemCallLoop * self);
+static void write_system_call_loop (SystemCallLoop * self, GumX86Writer * cw);
+static gpointer run_system_call_loop (gpointer data);
+static void system_call_loop_await_progress (SystemCallLoop * self);
+static void system_call_loop_stop (SystemCallLoop * self);
+static void check_restart_of_blocking_call (TestStalkerFixture * fixture,
+    BlockingCallKind kind, gssize expected_interrupted_result);
+static gpointer perform_blocking_call (gpointer data);
+static void await_blocked_thread (GumThreadId thread_id);
+static void record_interrupted_result (const GumCpuContext * cpu_context,
+    gpointer user_data);
+#endif
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
 static void prepare_context_from_before_follow (SegmentBaseContexts * contexts,
     void (* func) (void));
@@ -15538,6 +15598,243 @@ sentinel_loop_stop (SentinelLoop * self)
 
   gum_memory_free (self->code, self->code_size);
 }
+
+#ifdef HAVE_LINUX
+
+TESTCASE (run_on_thread_should_not_repeat_completed_system_call)
+{
+  SystemCallLoop loop;
+  volatile gint runs;
+  guint i;
+
+  system_call_loop_start (&loop);
+
+  runs = 0;
+  for (i = 0; i != 1000; i++)
+  {
+    g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+        loop.thread_id, count_run, (gpointer) &runs));
+  }
+  system_call_loop_await_progress (&loop);
+  g_assert_cmphex (loop.unexpected, ==, 0);
+  g_assert_cmpint (runs, ==, 1000);
+
+  system_call_loop_stop (&loop);
+}
+
+TESTCASE (run_on_thread_should_restart_interrupted_read)
+{
+  check_restart_of_blocking_call (fixture, BLOCKING_CALL_READ,
+      -KERNEL_ERESTARTSYS);
+}
+
+TESTCASE (run_on_thread_should_restart_interrupted_sleep)
+{
+  check_restart_of_blocking_call (fixture, BLOCKING_CALL_SLEEP,
+      -KERNEL_ERESTART_RESTARTBLOCK);
+}
+
+static void
+system_call_loop_start (SystemCallLoop * self)
+{
+  GumX86Writer cw;
+
+  memset (self, 0, sizeof (SystemCallLoop));
+  self->expected = getpid ();
+
+  self->code_size = gum_query_page_size ();
+  self->code = gum_memory_allocate (NULL, self->code_size, self->code_size,
+      GUM_PAGE_RW);
+
+  gum_x86_writer_init (&cw, self->code);
+  write_system_call_loop (self, &cw);
+  gum_x86_writer_clear (&cw);
+
+  gum_memory_mark_code (self->code, self->code_size);
+
+  self->thread = g_thread_new ("system-call-loop", run_system_call_loop, self);
+  system_call_loop_await_progress (self);
+}
+
+static void
+write_system_call_loop (SystemCallLoop * self,
+                        GumX86Writer * cw)
+{
+  const gchar * again = "again";
+  const gchar * as_expected = "as_expected";
+#if GLIB_SIZEOF_VOID_P == 8
+  const guint8 system_call[] = { 0x0f, 0x05 }; /* syscall */
+#else
+  const guint8 system_call[] = { 0xcd, 0x80 }; /* int 0x80 */
+#endif
+
+  gum_x86_writer_put_push_reg (cw, GUM_X86_XBX);
+  gum_x86_writer_put_mov_reg_address (cw, GUM_X86_XBX, GUM_ADDRESS (self));
+
+  gum_x86_writer_put_label (cw, again);
+  gum_x86_writer_put_mov_reg_u32 (cw, GUM_X86_EAX, SYS_getpid);
+  gum_x86_writer_put_bytes (cw, system_call, sizeof (system_call));
+  gum_x86_writer_put_cmp_reg_offset_ptr_reg (cw, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SystemCallLoop, expected), GUM_X86_XAX);
+  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JE, as_expected,
+      GUM_NO_HINT);
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SystemCallLoop, unexpected), GUM_X86_XAX);
+
+  gum_x86_writer_put_label (cw, as_expected);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_ECX, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SystemCallLoop, iterations));
+  gum_x86_writer_put_add_reg_imm (cw, GUM_X86_ECX, 1);
+  gum_x86_writer_put_mov_reg_offset_ptr_reg (cw, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SystemCallLoop, iterations), GUM_X86_ECX);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_ECX, GUM_X86_XBX,
+      G_STRUCT_OFFSET (SystemCallLoop, stop));
+  gum_x86_writer_put_test_reg_reg (cw, GUM_X86_ECX, GUM_X86_ECX);
+  gum_x86_writer_put_jcc_near_label (cw, X86_INS_JE, again, GUM_NO_HINT);
+
+  gum_x86_writer_put_pop_reg (cw, GUM_X86_XBX);
+  gum_x86_writer_put_ret (cw);
+}
+
+static gpointer
+run_system_call_loop (gpointer data)
+{
+  SystemCallLoop * self = data;
+  void (* body) (void);
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  body = GUM_POINTER_TO_FUNCPTR (void (*) (void), self->code);
+  body ();
+
+  return NULL;
+}
+
+static void
+system_call_loop_await_progress (SystemCallLoop * self)
+{
+  guint32 iterations = self->iterations;
+
+  while (self->iterations == iterations)
+    g_usleep (1000);
+}
+
+static void
+system_call_loop_stop (SystemCallLoop * self)
+{
+  self->stop = TRUE;
+  g_thread_join (self->thread);
+
+  gum_memory_free (self->code, self->code_size);
+}
+
+static void
+check_restart_of_blocking_call (TestStalkerFixture * fixture,
+                                BlockingCallKind kind,
+                                gssize expected_interrupted_result)
+{
+  BlockingCall call;
+
+  memset (&call, 0, sizeof (BlockingCall));
+  call.kind = kind;
+  g_assert_cmpint (pipe (call.fds), ==, 0);
+
+  call.thread = g_thread_new ("blocking-call", perform_blocking_call, &call);
+  while (call.thread_id == 0)
+    g_usleep (1000);
+  await_blocked_thread (call.thread_id);
+
+  g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+      call.thread_id, record_interrupted_result, &call));
+  g_assert_cmpint (call.interrupted_result, ==, expected_interrupted_result);
+
+  g_assert_cmpint (write (call.fds[1], "x", 1), ==, 1);
+  g_thread_join (call.thread);
+
+  switch (kind)
+  {
+    case BLOCKING_CALL_READ:
+      g_assert_cmpint (call.result, ==, 1);
+      g_assert_cmpint (call.byte, ==, 'x');
+      break;
+    case BLOCKING_CALL_SLEEP:
+      g_assert_cmpint (call.result, ==, 0);
+      g_assert_cmpint (call.elapsed, >=, BLOCKING_SLEEP_USEC);
+      break;
+  }
+
+  close (call.fds[0]);
+  close (call.fds[1]);
+}
+
+static gpointer
+perform_blocking_call (gpointer data)
+{
+  BlockingCall * self = data;
+  struct timespec duration;
+  gint64 start;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  switch (self->kind)
+  {
+    case BLOCKING_CALL_READ:
+      self->result = read (self->fds[0], &self->byte, 1);
+      break;
+    case BLOCKING_CALL_SLEEP:
+      duration.tv_sec = 0;
+      duration.tv_nsec = BLOCKING_SLEEP_USEC * 1000;
+      start = g_get_monotonic_time ();
+      self->result = nanosleep (&duration, NULL);
+      self->elapsed = g_get_monotonic_time () - start;
+      break;
+  }
+
+  return NULL;
+}
+
+static void
+await_blocked_thread (GumThreadId thread_id)
+{
+  gchar * path;
+  gint64 deadline;
+
+  path = g_strdup_printf ("/proc/self/task/%" G_GSIZE_FORMAT "/stat",
+      (gsize) thread_id);
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+
+  while (TRUE)
+  {
+    gchar * stat;
+    const gchar * state;
+    gboolean blocked;
+
+    g_assert_true (g_file_get_contents (path, &stat, NULL, NULL));
+    state = strrchr (stat, ')');
+    g_assert_nonnull (state);
+    blocked = state[2] == 'S';
+    g_free (stat);
+
+    if (blocked)
+      break;
+
+    g_assert_cmpint (g_get_monotonic_time (), <, deadline);
+    g_usleep (1000);
+  }
+
+  g_free (path);
+}
+
+static void
+record_interrupted_result (const GumCpuContext * cpu_context,
+                           gpointer user_data)
+{
+  BlockingCall * self = user_data;
+
+  self->interrupted_result = (gssize) GUM_CPU_CONTEXT_XAX (cpu_context);
+}
+
+#endif
 
 static void
 watchdog_start (Watchdog * self,

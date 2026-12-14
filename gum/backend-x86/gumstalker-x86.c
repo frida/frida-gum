@@ -98,6 +98,11 @@
 #define GUM_FULL_PROLOG_APP_STACK_OFFSET \
     (GUM_FULL_PROLOG_RETURN_OFFSET + sizeof (gpointer))
 #define GUM_FRAME_DEPTH_OFFSET (2 * sizeof (gpointer))
+#define GUM_SYSTEM_CALL_RESTART_SIZE 2
+#define GUM_ERESTARTSYS 512
+#define GUM_ERESTARTNOINTR 513
+#define GUM_ERESTARTNOHAND 514
+#define GUM_ERESTART_RESTARTBLOCK 516
 #define GUM_FRAME_SCRATCH_OFFSET (3 * sizeof (gpointer))
 #define GUM_FRAME_NATIVE_RETURN_OFFSET (4 * sizeof (gpointer))
 #define GUM_FRAME_SIZE \
@@ -485,6 +490,10 @@ static void gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
     GumStalkerRunOnThreadFunc func, gpointer data);
 static void gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
+#ifdef HAVE_LINUX
+static gboolean gum_is_restarting_system_call (
+    const GumCpuContext * cpu_context);
+#endif
 #ifndef GUM_HAVE_SEGMENT_BASE_CELLS
 static void gum_exec_ctx_retire_run (GumExecCtx * ctx);
 #endif
@@ -2692,20 +2701,9 @@ gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
 
   ctx->interrupted_context = *cpu_context;
 #ifdef HAVE_LINUX
-  if (memcmp (&pc[-sizeof (gum_int80_code)], gum_int80_code,
-        sizeof (gum_int80_code)) == 0)
-  {
-    ctx->departure_target = &pc[-sizeof (gum_int80_code)];
-  }
-  else if (memcmp (&pc[-sizeof (gum_syscall_code)], gum_syscall_code,
-        sizeof (gum_syscall_code)) == 0)
-  {
-    ctx->departure_target = &pc[-sizeof (gum_syscall_code)];
-  }
-  else
-  {
-    ctx->departure_target = pc;
-  }
+  ctx->departure_target = gum_is_restarting_system_call (cpu_context)
+      ? pc - GUM_SYSTEM_CALL_RESTART_SIZE
+      : pc;
 #else
   ctx->departure_target = pc;
 #endif
@@ -2720,6 +2718,25 @@ gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
 
   GUM_CPU_CONTEXT_XIP (cpu_context) = ctx->infect_body;
 }
+
+#ifdef HAVE_LINUX
+
+static gboolean
+gum_is_restarting_system_call (const GumCpuContext * cpu_context)
+{
+  switch ((gssize) GUM_CPU_CONTEXT_XAX (cpu_context))
+  {
+    case -GUM_ERESTARTSYS:
+    case -GUM_ERESTARTNOINTR:
+    case -GUM_ERESTARTNOHAND:
+    case -GUM_ERESTART_RESTARTBLOCK:
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
+#endif
 
 #ifndef GUM_HAVE_SEGMENT_BASE_CELLS
 
