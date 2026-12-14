@@ -4720,6 +4720,9 @@ TESTCASE (thumb_ldr_pc_literal_at_unaligned_pc)
 {
   GumAddress func;
 
+  if (!check_thumb2_support ())
+    return;
+
   func = DUP_TESTCODE (thumb_ldr_pc_literal_at_unaligned_pc);
   patch_code_pointer (func, 12, func + 16 + 1);
 
@@ -10505,7 +10508,7 @@ TESTCODE (arm_jump_to_magic_number,
 );
 
 TESTCODE (thumb_jump_to_magic_number,
-  0x00, 0xbf,             /* nop         */
+  0xc0, 0x46,             /* mov r8, r8  */
   0xff, 0xe7,             /* b next      */
   0x2a, 0x20,             /* movs r0, 42 */
   0x70, 0x47,             /* bx lr       */
