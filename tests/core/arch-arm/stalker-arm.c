@@ -69,6 +69,8 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_excluded_range)
   TESTENTRY (arm_exclusions_can_be_given_per_follow)
   TESTENTRY (arm_call_through_plt_into_excluded_range_should_run_natively)
+  TESTENTRY (arm_call_through_excluded_veneer_should_follow_target)
+  TESTENTRY (thumb_call_through_excluded_veneer_should_follow_target)
   TESTENTRY (thumb_excluded_range)
   TESTENTRY (arm_excluded_range_call_events)
   TESTENTRY (thumb_excluded_range_call_events)
@@ -2112,6 +2114,79 @@ store_plt_slot (gpointer mem,
   const GumAddress * target = user_data;
 
   *((guint32 *) mem) = *target;
+}
+
+TESTCODE (arm_call_through_veneer,
+  0x00, 0x40, 0x2d, 0xe9, /* stmdb sp!, {lr}      */
+  0x00, 0x00, 0x40, 0xe0, /* sub r0, r0, r0       */
+  0x01, 0x00, 0x00, 0xeb, /* bl veneer            */
+  0x00, 0x40, 0xbd, 0xe8, /* ldm sp!, {lr}        */
+  0x0e, 0xf0, 0xa0, 0xe1, /* mov pc, lr           */
+
+  /* veneer:                                      */
+  0x04, 0xf0, 0x1f, 0xe5, /* ldr pc, [pc, #-4]    */
+  0x00, 0x00, 0x00, 0x00, /* .word target_func    */
+
+  /* target_func:                                 */
+  0x2a, 0x00, 0xa0, 0xe3, /* mov r0, 42           */
+  0x0e, 0xf0, 0xa0, 0xe1  /* mov pc, lr           */
+);
+
+TESTCASE (arm_call_through_excluded_veneer_should_follow_target)
+{
+  GumAddress func, target_func;
+  GumMemoryRange veneer_range;
+
+  func = DUP_TESTCODE (arm_call_through_veneer);
+  target_func = func + 28;
+  gum_memory_patch_code (GSIZE_TO_POINTER (func + 24), sizeof (guint32),
+      store_plt_slot, &target_func);
+
+  veneer_range.base_address = func + 20;
+  veneer_range.size = 8;
+  gum_stalker_exclude (fixture->stalker, &veneer_range);
+
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmpuint (FOLLOW_AND_INVOKE (func), ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 8);
+  GUM_ASSERT_EVENT_ADDR (exec, 6, location, func + 28);
+}
+
+TESTCODE (thumb_call_through_veneer,
+  0x00, 0xb5,             /* push {lr}            */
+  0x00, 0x1a,             /* subs r0, r0, r0      */
+  0x00, 0xf0, 0x02, 0xe8, /* blx veneer           */
+  0x00, 0xbd,             /* pop {pc}             */
+  0x00, 0xbf,             /* nop                  */
+
+  /* veneer:                                      */
+  0x04, 0xf0, 0x1f, 0xe5, /* ldr pc, [pc, #-4]    */
+  0x00, 0x00, 0x00, 0x00, /* .word target_func    */
+
+  /* target_func:                                 */
+  0x2a, 0x20,             /* movs r0, 42          */
+  0x70, 0x47              /* bx lr                */
+);
+
+TESTCASE (thumb_call_through_excluded_veneer_should_follow_target)
+{
+  GumAddress func, target_func;
+  GumMemoryRange veneer_range;
+
+  func = DUP_TESTCODE (thumb_call_through_veneer);
+  target_func = (func + 20) | 1;
+  gum_memory_patch_code (GSIZE_TO_POINTER (func + 16), sizeof (guint32),
+      store_plt_slot, &target_func);
+
+  veneer_range.base_address = func + 12;
+  veneer_range.size = 8;
+  gum_stalker_exclude (fixture->stalker, &veneer_range);
+
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmpuint (FOLLOW_AND_INVOKE (func + 1), ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 7);
+  GUM_ASSERT_EVENT_ADDR (exec, 5, location, func + 12);
+  GUM_ASSERT_EVENT_ADDR (exec, 6, location, func + 20 + 1);
 }
 
 TESTCODE (thumb_excluded_range,

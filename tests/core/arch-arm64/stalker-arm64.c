@@ -201,6 +201,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (call_through_stub_into_excluded_range_should_run_natively)
   TESTENTRY (call_through_plt_into_excluded_range_should_run_natively)
   TESTENTRY (indirect_call_through_stub_into_excluded_range_should_run_natively)
+  TESTENTRY (call_through_excluded_plt_should_follow_target)
 
   /* BRANCH */
   TESTENTRY (unconditional_branch)
@@ -364,6 +365,7 @@ struct _GumSwitchingStalkerObserver
 typedef struct _UserDataSession UserDataSession;
 typedef enum _TestStubKind TestStubKind;
 typedef enum _TestCallKind TestCallKind;
+typedef enum _TestStubExclusion TestStubExclusion;
 typedef struct _BlockChain BlockChain;
 typedef struct _BlockChainProgress BlockChainProgress;
 typedef struct _RelayCode RelayCode;
@@ -431,6 +433,12 @@ enum _TestCallKind
 {
   TEST_CALL_DIRECT,
   TEST_CALL_INDIRECT
+};
+
+enum _TestStubExclusion
+{
+  TEST_EXCLUDE_TARGET,
+  TEST_EXCLUDE_STUB
 };
 
 enum _ExcludedCalleeKind
@@ -854,7 +862,8 @@ static gsize put_excluded_call (GumArm64Writer * cw, TestCallKind call_kind,
     ExcludedCalleeKind callee_kind, guint64 callee, gsize * return_offset);
 static guint64 sign_return_address (guint64 address);
 static void test_call_through_stub (TestArm64StalkerFixture * fixture,
-    TestStubKind stub_kind, TestCallKind call_kind);
+    TestStubKind stub_kind, TestCallKind call_kind,
+    TestStubExclusion exclusion);
 static gpointer run_stalked_briefly (gpointer data);
 static void follow_and_unfollow_stalked_loop (
     TestArm64StalkerFixture * fixture, StalkedLoopFunc func);
@@ -3665,23 +3674,33 @@ TESTCASE (exclusions_can_be_given_per_follow)
 
 TESTCASE (call_through_stub_into_excluded_range_should_run_natively)
 {
-  test_call_through_stub (fixture, TEST_STUB_DARWIN, TEST_CALL_DIRECT);
+  test_call_through_stub (fixture, TEST_STUB_DARWIN, TEST_CALL_DIRECT,
+      TEST_EXCLUDE_TARGET);
 }
 
 TESTCASE (call_through_plt_into_excluded_range_should_run_natively)
 {
-  test_call_through_stub (fixture, TEST_STUB_ELF, TEST_CALL_DIRECT);
+  test_call_through_stub (fixture, TEST_STUB_ELF, TEST_CALL_DIRECT,
+      TEST_EXCLUDE_TARGET);
 }
 
 TESTCASE (indirect_call_through_stub_into_excluded_range_should_run_natively)
 {
-  test_call_through_stub (fixture, TEST_STUB_DARWIN, TEST_CALL_INDIRECT);
+  test_call_through_stub (fixture, TEST_STUB_DARWIN, TEST_CALL_INDIRECT,
+      TEST_EXCLUDE_TARGET);
+}
+
+TESTCASE (call_through_excluded_plt_should_follow_target)
+{
+  test_call_through_stub (fixture, TEST_STUB_ELF, TEST_CALL_DIRECT,
+      TEST_EXCLUDE_STUB);
 }
 
 static void
 test_call_through_stub (TestArm64StalkerFixture * fixture,
                         TestStubKind stub_kind,
-                        TestCallKind call_kind)
+                        TestCallKind call_kind,
+                        TestStubExclusion exclusion)
 {
   static gpointer stub_slot;
   GumAddressSpec spec;
@@ -3694,7 +3713,8 @@ test_call_through_stub (TestArm64StalkerFixture * fixture,
   gpointer func_a;
   gpointer caller;
   guint caller_insn_count;
-  GumMemoryRange func_a_range;
+  guint expected_insn_count;
+  GumMemoryRange excluded_range;
   StalkerTestFunc func;
 
   spec.near_address = &stub_slot;
@@ -3751,9 +3771,21 @@ test_call_through_stub (TestArm64StalkerFixture * fixture,
 
   stub_slot = gum_sign_code_pointer (func_a);
 
-  func_a_range.base_address = GUM_ADDRESS (func_a);
-  func_a_range.size = 2 * 4;
-  gum_stalker_exclude (fixture->stalker, &func_a_range);
+  switch (exclusion)
+  {
+    case TEST_EXCLUDE_TARGET:
+      excluded_range.base_address = GUM_ADDRESS (func_a);
+      excluded_range.size = 2 * 4;
+      expected_insn_count = caller_insn_count;
+      break;
+    case TEST_EXCLUDE_STUB:
+      excluded_range.base_address = GUM_ADDRESS (stub);
+      excluded_range.size = (guint8 *) func_a - (guint8 *) stub;
+      expected_insn_count =
+          caller_insn_count + (excluded_range.size / 4) + 2;
+      break;
+  }
+  gum_stalker_exclude (fixture->stalker, &excluded_range);
 
   func = GUM_POINTER_TO_FUNCPTR (StalkerTestFunc,
       gum_sign_code_pointer (caller));
@@ -3762,7 +3794,7 @@ test_call_through_stub (TestArm64StalkerFixture * fixture,
   g_assert_cmpint (test_arm64_stalker_fixture_follow_and_invoke (fixture,
       func, 41), ==, 42);
   g_assert_cmpuint (fixture->sink->events->length, ==,
-      INVOKER_INSN_COUNT + caller_insn_count);
+      INVOKER_INSN_COUNT + expected_insn_count);
 
   gum_memory_free (code, page_size);
 }

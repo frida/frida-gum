@@ -964,17 +964,15 @@ _gum_code_store_is_excluding_call (GumCodeStore * store,
 {
   gpointer stub_target;
 
-  if (gum_code_store_is_excluding (store, target))
-    return TRUE;
-
   if (!gum_code_store_has_exclusions (store))
     return FALSE;
 
   stub_target = gum_strip_code_pointer (
       _gum_stalker_resolve_indirect_jump (target));
+  if (stub_target != NULL)
+    return gum_code_store_is_excluding (store, stub_target);
 
-  return stub_target != NULL &&
-      gum_code_store_is_excluding (store, stub_target);
+  return gum_code_store_is_excluding (store, target);
 }
 
 static gboolean
