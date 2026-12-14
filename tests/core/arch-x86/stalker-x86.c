@@ -150,6 +150,9 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (heap_api)
   TESTENTRY (follow_syscall)
   TESTENTRY (follow_thread)
+#ifndef HAVE_WINDOWS
+  TESTENTRY (follow_thread_should_restart_interrupted_read)
+#endif
   TESTENTRY (follow_thread_at_start_of_mapping)
   TESTENTRY (shared_store_should_serve_blocks_compiled_by_other_thread)
   TESTENTRY (keyless_transformer_should_not_share_store)
@@ -345,6 +348,9 @@ TESTLIST_BEGIN (stalker)
 #if defined (HAVE_LINUX) || defined (HAVE_DARWIN)
     TESTENTRY (run_on_thread_should_reach_thread_in_signal_handler)
 #endif
+#ifndef HAVE_WINDOWS
+    TESTENTRY (run_on_thread_should_restart_read_interrupted_by_signal)
+#endif
     TESTENTRY (run_on_thread_should_preserve_followed_x86_state)
 #ifdef HAVE_LINUX
     TESTENTRY (run_on_thread_should_not_repeat_completed_system_call)
@@ -411,6 +417,9 @@ struct _PrefetchBackpatchContext
 
 typedef enum _TestStubKind TestStubKind;
 typedef struct _StalkedLoop StalkedLoop;
+#ifndef HAVE_WINDOWS
+typedef struct _RestartableRead RestartableRead;
+#endif
 typedef struct _RunOnThreadCtx RunOnThreadCtx;
 typedef struct _BlockingRun BlockingRun;
 typedef struct _FollowingQuery FollowingQuery;
@@ -450,6 +459,22 @@ struct _StalkedLoop
   volatile GumThreadId thread_id;
   volatile gint stop;
 };
+
+#ifndef HAVE_WINDOWS
+
+struct _RestartableRead
+{
+  gint fds[2];
+  pthread_t handle;
+  volatile GumThreadId thread_id;
+  gssize result;
+  gchar byte;
+  volatile gint finished;
+  volatile gint released;
+  volatile gint runs;
+};
+
+#endif
 
 struct _RunOnThreadCtx
 {
@@ -732,6 +757,15 @@ struct _ChildTls
 
 static gpointer run_stalked_briefly (gpointer data);
 static gpointer run_stalked_loop (gpointer data);
+#ifndef HAVE_WINDOWS
+static gpointer perform_restartable_read (gpointer data);
+static void await_waiting_thread (GumThreadId thread_id);
+static gboolean check_thread_waiting (const GumThreadDetails * details,
+    gpointer user_data);
+static void count_restart_signal (int sig);
+
+static volatile gint restart_signals;
+#endif
 #ifdef HAVE_LINUX
 static gpointer run_spawned_thread (gpointer data);
 static gint run_forked_child (GumStalker * stalker);
@@ -1132,6 +1166,171 @@ run_stalked_loop (gpointer data)
 
   return NULL;
 }
+
+#ifndef HAVE_WINDOWS
+
+TESTCASE (follow_thread_should_restart_interrupted_read)
+{
+  RestartableRead call = { 0, };
+  struct sigaction action, previous_action;
+  GThread * thread;
+
+  g_assert_cmpint (pipe (call.fds), ==, 0);
+
+  memset (&action, 0, sizeof (action));
+  action.sa_handler = count_restart_signal;
+  action.sa_flags = SA_RESTART;
+  sigemptyset (&action.sa_mask);
+  g_assert_cmpint (sigaction (SIGUSR2, &action, &previous_action), ==, 0);
+  restart_signals = 0;
+
+  thread = g_thread_new ("stalker-test-read", perform_restartable_read, &call);
+  while (call.thread_id == 0)
+    g_usleep (1000);
+  await_waiting_thread (call.thread_id);
+
+  gum_stalker_follow (fixture->stalker, call.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+
+  pthread_kill (call.handle, SIGUSR2);
+  while (g_atomic_int_get (&restart_signals) == 0)
+    g_usleep (1000);
+  g_usleep (10000);
+  g_assert_false (g_atomic_int_get (&call.finished));
+
+  g_assert_cmpint (write (call.fds[1], "x", 1), ==, 1);
+  while (!g_atomic_int_get (&call.finished))
+    g_usleep (1000);
+  g_assert_cmpint (call.result, ==, 1);
+  g_assert_cmpint (call.byte, ==, 'x');
+  g_assert_cmpint (g_atomic_int_get (&restart_signals), ==, 1);
+
+  gum_stalker_unfollow (fixture->stalker, call.thread_id);
+  while (gum_stalker_garbage_collect (fixture->stalker))
+    g_usleep (1000);
+
+  g_atomic_int_set (&call.released, TRUE);
+  g_thread_join (thread);
+
+  g_assert_cmpint (sigaction (SIGUSR2, &previous_action, NULL), ==, 0);
+  close (call.fds[0]);
+  close (call.fds[1]);
+}
+
+TESTCASE (run_on_thread_should_restart_read_interrupted_by_signal)
+{
+  RestartableRead call = { 0, };
+  struct sigaction action, previous_action;
+  GThread * thread;
+  gint64 deadline;
+  gint runs_before_write;
+  gchar rest;
+
+  g_assert_cmpint (pipe (call.fds), ==, 0);
+
+  memset (&action, 0, sizeof (action));
+  action.sa_handler = count_restart_signal;
+  action.sa_flags = SA_RESTART;
+  sigemptyset (&action.sa_mask);
+  g_assert_cmpint (sigaction (SIGUSR2, &action, &previous_action), ==, 0);
+  restart_signals = 0;
+
+  thread = g_thread_new ("stalker-test-read", perform_restartable_read, &call);
+  while (call.thread_id == 0)
+    g_usleep (1000);
+  await_waiting_thread (call.thread_id);
+
+  g_assert_true (gum_stalker_run_on_thread (fixture->stalker, call.thread_id,
+      count_run, (gpointer) &call.runs, NULL));
+
+  pthread_kill (call.handle, SIGUSR2);
+  while (g_atomic_int_get (&restart_signals) == 0)
+    g_usleep (1000);
+  deadline = g_get_monotonic_time () + G_USEC_PER_SEC;
+  while (g_atomic_int_get (&call.runs) == 0 &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (1000);
+  }
+  runs_before_write = g_atomic_int_get (&call.runs);
+  g_assert_false (g_atomic_int_get (&call.finished));
+
+  g_assert_cmpint (write (call.fds[1], "xy", 2), ==, 2);
+  while (!g_atomic_int_get (&call.finished))
+    g_usleep (1000);
+  g_assert_cmpint (call.result, ==, 1);
+  g_assert_cmpint (call.byte, ==, 'x');
+  g_assert_cmpint (read (call.fds[0], &rest, 1), ==, 1);
+  g_assert_cmpint (rest, ==, 'y');
+  g_assert_cmpint (g_atomic_int_get (&call.runs), ==, 1);
+  g_assert_cmpint (runs_before_write, ==, 1);
+  g_assert_cmpint (g_atomic_int_get (&restart_signals), ==, 1);
+
+  g_atomic_int_set (&call.released, TRUE);
+  g_thread_join (thread);
+
+  g_assert_cmpint (sigaction (SIGUSR2, &previous_action, NULL), ==, 0);
+  close (call.fds[0]);
+  close (call.fds[1]);
+}
+
+static gpointer
+perform_restartable_read (gpointer data)
+{
+  RestartableRead * self = data;
+
+  self->handle = pthread_self ();
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  self->result = read (self->fds[0], &self->byte, 1);
+  g_atomic_int_set (&self->finished, TRUE);
+
+  while (!g_atomic_int_get (&self->released))
+    g_usleep (1000);
+
+  return NULL;
+}
+
+static void
+await_waiting_thread (GumThreadId thread_id)
+{
+  GumThreadDetails target;
+  gint64 deadline;
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  do
+  {
+    g_usleep (1000);
+    target.id = thread_id;
+    target.state = GUM_THREAD_RUNNING;
+    gum_process_enumerate_threads (check_thread_waiting, &target,
+        GUM_THREAD_FLAGS_STATE);
+  }
+  while (target.state != GUM_THREAD_WAITING &&
+      g_get_monotonic_time () < deadline);
+  g_assert_cmpint (target.state, ==, GUM_THREAD_WAITING);
+}
+
+static gboolean
+check_thread_waiting (const GumThreadDetails * details,
+                      gpointer user_data)
+{
+  GumThreadDetails * target = user_data;
+
+  if (details->id != target->id)
+    return TRUE;
+
+  target->state = details->state;
+  return FALSE;
+}
+
+static void
+count_restart_signal (int sig)
+{
+  g_atomic_int_inc (&restart_signals);
+}
+
+#endif
 
 #ifdef HAVE_LINUX
 

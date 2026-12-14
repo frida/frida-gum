@@ -504,6 +504,11 @@ static void gum_call_probe_unref (GumCallProbe * probe);
 
 static void gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
     GumStalkerRunOnThreadFunc func, gpointer data);
+#ifndef HAVE_LINUX
+static void gum_exec_ctx_write_run_restart (GumExecCtx * ctx,
+    gconstpointer restart, gconstpointer body, GumX86Writer * cw);
+static void gum_exec_ctx_rewind_run (GumExecCtx * ctx);
+#endif
 static void gum_run_hijack_init (GumRunHijack * hijack, GumExecCtx * ctx);
 static void gum_run_hijack_release_holds (GumRunHijack * hijack);
 static void gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
@@ -2694,9 +2699,11 @@ gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
 {
   GumStalker * stalker = ctx->stalker;
   GumX86Writer cw;
+  gconstpointer body;
 
   _gum_stalker_thaw (stalker, ctx->thunks, stalker->thunks_size);
   gum_x86_writer_init (&cw, ctx->infect_thunk);
+  body = cw.code + 1;
 
 #ifdef HAVE_LINUX
   /*
@@ -2706,10 +2713,14 @@ gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
    */
   gum_x86_writer_put_nop_padding (&cw, MAX (sizeof (gum_int80_code),
       sizeof (gum_syscall_code)));
+#else
+  gum_exec_ctx_write_run_restart (ctx, cw.code + 2, body, &cw);
 #endif
 
   ctx->infect_body = GUM_ADDRESS (gum_x86_writer_cur (&cw));
   gum_exec_ctx_write_unattached_prolog (ctx, &cw);
+
+  gum_x86_writer_put_label (&cw, body);
   gum_x86_writer_put_call_address_with_aligned_arguments (&cw, GUM_CALL_CAPI,
       GUM_ADDRESS (func), 2,
       GUM_ARG_ADDRESS, GUM_ADDRESS (&ctx->interrupted_context),
@@ -2730,6 +2741,33 @@ gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
   _gum_stalker_freeze (stalker, cw.base, gum_x86_writer_offset (&cw));
   gum_x86_writer_clear (&cw);
 }
+
+#ifndef HAVE_LINUX
+
+static void
+gum_exec_ctx_write_run_restart (GumExecCtx * ctx,
+                                gconstpointer restart,
+                                gconstpointer body,
+                                GumX86Writer * cw)
+{
+  gum_x86_writer_put_label (cw, restart);
+  gum_exec_ctx_write_unattached_prolog (ctx, cw);
+  gum_x86_writer_put_call_address_with_aligned_arguments (cw, GUM_CALL_CAPI,
+      GUM_ADDRESS (gum_exec_ctx_rewind_run), 1,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (ctx));
+  gum_x86_writer_put_jmp_near_label (cw, body);
+
+  gum_x86_writer_put_jmp_short_label (cw, restart);
+}
+
+static void
+gum_exec_ctx_rewind_run (GumExecCtx * ctx)
+{
+  ctx->departure_target =
+      (guint8 *) ctx->departure_target - GUM_SYSTEM_CALL_RESTART_SIZE;
+}
+
+#endif
 
 static void
 gum_run_hijack_init (GumRunHijack * hijack,
