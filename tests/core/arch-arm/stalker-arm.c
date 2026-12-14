@@ -16489,6 +16489,9 @@ TESTCASE (unfollow_should_not_target_run_on_thread_in_progress)
   BlockingRun run;
   guint i;
 
+  if (!check_thread_modification_support ())
+    return;
+
   start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
 
   gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
@@ -16517,6 +16520,9 @@ TESTCASE (unfollow_should_cancel_follow_queued_behind_run_on_thread)
   volatile gint n_blocks;
   GumStalkerTransformer * transformer;
   guint i;
+
+  if (!check_thread_modification_support ())
+    return;
 
   start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
 
@@ -16548,6 +16554,9 @@ TESTCASE (unfollow_should_leave_lone_run_on_thread_alone)
   GThread * thread;
   BlockingRun run;
 
+  if (!check_thread_modification_support ())
+    return;
+
   start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
 
   blocking_run_init (&run);
@@ -16569,6 +16578,9 @@ TESTCASE (unfollow_should_not_target_pending_run_on_thread)
   GThread * thread;
   volatile gint runs;
   guint i;
+
+  if (!check_thread_modification_support ())
+    return;
 
   start_looping_thread (&loop, TEST_WAIT_CONDITION, &thread);
 
@@ -16598,6 +16610,9 @@ TESTCASE (unfollow_should_cancel_follow_queued_behind_pending_run)
   GumStalkerTransformer * transformer;
   gint n;
   guint i;
+
+  if (!check_thread_modification_support ())
+    return;
 
   start_looping_thread (&loop, TEST_WAIT_CONDITION, &thread);
 
@@ -16629,6 +16644,9 @@ TESTCASE (unfollow_should_leave_lone_pending_run_alone)
   WaitLoop loop;
   GThread * thread;
   volatile gint runs;
+
+  if (!check_thread_modification_support ())
+    return;
 
   start_looping_thread (&loop, TEST_WAIT_CONDITION, &thread);
 
@@ -16772,6 +16790,9 @@ TESTCASE (run_on_thread_should_keep_follow_attached)
   gint n;
   guint i;
   gint64 deadline;
+
+  if (!check_thread_modification_support ())
+    return;
 
   wait_loop_init (&loop, TEST_WAIT_NONE);
   thread = g_thread_new ("stalker-test-loop", run_wait_loop, &loop);
