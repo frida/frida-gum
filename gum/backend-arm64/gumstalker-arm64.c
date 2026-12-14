@@ -2513,13 +2513,13 @@ gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
 {
   GumRunHijack * hijack = user_data;
   GumExecCtx * ctx = hijack->ctx;
-  gconstpointer pc;
+  gconstpointer pc, sp;
   gpointer tail;
 
   pc = GSIZE_TO_POINTER (gum_strip_code_address (cpu_context->pc));
+  sp = GSIZE_TO_POINTER (gum_strip_code_address (cpu_context->sp));
 
-  if (gum_run_hijack_is_busy (hijack, pc,
-      GSIZE_TO_POINTER (cpu_context->sp)))
+  if (gum_run_hijack_is_busy (hijack, pc, sp))
     return;
 
   tail = gum_exec_ctx_obtain_run_tail (ctx, hijack, cpu_context, pc);
