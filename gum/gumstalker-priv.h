@@ -82,6 +82,9 @@ struct _GumStalkerCacheSpanDetails
 
 G_GNUC_INTERNAL gboolean _gum_stalker_run_on_thread (GumStalker * self,
     GumThreadId thread_id, GumStalkerRunOnThreadFunc func, gpointer data);
+G_GNUC_INTERNAL void _gum_stalker_back_off_run_retry (gint64 started);
+G_GNUC_INTERNAL gboolean _gum_stalker_run_retry_has_expired (gint64 started,
+    guint attempts);
 G_GNUC_INTERNAL GumStalkerTransformer * _gum_stalker_get_current_transformer (
     void);
 G_GNUC_INTERNAL GumStalkerTransformer *
