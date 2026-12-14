@@ -6579,7 +6579,7 @@ summon_code_init (SummonCode * self,
       GUM_ARG_ADDRESS, GUM_ADDRESS (&summon_read_count),
       GUM_ARG_ADDRESS, GUM_ADDRESS (NULL));
 #elif defined (HAVE_LINUX)
-  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_W0, ARM64_REG_X19,
+  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X0, ARM64_REG_X19,
       G_STRUCT_OFFSET (SummonSpinner, read_source));
   gum_arm64_writer_put_ldr_reg_address (&cw, ARM64_REG_X1,
       GUM_ADDRESS (&summon_read_buffer));
@@ -6587,7 +6587,7 @@ summon_code_init (SummonCode * self,
   gum_arm64_writer_put_ldr_reg_u64 (&cw, ARM64_REG_X8, __NR_read);
   gum_arm64_writer_put_svc_imm (&cw, 0);
 #else
-  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_W0, ARM64_REG_X19,
+  gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_X0, ARM64_REG_X19,
       G_STRUCT_OFFSET (SummonSpinner, read_source));
   gum_arm64_writer_put_call_address_with_arguments (&cw,
       GUM_ADDRESS (read), 3,
