@@ -494,7 +494,7 @@ gum_cache_load_apply_fixup (GumCacheLoad * self,
 
     if (fixup->form == GUM_CACHED_FIXUP_FORM_SIGNED_SLOT)
       value = gum_sign_code_address (value);
-    slot = GSIZE_TO_LE (value);
+    slot = value;
     memcpy (field, &slot, sizeof (slot));
 
     return TRUE;
