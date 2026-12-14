@@ -6577,7 +6577,7 @@ summon_code_init (SummonCode * self,
   gum_arm64_writer_put_ldr_reg_reg_offset (&cw, ARM64_REG_W0, ARM64_REG_X19,
       G_STRUCT_OFFSET (SummonSpinner, read_source));
   gum_arm64_writer_put_call_address_with_arguments (&cw,
-      GUM_ADDRESS (gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (read))), 3,
+      GUM_ADDRESS (read), 3,
       GUM_ARG_REGISTER, ARM64_REG_X0,
       GUM_ARG_ADDRESS, GUM_ADDRESS (&summon_read_buffer),
       GUM_ARG_ADDRESS, GUM_ADDRESS (1));
