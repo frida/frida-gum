@@ -1805,8 +1805,9 @@ gum_stalker_infect (GumThreadId thread_id,
   }
 
   /*
-   * In case the thread is in a Linux system call we should allow it to be
-   * restarted by bringing along the syscall instruction.
+   * In case the thread is blocked in a system call that the kernel restarts
+   * by moving PC back after we have redirected it, we bring along the syscall
+   * instruction so the call is restarted before we enter the infect body.
    */
   if (GPOINTER_TO_SIZE (pc) % self->page_size >= max_syscall_size ||
       (gum_memory_query_protection (pc - max_syscall_size, &prot) &&
