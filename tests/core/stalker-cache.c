@@ -10191,7 +10191,7 @@ cache_image_view_find_stub_literal (const CacheImageView * self,
 
   memcpy (&distance, self->code + stub + 24, sizeof (distance));
 
-  return stub + 12 + GUINT32_FROM_LE (distance);
+  return stub + 12 + distance;
 #endif
 }
 

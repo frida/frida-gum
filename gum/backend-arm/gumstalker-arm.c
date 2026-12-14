@@ -276,33 +276,33 @@ static const arm_reg gum_scratch_regs[GUM_SCRATCH_REG_COUNT] = {
 };
 
 static const guint32 gum_cache_image_far_link_stub[] = {
-  0xe59f3010, /* ldr r3, [pc, #16] */
-  0xe08f3003, /* add r3, pc, r3    */
-  0xe5933000, /* ldr r3, [r3]      */
-  0xe5933000, /* ldr r3, [r3]      */
-  0xe1a00000, /* nop               */
-  0xe12fff13, /* bx r3             */
-  0x00000000, /* literal offset    */
-  0x00000000, /* padding           */
+  GUINT32_TO_LE (0xe59f3010), /* ldr r3, [pc, #16] */
+  GUINT32_TO_LE (0xe08f3003), /* add r3, pc, r3    */
+  GUINT32_TO_LE (0xe5933000), /* ldr r3, [r3]      */
+  GUINT32_TO_LE (0xe5933000), /* ldr r3, [r3]      */
+  GUINT32_TO_LE (0xe1a00000), /* nop               */
+  GUINT32_TO_LE (0xe12fff13), /* bx r3             */
+  0x00000000,                 /* literal offset    */
+  0x00000000,                 /* padding           */
 };
 
 static const guint32 gum_cache_image_late_link_stub[] = {
-  0xe59f3010, /* ldr r3, [pc, #16]       */
-  0xe08f3003, /* add r3, pc, r3          */
-  0xe5933000, /* ldr r3, [r3]            */
-  0xe16f3f13, /* clz r3, r3              */
-  0xe1a032a3, /* lsr r3, r3, #5          */
-  0xe08ff203, /* add pc, pc, r3, lsl #4  */
-  0x00000000, /* cell offset             */
-  0xe59f3014, /* ldr r3, [pc, #20]       */
-  0xe08f3003, /* add r3, pc, r3          */
-  0xe5933000, /* ldr r3, [r3]            */
-  0xe12fff13, /* bx r3                   */
-  0xe59f3008, /* ldr r3, [pc, #8]        */
-  0xe08f3003, /* add r3, pc, r3          */
-  0xe12fff13, /* bx r3                   */
-  0x00000000, /* cell offset             */
-  0x00000000, /* miss offset             */
+  GUINT32_TO_LE (0xe59f3010), /* ldr r3, [pc, #16]       */
+  GUINT32_TO_LE (0xe08f3003), /* add r3, pc, r3          */
+  GUINT32_TO_LE (0xe5933000), /* ldr r3, [r3]            */
+  GUINT32_TO_LE (0xe16f3f13), /* clz r3, r3              */
+  GUINT32_TO_LE (0xe1a032a3), /* lsr r3, r3, #5          */
+  GUINT32_TO_LE (0xe08ff203), /* add pc, pc, r3, lsl #4  */
+  0x00000000,                 /* cell offset             */
+  GUINT32_TO_LE (0xe59f3014), /* ldr r3, [pc, #20]       */
+  GUINT32_TO_LE (0xe08f3003), /* add r3, pc, r3          */
+  GUINT32_TO_LE (0xe5933000), /* ldr r3, [r3]            */
+  GUINT32_TO_LE (0xe12fff13), /* bx r3                   */
+  GUINT32_TO_LE (0xe59f3008), /* ldr r3, [pc, #8]        */
+  GUINT32_TO_LE (0xe08f3003), /* add r3, pc, r3          */
+  GUINT32_TO_LE (0xe12fff13), /* bx r3                   */
+  0x00000000,                 /* cell offset             */
+  0x00000000,                 /* miss offset             */
 };
 
 struct _GumExecCtxFrame
@@ -8572,7 +8572,7 @@ GumAddress
 _gum_stalker_decode_jump (guint32 value,
                           GumAddress field)
 {
-  return GUINT32_FROM_LE (value);
+  return value;
 }
 
 gboolean
@@ -8980,7 +8980,7 @@ gum_put_pc_relative_word (guint8 * code,
                           gsize base,
                           GumAddress target)
 {
-  const guint32 word = GUINT32_TO_LE ((guint32) (target - (pc + base)));
+  const guint32 word = target - (pc + base);
 
   memcpy (code + offset, &word, sizeof (word));
 }
