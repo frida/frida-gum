@@ -189,6 +189,7 @@ enum _GumRunHijackOutcome
 struct _GumRunHijack
 {
   GumExecCtx * ctx;
+  GumExecCtx * follow_ctx;
   GArray * neighbors;
   GPtrArray * stores;
   gboolean may_fall_back;
@@ -499,6 +500,8 @@ static void gum_release_run_snapshot (GumStalker * stalker,
     GArray * neighbors, GPtrArray * stores);
 static void gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
+static gboolean gum_run_hijack_is_busy (GumRunHijack * hijack,
+    gconstpointer pc, gconstpointer sp);
 static gpointer gum_exec_ctx_obtain_run_tail (GumExecCtx * ctx,
     GumRunHijack * hijack, const GumCpuContext * cpu_context,
     gconstpointer pc);
@@ -2405,6 +2408,7 @@ gum_run_hijack_init (GumRunHijack * hijack,
   GSList * cur;
 
   hijack->ctx = ctx;
+  hijack->follow_ctx = NULL;
   hijack->neighbors = g_array_new (FALSE, FALSE, sizeof (GumRunNeighbor));
   hijack->stores = g_ptr_array_new ();
   hijack->may_fall_back = FALSE;
@@ -2422,6 +2426,17 @@ gum_run_hijack_init (GumRunHijack * hijack,
       continue;
 
     other->run_holds++;
+
+    if (other->purpose == GUM_EXEC_CTX_FOR_FOLLOW)
+    {
+      gint state = g_atomic_int_get (&other->state);
+
+      if (state == GUM_EXEC_CTX_ACTIVE ||
+          state == GUM_EXEC_CTX_UNFOLLOW_PENDING)
+      {
+        hijack->follow_ctx = other;
+      }
+    }
 
     neighbor.ctx = other;
     neighbor.thunks = other->thunks;
@@ -2489,6 +2504,10 @@ gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
 
   pc = GSIZE_TO_POINTER (gum_strip_code_address (cpu_context->pc));
 
+  if (gum_run_hijack_is_busy (hijack, pc,
+      GSIZE_TO_POINTER (cpu_context->sp)))
+    return;
+
   tail = gum_exec_ctx_obtain_run_tail (ctx, hijack, cpu_context, pc);
   if (tail == NULL)
     return;
@@ -2502,6 +2521,21 @@ gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
   cpu_context->pc = ctx->infect_body;
 
   hijack->outcome = GUM_RUN_HIJACKED;
+}
+
+static gboolean
+gum_run_hijack_is_busy (GumRunHijack * hijack,
+                        gconstpointer pc,
+                        gconstpointer sp)
+{
+  GumExecCtx * follow_ctx = hijack->follow_ctx;
+  GumStalker * stalker = hijack->ctx->stalker;
+
+  return follow_ctx != NULL &&
+      gum_is_within (follow_ctx->stack_base, GUM_STALKER_STACK_SIZE, sp) &&
+      !_gum_code_store_contains (follow_ctx->store, pc) &&
+      !gum_is_within (follow_ctx->thunks, stalker->thunks_size, pc) &&
+      !gum_is_within (gum_departure_gate, stalker->page_size, pc);
 }
 
 static gpointer
