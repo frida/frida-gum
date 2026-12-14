@@ -729,9 +729,9 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
       guint8 bytes[4];
     } i32;
     gint32 distance;
-    guint64 * return_address_placeholder = NULL;
+    guint8 * return_address_placeholder = NULL;
     guint return_address_reference = 0;
-    gint32 * return_address_disp = NULL;
+    guint8 * return_address_disp = NULL;
 
     gum_memcpy (i32.bytes, insn->bytes + insn->size - sizeof (gint32),
         sizeof (i32.bytes));
@@ -745,13 +745,12 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
         const guint8 lea_rax_rip[] = { 0x48, 0x8d, 0x05, 0, 0, 0, 0 };
 
         gum_x86_writer_put_bytes (cw, lea_rax_rip, sizeof (lea_rax_rip));
-        return_address_disp = (gint32 *) (cw->code - sizeof (gint32));
+        return_address_disp = cw->code - sizeof (gint32);
       }
       else
       {
         gum_x86_writer_put_mov_reg_address (cw, GUM_X86_RAX, 0);
-        return_address_placeholder =
-            (guint64 *) (cw->code - sizeof (guint64));
+        return_address_placeholder = cw->code - sizeof (guint64);
         if (cw->reference_log != NULL)
           return_address_reference = cw->reference_log->length - 1;
       }
@@ -768,15 +767,19 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
     if (return_address_disp != NULL)
     {
       const GumAddress lea_end = cw->pc - (cw->code -
-          ((guint8 *) return_address_disp + sizeof (gint32)));
+          (return_address_disp + sizeof (gint32)));
 
-      *return_address_disp = GINT32_TO_LE ((gint32) (cw->pc - lea_end));
+      i32.value = GINT32_TO_LE ((gint32) (cw->pc - lea_end));
+      gum_memcpy (return_address_disp, i32.bytes, sizeof (i32.bytes));
       gum_x86_relocator_log_reference (cw, GUM_X86_REFERENCE_PC_RELATIVE,
           lea_end - sizeof (gint32), lea_end, cw->pc);
     }
     else if (return_address_placeholder != NULL)
     {
-      *return_address_placeholder = cw->pc;
+      guint64 return_address = GUINT64_TO_LE (cw->pc);
+
+      gum_memcpy (return_address_placeholder, &return_address,
+          sizeof (return_address));
 
       if (cw->reference_log != NULL)
       {
