@@ -467,10 +467,15 @@ TESTCASE (scratch_reg_may_be_written_before_read)
     GUINT32_TO_LE (0xd503201f), /* nop            */
     GUINT32_TO_LE (0xd65f03c0)  /* ret            */
   };
+  GumMemoryRange code_range;
   arm64_reg scratch_reg = ARM64_REG_INVALID;
 
-  g_assert_true (gum_arm64_relocator_can_relocate (input, 16,
-      GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED, NULL, &scratch_reg));
+  code_range.base_address = GUM_ADDRESS (input);
+  code_range.size = sizeof (input);
+
+  g_assert_true (gum_arm64_relocator_can_relocate_within (input,
+      GUM_ADDRESS (input), 16, GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED,
+      &code_range, NULL, &scratch_reg));
 
   g_assert_cmpint (scratch_reg, ==, ARM64_REG_X16);
 }
@@ -487,10 +492,15 @@ TESTCASE (scratch_reg_may_be_outside_the_ip_registers)
     GUINT32_TO_LE (0xd503201f), /* nop              */
     GUINT32_TO_LE (0xd65f03c0)  /* ret              */
   };
+  GumMemoryRange code_range;
   arm64_reg scratch_reg = ARM64_REG_INVALID;
 
-  g_assert_true (gum_arm64_relocator_can_relocate (input, 16,
-      GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED, NULL, &scratch_reg));
+  code_range.base_address = GUM_ADDRESS (input);
+  code_range.size = sizeof (input);
+
+  g_assert_true (gum_arm64_relocator_can_relocate_within (input,
+      GUM_ADDRESS (input), 16, GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED,
+      &code_range, NULL, &scratch_reg));
 
   g_assert_cmpint (scratch_reg, ==, ARM64_REG_X9);
 }
@@ -507,10 +517,15 @@ TESTCASE (scratch_reg_outside_the_ip_registers_must_be_dead)
     GUINT32_TO_LE (0xd503201f), /* nop              */
     GUINT32_TO_LE (0xd65f03c0)  /* ret              */
   };
+  GumMemoryRange code_range;
   arm64_reg scratch_reg = ARM64_REG_INVALID;
 
-  g_assert_true (gum_arm64_relocator_can_relocate (input, 16,
-      GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED, NULL, &scratch_reg));
+  code_range.base_address = GUM_ADDRESS (input);
+  code_range.size = sizeof (input);
+
+  g_assert_true (gum_arm64_relocator_can_relocate_within (input,
+      GUM_ADDRESS (input), 16, GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED,
+      &code_range, NULL, &scratch_reg));
 
   g_assert_cmpint (scratch_reg, ==, ARM64_REG_INVALID);
 }
@@ -525,10 +540,15 @@ TESTCASE (scratch_reg_must_not_be_an_argument_register)
     GUINT32_TO_LE (0xd503201f), /* nop               */
     GUINT32_TO_LE (0xd65f03c0)  /* ret               */
   };
+  GumMemoryRange code_range;
   arm64_reg scratch_reg = ARM64_REG_INVALID;
 
-  g_assert_true (gum_arm64_relocator_can_relocate (input, 16,
-      GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED, NULL, &scratch_reg));
+  code_range.base_address = GUM_ADDRESS (input);
+  code_range.size = sizeof (input);
+
+  g_assert_true (gum_arm64_relocator_can_relocate_within (input,
+      GUM_ADDRESS (input), 16, GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED,
+      &code_range, NULL, &scratch_reg));
 
   g_assert_cmpint (scratch_reg, ==, ARM64_REG_X19);
 }
@@ -545,10 +565,15 @@ TESTCASE (scratch_reg_is_not_freed_by_compare)
     GUINT32_TO_LE (0xd503201f), /* nop              */
     GUINT32_TO_LE (0xd65f03c0)  /* ret              */
   };
+  GumMemoryRange code_range;
   arm64_reg scratch_reg = ARM64_REG_INVALID;
 
-  g_assert_true (gum_arm64_relocator_can_relocate (input, 16,
-      GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED, NULL, &scratch_reg));
+  code_range.base_address = GUM_ADDRESS (input);
+  code_range.size = sizeof (input);
+
+  g_assert_true (gum_arm64_relocator_can_relocate_within (input,
+      GUM_ADDRESS (input), 16, GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED,
+      &code_range, NULL, &scratch_reg));
 
   g_assert_cmpint (scratch_reg, !=, ARM64_REG_X9);
 }
@@ -597,10 +622,15 @@ TESTCASE (exits_may_use_different_regs)
     GUINT32_TO_LE (0xd2800008), /* mov x8, #0             */
     GUINT32_TO_LE (0xd65f03c0)  /* ret                    */
   };
+  GumMemoryRange code_range;
   arm64_reg scratch_reg = ARM64_REG_INVALID;
 
-  g_assert_true (gum_arm64_relocator_can_relocate (input, 16,
-      GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED, NULL, &scratch_reg));
+  code_range.base_address = GUM_ADDRESS (input);
+  code_range.size = sizeof (input);
+
+  g_assert_true (gum_arm64_relocator_can_relocate_within (input,
+      GUM_ADDRESS (input), 16, GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED,
+      &code_range, NULL, &scratch_reg));
 
   g_assert_cmpint (scratch_reg, ==, ARM64_REG_X16);
 }
@@ -615,10 +645,15 @@ TESTCASE (relocation_may_extend_to_avoid_jumping_back)
     GUINT32_TO_LE (0xd71f0a11), /* braa x16, x17            */
     GUINT32_TO_LE (0xd503201f)  /* nop                      */
   };
+  GumMemoryRange code_range;
   arm64_reg scratch_reg = ARM64_REG_INVALID;
 
-  g_assert_true (gum_arm64_relocator_can_relocate (input, 16,
-      GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED, NULL, &scratch_reg));
+  code_range.base_address = GUM_ADDRESS (input);
+  code_range.size = sizeof (input);
+
+  g_assert_true (gum_arm64_relocator_can_relocate_within (input,
+      GUM_ADDRESS (input), 16, GUM_SCENARIO_OFFLINE, GUM_RELOCATION_CHECKED,
+      &code_range, NULL, &scratch_reg));
 
   g_assert_cmpint (scratch_reg, ==, ARM64_REG_X16);
 }
