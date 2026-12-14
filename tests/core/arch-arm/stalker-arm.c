@@ -10254,7 +10254,8 @@ put_n_callouts (GumStalkerIterator * iterator,
 
   for (i = 0; gum_stalker_iterator_next (iterator, &insn); i++)
   {
-    if (i == 0 && insn->address == (GPOINTER_TO_SIZE (ctx->target_function) & ~1))
+    if (i == 0 &&
+        insn->address == (GPOINTER_TO_SIZE (ctx->target_function) & ~1))
     {
       guint callout_index;
 
