@@ -75,6 +75,13 @@
 #  ifndef __NR_memfd_create
 #   define __NR_memfd_create 385
 #  endif
+# elif defined (HAVE_ARM64)
+#  ifndef __NR_utimensat
+#   define __NR_utimensat 88
+#  endif
+#  ifndef __NR_memfd_create
+#   define __NR_memfd_create 279
+#  endif
 # endif
 #endif
 #ifdef HAVE_FREEBSD
