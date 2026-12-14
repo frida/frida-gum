@@ -68,7 +68,6 @@
 #define GUM_PRIVATE_CODE_RANGE_SIZE (32 * 1024 * 1024)
 #define GUM_EXEC_BLOCK_MIN_CAPACITY 2048
 #define GUM_TAIL_SIZE               32
-#define GUM_RUN_MAX_ATTEMPTS        100
 
 #define GUM_EXEC_CTX_CELL           0
 #define GUM_EXEC_CTX_CELL_SPILL     1
@@ -2288,7 +2287,8 @@ _gum_stalker_run_on_thread (GumStalker * self,
 {
   GumExecCtx * ctx;
   gboolean may_fall_back;
-  guint attempt;
+  gint64 started;
+  guint attempts;
 
   ctx = gum_stalker_create_exec_ctx (self, thread_id,
       GUM_EXEC_CTX_FOR_RUN_ON_THREAD, NULL, NULL);
@@ -2296,7 +2296,9 @@ _gum_stalker_run_on_thread (GumStalker * self,
 
   may_fall_back = self->code_write_mode == GUM_CODE_WRITE_WHILE_THAWED;
 
-  for (attempt = 0; attempt != GUM_RUN_MAX_ATTEMPTS; attempt++)
+  started = g_get_monotonic_time ();
+  attempts = 0;
+  do
   {
     GumRunHijack hijack;
     gboolean modified;
@@ -2335,9 +2337,10 @@ _gum_stalker_run_on_thread (GumStalker * self,
     }
     else
     {
-      g_usleep (G_USEC_PER_SEC / 1000);
+      _gum_stalker_back_off_run_retry (started);
     }
   }
+  while (!_gum_stalker_run_retry_has_expired (started, ++attempts));
 
   gum_stalker_destroy_exec_ctx (self, ctx);
 
