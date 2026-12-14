@@ -11,6 +11,7 @@
 #define GUM_INDIRECT_JUMP_STUB_MAX_INSNS 5
 #define GUM_ZR_OR_SP 31
 
+static guint32 gum_read_insn (const guint32 * code);
 static gboolean gum_is_bl_imm (guint32 insn);
 static gboolean gum_is_bti (guint32 insn);
 static gboolean gum_is_adrp_to_general_register (guint32 insn);
@@ -38,7 +39,7 @@ gum_arm64_reader_find_next_bl_target (gconstpointer address)
 
   do
   {
-    guint32 insn = *cursor;
+    guint32 insn = gum_read_insn (cursor);
 
     if (gum_is_bl_imm (insn))
     {
@@ -86,32 +87,33 @@ gum_arm64_reader_try_get_indirect_jump_target (gconstpointer address)
   guint base_reg, target_reg;
   GumAddress slot;
 
-  if (gum_is_bti (*code))
+  if (gum_is_bti (gum_read_insn (code)))
     code++;
 
-  if (!gum_is_adrp_to_general_register (*code))
+  if (!gum_is_adrp_to_general_register (gum_read_insn (code)))
     return NULL;
-  base_reg = gum_decode_rd (*code);
-  slot = gum_decode_adrp_page (*code, GUM_ADDRESS (code));
+  base_reg = gum_decode_rd (gum_read_insn (code));
+  slot = gum_decode_adrp_page (gum_read_insn (code), GUM_ADDRESS (code));
   code++;
 
-  if (gum_is_add_imm_to_self (*code, base_reg))
+  if (gum_is_add_imm_to_self (gum_read_insn (code), base_reg))
   {
-    slot += gum_decode_add_imm (*code);
+    slot += gum_decode_add_imm (gum_read_insn (code));
     code++;
   }
 
-  if (!gum_is_ldr_x_from_base (*code, base_reg))
+  if (!gum_is_ldr_x_from_base (gum_read_insn (code), base_reg))
     return NULL;
-  target_reg = gum_decode_rt (*code);
-  slot += gum_decode_ldr_x_offset (*code);
+  target_reg = gum_decode_rt (gum_read_insn (code));
+  slot += gum_decode_ldr_x_offset (gum_read_insn (code));
   code++;
 
-  if (gum_is_add_imm_to_self (*code, base_reg))
+  if (gum_is_add_imm_to_self (gum_read_insn (code), base_reg))
     code++;
 
   if (code == code_end ||
-      !gum_is_indirect_jump_through (*code, target_reg, base_reg))
+      !gum_is_indirect_jump_through (gum_read_insn (code), target_reg,
+          base_reg))
   {
     return NULL;
   }
@@ -134,6 +136,12 @@ gum_arm64_reader_disassemble_instruction_at (gconstpointer address)
   cs_close (&capstone);
 
   return insn;
+}
+
+static guint32
+gum_read_insn (const guint32 * code)
+{
+  return GUINT32_FROM_LE (*code);
 }
 
 static gboolean
