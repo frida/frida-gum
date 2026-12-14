@@ -544,8 +544,10 @@ TESTLIST_BEGIN (script)
     TESTENTRY (native_transform_can_trigger_listener)
     TESTENTRY (callout_can_trigger_listener_of_other_script)
     TESTENTRY (follow_with_default_transform_can_be_cached)
+#if defined (HAVE_CFABRIC) || defined (HAVE_TINYCC)
     TESTENTRY (follow_with_cmodule_transform_can_be_cached)
     TESTENTRY (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
+#endif
     TESTENTRY (follow_with_js_transform_without_cache_is_not_cached)
     TESTENTRY (follow_with_js_transform_can_be_cached)
     TESTENTRY (follow_with_js_transform_can_mark_blocks_uncacheable)
@@ -568,7 +570,9 @@ TESTLIST_BEGIN (script)
     TESTENTRY (follow_with_js_transform_can_pass_data_to_callout_when_cached)
     TESTENTRY (follow_with_js_transform_rebases_pointers_in_callout_data)
     TESTENTRY (follow_with_js_transform_tracks_modules_in_callout_data)
+#if defined (HAVE_CFABRIC) || defined (HAVE_TINYCC)
     TESTENTRY (follow_with_js_transform_keeps_callout_data_from_restore)
+#endif
     TESTENTRY (follow_with_js_transform_keeps_data_of_many_callouts)
     TESTENTRY (follow_with_js_transform_keeps_callout_data_across_slabs)
     TESTENTRY (follow_with_js_transform_limits_callout_data_per_instruction)
@@ -7301,6 +7305,8 @@ TESTCASE (follow_with_default_transform_can_be_cached)
   cache_workload_finalize (&workload);
 }
 
+#if defined (HAVE_CFABRIC) || defined (HAVE_TINYCC)
+
 TESTCASE (follow_with_cmodule_transform_can_be_cached)
 {
   TestCacheWorkload workload;
@@ -7388,6 +7394,8 @@ TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
 
   cache_workload_finalize (&workload);
 }
+
+#endif
 
 #define CACHE_JS_SAVING_CALLOUT_CODE \
     "const workloadModule = Process.getModuleByAddress(entry);" \
@@ -8285,6 +8293,8 @@ TESTCASE (follow_with_js_transform_tracks_modules_in_callout_data)
   cache_workload_finalize (&workload);
 }
 
+#if defined (HAVE_CFABRIC) || defined (HAVE_TINYCC)
+
 TESTCASE (follow_with_js_transform_keeps_callout_data_from_restore)
 {
   TestCacheWorkload workload;
@@ -8348,6 +8358,8 @@ TESTCASE (follow_with_js_transform_keeps_callout_data_from_restore)
 
   cache_workload_finalize (&workload);
 }
+
+#endif
 
 TESTCASE (follow_with_js_transform_keeps_data_of_many_callouts)
 {
