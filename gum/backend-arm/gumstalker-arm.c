@@ -11289,14 +11289,12 @@ gum_exec_ctx_put_kuser_stubs (GumExecCtx * ctx,
   gconstpointer miss = cw->code + 1;
   guint i;
 
-  for (i = 0; i != G_N_ELEMENTS (gum_kuser_helpers); i++)
-  {
-    gum_arm_writer_put_instruction (cw, gum_kuser_helpers[i]);
-    gum_arm_writer_put_instruction (cw, 0);
-  }
+  gum_arm_writer_skip (cw,
+      G_N_ELEMENTS (gum_kuser_helpers) * sizeof (GumIcEntry));
 
   for (i = 0; i != G_N_ELEMENTS (gum_kuser_helpers); i++)
   {
+    entries[i].real_start = GSIZE_TO_POINTER (gum_kuser_helpers[i]);
     entries[i].code_start = GSIZE_TO_POINTER (cw->pc);
     gum_exec_ctx_put_kuser_stub (ctx, gum_kuser_helpers[i], miss, cw);
   }
