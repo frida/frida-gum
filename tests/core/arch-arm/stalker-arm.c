@@ -541,6 +541,7 @@ struct _FollowingQuery
 #define SENTINEL_N_CORE_REGS 14
 #define SENTINEL_N_SLOTS (SENTINEL_N_CORE_REGS + 4)
 #define SENTINEL_N_CANARIES 16
+#define SENTINEL_GE 0x50000
 #define SENTINEL_CANARY 0x5ca1ab1eU
 
 enum _SentinelFailure
@@ -576,6 +577,9 @@ struct _SentinelLoop
   guint32 canary;
 
   guint32 expected[SENTINEL_N_SLOTS];
+  guint32 ge;
+  void (* clobber_ge) (void);
+  volatile gint runs;
   guint8 * code;
   gsize code_size;
   gpointer entrypoint;
@@ -999,7 +1003,11 @@ static void query_following (const GumCpuContext * cpu_context,
     gpointer user_data);
 static void check_sentinels_across_runs (TestArmStalkerFixture * fixture,
     SentinelLoopKind kind);
-static void sentinel_loop_start (SentinelLoop * self, SentinelLoopKind kind);
+static gboolean check_ge_support (TestArmStalkerFixture * fixture);
+static void count_run_clobbering_ge (const GumCpuContext * cpu_context,
+    gpointer user_data);
+static void sentinel_loop_start (SentinelLoop * self, SentinelLoopKind kind,
+    guint32 ge);
 static void write_arm_sentinel_loop (SentinelLoop * self, GumArmWriter * cw);
 static void write_thumb_sentinel_loop (SentinelLoop * self,
     GumThumbWriter * cw);
@@ -16871,7 +16879,7 @@ TESTCASE (run_on_thread_should_preserve_it_block)
   if (!check_thumb2_support () || !check_thread_modification_support ())
     return;
 
-  sentinel_loop_start (&loop, SENTINEL_LOOP_THUMB_IT);
+  sentinel_loop_start (&loop, SENTINEL_LOOP_THUMB_IT, 0);
 
   runs = 0;
   for (i = 0; i != 300; i++)
@@ -16894,33 +16902,55 @@ TESTCASE (run_on_thread_should_preserve_it_block)
   sentinel_loop_stop (&loop);
 }
 
+TESTCODE (probe_ge,
+  0x0f, 0x08, 0xa0, 0xe3, /* mov r0, 0xf0000      */
+  0x00, 0xf0, 0x24, 0xe1, /* msr cpsr_s, r0       */
+  0x00, 0x00, 0x0f, 0xe1, /* mrs r0, cpsr         */
+  0x0f, 0x08, 0x00, 0xe2, /* and r0, r0, 0xf0000  */
+  0x00, 0x10, 0xa0, 0xe3, /* mov r1, 0            */
+  0x01, 0xf0, 0x24, 0xe1, /* msr cpsr_s, r1       */
+  0x1e, 0xff, 0x2f, 0xe1  /* bx lr                */
+);
+
+TESTCODE (clobber_ge,
+  0x00, 0x00, 0xa0, 0xe3, /* mov r0, 0            */
+  0x00, 0xf0, 0x24, 0xe1, /* msr cpsr_s, r0       */
+  0x1e, 0xff, 0x2f, 0xe1  /* bx lr                */
+);
+
 static void
 check_sentinels_across_runs (TestArmStalkerFixture * fixture,
                              SentinelLoopKind kind)
 {
   SentinelLoop loop;
-  volatile gint runs;
+  gboolean plant_ge;
   guint i;
   gint64 deadline;
 
   if (!check_thread_modification_support ())
     return;
 
-  sentinel_loop_start (&loop, kind);
+  plant_ge = kind == SENTINEL_LOOP_ARM && check_ge_support (fixture);
+
+  sentinel_loop_start (&loop, kind, plant_ge ? SENTINEL_GE : 0);
+  if (plant_ge)
+  {
+    loop.clobber_ge = GUM_POINTER_TO_FUNCPTR (void (*) (void),
+        DUP_TESTCODE (clobber_ge));
+  }
 
   gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
       GUM_EVENT_SINK (fixture->sink));
   sentinel_loop_await_progress (&loop);
 
-  runs = 0;
   for (i = 0; i != 300; i++)
   {
     g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
-        loop.thread_id, count_run, (gpointer) &runs));
+        loop.thread_id, count_run_clobbering_ge, &loop));
   }
   sentinel_loop_await_progress (&loop);
   g_assert_cmpuint (loop.failure, ==, SENTINEL_FAILURE_NONE);
-  g_assert_cmpint (runs, ==, 300);
+  g_assert_cmpint (loop.runs, ==, 300);
 
   gum_stalker_unfollow (fixture->stalker, loop.thread_id);
   deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
@@ -16934,14 +16964,39 @@ check_sentinels_across_runs (TestArmStalkerFixture * fixture,
   sentinel_loop_stop (&loop);
 }
 
+static gboolean
+check_ge_support (TestArmStalkerFixture * fixture)
+{
+  guint32 (* probe) (void);
+
+  probe = GUM_POINTER_TO_FUNCPTR (guint32 (*) (void),
+      DUP_TESTCODE (probe_ge));
+
+  return probe () == 0xf0000;
+}
+
+static void
+count_run_clobbering_ge (const GumCpuContext * cpu_context,
+                         gpointer user_data)
+{
+  SentinelLoop * loop = user_data;
+
+  if (loop->clobber_ge != NULL)
+    loop->clobber_ge ();
+
+  loop->runs++;
+}
+
 static void
 sentinel_loop_start (SentinelLoop * self,
-                     SentinelLoopKind kind)
+                     SentinelLoopKind kind,
+                     guint32 ge)
 {
   guint i;
 
   memset (self, 0, sizeof (SentinelLoop));
   self->canary = SENTINEL_CANARY;
+  self->ge = ge;
 
   self->expected[0] = GPOINTER_TO_SIZE (self);
   for (i = 1; i != SENTINEL_N_SLOTS; i++)
@@ -17011,6 +17066,12 @@ write_arm_sentinel_loop (SentinelLoop * self,
         -(gssize) (i * 4));
   }
 
+  if (self->ge != 0)
+  {
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R1, self->ge);
+    gum_arm_writer_put_instruction (cw, 0xe124f001); /* msr cpsr_s, r1 */
+  }
+
   for (i = 1; i != 13; i++)
   {
     gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R0 + i,
@@ -17062,6 +17123,15 @@ write_arm_sentinel_loop (SentinelLoop * self,
     gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R2, self->expected[i]);
     gum_arm_writer_put_instruction (cw, 0xe1510002); /* cmp r1, r2 */
     gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, register_failed);
+  }
+
+  if (self->ge != 0)
+  {
+    gum_arm_writer_put_instruction (cw, 0xe10f1000); /* mrs r1, cpsr */
+    gum_arm_writer_put_instruction (cw, 0xe201180f); /* and r1, r1, 0xf0000 */
+    gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R2, self->ge);
+    gum_arm_writer_put_instruction (cw, 0xe1510002); /* cmp r1, r2 */
+    gum_arm_writer_put_b_cond_label (cw, ARM_CC_NE, flags_failed);
   }
 
   gum_arm_writer_put_ldr_reg_address (cw, ARM_REG_R2, SENTINEL_CANARY);

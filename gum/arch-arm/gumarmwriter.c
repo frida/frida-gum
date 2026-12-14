@@ -1036,7 +1036,7 @@ gum_arm_writer_put_mov_cpsr_reg (GumArmWriter * self,
 
   gum_arm_reg_describe (reg, &ri);
 
-  gum_arm_writer_put_instruction (self, 0xe129f000 | ri.index);
+  gum_arm_writer_put_instruction (self, 0xe12df000 | ri.index);
 }
 
 void
