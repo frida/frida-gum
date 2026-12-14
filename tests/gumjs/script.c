@@ -8984,8 +8984,8 @@ cache_workload_init (TestCacheWorkload * self)
   path = g_build_filename (data_dir, CACHE_WORKLOAD_MODULE_FILENAME, NULL);
   module = gum_module_load (path, &error);
   g_assert_no_error (error);
-  self->compress = GSIZE_TO_POINTER (
-      gum_module_find_export_by_name (module, "stalker_workload_compress"));
+  self->compress = GSIZE_TO_POINTER (gum_strip_code_address (
+      gum_module_find_export_by_name (module, "stalker_workload_compress")));
   g_assert_nonnull (self->compress);
   g_object_unref (module);
   g_free (path);
