@@ -2141,7 +2141,7 @@ TESTCASE (callout_should_be_able_to_write_scratch_registers)
   guint64 regs_address;
   StalkerTestFunc func;
 
-  regs_address = GUINT64_TO_LE (GPOINTER_TO_SIZE (regs));
+  regs_address = GPOINTER_TO_SIZE (regs);
   memcpy (&code_template[20], &regs_address, sizeof (regs_address));
 
   func = (StalkerTestFunc) test_arm64_stalker_fixture_dup_code (fixture,
@@ -3499,7 +3499,7 @@ TESTCASE (excluded_callee_registers_should_reach_caller)
   StalkerTestFunc func;
   GumMemoryRange memory_range;
 
-  regs_address = GUINT64_TO_LE (GPOINTER_TO_SIZE (regs));
+  regs_address = GPOINTER_TO_SIZE (regs);
   memcpy (&code_template[30], &regs_address, sizeof (regs_address));
 
   func = (StalkerTestFunc) test_arm64_stalker_fixture_dup_code (fixture,
