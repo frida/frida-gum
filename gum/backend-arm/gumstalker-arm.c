@@ -4034,7 +4034,7 @@ gpointer
 _gum_stalker_resolve_indirect_jump (gconstpointer code)
 {
   if (gum_is_thumb (code))
-    return NULL;
+    return gum_thumb_reader_try_get_indirect_jump_target (code);
 
   return gum_arm_reader_try_get_indirect_jump_target (code);
 }

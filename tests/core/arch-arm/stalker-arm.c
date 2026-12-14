@@ -71,6 +71,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (arm_call_through_plt_into_excluded_range_should_run_natively)
   TESTENTRY (arm_call_through_excluded_veneer_should_follow_target)
   TESTENTRY (thumb_call_through_excluded_veneer_should_follow_target)
+  TESTENTRY (thumb_call_through_excluded_v4_veneer_should_follow_target)
   TESTENTRY (thumb_excluded_range)
   TESTENTRY (arm_excluded_range_call_events)
   TESTENTRY (thumb_excluded_range_call_events)
@@ -2239,6 +2240,46 @@ TESTCASE (thumb_call_through_excluded_veneer_should_follow_target)
   g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 7);
   GUM_ASSERT_EVENT_ADDR (exec, 5, location, func + 12);
   GUM_ASSERT_EVENT_ADDR (exec, 6, location, func + 20 + 1);
+}
+
+TESTCODE (thumb_call_through_v4_veneer,
+  0x00, 0xb5,             /* push {lr}            */
+  0x00, 0x1a,             /* subs r0, r0, r0      */
+  0x00, 0xf0, 0x02, 0xf8, /* bl veneer            */
+  0x00, 0xbd,             /* pop {pc}             */
+  0xc0, 0x46,             /* mov r8, r8           */
+
+  /* veneer:                                      */
+  0x78, 0x47,             /* bx pc                */
+  0xfd, 0xe7,             /* b veneer             */
+  0x00, 0xc0, 0x9f, 0xe5, /* ldr ip, [pc]         */
+  0x1c, 0xff, 0x2f, 0xe1, /* bx ip                */
+  0x00, 0x00, 0x00, 0x00, /* .word target_func    */
+
+  /* target_func:                                 */
+  0x2a, 0x20,             /* movs r0, 42          */
+  0x70, 0x47              /* bx lr                */
+);
+
+TESTCASE (thumb_call_through_excluded_v4_veneer_should_follow_target)
+{
+  GumAddress func, target_func;
+  GumMemoryRange veneer_range;
+
+  func = DUP_TESTCODE (thumb_call_through_v4_veneer);
+  target_func = (func + 28) | 1;
+  gum_memory_patch_code (GSIZE_TO_POINTER (func + 24), sizeof (guint32),
+      store_plt_slot, &target_func);
+
+  veneer_range.base_address = func + 12;
+  veneer_range.size = 16;
+  gum_stalker_exclude (fixture->stalker, &veneer_range);
+
+  fixture->sink->mask = GUM_EXEC;
+  g_assert_cmpuint (FOLLOW_AND_INVOKE (func + 1), ==, 42);
+  g_assert_cmpuint (fixture->sink->events->length, ==, INVOKER_INSN_COUNT + 9);
+  GUM_ASSERT_EVENT_ADDR (exec, 5, location, func + 12 + 1);
+  GUM_ASSERT_EVENT_ADDR (exec, 8, location, func + 28 + 1);
 }
 
 TESTCODE (thumb_excluded_range,
