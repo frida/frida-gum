@@ -1045,7 +1045,7 @@ cpu_context_is_in_blocking_syscall (const GumCpuContext * cpu_context)
   const guint32 * pc = GSIZE_TO_POINTER (cpu_context->pc);
   guint64 number = cpu_context->x[8];
 
-  return pc[0] == 0xd4000001 &&
+  return GUINT32_FROM_LE (pc[0]) == 0xd4000001 &&
       (number == SYS_read || number == SYS_futex);
 #else
   return TRUE;
