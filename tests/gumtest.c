@@ -220,6 +220,9 @@ main (gint argc, gchar * argv[])
   TESTLIST_REGISTER (thumbwriter);
   if (cs_support (CS_ARCH_ARM))
     TESTLIST_REGISTER (thumbrelocator);
+#ifdef HAVE_ARM
+  TESTLIST_REGISTER (thumbreader);
+#endif
   TESTLIST_REGISTER (arm64writer);
   if (cs_support (CS_ARCH_ARM64))
     TESTLIST_REGISTER (arm64relocator);
