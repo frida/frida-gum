@@ -202,6 +202,7 @@ struct _GumExecCtx
   GumExecCtxPurpose purpose;
 #ifdef HAVE_WINDOWS
   GumNativeRegisterValue previous_pc;
+  GumNativeRegisterValue previous_sp;
   GumNativeRegisterValue previous_dr0;
   GumNativeRegisterValue previous_dr1;
   GumNativeRegisterValue previous_dr2;

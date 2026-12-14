@@ -230,6 +230,9 @@ TESTLIST_BEGIN (stalker)
 #endif
   TESTENTRY (unfollow_should_take_effect_after_sleep)
   TESTENTRY (unfollow_should_take_effect_after_condition_wait)
+#ifdef HAVE_WINDOWS
+  TESTENTRY (unfollow_should_handle_thread_waking_into_pending_follow)
+#endif
   TESTENTRY (follow_should_take_over_followed_thread)
   TESTENTRY (follow_should_take_over_refollowed_thread)
   TESTENTRY (unfollow_should_take_effect_after_call_from_transform)
@@ -5694,6 +5697,51 @@ test_unfollow_of_looping_thread (TestStalkerFixture * fixture,
 
   wait_loop_clear (&loop);
 }
+
+#ifdef HAVE_WINDOWS
+
+TESTCASE (unfollow_should_handle_thread_waking_into_pending_follow)
+{
+  WaitLoop loop;
+  GThread * thread;
+  guint round;
+  gint64 delay_end, deadline;
+
+  wait_loop_init (&loop, TEST_WAIT_CONDITION);
+
+  thread = g_thread_new ("stalker-test-loop", run_wait_loop, &loop);
+  while (loop.thread_id == 0)
+    g_thread_yield ();
+
+  for (round = 0; round != 200; round++)
+  {
+    gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+        GUM_EVENT_SINK (fixture->sink));
+
+    wait_loop_wake (&loop);
+    delay_end = g_get_monotonic_time () + g_random_int_range (0, 200);
+    while (g_get_monotonic_time () < delay_end)
+      ;
+
+    gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+
+    deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+    while (gum_stalker_garbage_collect (fixture->stalker) &&
+        g_get_monotonic_time () < deadline)
+    {
+      wait_loop_step (&loop);
+    }
+    g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+  }
+
+  loop.stop = TRUE;
+  wait_loop_wake (&loop);
+  g_thread_join (thread);
+
+  wait_loop_clear (&loop);
+}
+
+#endif
 
 TESTCASE (follow_should_take_over_followed_thread)
 {
