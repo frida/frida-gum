@@ -98,7 +98,6 @@
 #define GUM_FULL_PROLOG_APP_STACK_OFFSET \
     (GUM_FULL_PROLOG_RETURN_OFFSET + sizeof (gpointer))
 #define GUM_FRAME_DEPTH_OFFSET (2 * sizeof (gpointer))
-#define GUM_RUN_MAX_ATTEMPTS 100
 #define GUM_SYSTEM_CALL_RESTART_SIZE 2
 #define GUM_ERESTARTSYS 512
 #define GUM_ERESTARTNOINTR 513
@@ -2663,13 +2662,14 @@ _gum_stalker_run_on_thread (GumStalker * self,
                             gpointer data)
 {
   GumExecCtx * ctx;
-  guint attempt;
+  gint64 started;
 
   ctx = gum_stalker_create_exec_ctx (self, thread_id,
       GUM_EXEC_CTX_FOR_RUN_ON_THREAD, NULL, NULL);
   gum_exec_ctx_write_run_thunk (ctx, func, data);
 
-  for (attempt = 0; attempt != GUM_RUN_MAX_ATTEMPTS; attempt++)
+  started = g_get_monotonic_time ();
+  do
   {
     GumRunHijack hijack;
     gboolean modified;
@@ -2685,8 +2685,9 @@ _gum_stalker_run_on_thread (GumStalker * self,
     if (hijack.outcome == GUM_RUN_HIJACKED)
       return TRUE;
 
-    g_usleep (G_USEC_PER_SEC / 1000);
+    _gum_stalker_back_off_run_retry (started);
   }
+  while (!_gum_stalker_run_retry_has_expired (started));
 
   gum_stalker_destroy_exec_ctx (self, ctx);
 

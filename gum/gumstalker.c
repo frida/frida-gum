@@ -11,6 +11,10 @@
 # include "gumcodestore-priv.h"
 #endif
 
+#define GUM_RUN_RETRY_DEADLINE (G_USEC_PER_SEC / 10)
+#define GUM_RUN_RETRY_SPIN_PERIOD (G_USEC_PER_SEC / 1000)
+#define GUM_RUN_RETRY_SLEEP_INTERVAL (G_USEC_PER_SEC / 1000)
+
 typedef struct _GumRunOnThreadCtx GumRunOnThreadCtx;
 typedef struct _GumRunOnThreadSyncCtx GumRunOnThreadSyncCtx;
 
@@ -810,6 +814,21 @@ gum_do_run_on_thread_sync (const GumCpuContext * cpu_context,
   rc->done = TRUE;
   g_cond_signal (&rc->cond);
   g_mutex_unlock (&rc->mutex);
+}
+
+void
+_gum_stalker_back_off_run_retry (gint64 started)
+{
+  if (g_get_monotonic_time () - started < GUM_RUN_RETRY_SPIN_PERIOD)
+    g_thread_yield ();
+  else
+    g_usleep (GUM_RUN_RETRY_SLEEP_INTERVAL);
+}
+
+gboolean
+_gum_stalker_run_retry_has_expired (gint64 started)
+{
+  return g_get_monotonic_time () - started >= GUM_RUN_RETRY_DEADLINE;
 }
 
 #ifndef HAVE_MIPS
