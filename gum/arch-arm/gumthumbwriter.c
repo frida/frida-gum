@@ -1457,7 +1457,7 @@ gum_thumb_writer_put_mov_cpsr_reg (GumThumbWriter * self,
 
   gum_arm_reg_describe (reg, &ri);
 
-  gum_thumb_writer_put_instruction_wide (self, 0xf380 | ri.index, 0x8900);
+  gum_thumb_writer_put_instruction_wide (self, 0xf380 | ri.index, 0x8d00);
 }
 
 gboolean
