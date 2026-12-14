@@ -5559,7 +5559,8 @@ TESTCASE (sharing_should_survive_follow_and_invalidation_churn)
 
 TESTCASE (excluded_indirect_call_should_stay_excluded_after_activation)
 {
-  gconstpointer excluded_start = GUM_FUNCPTR_TO_POINTER (activation_excluded);
+  gconstpointer excluded_start =
+      gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (activation_excluded));
   GumMemoryRange excluded;
   GumStalkerTransformer * transformer;
   SharingThread sharer;
@@ -5660,8 +5661,8 @@ TESTCASE (activation_windows_should_compile_detached_blocks_once)
   GumMemoryRange excluded;
   guint i;
 
-  excluded.base_address =
-      GUM_ADDRESS (GUM_FUNCPTR_TO_POINTER (activation_excluded));
+  excluded.base_address = GUM_ADDRESS (
+      gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (activation_excluded)));
   excluded.size = 1;
   gum_stalker_exclude (fixture->stalker, &excluded);
   gum_stalker_set_trust_threshold (fixture->stalker, 0);
@@ -5679,7 +5680,8 @@ TESTCASE (activation_windows_should_compile_detached_blocks_once)
 
 TESTCASE (excluded_indirect_call_should_stay_excluded_after_private_activation)
 {
-  gconstpointer excluded_start = GUM_FUNCPTR_TO_POINTER (activation_excluded);
+  gconstpointer excluded_start =
+      gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (activation_excluded));
   GumMemoryRange excluded;
   guint n_transforms = 0;
   GumStalkerTransformer * transformer;
@@ -5711,7 +5713,8 @@ TESTCASE (excluded_indirect_call_should_stay_excluded_after_private_activation)
 
 TESTCASE (excluded_direct_call_should_stay_excluded_after_private_activation)
 {
-  gconstpointer excluded_start = GUM_FUNCPTR_TO_POINTER (activation_excluded);
+  gconstpointer excluded_start =
+      gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (activation_excluded));
   GumMemoryRange excluded;
   guint n_transforms = 0;
   GumStalkerTransformer * transformer;
@@ -5741,7 +5744,8 @@ TESTCASE (excluded_direct_call_should_stay_excluded_after_private_activation)
 
 TESTCASE (activation_target_should_run_with_exclusions)
 {
-  gconstpointer excluded_start = GUM_FUNCPTR_TO_POINTER (activation_excluded);
+  gconstpointer excluded_start =
+      gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (activation_excluded));
   GumMemoryRange excluded;
   guint result;
 
