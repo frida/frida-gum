@@ -1542,8 +1542,9 @@ gum_stalker_infect (GumThreadId thread_id,
   }
 
   /*
-   * In case the thread is in a Linux system call we should allow it to be
-   * restarted by bringing along the SVC instruction.
+   * In case the thread is blocked in a system call that the kernel restarts
+   * by moving PC back after we have redirected it, we bring along the SVC
+   * instruction so the call is restarted before we enter the infect body.
    */
   if (GPOINTER_TO_SIZE (pc) % self->page_size != 0 ||
       (gum_memory_query_protection (pc - potential_svc_size, &prot) &&
