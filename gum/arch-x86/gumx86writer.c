@@ -123,6 +123,10 @@ static void gum_x86_writer_log_reference (GumX86Writer * self,
     GumAddress target);
 
 static guint8 gum_get_jcc_opcode (x86_insn instruction_id);
+static void gum_store_u16 (guint8 * location, guint16 value);
+static void gum_store_s32 (guint8 * location, gint32 value);
+static void gum_store_u32 (guint8 * location, guint32 value);
+static void gum_store_u64 (guint8 * location, guint64 value);
 
 GumX86Writer *
 gum_x86_writer_new (gpointer code_address)
@@ -290,7 +294,7 @@ gum_x86_writer_flush (GumX86Writer * self)
         *((gint8 *) (r->address - 1)) = distance;
         break;
       case GUM_LREF_NEAR:
-        *((gint32 *) (r->address - 4)) = GINT32_TO_LE (distance);
+        gum_store_s32 (r->address - 4, distance);
         break;
       case GUM_LREF_ABS:
       {
@@ -305,12 +309,12 @@ gum_x86_writer_flush (GumX86Writer * self)
 
         if (self->target_cpu == GUM_CPU_AMD64)
         {
-          *((guint64 *) (r->address - 8)) = GUINT64_TO_LE (target_pc);
+          gum_store_u64 (r->address - 8, target_pc);
           size = 8;
         }
         else
         {
-          *((guint32 *) (r->address - 4)) = GUINT32_TO_LE (target_pc);
+          gum_store_u32 (r->address - 4, target_pc);
           size = 4;
         }
 
@@ -949,7 +953,7 @@ gum_x86_writer_put_call_address (GumX86Writer * self,
     gum_x86_writer_put_jmp_short_label (self, carry_on);
 
     gum_x86_writer_put_label (self, call_target_storage);
-    *((guint64 *) (self->code)) = GUINT64_TO_LE (address);
+    gum_store_u64 (self->code, address);
     gum_x86_writer_commit (self, 8);
     gum_x86_writer_log_reference_here (self, GUM_X86_REFERENCE_ADDRESS, 8,
         address);
@@ -991,7 +995,7 @@ gum_x86_writer_put_near_call (GumX86Writer * self,
     return FALSE;
 
   self->code[0] = 0xe8;
-  *((gint32 *) (self->code + 1)) = GINT32_TO_LE ((gint32) distance);
+  gum_store_s32 (self->code + 1, (gint32) distance);
   gum_x86_writer_commit (self, 5);
 
   return TRUE;
@@ -1064,7 +1068,7 @@ gum_x86_writer_put_call_reg_offset_ptr (GumX86Writer * self,
   }
   else
   {
-    *((gint32 *) self->code) = GINT32_TO_LE (offset);
+    gum_store_s32 (self->code, offset);
     gum_x86_writer_commit (self, 4);
   }
 
@@ -1096,13 +1100,13 @@ gum_x86_writer_put_indirect_call (GumX86Writer * self,
 
     self->code[0] = 0xff;
     self->code[1] = 0x15;
-    *((guint32 *) (self->code + 2)) = GINT32_TO_LE ((gint32) distance);
+    gum_store_s32 (self->code + 2, (gint32) distance);
   }
   else
   {
     self->code[0] = 0xff;
     self->code[1] = 0x15;
-    *((guint32 *) (self->code + 2)) = GUINT32_TO_LE (address);
+    gum_store_u32 (self->code + 2, address);
   }
 
   gum_x86_writer_commit (self, 6);
@@ -1149,7 +1153,7 @@ gum_x86_writer_put_ret_imm (GumX86Writer * self,
                             guint16 imm_value)
 {
   self->code[0] = 0xc2;
-  *((guint16 *) (self->code + 1)) = GUINT16_TO_LE (imm_value);
+  gum_store_u16 (self->code + 1, imm_value);
   gum_x86_writer_commit (self, 3);
 }
 
@@ -1182,7 +1186,7 @@ gum_x86_writer_put_jmp_address (GumX86Writer * self,
       GUM_IS_WITHIN_INT32_RANGE (distance))
   {
     self->code[0] = 0xe9;
-    *((gint32 *) (self->code + 1)) = GINT32_TO_LE ((gint32) distance);
+    gum_store_s32 (self->code + 1, (gint32) distance);
     gum_x86_writer_commit (self, 5);
     gum_x86_writer_log_reference_here (self, GUM_X86_REFERENCE_PC_RELATIVE, 4,
         address);
@@ -1195,10 +1199,10 @@ gum_x86_writer_put_jmp_address (GumX86Writer * self,
 
   self->code[0] = 0xff;
   self->code[1] = 0x25;
-  *((gint32 *) (self->code + 2)) = GINT32_TO_LE (2); /* RIP + 2 */
+  gum_store_s32 (self->code + 2, 2); /* RIP + 2 */
   self->code[6] = 0x0f;
   self->code[7] = 0x0b;
-  *((guint64 *) (self->code + 8)) = GUINT64_TO_LE (address);
+  gum_store_u64 (self->code + 8, address);
   gum_x86_writer_commit (self, 16);
   gum_x86_writer_log_reference_here (self, GUM_X86_REFERENCE_ADDRESS, 8,
       address);
@@ -1234,7 +1238,7 @@ gum_x86_writer_put_near_jmp (GumX86Writer * self,
   if (GUM_IS_WITHIN_INT32_RANGE (distance))
   {
     self->code[0] = 0xe9;
-    *((gint32 *) (self->code + 1)) = GINT32_TO_LE (distance);
+    gum_store_s32 (self->code + 1, distance);
     gum_x86_writer_commit (self, 5);
   }
   else
@@ -1244,12 +1248,12 @@ gum_x86_writer_put_near_jmp (GumX86Writer * self,
 
     self->code[0] = 0xff;                               /* JMP [RIP + 2] */
     self->code[1] = 0x25;
-    *((gint32 *) (self->code + 2)) = GINT32_TO_LE (2);  /* RIP + 2 */
+    gum_store_s32 (self->code + 2, 2);  /* RIP + 2 */
 
     self->code[6] = 0x0f;                               /* UD2 */
     self->code[7] = 0x0b;
 
-    *((guint64 *) (self->code + 8)) = GUINT64_TO_LE (GPOINTER_TO_SIZE (target));
+    gum_store_u64 (self->code + 8, GPOINTER_TO_SIZE (target));
     gum_x86_writer_commit (self, 16);
   }
 
@@ -1372,7 +1376,7 @@ gum_x86_writer_put_jmp_reg_offset_ptr (GumX86Writer * self,
   }
   else
   {
-    *((gint32 *) self->code) = GINT32_TO_LE (offset);
+    gum_store_s32 (self->code, offset);
     gum_x86_writer_commit (self, 4);
   }
 
@@ -1392,14 +1396,14 @@ gum_x86_writer_put_jmp_near_ptr (GumX86Writer * self,
   {
     if (address > G_MAXUINT32)
       return FALSE;
-    *((guint32 *) (self->code + 2)) = GUINT32_TO_LE ((guint32) address);
+    gum_store_u32 (self->code + 2, (guint32) address);
   }
   else
   {
     gint64 distance = (gint64) address - (gint64) (self->pc + 6);
     if (distance < G_MININT32 || distance > G_MAXINT32)
       return FALSE;
-    *((gint32 *) (self->code + 2)) = GINT32_TO_LE ((gint32) distance);
+    gum_store_s32 (self->code + 2, (gint32) distance);
   }
 
   gum_x86_writer_commit (self, 6);
@@ -1495,7 +1499,7 @@ gum_x86_writer_put_near_jcc (GumX86Writer * self,
   distance = (gssize) target - (gssize) (self->pc + 6);
   if (!GUM_IS_WITHIN_INT32_RANGE (distance))
     return FALSE;
-  *((gint32 *) (self->code + 2)) = GINT32_TO_LE (distance);
+  gum_store_s32 (self->code + 2, distance);
   gum_x86_writer_commit (self, 6);
 
   return TRUE;
@@ -1556,7 +1560,7 @@ gum_x86_writer_put_add_or_sub_reg_imm (GumX86Writer * self,
   }
   else
   {
-    *((gint32 *) self->code) = GINT32_TO_LE (imm_value);
+    gum_store_s32 (self->code, imm_value);
     gum_x86_writer_commit (self, 4);
   }
 
@@ -1615,14 +1619,14 @@ gum_x86_writer_put_add_reg_near_ptr (GumX86Writer * self,
   {
     if (src_address > G_MAXUINT32)
       return FALSE;
-    *((guint32 *) self->code) = GUINT32_TO_LE ((guint32) src_address);
+    gum_store_u32 (self->code, (guint32) src_address);
   }
   else
   {
     gint64 distance = (gint64) src_address - (gint64) (self->pc + 4);
     if (distance < G_MININT32 || distance > G_MAXINT32)
       return FALSE;
-    *((gint32 *) self->code) = GINT32_TO_LE ((gint32) distance);
+    gum_store_s32 (self->code, (gint32) distance);
   }
   gum_x86_writer_commit (self, 4);
   gum_x86_writer_log_near_ptr_here (self, src_address);
@@ -1682,14 +1686,14 @@ gum_x86_writer_put_sub_reg_near_ptr (GumX86Writer * self,
   {
     if (src_address > G_MAXUINT32)
       return FALSE;
-    *((guint32 *) self->code) = GUINT32_TO_LE ((guint32) src_address);
+    gum_store_u32 (self->code, (guint32) src_address);
   }
   else
   {
     gint64 distance = (gint64) src_address - (gint64) (self->pc + 4);
     if (distance < G_MININT32 || distance > G_MAXINT32)
       return FALSE;
-    *((gint32 *) self->code) = GINT32_TO_LE ((gint32) distance);
+    gum_store_s32 (self->code, (gint32) distance);
   }
   gum_x86_writer_commit (self, 4);
   gum_x86_writer_log_near_ptr_here (self, src_address);
@@ -1871,14 +1875,14 @@ gum_x86_writer_put_lock_inc_or_dec_imm32_ptr (GumX86Writer * self,
 
   if (self->target_cpu == GUM_CPU_IA32)
   {
-    *((guint32 *) (self->code + 3)) = GUINT32_TO_LE (GPOINTER_TO_SIZE (target));
+    gum_store_u32 (self->code + 3, GPOINTER_TO_SIZE (target));
   }
   else
   {
     gint64 distance = (gssize) target - (gssize) (self->pc + 7);
     if (!GUM_IS_WITHIN_INT32_RANGE (distance))
       return FALSE;
-    *((gint32 *) (self->code + 3)) = GINT32_TO_LE (distance);
+    gum_store_s32 (self->code + 3, distance);
   }
 
   gum_x86_writer_commit (self, 7);
@@ -1941,14 +1945,14 @@ gum_x86_writer_put_and_reg_u32 (GumX86Writer * self,
   if (ri.meta == GUM_X86_META_XAX)
   {
     self->code[0] = 0x25;
-    *((guint32 *) (self->code + 1)) = GUINT32_TO_LE (imm_value);
+    gum_store_u32 (self->code + 1, imm_value);
     gum_x86_writer_commit (self, 5);
   }
   else
   {
     self->code[0] = 0x81;
     self->code[1] = 0xe0 | ri.index;
-    *((guint32 *) (self->code + 2)) = GUINT32_TO_LE (imm_value);
+    gum_store_u32 (self->code + 2, imm_value);
     gum_x86_writer_commit (self, 6);
   }
 
@@ -2081,7 +2085,7 @@ gum_x86_writer_put_mov_reg_u32 (GumX86Writer * self,
     return FALSE;
 
   self->code[0] = 0xb8 | dst.index;
-  *((guint32 *) (self->code + 1)) = GUINT32_TO_LE (imm_value);
+  gum_store_u32 (self->code + 1, imm_value);
   gum_x86_writer_commit (self, 5);
 
   return TRUE;
@@ -2106,7 +2110,7 @@ gum_x86_writer_put_mov_reg_u64 (GumX86Writer * self,
     return FALSE;
 
   self->code[0] = 0xb8 | dst.index;
-  *((guint64 *) (self->code + 1)) = GUINT64_TO_LE (imm_value);
+  gum_store_u64 (self->code + 1, imm_value);
   gum_x86_writer_commit (self, 9);
 
   return TRUE;
@@ -2162,7 +2166,7 @@ gum_x86_writer_put_lea_reg_near_address (GumX86Writer * self,
   self->code[0] = 0x48 | (dst->index_is_extended ? 0x04 : 0x00);
   self->code[1] = 0x8d;
   self->code[2] = (dst->index << 3) | 0x05;
-  *((gint32 *) (self->code + 3)) = GINT32_TO_LE ((gint32) distance);
+  gum_store_s32 (self->code + 3, (gint32) distance);
   gum_x86_writer_commit (self, 7);
   gum_x86_writer_log_reference_here (self, GUM_X86_REFERENCE_PC_RELATIVE, 4,
       address);
@@ -2225,12 +2229,12 @@ gum_x86_writer_put_mov_reg_offset_ptr_u32 (GumX86Writer * self,
     }
     else
     {
-      *((gint32 *) self->code) = GINT32_TO_LE (dst_offset);
+      gum_store_s32 (self->code, dst_offset);
       gum_x86_writer_commit (self, 4);
     }
   }
 
-  *((guint32 *) self->code) = GUINT32_TO_LE (imm_value);
+  gum_store_u32 (self->code, imm_value);
   gum_x86_writer_commit (self, 4);
 
   return TRUE;
@@ -2293,7 +2297,7 @@ gum_x86_writer_put_mov_reg_offset_ptr_reg (GumX86Writer * self,
     }
     else
     {
-      *((gint32 *) self->code) = GINT32_TO_LE (dst_offset);
+      gum_store_s32 (self->code, dst_offset);
       gum_x86_writer_commit (self, 4);
     }
   }
@@ -2352,7 +2356,7 @@ gum_x86_writer_put_mov_reg_reg_offset_ptr (GumX86Writer * self,
   }
   else
   {
-    *((gint32 *) self->code) = GINT32_TO_LE (src_offset);
+    gum_store_s32 (self->code, src_offset);
     gum_x86_writer_commit (self, 4);
   }
 
@@ -2417,7 +2421,7 @@ gum_x86_writer_put_mov_reg_base_index_scale_offset_ptr (GumX86Writer * self,
   }
   else
   {
-    *((gint32 *) self->code) = GINT32_TO_LE (offset);
+    gum_store_s32 (self->code, offset);
     gum_x86_writer_commit (self, 4);
   }
 
@@ -2452,14 +2456,14 @@ gum_x86_writer_put_mov_reg_near_ptr (GumX86Writer * self,
   {
     if (src_address > G_MAXUINT32)
       return FALSE;
-    *((guint32 *) self->code) = GUINT32_TO_LE ((guint32) src_address);
+    gum_store_u32 (self->code, (guint32) src_address);
   }
   else
   {
     gint64 distance = (gint64) src_address - (gint64) (self->pc + 4);
     if (distance < G_MININT32 || distance > G_MAXINT32)
       return FALSE;
-    *((gint32 *) self->code) = GINT32_TO_LE ((gint32) distance);
+    gum_store_s32 (self->code, (gint32) distance);
   }
   gum_x86_writer_commit (self, 4);
   gum_x86_writer_log_near_ptr_here (self, src_address);
@@ -2495,14 +2499,14 @@ gum_x86_writer_put_mov_near_ptr_reg (GumX86Writer * self,
   {
     if (dst_address > G_MAXUINT32)
       return FALSE;
-    *((guint32 *) self->code) = GUINT32_TO_LE ((guint32) dst_address);
+    gum_store_u32 (self->code, (guint32) dst_address);
   }
   else
   {
     gint64 distance = (gint64) dst_address - (gint64) (self->pc + 4);
     if (distance < G_MININT32 || distance > G_MAXINT32)
       return FALSE;
-    *((gint32 *) self->code) = GINT32_TO_LE ((gint32) distance);
+    gum_store_s32 (self->code, (gint32) distance);
   }
   gum_x86_writer_commit (self, 4);
   gum_x86_writer_log_near_ptr_here (self, dst_address);
@@ -2527,7 +2531,7 @@ gum_x86_writer_put_mov_reg_u32_ptr (GumX86Writer * self,
   self->code[0] = 0x8b;
   self->code[1] = (dst.index << 3) | 0x04;
   self->code[2] = 0x25;
-  *((guint32 *) (self->code + 3)) = GUINT32_TO_LE (address);
+  gum_store_u32 (self->code + 3, address);
   gum_x86_writer_commit (self, 7);
 
   return TRUE;
@@ -2550,7 +2554,7 @@ gum_x86_writer_put_mov_u32_ptr_reg (GumX86Writer * self,
   self->code[0] = 0x89;
   self->code[1] = (src.index << 3) | 0x04;
   self->code[2] = 0x25;
-  *((guint32 *) (self->code + 3)) = GUINT32_TO_LE (address);
+  gum_store_u32 (self->code + 3, address);
   gum_x86_writer_commit (self, 7);
 
   return TRUE;
@@ -2707,7 +2711,7 @@ gum_x86_writer_put_lea_reg_reg_offset (GumX86Writer * self,
   if (gum_x86_base_requires_sib (&src))
     gum_x86_writer_put_u8 (self, 0x24);
 
-  *((gint32 *) self->code) = GINT32_TO_LE (src_offset);
+  gum_store_s32 (self->code, src_offset);
   gum_x86_writer_commit (self, 4);
 
   return TRUE;
@@ -2749,7 +2753,7 @@ gum_x86_writer_put_push_u32 (GumX86Writer * self,
                              guint32 imm_value)
 {
   self->code[0] = 0x68;
-  *((guint32 *) (self->code + 1)) = GUINT32_TO_LE (imm_value);
+  gum_store_u32 (self->code + 1, imm_value);
   gum_x86_writer_commit (self, 5);
 }
 
@@ -2764,14 +2768,14 @@ gum_x86_writer_put_push_near_ptr (GumX86Writer * self,
   {
     if (address > G_MAXUINT32)
       return FALSE;
-    *((guint32 *) (self->code + 2)) = GUINT32_TO_LE ((guint32) address);
+    gum_store_u32 (self->code + 2, (guint32) address);
   }
   else
   {
     gint64 distance = (gint64) address - (gint64) (self->pc + 6);
     if (distance < G_MININT32 || distance > G_MAXINT32)
       return FALSE;
-    *((gint32 *) (self->code + 2)) = GINT32_TO_LE ((gint32) distance);
+    gum_store_s32 (self->code + 2, (gint32) distance);
   }
 
   gum_x86_writer_commit (self, 6);
@@ -2840,7 +2844,7 @@ gum_x86_writer_put_push_imm_ptr (GumX86Writer * self,
 {
   self->code[0] = 0xff;
   self->code[1] = 0x35;
-  *((guint32 *) (self->code + 2)) = GUINT32_TO_LE (GUM_ADDRESS (imm_ptr));
+  gum_store_u32 (self->code + 2, GUM_ADDRESS (imm_ptr));
   gum_x86_writer_commit (self, 6);
 
   if (self->target_cpu == GUM_CPU_IA32)
@@ -2976,14 +2980,14 @@ gum_x86_writer_put_test_reg_u32 (GumX86Writer * self,
   if (ri.meta == GUM_X86_META_XAX)
   {
     self->code[0] = 0xa9;
-    *((guint32 *) (self->code + 1)) = GUINT32_TO_LE (imm_value);
+    gum_store_u32 (self->code + 1, imm_value);
     gum_x86_writer_commit (self, 5);
   }
   else
   {
     self->code[0] = 0xf7;
     self->code[1] = 0xc0 | ri.index;
-    *((guint32 *) (self->code + 2)) = GUINT32_TO_LE (imm_value);
+    gum_store_u32 (self->code + 2, imm_value);
     gum_x86_writer_commit (self, 6);
   }
 
@@ -3013,7 +3017,7 @@ gum_x86_writer_put_cmp_reg_i32 (GumX86Writer * self,
     gum_x86_writer_commit (self, 2);
   }
 
-  *((gint32 *) self->code) = GINT32_TO_LE (imm_value);
+  gum_store_s32 (self->code, imm_value);
   gum_x86_writer_commit (self, 4);
 
   return TRUE;
@@ -3049,7 +3053,7 @@ gum_x86_writer_put_cmp_reg_offset_ptr_reg (GumX86Writer * self,
   }
   else
   {
-    *((gint32 *) self->code) = GINT32_TO_LE (offset);
+    gum_store_s32 (self->code, offset);
     gum_x86_writer_commit (self, 4);
   }
 
@@ -3063,8 +3067,8 @@ gum_x86_writer_put_cmp_imm_ptr_imm_u32 (GumX86Writer * self,
 {
   self->code[0] = 0x81;
   self->code[1] = 0x3d;
-  *((guint32 *) (self->code + 2)) = GUINT32_TO_LE (GUM_ADDRESS (imm_ptr));
-  *((guint32 *) (self->code + 6)) = GUINT32_TO_LE (imm_value);
+  gum_store_u32 (self->code + 2, GUM_ADDRESS (imm_ptr));
+  gum_store_u32 (self->code + 6, imm_value);
   gum_x86_writer_commit (self, 10);
 
   if (self->target_cpu == GUM_CPU_IA32)
@@ -3413,7 +3417,7 @@ gum_x86_writer_put_vector_base_offset (GumX86Writer * self,
     gum_x86_writer_put_s8 (self, (gint8) (offset / (gssize) tuple));
   else if (mod == 2)
   {
-    *((gint32 *) self->code) = GINT32_TO_LE (offset);
+    gum_store_s32 (self->code, offset);
     gum_x86_writer_commit (self, 4);
   }
 
@@ -3459,7 +3463,7 @@ gum_x86_writer_put_kmov_base_offset (GumX86Writer * self,
     gum_x86_writer_put_s8 (self, (gint8) offset);
   else if (mod == 2)
   {
-    *((gint32 *) self->code) = GINT32_TO_LE (offset);
+    gum_store_s32 (self->code, offset);
     gum_x86_writer_commit (self, 4);
   }
 
@@ -3812,4 +3816,37 @@ gum_x86_reg_from_capstone (x86_reg reg)
     default:
       return GUM_X86_NONE;
   }
+}
+
+static void
+gum_store_u16 (guint8 * location,
+               guint16 value)
+{
+  location[0] = value & 0xff;
+  location[1] = value >> 8;
+}
+
+static void
+gum_store_s32 (guint8 * location,
+               gint32 value)
+{
+  gum_store_u32 (location, (guint32) value);
+}
+
+static void
+gum_store_u32 (guint8 * location,
+               guint32 value)
+{
+  location[0] = value & 0xff;
+  location[1] = (value >> 8) & 0xff;
+  location[2] = (value >> 16) & 0xff;
+  location[3] = value >> 24;
+}
+
+static void
+gum_store_u64 (guint8 * location,
+               guint64 value)
+{
+  gum_store_u32 (location, (guint32) value);
+  gum_store_u32 (location + 4, (guint32) (value >> 32));
 }
