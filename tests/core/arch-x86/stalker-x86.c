@@ -6746,6 +6746,8 @@ static gboolean collect_range (const GumRangeDetails * details,
     gpointer user_data);
 static gboolean scan_code_range (const GumRangeDetails * details,
     gpointer user_data);
+static void count_embedded_address (ExecCtxReferenceScan * scan,
+    const guint8 * code, gsize remaining);
 static void check_literal (ExecCtxReferenceScan * scan, const guint8 * code,
     gsize remaining);
 static void check_reference (ExecCtxReferenceScan * scan, guint64 location,
@@ -7023,10 +7025,11 @@ scan_code_range (const GumRangeDetails * details,
     const cs_x86 * x86;
     guint i;
 
-    check_literal (scan, code, remaining);
+    count_embedded_address (scan, code, remaining);
 
     if (!cs_disasm_iter (capstone, &code, &remaining, &address, insn))
     {
+      check_literal (scan, code, remaining);
       code++;
       remaining--;
       address++;
@@ -7059,6 +7062,7 @@ scan_code_range (const GumRangeDetails * details,
 
     if (jumps_over_literal (insn, remaining))
     {
+      count_embedded_address (scan, code, remaining);
       check_literal (scan, code, remaining);
       code += sizeof (gpointer);
       remaining -= sizeof (gpointer);
@@ -7075,9 +7079,9 @@ scan_code_range (const GumRangeDetails * details,
 }
 
 static void
-check_literal (ExecCtxReferenceScan * scan,
-               const guint8 * code,
-               gsize remaining)
+count_embedded_address (ExecCtxReferenceScan * scan,
+                        const guint8 * code,
+                        gsize remaining)
 {
   gsize value;
 
@@ -7087,7 +7091,20 @@ check_literal (ExecCtxReferenceScan * scan,
   memcpy (&value, code, sizeof (value));
   if (value == scan->embedded_address)
     scan->n_embedded_address_hits++;
+}
+
+static void
+check_literal (ExecCtxReferenceScan * scan,
+               const guint8 * code,
+               gsize remaining)
+{
 #if GLIB_SIZEOF_VOID_P == 8
+  guint64 value;
+
+  if (remaining < sizeof (value))
+    return;
+
+  memcpy (&value, code, sizeof (value));
   check_reference (scan, GPOINTER_TO_SIZE (code), value);
 #endif
 }
