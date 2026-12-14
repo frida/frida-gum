@@ -168,6 +168,7 @@ struct _GumExecCtx
   gboolean unfollow_called_while_still_following;
   gpointer pending_return_location;
   guint pending_calls;
+  guint run_holds;
   GumExecFrame * current_frame;
   GumExecFrame * first_frame;
   GumExecFrame * frames;

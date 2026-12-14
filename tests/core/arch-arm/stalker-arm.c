@@ -473,7 +473,12 @@ TESTLIST_BEGIN (stalker)
     TESTENTRY (run_on_thread_should_preserve_followed_arm_state)
     TESTENTRY (run_on_thread_should_preserve_followed_thumb_state)
     TESTENTRY (run_on_thread_should_preserve_it_block)
-    TESTENTRY (run_on_thread_should_not_wait_for_compiling_target)
+    TESTENTRY (run_on_thread_should_wait_out_compilation)
+    TESTENTRY (run_on_thread_should_wait_out_allocating_callout)
+    TESTENTRY (run_on_thread_should_reach_deactivated_thread)
+#ifdef HAVE_LINUX
+    TESTENTRY (run_on_thread_should_reach_thread_in_signal_handler)
+#endif
   TESTGROUP_END ()
 TESTLIST_END ()
 
@@ -486,6 +491,10 @@ typedef struct _FollowingQuery FollowingQuery;
 typedef enum _SentinelLoopKind SentinelLoopKind;
 typedef struct _SentinelLoop SentinelLoop;
 typedef struct _Watchdog Watchdog;
+typedef struct _DeactivatedThread DeactivatedThread;
+#ifdef HAVE_LINUX
+typedef struct _SignalParking SignalParking;
+#endif
 typedef void (* SentinelLoopFunc) (SentinelLoop * loop);
 typedef struct _TestThreadSyncData TestThreadSyncData;
 typedef struct _BlockingCallLoop BlockingCallLoop;
@@ -560,6 +569,28 @@ struct _Watchdog
   gint64 deadline;
   GThread * thread;
 };
+
+struct _DeactivatedThread
+{
+  GumStalker * stalker;
+  volatile GumThreadId thread_id;
+  volatile gint deactivated;
+  volatile gint stop;
+};
+
+#ifdef HAVE_LINUX
+
+struct _SignalParking
+{
+  pthread_t handle;
+  volatile GumThreadId thread_id;
+  volatile guint iterations;
+  volatile gint parked;
+  volatile gint released;
+  volatile gint stop;
+};
+
+#endif
 
 enum _SentinelLoopKind
 {
@@ -998,6 +1029,18 @@ static void stop_looping_thread (WaitLoop * loop, GThread * thread);
 static void blocking_run_clear (BlockingRun * self);
 static void count_run (const GumCpuContext * cpu_context,
     gpointer user_data);
+static void put_allocating_callout (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
+static void allocate_through_gum (GumCpuContext * cpu_context,
+    gpointer user_data);
+static gpointer run_deactivated_thread (gpointer data);
+#ifdef HAVE_LINUX
+static gpointer run_signal_parking_loop (gpointer data);
+static void signal_parking_await_progress (SignalParking * self);
+static void park_in_signal_handler (int sig);
+
+static SignalParking * signal_parking;
+#endif
 static void await_run (WaitLoop * loop, volatile gint * runs);
 static void query_following (const GumCpuContext * cpu_context,
     gpointer user_data);
@@ -17431,7 +17474,7 @@ sentinel_loop_stop (SentinelLoop * self)
   gum_memory_free (self->code, self->code_size);
 }
 
-TESTCASE (run_on_thread_should_not_wait_for_compiling_target)
+TESTCASE (run_on_thread_should_wait_out_compilation)
 {
   WaitLoop loop;
   GThread * thread;
@@ -17466,6 +17509,218 @@ TESTCASE (run_on_thread_should_not_wait_for_compiling_target)
 
   stop_looping_thread (&loop, thread);
 }
+
+TESTCASE (run_on_thread_should_wait_out_allocating_callout)
+{
+  WaitLoop loop;
+  GThread * thread;
+  GumStalkerTransformer * transformer;
+  Watchdog watchdog;
+  volatile gint runs;
+  guint i;
+
+  if (!check_thread_modification_support ())
+    return;
+
+  start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
+
+  transformer = gum_stalker_transformer_make_from_callback (
+      put_allocating_callout, NULL, NULL);
+  gum_stalker_follow (fixture->stalker, loop.thread_id, transformer,
+      GUM_EVENT_SINK (fixture->sink));
+  g_object_unref (transformer);
+  for (i = 0; i != 3; i++)
+    wait_loop_step (&loop);
+
+  watchdog_start (&watchdog, 60);
+  runs = 0;
+  for (i = 0; i != 2000; i++)
+  {
+    g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+        loop.thread_id, count_run, (gpointer) &runs));
+  }
+  watchdog_stop (&watchdog);
+
+  gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+  drain_contexts (fixture->stalker, &loop);
+  g_assert_cmpint (g_atomic_int_get (&runs), ==, 2000);
+
+  stop_looping_thread (&loop, thread);
+}
+
+static void
+put_allocating_callout (GumStalkerIterator * iterator,
+                        GumStalkerOutput * output,
+                        gpointer user_data)
+{
+  gboolean is_first = TRUE;
+
+  while (gum_stalker_iterator_next (iterator, NULL))
+  {
+    if (is_first)
+    {
+      gum_stalker_iterator_put_callout (iterator, allocate_through_gum, NULL,
+          NULL);
+      is_first = FALSE;
+    }
+
+    gum_stalker_iterator_keep (iterator);
+  }
+}
+
+static void
+allocate_through_gum (GumCpuContext * cpu_context,
+                      gpointer user_data)
+{
+  g_slice_free1 (24, g_slice_alloc (24));
+}
+
+TESTCASE (run_on_thread_should_reach_deactivated_thread)
+{
+  DeactivatedThread target;
+  GThread * thread;
+  RunOnThreadCtx ctx;
+
+  if (!check_thread_modification_support ())
+    return;
+
+  target.stalker = fixture->stalker;
+  target.thread_id = 0;
+  target.deactivated = FALSE;
+  target.stop = FALSE;
+
+  thread = g_thread_new ("stalker-test-deactivated", run_deactivated_thread,
+      &target);
+  while (!g_atomic_int_get (&target.deactivated))
+    g_usleep (1000);
+
+  ctx.caller_id = gum_process_get_current_thread_id ();
+  ctx.thread_id = G_MAXSIZE;
+  g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+      target.thread_id, run_on_thread, &ctx));
+  g_assert_cmpuint (ctx.thread_id, ==, target.thread_id);
+
+  g_atomic_int_set (&target.stop, TRUE);
+  g_thread_join (thread);
+}
+
+static gpointer
+run_deactivated_thread (gpointer data)
+{
+  DeactivatedThread * self = data;
+
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  gum_stalker_follow_me (self->stalker, NULL, NULL);
+  gum_stalker_deactivate (self->stalker);
+  g_atomic_int_set (&self->deactivated, TRUE);
+
+  while (!g_atomic_int_get (&self->stop))
+    g_usleep (1000);
+
+  gum_stalker_activate (self->stalker, NULL);
+  gum_stalker_unfollow_me (self->stalker);
+
+  return NULL;
+}
+
+#ifdef HAVE_LINUX
+
+TESTCASE (run_on_thread_should_reach_thread_in_signal_handler)
+{
+  SignalParking parking;
+  struct sigaction action, previous_action;
+  GThread * thread;
+  RunOnThreadCtx ctx;
+  gint64 deadline;
+
+  if (!check_thread_modification_support ())
+    return;
+
+  parking.thread_id = 0;
+  parking.iterations = 0;
+  parking.parked = FALSE;
+  parking.released = FALSE;
+  parking.stop = FALSE;
+  signal_parking = &parking;
+
+  memset (&action, 0, sizeof (action));
+  action.sa_handler = park_in_signal_handler;
+  sigemptyset (&action.sa_mask);
+  g_assert_cmpint (sigaction (SIGUSR2, &action, &previous_action), ==, 0);
+
+  thread = g_thread_new ("stalker-test-signal", run_signal_parking_loop,
+      &parking);
+  while (parking.thread_id == 0)
+    g_thread_yield ();
+
+  gum_stalker_follow (fixture->stalker, parking.thread_id, NULL,
+      GUM_EVENT_SINK (fixture->sink));
+  signal_parking_await_progress (&parking);
+
+  pthread_kill (parking.handle, SIGUSR2);
+  while (!g_atomic_int_get (&parking.parked))
+    g_usleep (1000);
+
+  ctx.caller_id = gum_process_get_current_thread_id ();
+  ctx.thread_id = G_MAXSIZE;
+  g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
+      parking.thread_id, run_on_thread, &ctx));
+  g_assert_cmpuint (ctx.thread_id, ==, parking.thread_id);
+
+  g_atomic_int_set (&parking.released, TRUE);
+  signal_parking_await_progress (&parking);
+
+  gum_stalker_unfollow (fixture->stalker, parking.thread_id);
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (gum_stalker_garbage_collect (fixture->stalker) &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (1000);
+  }
+  g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+
+  g_atomic_int_set (&parking.stop, TRUE);
+  g_thread_join (thread);
+
+  g_assert_cmpint (sigaction (SIGUSR2, &previous_action, NULL), ==, 0);
+  signal_parking = NULL;
+}
+
+static gpointer
+run_signal_parking_loop (gpointer data)
+{
+  SignalParking * self = data;
+
+  self->handle = pthread_self ();
+  self->thread_id = gum_process_get_current_thread_id ();
+
+  while (!self->stop)
+    self->iterations++;
+
+  return NULL;
+}
+
+static void
+signal_parking_await_progress (SignalParking * self)
+{
+  guint iterations = self->iterations;
+
+  while (self->iterations == iterations)
+    g_usleep (1000);
+}
+
+static void
+park_in_signal_handler (int sig)
+{
+  SignalParking * parking = signal_parking;
+
+  g_atomic_int_set (&parking->parked, TRUE);
+  while (!g_atomic_int_get (&parking->released))
+    g_usleep (1000);
+}
+
+#endif
 
 static void
 watchdog_start (Watchdog * self,
