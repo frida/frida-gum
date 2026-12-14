@@ -344,6 +344,9 @@ TESTLIST_BEGIN (stalker)
 #if defined (HAVE_LINUX) || defined (HAVE_DARWIN)
     TESTENTRY (run_on_thread_should_reach_thread_in_signal_handler)
 #endif
+#ifndef HAVE_WINDOWS
+    TESTENTRY (run_on_thread_should_restart_read_interrupted_by_signal)
+#endif
   TESTGROUP_END ()
 TESTLIST_END ()
 
@@ -522,6 +525,7 @@ struct _RestartableRead
   gchar byte;
   volatile gint finished;
   volatile gint released;
+  volatile gint runs;
 };
 
 #endif
@@ -4543,6 +4547,63 @@ TESTCASE (follow_thread_should_restart_interrupted_read)
   gum_stalker_unfollow (fixture->stalker, call.thread_id);
   while (gum_stalker_garbage_collect (fixture->stalker))
     g_usleep (1000);
+
+  g_atomic_int_set (&call.released, TRUE);
+  g_thread_join (thread);
+
+  g_assert_cmpint (sigaction (SIGUSR2, &previous_action, NULL), ==, 0);
+  close (call.fds[0]);
+  close (call.fds[1]);
+}
+
+TESTCASE (run_on_thread_should_restart_read_interrupted_by_signal)
+{
+  RestartableRead call = { 0, };
+  struct sigaction action, previous_action;
+  GThread * thread;
+  gint64 deadline;
+  gint runs_before_write;
+  gchar rest;
+
+  g_assert_cmpint (pipe (call.fds), ==, 0);
+
+  memset (&action, 0, sizeof (action));
+  action.sa_handler = count_restart_signal;
+  action.sa_flags = SA_RESTART;
+  sigemptyset (&action.sa_mask);
+  g_assert_cmpint (sigaction (SIGUSR2, &action, &previous_action), ==, 0);
+  restart_signals = 0;
+
+  thread = g_thread_new ("stalker-test-read", perform_restartable_read, &call);
+  while (call.thread_id == 0)
+    g_usleep (1000);
+  await_waiting_thread (call.thread_id);
+
+  g_assert_true (gum_stalker_run_on_thread (fixture->stalker, call.thread_id,
+      count_run, (gpointer) &call.runs, NULL));
+
+  pthread_kill (call.handle, SIGUSR2);
+  while (g_atomic_int_get (&restart_signals) == 0)
+    g_usleep (1000);
+  deadline = g_get_monotonic_time () + G_USEC_PER_SEC;
+  while (g_atomic_int_get (&call.runs) == 0 &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (1000);
+  }
+  runs_before_write = g_atomic_int_get (&call.runs);
+  g_assert_false (g_atomic_int_get (&call.finished));
+
+  g_assert_cmpint (write (call.fds[1], "xy", 2), ==, 2);
+  while (!g_atomic_int_get (&call.finished))
+    g_usleep (1000);
+  g_assert_cmpint (call.result, ==, 1);
+  g_assert_cmpint (call.byte, ==, 'x');
+  g_assert_cmpint (read (call.fds[0], &rest, 1), ==, 1);
+  g_assert_cmpint (rest, ==, 'y');
+  g_assert_cmpint (g_atomic_int_get (&call.runs), ==, 1);
+  g_assert_cmpint (runs_before_write, ==, 1);
+  g_assert_cmpint (g_atomic_int_get (&restart_signals), ==, 1);
 
   g_atomic_int_set (&call.released, TRUE);
   g_thread_join (thread);

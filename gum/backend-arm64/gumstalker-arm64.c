@@ -521,6 +521,7 @@ static void gum_stalker_give_back_tail (GumStalker * self, GumTailSlot * slot);
 static void gum_stalker_free_tail_pages (GumStalker * self);
 static void gum_write_tail (gpointer code, gssize writable_delta,
     const GumCpuContext * cpu_context, gconstpointer target);
+static void gum_exec_ctx_rewind_run (GumExecCtx * ctx);
 static void gum_exec_ctx_retire_run (GumExecCtx * ctx);
 static void gum_exec_ctx_release_run_tail (GumExecCtx * ctx);
 
@@ -2349,6 +2350,7 @@ gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
 {
   GumStalker * stalker = ctx->stalker;
   GumArm64Writer cw;
+  gconstpointer restart, body;
 
   gum_stalker_obtain_departure_gate (stalker);
 
@@ -2356,7 +2358,17 @@ gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
   gum_arm64_writer_init (&cw, NULL);
   gum_reset_code_writer (&cw, ctx->infect_thunk, ctx->thunks_writable_delta,
       NULL);
+  restart = cw.code + 1;
+  body = cw.code + 2;
 
+  gum_arm64_writer_put_label (&cw, restart);
+  gum_exec_ctx_write_thunk_prolog (ctx, &cw);
+  gum_arm64_writer_put_call_address_with_arguments (&cw,
+      GUM_ADDRESS (gum_exec_ctx_rewind_run), 1,
+      GUM_ARG_ADDRESS, GUM_ADDRESS (ctx));
+  gum_arm64_writer_put_b_label (&cw, body);
+
+  gum_arm64_writer_put_b_label (&cw, restart);
   ctx->infect_body = cw.pc;
 #ifdef HAVE_PTRAUTH
   ctx->infect_body = GPOINTER_TO_SIZE (ptrauth_sign_unauthenticated (
@@ -2366,6 +2378,7 @@ gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
 #endif
   gum_exec_ctx_write_thunk_prolog (ctx, &cw);
 
+  gum_arm64_writer_put_label (&cw, body);
   gum_arm64_writer_put_call_address_with_arguments (&cw,
       GUM_ADDRESS (func), 2,
       GUM_ARG_ADDRESS, GUM_ADDRESS (&ctx->interrupted_context),
@@ -2563,6 +2576,7 @@ gum_exec_ctx_obtain_run_tail (GumExecCtx * ctx,
     if (neighbor->purpose == GUM_EXEC_CTX_FOR_RUN_ON_THREAD)
       return ctx->run_fallback;
 
+    ctx->run_tail_writable_delta = neighbor->writable_delta;
     gum_write_tail (neighbor->tail_slot, neighbor->writable_delta,
         cpu_context, pc);
     return neighbor->tail_slot;
@@ -2586,6 +2600,7 @@ gum_exec_ctx_obtain_run_tail (GumExecCtx * ctx,
 
     if (slot != NULL)
     {
+      ctx->run_tail_writable_delta = slot->writable_delta;
       gum_write_tail (slot->code, slot->writable_delta, cpu_context, pc);
       return slot->code;
     }
@@ -2622,6 +2637,7 @@ gum_exec_ctx_obtain_run_tail (GumExecCtx * ctx,
     return NULL;
   }
 
+  ctx->run_tail_writable_delta = slot->writable_delta;
   gum_write_tail (slot->code, slot->writable_delta, cpu_context, pc);
   return slot->code;
 }
@@ -2822,6 +2838,21 @@ gum_write_tail (gpointer code,
   insns[3] = GUINT32_TO_LE (GUM_BRK);
 
   gum_clear_cache (code, GUM_TAIL_SIZE);
+}
+
+static void
+gum_exec_ctx_rewind_run (GumExecCtx * ctx)
+{
+  ctx->resume_pc = (guint8 *) ctx->resume_pc - sizeof (guint32);
+
+  if (ctx->run_target == ctx->run_fallback)
+  {
+    ctx->fallback_target = ctx->resume_pc;
+    return;
+  }
+
+  gum_write_tail (ctx->run_target, ctx->run_tail_writable_delta,
+      &ctx->interrupted_context, ctx->resume_pc);
 }
 
 static void

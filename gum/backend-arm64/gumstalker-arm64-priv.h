@@ -205,6 +205,7 @@ struct _GumExecCtx
   gpointer fallback_target;
   GumTailSlot * run_tail;
   GumCodeStore * run_tail_store;
+  gssize run_tail_writable_delta;
   GumTailSlot * spare_tail;
   GArray * run_neighbors;
   GPtrArray * run_stores;
