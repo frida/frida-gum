@@ -15972,6 +15972,8 @@ test_vfork_after_kuser_tls_jump (TestArmStalkerFixture * fixture,
   guint64 (* issue) (const gchar * path);
   gpointer (* get_tls) (void);
   guint64 result;
+  pid_t pid;
+  gpointer tls;
   gint status;
 
   if (!check_kuser_helpers (1))
@@ -15986,10 +15988,17 @@ test_vfork_after_kuser_tls_jump (TestArmStalkerFixture * fixture,
   result = issue (path);
   gum_stalker_unfollow_me (fixture->stalker);
 
-  g_assert_cmpint ((pid_t) (result & 0xffffffff), >, 0);
-  g_assert_true (GSIZE_TO_POINTER (result >> 32) == get_tls ());
-  g_assert_cmpint (waitpid ((pid_t) (result & 0xffffffff), &status, 0), ==,
-      (pid_t) (result & 0xffffffff));
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+  pid = result & 0xffffffff;
+  tls = GSIZE_TO_POINTER (result >> 32);
+#else
+  pid = result >> 32;
+  tls = GSIZE_TO_POINTER (result & 0xffffffff);
+#endif
+
+  g_assert_cmpint (pid, >, 0);
+  g_assert_true (tls == get_tls ());
+  g_assert_cmpint (waitpid (pid, &status, 0), ==, pid);
   g_assert_true (WIFEXITED (status));
   g_assert_cmpint (WEXITSTATUS (status), ==, VFORK_CHILD_EXIT_CODE);
   g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
