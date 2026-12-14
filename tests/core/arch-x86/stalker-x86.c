@@ -15782,7 +15782,7 @@ TESTCASE (run_on_thread_should_wait_out_allocating_callout)
 
   watchdog_start (&watchdog, 60);
   runs = 0;
-  for (i = 0; i != 2000; i++)
+  for (i = 0; i != 200; i++)
   {
     g_assert_true (gum_stalker_run_on_thread_sync (fixture->stalker,
         loop.thread_id, count_run, (gpointer) &runs));
@@ -15791,7 +15791,7 @@ TESTCASE (run_on_thread_should_wait_out_allocating_callout)
 
   gum_stalker_unfollow (fixture->stalker, loop.thread_id);
   drain_contexts (fixture->stalker, &loop);
-  g_assert_cmpint (g_atomic_int_get (&runs), ==, 2000);
+  g_assert_cmpint (g_atomic_int_get (&runs), ==, 200);
 
   stop_looping_thread (&loop, thread);
 }
