@@ -481,6 +481,7 @@ static void gum_stalker_disinfect (GumThreadId thread_id,
 #ifdef HAVE_WINDOWS
 static GumExecCtx * gum_stalker_find_exec_ctx_stacked_on (GumStalker * self,
     GumExecCtx * ctx);
+static gboolean gum_breakpoint_has_fired (const CONTEXT * tc);
 #endif
 static void gum_exec_ctx_request_departure (GumExecCtx * ctx);
 static void gum_exec_ctx_hold_imminent_departure (GumThreadId thread_id,
@@ -1967,6 +1968,7 @@ gum_exec_ctx_deploy_breakpoint (GumExecCtx * ctx,
       ctx->previous_dr7 = tc.Dr7;
 
       tc.Dr0 = GPOINTER_TO_SIZE (pc);
+      tc.Dr6 = 0;
       tc.Dr7 = 0x00000700;
       gum_enable_hardware_breakpoint (&tc.Dr7, 0);
 
@@ -2029,7 +2031,7 @@ gum_stalker_disinfect (GumThreadId thread_id,
             = { 0, };
 
       tc.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-      if (GetThreadContext (thread, &tc))
+      if (GetThreadContext (thread, &tc) && !gum_breakpoint_has_fired (&tc))
       {
         tc.Dr0 = ctx->previous_dr0;
         tc.Dr7 = ctx->previous_dr7;
@@ -2080,6 +2082,12 @@ gum_stalker_find_exec_ctx_stacked_on (GumStalker * self,
   GUM_STALKER_UNLOCK (self);
 
   return stacked;
+}
+
+static gboolean
+gum_breakpoint_has_fired (const CONTEXT * tc)
+{
+  return (tc->Dr6 & 1) != 0;
 }
 
 #endif
