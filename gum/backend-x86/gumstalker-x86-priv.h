@@ -227,6 +227,7 @@ struct _GumExecCtx
   gboolean unfollow_called_while_still_following;
   GumExecBlock * current_block;
   guint pending_calls;
+  guint run_holds;
 
   gpointer resume_at;
   gpointer departure_target;

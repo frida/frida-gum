@@ -98,6 +98,7 @@
 #define GUM_FULL_PROLOG_APP_STACK_OFFSET \
     (GUM_FULL_PROLOG_RETURN_OFFSET + sizeof (gpointer))
 #define GUM_FRAME_DEPTH_OFFSET (2 * sizeof (gpointer))
+#define GUM_RUN_MAX_ATTEMPTS 100
 #define GUM_SYSTEM_CALL_RESTART_SIZE 2
 #define GUM_ERESTARTSYS 512
 #define GUM_ERESTARTNOINTR 513
@@ -126,6 +127,8 @@
 
 typedef enum _GumSuccession GumSuccession;
 typedef struct _GumInfectContext GumInfectContext;
+typedef enum _GumRunHijackOutcome GumRunHijackOutcome;
+typedef struct _GumRunHijack GumRunHijack;
 typedef struct _GumDisinfectContext GumDisinfectContext;
 typedef struct _GumActivation GumActivation;
 typedef struct _GumCallProbe GumCallProbe;
@@ -183,6 +186,19 @@ struct _GumInfectContext
 {
   GumStalker * stalker;
   GumExecCtx * exec_ctx;
+};
+
+enum _GumRunHijackOutcome
+{
+  GUM_RUN_HIJACKED,
+  GUM_RUN_BUSY,
+};
+
+struct _GumRunHijack
+{
+  GumExecCtx * ctx;
+  GumExecCtx * follow_ctx;
+  GumRunHijackOutcome outcome;
 };
 
 struct _GumDisinfectContext
@@ -488,8 +504,14 @@ static void gum_call_probe_unref (GumCallProbe * probe);
 
 static void gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
     GumStalkerRunOnThreadFunc func, gpointer data);
+static void gum_run_hijack_init (GumRunHijack * hijack, GumExecCtx * ctx);
+static void gum_run_hijack_release_holds (GumRunHijack * hijack);
 static void gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
     GumCpuContext * cpu_context, gpointer user_data);
+static gboolean gum_run_hijack_is_busy (GumRunHijack * hijack,
+    gconstpointer pc, gconstpointer sp);
+static gboolean gum_is_within (gconstpointer base, gsize size,
+    gconstpointer address);
 #ifdef HAVE_LINUX
 static gboolean gum_is_restarting_system_call (
     const GumCpuContext * cpu_context);
@@ -502,6 +524,9 @@ static GumExecCtx * gum_stalker_create_exec_ctx (GumStalker * self,
     GumThreadId thread_id, GumExecCtxPurpose purpose,
     GumStalkerTransformer * transformer, GumEventSink * sink);
 static void gum_stalker_destroy_exec_ctx (GumStalker * self, GumExecCtx * ctx);
+static void gum_stalker_destroy_unlinked_exec_ctx (GumStalker * self,
+    GumExecCtx * ctx);
+static void gum_stalker_await_run_holds (GumStalker * self, GumExecCtx * ctx);
 static gboolean gum_stalker_attach_exec_ctx (GumExecCtx * ctx);
 static void gum_stalker_detach_exec_ctx (void);
 static GumExecCtx * gum_stalker_get_exec_ctx (void);
@@ -1359,15 +1384,17 @@ rescan:
   {
     GumExecCtx * ctx = cur->data;
 
-    if (g_atomic_int_get (&ctx->state) == GUM_EXEC_CTX_DEPARTED ||
-        !gum_process_has_thread (ctx->thread_id) ||
-        (gum_exec_ctx_is_leaving (ctx) &&
+    if (ctx->run_holds == 0 &&
+        (g_atomic_int_get (&ctx->state) == GUM_EXEC_CTX_DEPARTED ||
+         !gum_process_has_thread (ctx->thread_id) ||
+         (gum_exec_ctx_is_leaving (ctx) &&
           gum_exec_ctx_has_left (ctx) &&
-          !gum_stalker_is_resuming_into (self, ctx)))
+          !gum_stalker_is_resuming_into (self, ctx))))
     {
+      self->contexts = g_slist_delete_link (self->contexts, cur);
       GUM_STALKER_UNLOCK (self);
 
-      gum_stalker_destroy_exec_ctx (self, ctx);
+      gum_stalker_destroy_unlinked_exec_ctx (self, ctx);
 
       goto rescan;
     }
@@ -2630,19 +2657,34 @@ _gum_stalker_run_on_thread (GumStalker * self,
                             gpointer data)
 {
   GumExecCtx * ctx;
+  guint attempt;
 
   ctx = gum_stalker_create_exec_ctx (self, thread_id,
       GUM_EXEC_CTX_FOR_RUN_ON_THREAD, NULL, NULL);
   gum_exec_ctx_write_run_thunk (ctx, func, data);
 
-  if (!gum_process_modify_thread (thread_id, gum_exec_ctx_hijack_for_run, ctx,
-      GUM_MODIFY_THREAD_FLAGS_NONE))
+  for (attempt = 0; attempt != GUM_RUN_MAX_ATTEMPTS; attempt++)
   {
-    gum_stalker_destroy_exec_ctx (self, ctx);
-    return FALSE;
+    GumRunHijack hijack;
+    gboolean modified;
+
+    gum_run_hijack_init (&hijack, ctx);
+    modified = gum_process_modify_thread (thread_id,
+        gum_exec_ctx_hijack_for_run, &hijack, GUM_MODIFY_THREAD_FLAGS_NONE);
+    gum_run_hijack_release_holds (&hijack);
+
+    if (!modified)
+      break;
+
+    if (hijack.outcome == GUM_RUN_HIJACKED)
+      return TRUE;
+
+    g_usleep (G_USEC_PER_SEC / 1000);
   }
 
-  return TRUE;
+  gum_stalker_destroy_exec_ctx (self, ctx);
+
+  return FALSE;
 }
 
 static void
@@ -2690,14 +2732,71 @@ gum_exec_ctx_write_run_thunk (GumExecCtx * ctx,
 }
 
 static void
+gum_run_hijack_init (GumRunHijack * hijack,
+                     GumExecCtx * ctx)
+{
+  GumStalker * stalker = ctx->stalker;
+  GSList * cur;
+
+  hijack->ctx = ctx;
+  hijack->follow_ctx = NULL;
+  hijack->outcome = GUM_RUN_BUSY;
+
+  GUM_STALKER_LOCK (stalker);
+
+  for (cur = stalker->contexts; cur != NULL; cur = cur->next)
+  {
+    GumExecCtx * other = cur->data;
+    gint state;
+
+    if (other->thread_id != ctx->thread_id ||
+        other->purpose != GUM_EXEC_CTX_FOR_FOLLOW)
+    {
+      continue;
+    }
+
+    state = g_atomic_int_get (&other->state);
+    if (state != GUM_EXEC_CTX_ACTIVE && state != GUM_EXEC_CTX_UNFOLLOW_PENDING)
+      continue;
+
+    other->run_holds++;
+    hijack->follow_ctx = other;
+    break;
+  }
+
+  GUM_STALKER_UNLOCK (stalker);
+}
+
+static void
+gum_run_hijack_release_holds (GumRunHijack * hijack)
+{
+  GumExecCtx * follow_ctx = hijack->follow_ctx;
+  GumStalker * stalker = hijack->ctx->stalker;
+
+  if (follow_ctx == NULL)
+    return;
+
+  GUM_STALKER_LOCK (stalker);
+  follow_ctx->run_holds--;
+  GUM_STALKER_UNLOCK (stalker);
+}
+
+static void
 gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
                              GumCpuContext * cpu_context,
                              gpointer user_data)
 {
-  GumExecCtx * ctx = user_data;
+  GumRunHijack * hijack = user_data;
+  GumExecCtx * ctx = hijack->ctx;
   guint8 * pc;
 
   pc = GSIZE_TO_POINTER (GUM_CPU_CONTEXT_XIP (cpu_context));
+
+  if (gum_run_hijack_is_busy (hijack, pc,
+      GSIZE_TO_POINTER (GUM_CPU_CONTEXT_XSP (cpu_context))))
+    return;
+
+  hijack->outcome = GUM_RUN_HIJACKED;
 
   ctx->interrupted_context = *cpu_context;
 #ifdef HAVE_LINUX
@@ -2717,6 +2816,29 @@ gum_exec_ctx_hijack_for_run (GumThreadId thread_id,
 #endif
 
   GUM_CPU_CONTEXT_XIP (cpu_context) = ctx->infect_body;
+}
+
+static gboolean
+gum_run_hijack_is_busy (GumRunHijack * hijack,
+                        gconstpointer pc,
+                        gconstpointer sp)
+{
+  GumExecCtx * follow_ctx = hijack->follow_ctx;
+
+  return follow_ctx != NULL &&
+      gum_is_within (follow_ctx->stack_base, GUM_STALKER_STACK_SIZE, sp) &&
+      !_gum_code_store_contains (follow_ctx->store, pc) &&
+      !gum_is_within (follow_ctx->thunks, follow_ctx->stalker->thunks_size,
+          pc);
+}
+
+static gboolean
+gum_is_within (gconstpointer base,
+               gsize size,
+               gconstpointer address)
+{
+  return (const guint8 *) address >= (const guint8 *) base &&
+      (const guint8 *) address < (const guint8 *) base + size;
 }
 
 #ifdef HAVE_LINUX
@@ -2771,7 +2893,6 @@ gum_stalker_destroy_exec_ctx (GumStalker * self,
                               GumExecCtx * ctx)
 {
   GSList * entry;
-  gpointer current_frame;
 
   GUM_STALKER_LOCK (self);
   entry = g_slist_find (self->contexts, ctx);
@@ -2782,6 +2903,17 @@ gum_stalker_destroy_exec_ctx (GumStalker * self,
   /* Racy due to garbage-collection. */
   if (entry == NULL)
     return;
+
+  gum_stalker_destroy_unlinked_exec_ctx (self, ctx);
+}
+
+static void
+gum_stalker_destroy_unlinked_exec_ctx (GumStalker * self,
+                                       GumExecCtx * ctx)
+{
+  gpointer current_frame;
+
+  gum_stalker_await_run_holds (self, ctx);
 
   gum_exec_ctx_release_departure_hold (ctx);
 
@@ -2800,6 +2932,25 @@ gum_stalker_destroy_exec_ctx (GumStalker * self,
   }
 
   gum_exec_ctx_free (ctx);
+}
+
+static void
+gum_stalker_await_run_holds (GumStalker * self,
+                             GumExecCtx * ctx)
+{
+  gboolean held;
+
+  while (TRUE)
+  {
+    GUM_STALKER_LOCK (self);
+    held = ctx->run_holds != 0;
+    GUM_STALKER_UNLOCK (self);
+
+    if (!held)
+      break;
+
+    g_usleep (G_USEC_PER_SEC / 1000);
+  }
 }
 
 static gboolean
