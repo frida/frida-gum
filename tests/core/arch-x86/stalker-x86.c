@@ -700,10 +700,13 @@ struct _PltSearch
   guint n_names;
   GArray * sections;
   GArray * slots;
+  gboolean resolve_got;
   GumAddress anchor;
   GumAddress bias;
+  GumAddress got;
   gboolean slots_present;
   gpointer entry;
+  GumAddress entry_got;
 };
 #endif
 
@@ -861,17 +864,21 @@ static CrossRangeFunc put_incrementing_caller (GumX86Writer * cw,
 #ifdef HAVE_LINUX
 static void find_plt_candidate (CrossRangeWorkload * self);
 static gpointer find_plt_entry (const gchar ** names, guint n_names,
-    gboolean * slots_present);
+    GumAddress * got, gboolean * slots_present);
 static gboolean find_plt_candidate_in_module (GumModule * module,
     gpointer user_data);
 static gboolean collect_plt_section (const GumSectionDetails * details,
     gpointer user_data);
 static gboolean compute_plt_section_bias (const GumElfSectionDetails * details,
     gpointer user_data);
+static gboolean compute_plt_got (const GumElfDynamicEntryDetails * details,
+    gpointer user_data);
 static gboolean collect_plt_candidate_slot (
     const GumElfRelocationDetails * details, gpointer user_data);
 static void find_plt_candidate_in_section (PltSearch * search,
     const GumMemoryRange * section);
+static gpointer try_get_got_relative_jump_target (const guint8 * code,
+    GumAddress got);
 #endif
 static void pad_filler_and_hold_user_data (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
@@ -2101,12 +2108,13 @@ struct _NativeReturnThread
 static void test_sysenter_returns_of_two_threads (
     TestStalkerFixture * fixture);
 #endif
-static gpointer find_plt_mutex_lock (TestStalkerFixture * fixture);
+static gpointer find_plt_mutex_lock (TestStalkerFixture * fixture,
+    GumAddress * got);
 static void native_return_code_init (NativeReturnCode * self,
-    gpointer target);
+    gpointer target, GumAddress got);
 static void native_return_code_clear (NativeReturnCode * self);
 static gconstpointer put_native_return_stub (GumX86Writer * cw,
-    gpointer target);
+    gpointer target, GumAddress got);
 static NativeReturnFunc put_native_return_caller (GumX86Writer * cw,
     gconstpointer stub, guint marker);
 static void native_return_thread_start (NativeReturnThread * self,
@@ -2124,8 +2132,11 @@ TESTCASE (plt_tail_calls_should_return_to_own_callers)
   pthread_mutex_t first_lock = PTHREAD_MUTEX_INITIALIZER;
   pthread_mutex_t second_lock = PTHREAD_MUTEX_INITIALIZER;
   NativeReturnThread first, second;
+  gpointer entry;
+  GumAddress got;
 
-  native_return_code_init (&code, find_plt_mutex_lock (fixture));
+  entry = find_plt_mutex_lock (fixture, &got);
+  native_return_code_init (&code, entry, got);
   pthread_mutex_lock (&first_lock);
   pthread_mutex_lock (&second_lock);
 
@@ -2167,7 +2178,8 @@ TESTCASE (sysenter_should_return_to_own_callers)
 
 TESTCASE (plt_tail_calls_and_sysenter_should_alternate)
 {
-  gpointer vsyscall;
+  gpointer vsyscall, entry;
+  GumAddress got;
   NativeReturnCode plt_code, sysenter_code;
   pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
   gint fds[2];
@@ -2183,8 +2195,9 @@ TESTCASE (plt_tail_calls_and_sysenter_should_alternate)
     return;
   }
 
-  native_return_code_init (&plt_code, find_plt_mutex_lock (fixture));
-  native_return_code_init (&sysenter_code, NULL);
+  entry = find_plt_mutex_lock (fixture, &got);
+  native_return_code_init (&plt_code, entry, got);
+  native_return_code_init (&sysenter_code, NULL, 0);
   g_assert_cmpint (pipe (fds), ==, 0);
 
   gum_stalker_follow_me (fixture->stalker, NULL, NULL);
@@ -2222,7 +2235,7 @@ test_sysenter_returns_of_two_threads (TestStalkerFixture * fixture)
   gchar first_buf[1], second_buf[1];
   NativeReturnThread first, second;
 
-  native_return_code_init (&code, NULL);
+  native_return_code_init (&code, NULL, 0);
   g_assert_cmpint (pipe (first_fds), ==, 0);
   g_assert_cmpint (pipe (second_fds), ==, 0);
 
@@ -2253,14 +2266,15 @@ test_sysenter_returns_of_two_threads (TestStalkerFixture * fixture)
 #endif
 
 static gpointer
-find_plt_mutex_lock (TestStalkerFixture * fixture)
+find_plt_mutex_lock (TestStalkerFixture * fixture,
+                     GumAddress * got)
 {
   gpointer entry;
   gboolean slots_present;
   GumMemoryRange excluded;
 
   entry = find_plt_entry (plt_mutex_lock_names,
-      G_N_ELEMENTS (plt_mutex_lock_names), &slots_present);
+      G_N_ELEMENTS (plt_mutex_lock_names), got, &slots_present);
   g_assert_nonnull (entry);
 
   excluded.base_address = GUM_ADDRESS (entry);
@@ -2272,7 +2286,8 @@ find_plt_mutex_lock (TestStalkerFixture * fixture)
 
 static void
 native_return_code_init (NativeReturnCode * self,
-                         gpointer target)
+                         gpointer target,
+                         GumAddress got)
 {
   GumAddressSpec spec;
   GumX86Writer cw;
@@ -2291,7 +2306,7 @@ native_return_code_init (NativeReturnCode * self,
   for (i = 0; i != G_N_ELEMENTS (self->callers); i++)
   {
     if (stub == NULL || target == NULL)
-      stub = put_native_return_stub (&cw, target);
+      stub = put_native_return_stub (&cw, target, got);
     self->callers[i] = put_native_return_caller (&cw, stub, (i + 1) * 1000);
   }
 
@@ -2309,7 +2324,8 @@ native_return_code_clear (NativeReturnCode * self)
 
 static gconstpointer
 put_native_return_stub (GumX86Writer * cw,
-                        gpointer target)
+                        gpointer target,
+                        GumAddress got)
 {
   gconstpointer stub = gum_x86_writer_cur (cw);
 
@@ -2331,6 +2347,9 @@ put_native_return_stub (GumX86Writer * cw,
 
     return stub;
   }
+
+  if (got != 0)
+    gum_x86_writer_put_mov_reg_address (cw, GUM_X86_EBX, got);
 #endif
 
   gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (target));
@@ -2355,14 +2374,16 @@ put_native_return_caller (GumX86Writer * cw,
   gum_x86_writer_put_call_address (cw, GUM_ADDRESS (stub));
   gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP, GUM_X86_RSP, 8);
 #else
+  gum_x86_writer_put_push_reg (cw, GUM_X86_EBX);
   for (i = 0; i != 3; i++)
   {
     gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, GUM_X86_EAX, GUM_X86_ESP,
-        12);
+        16);
     gum_x86_writer_put_push_reg (cw, GUM_X86_EAX);
   }
   gum_x86_writer_put_call_address (cw, GUM_ADDRESS (stub));
   gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_ESP, GUM_X86_ESP, 12);
+  gum_x86_writer_put_pop_reg (cw, GUM_X86_EBX);
 #endif
   gum_x86_writer_put_add_reg_imm (cw, GUM_X86_EAX, marker);
   gum_x86_writer_put_ret (cw);
@@ -9109,7 +9130,7 @@ static void
 find_plt_candidate (CrossRangeWorkload * self)
 {
   self->plt_entry = find_plt_entry (plt_candidate_names,
-      G_N_ELEMENTS (plt_candidate_names), &self->plt_slots_present);
+      G_N_ELEMENTS (plt_candidate_names), NULL, &self->plt_slots_present);
   if (self->plt_entry != NULL)
   {
     PltCandidateFunc func =
@@ -9124,22 +9145,28 @@ find_plt_candidate (CrossRangeWorkload * self)
 static gpointer
 find_plt_entry (const gchar ** names,
                 guint n_names,
+                GumAddress * got,
                 gboolean * slots_present)
 {
   PltSearch search;
 
   search.names = names;
   search.n_names = n_names;
+  search.resolve_got = got != NULL;
   search.sections = g_array_new (FALSE, FALSE, sizeof (GumMemoryRange));
   search.slots = g_array_new (FALSE, FALSE, sizeof (gpointer *));
+  search.got = 0;
   search.slots_present = FALSE;
   search.entry = NULL;
+  search.entry_got = 0;
 
   gum_process_enumerate_modules (find_plt_candidate_in_module, &search);
 
   g_array_free (search.slots, TRUE);
   g_array_free (search.sections, TRUE);
 
+  if (got != NULL)
+    *got = search.entry_got;
   *slots_present = search.slots_present;
 
   return search.entry;
@@ -9166,6 +9193,8 @@ find_plt_candidate_in_module (GumModule * module,
   search->anchor = g_array_index (search->sections, GumMemoryRange, 0)
       .base_address;
   gum_elf_module_enumerate_sections (elf, compute_plt_section_bias, search);
+  if (search->resolve_got)
+    gum_elf_module_enumerate_dynamic_entries (elf, compute_plt_got, search);
   gum_elf_module_enumerate_relocations (elf, collect_plt_candidate_slot,
       search);
   g_object_unref (elf);
@@ -9217,6 +9246,20 @@ compute_plt_section_bias (const GumElfSectionDetails * details,
 }
 
 static gboolean
+compute_plt_got (const GumElfDynamicEntryDetails * details,
+                 gpointer user_data)
+{
+  PltSearch * search = user_data;
+
+  if (details->tag != GUM_ELF_DYNAMIC_PLTGOT)
+    return TRUE;
+
+  search->got = details->val + search->bias;
+
+  return FALSE;
+}
+
+static gboolean
 collect_plt_candidate_slot (const GumElfRelocationDetails * details,
                             gpointer user_data)
 {
@@ -9251,9 +9294,16 @@ find_plt_candidate_in_section (PltSearch * search,
   while (cur < end)
   {
     gpointer target;
+    GumAddress got;
     guint length;
 
+    got = 0;
     target = gum_x86_reader_try_get_indirect_jump_target (cur);
+    if (target == NULL && search->got != 0)
+    {
+      got = search->got;
+      target = try_get_got_relative_jump_target (cur, got);
+    }
     if (target != NULL)
     {
       guint i;
@@ -9265,6 +9315,7 @@ find_plt_candidate_in_section (PltSearch * search,
         if (*g_array_index (search->slots, gpointer *, i) == target)
         {
           search->entry = cur;
+          search->entry_got = got;
           return;
         }
       }
@@ -9275,6 +9326,31 @@ find_plt_candidate_in_section (PltSearch * search,
       return;
     cur += length;
   }
+}
+
+static gpointer
+try_get_got_relative_jump_target (const guint8 * code,
+                                  GumAddress got)
+{
+  gint32 offset;
+
+  if (code[0] != 0xff)
+    return NULL;
+
+  switch (code[1])
+  {
+    case 0x63:
+      offset = (gint8) code[2];
+      break;
+    case 0xa3:
+      memcpy (&offset, code + 2, sizeof (offset));
+      offset = GINT32_FROM_LE (offset);
+      break;
+    default:
+      return NULL;
+  }
+
+  return *((gpointer *) GSIZE_TO_POINTER (got + offset));
 }
 
 #endif
