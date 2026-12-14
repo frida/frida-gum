@@ -86,6 +86,8 @@
 #define IDENTITY_HELPER_RESULT_FORMAT "digest=%64s"
 #define RETURN_SITE_ESCAPE_DEPTH 8
 #define RETURN_SITE_RECURSION_DEPTH 1000
+#define INVALIDATION_WARMUP_RUNS 2
+#define INVALIDATION_ROUNDS 4
 #define INDIRECT_SITE_TARGET_COUNT_LOG2 4
 #define INDIRECT_SITE_TARGET_COUNT (1 << INDIRECT_SITE_TARGET_COUNT_LOG2)
 #define INDIRECT_SITE_EXCLUDED_COUNT (INDIRECT_SITE_TARGET_COUNT / 2)
@@ -2828,7 +2830,7 @@ TESTCASE (invalidation_should_reach_block_at_return_target)
   GumTestStalkerObserver * test_observer;
   GumStalkerObserver * observer;
   InvalidationTransformContext ctx;
-  guint per_round, result, round;
+  guint per_round, result, i, round;
   guint64 n_slow_returns;
 
   return_site_code_init (&code, RETURN_SITE_CALLEE_PLAIN);
@@ -2848,20 +2850,22 @@ TESTCASE (invalidation_should_reach_block_at_return_target)
   gum_stalker_follow_me (fixture->stalker, fixture->transformer, NULL);
   gum_stalker_set_observer (fixture->stalker, observer);
 
-  count_metered_slow_paths (code.metered_run,
-      RETURN_SITE_ITERATIONS, &test_observer->n_rets,
-      &result);
-  g_assert_cmpuint (result, ==, RETURN_SITE_ITERATIONS * per_round);
-
-  for (round = 1; round != 5; round++)
+  for (i = 0; i != INVALIDATION_WARMUP_RUNS + INVALIDATION_ROUNDS; i++)
   {
-    ctx.n = round;
-    gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+    round = (i >= INVALIDATION_WARMUP_RUNS)
+        ? i - INVALIDATION_WARMUP_RUNS + 1
+        : 0;
+    if (round != 0)
+    {
+      ctx.n = round;
+      gum_stalker_invalidate (fixture->stalker, ctx.target_function);
+    }
     n_slow_returns = count_metered_slow_paths (code.metered_run,
         RETURN_SITE_ITERATIONS,
         &test_observer->n_rets, &result);
     g_assert_cmpuint (result, ==, RETURN_SITE_ITERATIONS * (per_round + round));
-    g_assert_cmpuint (n_slow_returns, ==, 0);
+    if (round != 0)
+      g_assert_cmpuint (n_slow_returns, ==, 0);
   }
 
   gum_stalker_set_observer (fixture->stalker, NULL);
