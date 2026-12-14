@@ -300,6 +300,7 @@ typedef struct _BranchScenario BranchScenario;
 typedef enum _StrIndex StrIndex;
 typedef struct _ArmProof ArmProof;
 typedef enum _ProofResult ProofResult;
+typedef enum _ProofSpRelation ProofSpRelation;
 #endif
 
 struct _BranchScenario
@@ -347,6 +348,13 @@ enum _ProofResult
   PROOF_RESULT_WORD_BELOW_STACK,
   PROOF_RESULT_STACK_TOP,
 };
+
+enum _ProofSpRelation
+{
+  PROOF_PC_PLUS_SP,
+  PROOF_PC_MINUS_SP,
+  PROOF_SP_MINUS_PC,
+};
 #endif
 
 static void branch_scenario_execute (BranchScenario * bs,
@@ -364,7 +372,14 @@ static void arm_proof_init (ArmProof * proof,
     guint32 stack_distance);
 static guint32 * arm_proof_relocate (ArmProof * proof, const arm_reg * lent,
     guint n_lent);
-static void arm_proof_land_at (ArmProof * proof, guint32 address);
+static void arm_proof_land_at_sp_relative (ArmProof * proof,
+    ProofSpRelation relation);
+static void arm_proof_store_at_sp_relative (ArmProof * proof,
+    ProofSpRelation relation, guint32 value);
+static guint32 arm_proof_claim_sp_relative_page (ArmProof * proof,
+    ProofSpRelation relation);
+static gpointer arm_proof_try_allocate_exactly (ArmProof * proof,
+    guint32 address);
 static void arm_proof_store_at (ArmProof * proof, guint32 address,
     guint32 value);
 static gpointer arm_proof_allocate_at (ArmProof * proof, guint32 address);
@@ -1881,7 +1896,7 @@ TESTCASE (relocated_ldr_into_pc_with_sp_index_should_match_native)
   ArmProof proof;
 
   arm_proof_init (&proof, fixture, 0xe79ff00d, PROOF_RESULT_LANDING, 0);
-  arm_proof_store_at (&proof, proof.pc + proof.sp, proof.landing);
+  arm_proof_store_at_sp_relative (&proof, PROOF_PC_PLUS_SP, proof.landing);
   g_assert_cmpuint (arm_proof_run (&proof, 0), ==, 1);
   arm_proof_finalize (&proof);
 }
@@ -1900,7 +1915,7 @@ TESTCASE (relocated_add_into_pc_with_sp_should_match_native)
   ArmProof proof;
 
   arm_proof_init (&proof, fixture, 0xe08ff00d, PROOF_RESULT_LANDING, 0);
-  arm_proof_land_at (&proof, proof.pc + proof.sp);
+  arm_proof_land_at_sp_relative (&proof, PROOF_PC_PLUS_SP);
   g_assert_cmpuint (arm_proof_run (&proof, 0), ==, 1);
   arm_proof_finalize (&proof);
 }
@@ -1936,9 +1951,8 @@ TESTCASE (relocated_sub_into_pc_with_sp_should_match_native)
 {
   ArmProof proof;
 
-  arm_proof_init (&proof, fixture, 0xe04ff00d, PROOF_RESULT_LANDING,
-      0x60000000);
-  arm_proof_land_at (&proof, proof.pc - proof.sp);
+  arm_proof_init (&proof, fixture, 0xe04ff00d, PROOF_RESULT_LANDING, 0);
+  arm_proof_land_at_sp_relative (&proof, PROOF_PC_MINUS_SP);
   g_assert_cmpuint (arm_proof_run (&proof, 0), ==, 1);
   arm_proof_finalize (&proof);
 }
@@ -1947,9 +1961,8 @@ TESTCASE (relocated_sub_pc_from_sp_into_pc_should_match_native)
 {
   ArmProof proof;
 
-  arm_proof_init (&proof, fixture, 0xe04df00f, PROOF_RESULT_LANDING,
-      0x60000000);
-  arm_proof_land_at (&proof, proof.sp - proof.pc);
+  arm_proof_init (&proof, fixture, 0xe04df00f, PROOF_RESULT_LANDING, 0);
+  arm_proof_land_at_sp_relative (&proof, PROOF_SP_MINUS_PC);
   g_assert_cmpuint (arm_proof_run (&proof, 0), ==, 1);
   arm_proof_finalize (&proof);
 }
@@ -2543,16 +2556,98 @@ arm_proof_relocate (ArmProof * proof,
 }
 
 static void
-arm_proof_land_at (ArmProof * proof,
-                   guint32 address)
+arm_proof_land_at_sp_relative (ArmProof * proof,
+                               ProofSpRelation relation)
 {
   guint32 * landing;
 
-  memset (arm_proof_allocate_at (proof, address), 0xff, proof->page_size);
+  landing = GSIZE_TO_POINTER (arm_proof_claim_sp_relative_page (proof,
+      relation));
+  memset (proof->extra_page, 0xff, proof->page_size);
 
-  landing = GSIZE_TO_POINTER (address);
   memcpy (landing, proof->native + 9, 3 * sizeof (guint32));
   gum_memory_mark_code (landing, 3 * sizeof (guint32));
+}
+
+static void
+arm_proof_store_at_sp_relative (ArmProof * proof,
+                                ProofSpRelation relation,
+                                guint32 value)
+{
+  guint32 * slot;
+
+  slot = GSIZE_TO_POINTER (arm_proof_claim_sp_relative_page (proof,
+      relation));
+  *slot = value;
+}
+
+static guint32
+arm_proof_claim_sp_relative_page (ArmProof * proof,
+                                  ProofSpRelation relation)
+{
+  const gsize page_size = proof->page_size;
+  guint32 address = 0;
+  guint i;
+
+  for (i = 1; proof->extra_page == NULL; i++)
+  {
+    guint32 sp;
+    gpointer stack, page;
+
+    g_assert_cmpuint (i, !=, 256);
+
+    sp = i << 24;
+    switch (relation)
+    {
+      case PROOF_PC_PLUS_SP:
+        address = proof->pc + sp;
+        break;
+      case PROOF_PC_MINUS_SP:
+        address = proof->pc - sp;
+        break;
+      case PROOF_SP_MINUS_PC:
+      default:
+        address = sp - proof->pc;
+        break;
+    }
+
+    stack = arm_proof_try_allocate_exactly (proof, sp - page_size);
+    if (stack == NULL)
+      continue;
+
+    page = arm_proof_try_allocate_exactly (proof,
+        address & ~(page_size - 1));
+    if (page == NULL)
+    {
+      gum_memory_free (stack, page_size);
+      continue;
+    }
+
+    gum_memory_free (proof->stack, page_size);
+    proof->stack = stack;
+    proof->sp = sp;
+    proof->extra_page = page;
+  }
+
+  return address;
+}
+
+static gpointer
+arm_proof_try_allocate_exactly (ArmProof * proof,
+                                guint32 address)
+{
+  gpointer wanted, page;
+
+  wanted = GSIZE_TO_POINTER (address);
+  page = gum_memory_allocate (wanted, proof->page_size, proof->page_size,
+      GUM_PAGE_RW);
+  if (page != wanted && page != NULL)
+  {
+    gum_memory_free (page, proof->page_size);
+    page = NULL;
+  }
+
+  return page;
 }
 
 static void
