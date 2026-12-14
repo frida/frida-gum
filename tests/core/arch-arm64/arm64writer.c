@@ -689,7 +689,7 @@ TESTCASE (literal_pool)
 
   g_assert_cmphex (pool[0], ==, 0x123456789abc);
   g_assert_cmphex (pool[1], ==, 0x42);
-  g_assert_cmphex (GUINT64_FROM_LE (pool[2]) & 0xffffffff, ==, 0x1337);
+  g_assert_cmphex (((guint32 *) pool)[4], ==, 0x1337);
   g_assert_true (aw->literal_pool == (guint8 *) pool + 20);
   g_assert_cmphex (aw->literal_pool_pc, ==, 0x20014);
 

@@ -6740,6 +6740,10 @@ make_itrace_runtime (CacheTestState * state,
 #elif defined (HAVE_ARM)
   GumArmWriter cw;
   const guint insn_count_offset = G_STRUCT_OFFSET (CacheTestState, insn_count);
+  const guint low_offset = insn_count_offset +
+      ((G_BYTE_ORDER == G_LITTLE_ENDIAN) ? 0 : 4);
+  const guint high_offset = insn_count_offset +
+      ((G_BYTE_ORDER == G_LITTLE_ENDIAN) ? 4 : 0);
 #endif
 
   page_size = gum_query_page_size ();
@@ -6779,17 +6783,17 @@ make_itrace_runtime (CacheTestState * state,
   gum_arm_writer_init (&cw, page);
   state->bump_insn_count = cw.pc;
   gum_arm_writer_put_ldr_reg_reg_offset (&cw, ARM_REG_R1, ARM_REG_R0,
-      insn_count_offset);
+      low_offset);
   gum_arm_writer_put_instruction (&cw, 0xe2811001); /* add r1, r1, #1 */
   gum_arm_writer_put_str_reg_reg_offset (&cw, ARM_REG_R1, ARM_REG_R0,
-      insn_count_offset);
+      low_offset);
   gum_arm_writer_put_instruction (&cw, 0xe16f1f11); /* clz r1, r1     */
   gum_arm_writer_put_instruction (&cw, 0xe1a012a1); /* lsr r1, r1, #5 */
   gum_arm_writer_put_ldr_reg_reg_offset (&cw, ARM_REG_R2, ARM_REG_R0,
-      insn_count_offset + 4);
+      high_offset);
   gum_arm_writer_put_instruction (&cw, 0xe0822001); /* add r2, r2, r1 */
   gum_arm_writer_put_str_reg_reg_offset (&cw, ARM_REG_R2, ARM_REG_R0,
-      insn_count_offset + 4);
+      high_offset);
   gum_arm_writer_put_bx_reg (&cw, ARM_REG_LR);
   state->count_callout = cw.pc;
   gum_arm_writer_put_ldr_reg_address (&cw, ARM_REG_R12,
@@ -7915,8 +7919,13 @@ exclusive_increment (guint64 * value,
       ".inst 0xe1b02f9f\n\t" /* ldrexd r2, r3, [r0]       */
       "b 2f\n\t"
       "2:\n\t"
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
       "adds r2, r2, #1\n\t"
       "adc r3, r3, #0\n\t"
+#else
+      "adds r3, r3, #1\n\t"
+      "adc r2, r2, #0\n\t"
+#endif
       "b 3f\n\t"
       "3:\n\t"
       "cmp r1, #0\n\t"

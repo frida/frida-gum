@@ -354,6 +354,8 @@ static void branch_scenario_execute (BranchScenario * bs,
 static void show_disassembly (const guint32 * input, gsize length);
 static guint count_output_words (TestArmRelocatorFixture * fixture,
     guint32 mask, guint32 value);
+static guint count_output_literals (TestArmRelocatorFixture * fixture,
+    guint32 value);
 #ifdef HAVE_ARM
 static void assert_relocated_str_matches_native (
     TestArmRelocatorFixture * fixture, guint32 str_insn, StrIndex index);
@@ -393,7 +395,7 @@ TESTCASE (add_rotated_imm_to_pc_should_load_pc_from_literal)
       1); /* add ip, ip, r3 */
   g_assert_cmpuint (count_output_words (fixture, 0xfffff000, 0xe28cc000), ==,
       0); /* add ip, ip, #x */
-  g_assert_cmpuint (count_output_words (fixture, 0xffffffff, 2048 + 8), ==, 1);
+  g_assert_cmpuint (count_output_literals (fixture, 2048 + 8), ==, 1);
   g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
       1 << 3);
 }
@@ -418,7 +420,7 @@ TESTCASE (add_reg_to_pc_in_place_should_load_pc_from_literal)
       1); /* add r3, r3, r6 */
   g_assert_cmpuint (count_output_words (fixture, 0xfffff000, 0xe2833000), ==,
       0); /* add r3, r3, #x */
-  g_assert_cmpuint (count_output_words (fixture, 0xffffffff, 2048 + 8), ==, 1);
+  g_assert_cmpuint (count_output_literals (fixture, 2048 + 8), ==, 1);
   g_assert_cmphex (gum_arm_relocator_get_clobbered_regs (&fixture->rl), ==,
       1 << 6);
 }
@@ -2066,13 +2068,13 @@ TESTCASE (relocated_stmdb_sp_with_pc_should_match_native)
 TESTCASE (relocated_stm_of_every_reg_should_match_native)
 {
   const guint32 code[] = {
-    0xe92d4ff0, /* push {r4-r11, lr}          */
-    0xe1a0400d, /* mov r4, sp                 */
-    0xe1a0d000, /* mov sp, r0                 */
-    0xe88ddfff, /* stm sp, {r0-r12, lr, pc}   */
-    0xe59d0038, /* ldr r0, [sp, #56]          */
-    0xe1a0d004, /* mov sp, r4                 */
-    0xe8bd8ff0, /* pop {r4-r11, pc}           */
+    GUINT32_TO_LE (0xe92d4ff0), /* push {r4-r11, lr}          */
+    GUINT32_TO_LE (0xe1a0400d), /* mov r4, sp                 */
+    GUINT32_TO_LE (0xe1a0d000), /* mov sp, r0                 */
+    GUINT32_TO_LE (0xe88ddfff), /* stm sp, {r0-r12, lr, pc}   */
+    GUINT32_TO_LE (0xe59d0038), /* ldr r0, [sp, #56]          */
+    GUINT32_TO_LE (0xe1a0d004), /* mov sp, r4                 */
+    GUINT32_TO_LE (0xe8bd8ff0), /* pop {r4-r11, pc}           */
   };
   const arm_reg lent[] = { ARM_REG_R3, ARM_REG_R6, ARM_REG_R9, ARM_REG_R11 };
   gsize page_size, i;
@@ -2120,10 +2122,10 @@ TESTCASE (relocated_stm_of_every_reg_should_match_native)
 TESTCASE (relocated_bx_pc_should_match_native)
 {
   const guint32 code[] = {
-    0xe12fff1f, /* bx pc        */
-    0xe3a00007, /* mov r0, #7   */
-    0xe3a0002a, /* mov r0, #42  */
-    0xe12fff1e, /* bx lr        */
+    GUINT32_TO_LE (0xe12fff1f), /* bx pc        */
+    GUINT32_TO_LE (0xe3a00007), /* mov r0, #7   */
+    GUINT32_TO_LE (0xe3a0002a), /* mov r0, #42  */
+    GUINT32_TO_LE (0xe12fff1e), /* bx lr        */
   };
   gsize page_size;
   guint32 * native, * relocated;
@@ -2336,6 +2338,23 @@ count_output_words (TestArmRelocatorFixture * fixture,
   return n;
 }
 
+static guint
+count_output_literals (TestArmRelocatorFixture * fixture,
+                       guint32 value)
+{
+  const guint32 * words = (const guint32 *) fixture->output;
+  guint n, i;
+
+  n = 0;
+  for (i = 0; i != gum_arm_writer_offset (&fixture->aw) / 4; i++)
+  {
+    if (words[i] == value)
+      n++;
+  }
+
+  return n;
+}
+
 #ifdef HAVE_ARM
 
 static void
@@ -2344,12 +2363,12 @@ assert_relocated_str_matches_native (TestArmRelocatorFixture * fixture,
                                      StrIndex index)
 {
   const guint32 harness[] = {
-    0xe92d4010, /* push {r4, lr} */
-    0xe1a0400d, /* mov r4, sp    */
-    0xe1a0d000, /* mov sp, r0    */
-    str_insn,
-    0xe1a0d004, /* mov sp, r4    */
-    0xe8bd8010, /* pop {r4, pc}  */
+    GUINT32_TO_LE (0xe92d4010), /* push {r4, lr} */
+    GUINT32_TO_LE (0xe1a0400d), /* mov r4, sp    */
+    GUINT32_TO_LE (0xe1a0d000), /* mov sp, r0    */
+    GUINT32_TO_LE (str_insn),
+    GUINT32_TO_LE (0xe1a0d004), /* mov sp, r4    */
+    GUINT32_TO_LE (0xe8bd8010), /* pop {r4, pc}  */
   };
   gsize page_size;
   guint32 * native, * relocated, * slot;
@@ -2437,18 +2456,18 @@ arm_proof_init (ArmProof * proof,
     0xe59d0000, /* ldr r0, [sp]        */
   };
   const guint32 harness[] = {
-    0xe92d4010, /* push {r4, lr}       */
-    0xe1a0400d, /* mov r4, sp          */
-    0xe1a0d000, /* mov sp, r0          */
-    0xe128f002, /* msr apsr_nzcvq, r2  */
-    insn,
-    results[result],
-    0xe1a0d004, /* mov sp, r4          */
-    0xe8bd8010, /* pop {r4, pc}        */
-    0x13371337, /* literal             */
-    0xe3a00001, /* landing: mov r0, #1 */
-    0xe1a0d004, /* mov sp, r4          */
-    0xe8bd8010, /* pop {r4, pc}        */
+    GUINT32_TO_LE (0xe92d4010), /* push {r4, lr}       */
+    GUINT32_TO_LE (0xe1a0400d), /* mov r4, sp          */
+    GUINT32_TO_LE (0xe1a0d000), /* mov sp, r0          */
+    GUINT32_TO_LE (0xe128f002), /* msr apsr_nzcvq, r2  */
+    GUINT32_TO_LE (insn),
+    GUINT32_TO_LE (results[result]),
+    GUINT32_TO_LE (0xe1a0d004), /* mov sp, r4          */
+    GUINT32_TO_LE (0xe8bd8010), /* pop {r4, pc}        */
+    0x13371337,                 /* literal             */
+    GUINT32_TO_LE (0xe3a00001), /* landing: mov r0, #1 */
+    GUINT32_TO_LE (0xe1a0d004), /* mov sp, r4          */
+    GUINT32_TO_LE (0xe8bd8010), /* pop {r4, pc}        */
   };
   const arm_reg lent[] = { ARM_REG_R12, ARM_REG_R3 };
 

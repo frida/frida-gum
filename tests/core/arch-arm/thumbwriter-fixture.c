@@ -26,6 +26,8 @@ typedef struct _TestThumbWriterFixture
 } TestThumbWriterFixture;
 
 static guint32 read_output_word (TestThumbWriterFixture * fixture, guint n);
+static guint32 read_output_literal (TestThumbWriterFixture * fixture,
+    guint n);
 
 static void
 test_thumb_writer_fixture_setup (TestThumbWriterFixture * fixture,
@@ -55,6 +57,8 @@ test_thumb_writer_fixture_teardown (TestThumbWriterFixture * fixture,
     assert_output_n_equals (0, v)
 #define assert_output_word_n_equals(n, v) \
     g_assert_cmphex (read_output_word (fixture, n), ==, (guint32) (v))
+#define assert_output_literal_n_equals(n, v) \
+    g_assert_cmphex (read_output_literal (fixture, n), ==, (guint32) (v))
 
 static guint32
 read_output_word (TestThumbWriterFixture * fixture,
@@ -65,4 +69,15 @@ read_output_word (TestThumbWriterFixture * fixture,
   memcpy (&word, (guint16 *) fixture->output + n, sizeof (word));
 
   return GUINT32_FROM_LE (word);
+}
+
+static guint32
+read_output_literal (TestThumbWriterFixture * fixture,
+                     guint n)
+{
+  guint32 literal;
+
+  memcpy (&literal, (guint16 *) fixture->output + n, sizeof (literal));
+
+  return literal;
 }

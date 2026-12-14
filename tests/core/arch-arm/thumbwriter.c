@@ -204,7 +204,7 @@ TESTCASE (far_branch_should_not_touch_stack_without_thumb2)
   assert_output_n_equals (0, 0x4778); /* bx pc */
   assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
   assert_output_word_n_equals (2, 0xe51ff004); /* ldr pc, [pc, #-4] */
-  assert_output_word_n_equals (4, target | 1);
+  assert_output_literal_n_equals (4, target | 1);
 }
 
 TESTCASE (far_branch_at_unaligned_pc_without_thumb2)
@@ -220,7 +220,7 @@ TESTCASE (far_branch_at_unaligned_pc_without_thumb2)
   assert_output_n_equals (2, 0x4778); /* bx pc */
   assert_output_n_equals (3, 0x46c0); /* mov r8, r8 */
   assert_output_word_n_equals (4, 0xe51ff004); /* ldr pc, [pc, #-4] */
-  assert_output_word_n_equals (6, target | 1);
+  assert_output_literal_n_equals (6, target | 1);
 }
 
 TESTCASE (near_branch_without_thumb2)
@@ -242,8 +242,8 @@ TESTCASE (far_call_should_not_touch_stack)
   assert_output_n_equals (1, 0xe004);
   assert_output_n_equals (2, 0xf8df); /* ldr.w pc, [pc, #4] */
   assert_output_n_equals (3, 0xf004);
-  assert_output_word_n_equals (4, (start + 8) | 1);
-  assert_output_word_n_equals (6, target | 1);
+  assert_output_literal_n_equals (4, (start + 8) | 1);
+  assert_output_literal_n_equals (6, target | 1);
 }
 
 TESTCASE (far_call_should_not_touch_stack_without_thumb2)
@@ -258,8 +258,8 @@ TESTCASE (far_call_should_not_touch_stack_without_thumb2)
   assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
   assert_output_word_n_equals (2, 0xe59fe000); /* ldr lr, [pc] */
   assert_output_word_n_equals (4, 0xe59ff000); /* ldr pc, [pc] */
-  assert_output_word_n_equals (6, (start + 20) | 1);
-  assert_output_word_n_equals (8, target | 1);
+  assert_output_literal_n_equals (6, (start + 20) | 1);
+  assert_output_literal_n_equals (8, target | 1);
 }
 
 TESTCASE (far_call_at_unaligned_pc_without_thumb2)
@@ -277,8 +277,8 @@ TESTCASE (far_call_at_unaligned_pc_without_thumb2)
   assert_output_n_equals (3, 0x46c0); /* mov r8, r8 */
   assert_output_word_n_equals (4, 0xe59fe000); /* ldr lr, [pc] */
   assert_output_word_n_equals (6, 0xe59ff000); /* ldr pc, [pc] */
-  assert_output_word_n_equals (8, (start + 24) | 1);
-  assert_output_word_n_equals (10, target);
+  assert_output_literal_n_equals (8, (start + 24) | 1);
+  assert_output_literal_n_equals (10, target);
 }
 
 TESTCASE (near_call_without_thumb2)
@@ -550,8 +550,8 @@ TESTCASE (literals_should_be_logged_by_kind)
   gum_thumb_writer_flush (&fixture->tw);
   assert_output_n_equals (0, 0x4800);
   assert_output_n_equals (1, 0x4901);
-  assert_output_word_n_equals (2, 0x1337);
-  assert_output_word_n_equals (4, 0x1337);
+  assert_output_literal_n_equals (2, 0x1337);
+  assert_output_literal_n_equals (4, 0x1337);
 
   g_assert_cmpuint (log.length, ==, 2);
   r = gum_metal_array_element_at (&log, 0);
@@ -579,8 +579,8 @@ TESTCASE (inline_literals_without_thumb2_should_be_logged)
   gum_thumb_writer_put_ldr_reg_address (&fixture->tw, ARM_REG_R8, 0x1337);
   gum_thumb_writer_flush (&fixture->tw);
   assert_output_n_equals (0, 0x4778);
-  assert_output_word_n_equals (6, 0x1337);
-  assert_output_word_n_equals (8, (guint32) (base + 21));
+  assert_output_literal_n_equals (6, 0x1337);
+  assert_output_literal_n_equals (8, (guint32) (base + 21));
 
   g_assert_cmpuint (log.length, ==, 2);
   r = gum_metal_array_element_at (&log, 0);
@@ -635,7 +635,7 @@ TESTCASE (absolute_branch_should_load_target)
   gum_thumb_writer_flush (&fixture->tw);
   assert_output_n_equals (0, 0xf8df);
   assert_output_n_equals (1, 0xf000);
-  assert_output_word_n_equals (2, 0x10041);
+  assert_output_literal_n_equals (2, 0x10041);
 
   g_assert_cmpuint (log.length, ==, 1);
   r = gum_metal_array_element_at (&log, 0);
@@ -660,7 +660,7 @@ TESTCASE (absolute_branch_without_thumb2_should_load_target)
   gum_thumb_writer_put_branch_address (&fixture->tw, 0x10041);
   gum_thumb_writer_flush (&fixture->tw);
   assert_output_n_equals (0, 0x4778);
-  assert_output_word_n_equals (4, 0x10041);
+  assert_output_literal_n_equals (4, 0x10041);
 
   g_assert_cmpuint (log.length, ==, 1);
   r = gum_metal_array_element_at (&log, 0);
@@ -684,7 +684,7 @@ TESTCASE (put_address_should_be_logged)
   gum_thumb_writer_put_nop (&fixture->tw);
   _gum_thumb_writer_put_address (&fixture->tw, 0x10041);
   gum_thumb_writer_flush (&fixture->tw);
-  assert_output_word_n_equals (2, 0x10041);
+  assert_output_literal_n_equals (2, 0x10041);
 
   g_assert_cmpuint (log.length, ==, 1);
   r = gum_metal_array_element_at (&log, 0);
@@ -723,7 +723,7 @@ TESTCASE (ldr_pc_u32_without_thumb2)
   assert_output_n_equals (0, 0x4778); /* bx pc */
   assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
   assert_output_word_n_equals (2, 0xe51ff004); /* ldr pc, [pc, #-4] */
-  assert_output_word_n_equals (4, 0x1235);
+  assert_output_literal_n_equals (4, 0x1235);
 }
 
 TESTCASE (ldr_high_reg_u32_at_unaligned_pc_without_thumb2)
@@ -741,8 +741,8 @@ TESTCASE (ldr_high_reg_u32_at_unaligned_pc_without_thumb2)
   assert_output_n_equals (3, 0x46c0); /* mov r8, r8 */
   assert_output_word_n_equals (4, 0xe59fc000); /* ldr r12, [pc] */
   assert_output_word_n_equals (6, 0xe59ff000); /* ldr pc, [pc] */
-  assert_output_word_n_equals (8, 0x1337);
-  assert_output_word_n_equals (10, (start + 24) | 1);
+  assert_output_literal_n_equals (8, 0x1337);
+  assert_output_literal_n_equals (10, (start + 24) | 1);
 }
 
 TESTCASE (literals_do_not_split_arm_excursion)
@@ -761,7 +761,7 @@ TESTCASE (literals_do_not_split_arm_excursion)
   assert_output_n_equals (370, 0x4778); /* bx pc */
   assert_output_n_equals (371, 0x46c0); /* mov r8, r8 */
   assert_output_word_n_equals (372, 0xe51ff004); /* ldr pc, [pc, #-4] */
-  assert_output_word_n_equals (374, 0x1235);
+  assert_output_literal_n_equals (374, 0x1235);
 
   ldr = GUINT16_FROM_LE (((guint16 *) fixture->output)[0]);
   g_assert_cmphex (ldr & 0xff00, ==, 0x4800);
@@ -1137,7 +1137,7 @@ TESTCASE (ldr_reg_reg_offset_without_thumb2)
   assert_output_n_equals (1, 0x691b); /* ldr r3, [r3, #16] */
   ldr_literal = GUINT16_FROM_LE (((guint16 *) fixture->output)[2]);
   g_assert_cmphex (ldr_literal & 0xff00, ==, 0x4800); /* ldr r0, [pc, #x] */
-  assert_output_word_n_equals ((8 + (ldr_literal & 0xff) * 4) / 2, 364);
+  assert_output_literal_n_equals ((8 + (ldr_literal & 0xff) * 4) / 2, 364);
   assert_output_n_equals (3, 0x4450); /* add r0, r10 */
   assert_output_n_equals (4, 0x6800); /* ldr r0, [r0] */
 }
@@ -1273,7 +1273,7 @@ TESTCASE (str_reg_reg_offset_without_thumb2)
   assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
   assert_output_word_n_equals (2, 0xe58a0158); /* str r0, [r10, #344] */
   assert_output_word_n_equals (4, 0xe51ff004); /* ldr pc, [pc, #-4] */
-  assert_output_word_n_equals (6, (start + 16) | 1);
+  assert_output_literal_n_equals (6, (start + 16) | 1);
 }
 
 TESTCASE (str_reg_reg)
@@ -1331,7 +1331,7 @@ TESTCASE (mov_reg_reg_without_thumb2)
   assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
   assert_output_word_n_equals (2, 0xe1a00001); /* mov r0, r1 */
   assert_output_word_n_equals (4, 0xe51ff004); /* ldr pc, [pc, #-4] */
-  assert_output_word_n_equals (6, (start + 16) | 1);
+  assert_output_literal_n_equals (6, (start + 16) | 1);
   assert_output_n_equals (8, 0x4688); /* mov r8, r1 */
 }
 
@@ -1397,7 +1397,7 @@ TESTCASE (add_reg_imm_without_thumb2)
   assert_output_n_equals (3, 0x46c0); /* mov r8, r8 */
   assert_output_word_n_equals (4, 0xe2411003); /* sub r1, r1, #3 */
   assert_output_word_n_equals (6, 0xe51ff004); /* ldr pc, [pc, #-4] */
-  assert_output_word_n_equals (8, (start + 20) | 1);
+  assert_output_literal_n_equals (8, (start + 20) | 1);
   assert_output_n_equals (10, 0xb002); /* add sp, #8 */
 }
 
@@ -1635,7 +1635,7 @@ TESTCASE (or_reg_reg_imm_without_thumb2)
   assert_output_n_equals (1, 0x46c0); /* mov r8, r8 */
   assert_output_word_n_equals (2, 0xe3810001); /* orr r0, r1, #1 */
   assert_output_word_n_equals (4, 0xe51ff004); /* ldr pc, [pc, #-4] */
-  assert_output_word_n_equals (6, (start + 16) | 1);
+  assert_output_literal_n_equals (6, (start + 16) | 1);
 }
 
 TESTCASE (lsls_reg_reg_imm)

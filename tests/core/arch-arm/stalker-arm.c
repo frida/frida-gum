@@ -2867,7 +2867,7 @@ TESTCODE (arm_kuser_get_tls_tail_call,
   0x13, 0xff, 0x2f, 0xe1, /* bx r3                   */
 
   /* kuser_get_tls:                                  */
-  0xe0, 0x0f, 0xff, 0xff,
+  LITERAL_WORD (0xffff0fe0),
 );
 
 TESTCODE (thumb_kuser_get_tls_tail_call,
@@ -2882,7 +2882,7 @@ TESTCODE (thumb_kuser_get_tls_tail_call,
   0x00, 0xbf,             /* nop                     */
 
   /* kuser_get_tls:                                  */
-  0xe0, 0x0f, 0xff, 0xff,
+  LITERAL_WORD (0xffff0fe0),
 );
 
 TESTCODE (arm_kuser_get_tls_call_with_live_r12,
@@ -2909,7 +2909,7 @@ TESTCODE (thumb_kuser_get_tls_call_with_live_r12,
   0x00, 0xbf,             /* nop                     */
 
   /* kuser_get_tls:                                  */
-  0xe0, 0x0f, 0xff, 0xff,
+  LITERAL_WORD (0xffff0fe0),
 );
 
 TESTCASE (arm_kuser_helper_call_should_preserve_r12)
@@ -6244,11 +6244,11 @@ TESTCODE (arm_kuser_helper_loop,
   0x13, 0xff, 0x2f, 0xe1, /* bx r3                        */
 
   /* kuser_memory_barrier:                                */
-  0xa0, 0x0f, 0xff, 0xff,
+  LITERAL_WORD (0xffff0fa0),
   /* kuser_cmpxchg:                                       */
-  0xc0, 0x0f, 0xff, 0xff,
+  LITERAL_WORD (0xffff0fc0),
   /* kuser_get_tls:                                       */
-  0xe0, 0x0f, 0xff, 0xff,
+  LITERAL_WORD (0xffff0fe0),
 );
 
 TESTCODE (thumb_kuser_helper_loop,
@@ -6291,11 +6291,11 @@ TESTCODE (thumb_kuser_helper_loop,
   0x18, 0x47,             /* bx r3                        */
 
   /* kuser_memory_barrier:                                */
-  0xa0, 0x0f, 0xff, 0xff,
+  LITERAL_WORD (0xffff0fa0),
   /* kuser_cmpxchg:                                       */
-  0xc0, 0x0f, 0xff, 0xff,
+  LITERAL_WORD (0xffff0fc0),
   /* kuser_get_tls:                                       */
-  0xe0, 0x0f, 0xff, 0xff,
+  LITERAL_WORD (0xffff0fe0),
 );
 
 TESTCASE (arm_kuser_helpers_should_bypass_slow_path)
@@ -6476,7 +6476,7 @@ TESTCODE (arm_ldr_pc_offset_loop,
   0x50, 0x80, 0xbd, 0xe8, /* pop {r4, r6, pc}  */
                           /* table:            */
   0x00, 0x00, 0x00, 0x00, /* .word 0           */
-  0x14, 0x00, 0x00, 0x00  /* .word target      */
+  LITERAL_WORD (0x14)     /* .word target      */
 );
 
 TESTCODE (arm_ldr_pc_switch_loop,
@@ -6488,10 +6488,10 @@ TESTCODE (arm_ldr_pc_switch_loop,
   0x09, 0xf1, 0x9f, 0xe7, /* ldr pc, [pc, r9, lsl #2] */
   0x00, 0x00, 0xa0, 0xe1, /* mov r0, r0               */
                           /* table:                   */
-  0x28, 0x00, 0x00, 0x00, /* .word case0              */
-  0x30, 0x00, 0x00, 0x00, /* .word case1              */
-  0x38, 0x00, 0x00, 0x00, /* .word case2              */
-  0x40, 0x00, 0x00, 0x00, /* .word case3              */
+  LITERAL_WORD (0x28),    /* .word case0              */
+  LITERAL_WORD (0x30),    /* .word case1              */
+  LITERAL_WORD (0x38),    /* .word case2              */
+  LITERAL_WORD (0x40),    /* .word case3              */
                           /* case0:                   */
   0x01, 0x00, 0x80, 0xe2, /* add r0, r0, #1           */
   0x04, 0x00, 0x00, 0xea, /* b next                   */
@@ -6800,10 +6800,10 @@ TESTCODE (thumb_tbh_loop,
   0x04, 0xf0, 0x03, 0x09, /* and r9, r4, #3             */
   0xdf, 0xe8, 0x19, 0xf0, /* tbh [pc, r9, lsl #1]       */
                           /* table:                     */
-  0x04, 0x00,             /* .short (case0 - table) / 2 */
-  0x06, 0x00,             /* .short (case1 - table) / 2 */
-  0x08, 0x00,             /* .short (case2 - table) / 2 */
-  0x0a, 0x00,             /* .short (case3 - table) / 2 */
+  LITERAL_HALFWORD (0x4), /* .short (case0 - table) / 2 */
+  LITERAL_HALFWORD (0x6), /* .short (case1 - table) / 2 */
+  LITERAL_HALFWORD (0x8), /* .short (case2 - table) / 2 */
+  LITERAL_HALFWORD (0xa), /* .short (case3 - table) / 2 */
                           /* case0:                     */
   0x01, 0x30,             /* adds r0, #1                */
   0x04, 0xe0,             /* b next                     */
@@ -6876,10 +6876,10 @@ TESTCODE (thumb_ldr_pc_shift_loop,
   0xbd, 0xe8, 0x10, 0x8a, /* pop {r4, r9, r11, pc}       */
   0x00, 0xbf,             /* nop                         */
                           /* table:                      */
-  0x14, 0x00, 0x00, 0x00, /* .word case0                 */
-  0x18, 0x00, 0x00, 0x00, /* .word case1                 */
-  0x1c, 0x00, 0x00, 0x00, /* .word case2                 */
-  0x20, 0x00, 0x00, 0x00  /* .word case3                 */
+  LITERAL_WORD (0x14),    /* .word case0                 */
+  LITERAL_WORD (0x18),    /* .word case1                 */
+  LITERAL_WORD (0x1c),    /* .word case2                 */
+  LITERAL_WORD (0x20)     /* .word case3                 */
 );
 
 TESTCODE (thumb_ldr_pc_offset_loop,
@@ -6894,7 +6894,7 @@ TESTCODE (thumb_ldr_pc_offset_loop,
   0xdf, 0xf8, 0x04, 0xf0, /* ldr.w pc, literal  */
   0x00, 0xbf,             /* nop                */
                           /* literal:           */
-  0x18, 0x00, 0x00, 0x00, /* .word back         */
+  LITERAL_WORD (0x18),    /* .word back         */
                           /* back:              */
   0x01, 0x3c,             /* subs r4, #1        */
   0xf4, 0xd1,             /* bne again          */
@@ -6902,7 +6902,7 @@ TESTCODE (thumb_ldr_pc_offset_loop,
   0x00, 0xbf,             /* nop                */
                           /* table:             */
   0x00, 0x00, 0x00, 0x00, /* .word 0            */
-  0x0c, 0x00, 0x00, 0x00  /* .word target       */
+  LITERAL_WORD (0xc)      /* .word target       */
 );
 
 TESTCODE (arm_ldr_pc_writeback_loop,
@@ -6926,8 +6926,8 @@ TESTCODE (arm_ldr_pc_writeback_loop,
   0xf3, 0xff, 0xff, 0x1a, /* bne again          */
   0x10, 0x80, 0xbd, 0xe8, /* pop {r4, pc}       */
                           /* slots:             */
-  0x28, 0x00, 0x00, 0x00, /* .word post         */
-  0x14, 0x00, 0x00, 0x00  /* .word pre          */
+  LITERAL_WORD (0x28),    /* .word post         */
+  LITERAL_WORD (0x14)     /* .word pre          */
 );
 
 TESTCODE (thumb_ldr_pc_writeback_loop,
@@ -6953,8 +6953,8 @@ TESTCODE (thumb_ldr_pc_writeback_loop,
   0xeb, 0xd1,             /* bne again            */
   0x10, 0xbd,             /* pop {r4, pc}         */
                           /* slots:               */
-  0x20, 0x00, 0x00, 0x00, /* .word post           */
-  0x0e, 0x00, 0x00, 0x00  /* .word pre            */
+  LITERAL_WORD (0x20),    /* .word post           */
+  LITERAL_WORD (0xe)      /* .word pre            */
 );
 
 TESTCODE (arm_alu_pc_offset_loop,
@@ -11142,10 +11142,10 @@ static gboolean
 check_arm_exclusives_support (void)
 {
   static const guint32 probe_code[] = {
-    0xe1901f9f, /* ldrex r1, [r0]     */
-    0xe1802f91, /* strex r2, r1, [r0] */
-    0xf57ff01f, /* clrex              */
-    0xe12fff1e, /* bx lr              */
+    GUINT32_TO_LE (0xe1901f9f), /* ldrex r1, [r0]     */
+    GUINT32_TO_LE (0xe1802f91), /* strex r2, r1, [r0] */
+    GUINT32_TO_LE (0xf57ff01f), /* clrex              */
+    GUINT32_TO_LE (0xe12fff1e), /* bx lr              */
   };
   gsize page_size;
   gpointer code;
@@ -15306,7 +15306,7 @@ TESTCODE (thumb_clone_spawner,
   0x00, 0xdf,             /* svc 0                   */
   0xb0, 0xbd,             /* parent: pop {r4, r5, r7, pc} */
   0xc0, 0x46,             /* mov r8, r8              */
-  0x00, 0x0f, 0x35, 0x00, /* flags: .word 0x350f00   */
+  LITERAL_WORD (0x350f00), /* flags: .word 0x350f00   */
 );
 
 TESTCODE (arm_clone3_spawner,
@@ -15340,7 +15340,7 @@ TESTCODE (thumb_clone3_spawner,
   0x00, 0xdf,             /* svc 0               */
   0x80, 0xbd,             /* parent: pop {r7, pc} */
   0xc0, 0x46,             /* mov r8, r8          */
-  0xb3, 0x01, 0x00, 0x00, /* nr_clone3: .word 435 */
+  LITERAL_WORD (435),     /* nr_clone3: .word 435 */
 );
 
 TESTCODE (arm_clone_probe_spawner,

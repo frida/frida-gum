@@ -40,6 +40,15 @@
     guint8 NAME[] = { __VA_ARGS__ }
 #define CODE_START(NAME) ((gconstpointer) NAME)
 #define CODE_SIZE(NAME) sizeof (NAME)
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+# define LITERAL_WORD(V) \
+    ((V) & 0xff), (((V) >> 8) & 0xff), (((V) >> 16) & 0xff), ((V) >> 24)
+# define LITERAL_HALFWORD(V) ((V) & 0xff), ((V) >> 8)
+#else
+# define LITERAL_WORD(V) \
+    ((V) >> 24), (((V) >> 16) & 0xff), (((V) >> 8) & 0xff), ((V) & 0xff)
+# define LITERAL_HALFWORD(V) ((V) >> 8), ((V) & 0xff)
+#endif
 
 #define DUP_TESTCODE(NAME) \
     test_arm_stalker_fixture_dup_code (fixture, \

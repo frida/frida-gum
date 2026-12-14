@@ -182,8 +182,7 @@ TESTCASE (ldc_literal_should_use_lent_scratch_reg)
   g_assert_cmphex (GUINT16_FROM_LE (output[1]), ==, 0xed93);
   g_assert_cmphex (GUINT16_FROM_LE (output[2]), ==, 0x5e08);
   memcpy (&literal, output + 4, sizeof (literal));
-  g_assert_cmphex (GUINT32_FROM_LE (literal), ==,
-      (insn->address + 4) & ~(4 - 1));
+  g_assert_cmphex (literal, ==, (insn->address + 4) & ~(4 - 1));
   g_assert_cmphex (gum_thumb_relocator_get_clobbered_regs (&fixture->rl), ==,
       1 << 3);
 }
@@ -2359,11 +2358,13 @@ check_thumb2_support (void)
 
 TESTCASE (relocated_ldrb_literal_should_match_native)
 {
+  const guint32 literal = 0x13371337;
+
   if (!check_thumb2_support ())
     return;
 
   g_assert_cmphex (run_relocated_and_native (fixture, 0xf89f3008,
-      THUMB_PROOF_RESULT_R3, 0), ==, 0x37);
+      THUMB_PROOF_RESULT_R3, 0), ==, *((const guint8 *) &literal));
 }
 
 TESTCASE (relocated_ldrh_literal_should_match_native)
@@ -2390,7 +2391,8 @@ TESTCASE (relocated_ldrsh_literal_should_match_native)
     return;
 
   g_assert_cmphex (run_relocated_and_native (fixture, 0xf93f3002,
-      THUMB_PROOF_RESULT_R3, 0), ==, 0xfffff93f);
+      THUMB_PROOF_RESULT_R3, 0), ==,
+      (guint32) (gint16) GUINT16_FROM_LE (0xf93f));
 }
 
 TESTCASE (relocated_ldrd_literal_should_match_native)
@@ -2399,7 +2401,7 @@ TESTCASE (relocated_ldrd_literal_should_match_native)
     return;
 
   g_assert_cmphex (run_relocated_and_native (fixture, 0xe9df2302,
-      THUMB_PROOF_RESULT_R3, 0), ==, 0x46a52001);
+      THUMB_PROOF_RESULT_R3, 0), ==, GUINT32_FROM_LE (0x46a52001));
 }
 
 TESTCASE (relocated_ldrd_negative_literal_should_match_native)
@@ -2408,7 +2410,7 @@ TESTCASE (relocated_ldrd_negative_literal_should_match_native)
     return;
 
   g_assert_cmphex (run_relocated_and_native (fixture, 0xe95f2302,
-      THUMB_PROOF_RESULT_R3, 0), ==, 0xe95f4685);
+      THUMB_PROOF_RESULT_R3, 0), ==, GUINT32_FROM_LE (0xe95f4685));
 }
 
 TESTCASE (relocated_mov_pc_should_match_native)
@@ -2430,10 +2432,10 @@ TESTCASE (relocated_add_into_pc_should_match_native)
 TESTCASE (relocated_bx_pc_should_match_native)
 {
   const guint16 code[] = {
-    0x4778,         /* bx pc           */
-    0xbf00,         /* nop             */
-    0x002a, 0xe3a0, /* mov r0, #42     */
-    0xff1e, 0xe12f, /* bx lr           */
+    GUINT16_TO_LE (0x4778),                         /* bx pc       */
+    GUINT16_TO_LE (0xbf00),                         /* nop         */
+    GUINT16_TO_LE (0x002a), GUINT16_TO_LE (0xe3a0), /* mov r0, #42 */
+    GUINT16_TO_LE (0xff1e), GUINT16_TO_LE (0xe12f), /* bx lr       */
   };
   gsize page_size;
   guint16 * native, * relocated;
@@ -2470,12 +2472,12 @@ TESTCASE (relocated_bx_pc_should_match_native)
 TESTCASE (relocated_tbb_should_match_native)
 {
   const guint16 code[] = {
-    0xe8df, 0xf000, /* tbb [pc, r0]   */
-    0x0301,         /* table: 1, 3    */
-    0x2001,         /* movs r0, #1    */
-    0x4770,         /* bx lr          */
-    0x2002,         /* movs r0, #2    */
-    0x4770,         /* bx lr          */
+    GUINT16_TO_LE (0xe8df), GUINT16_TO_LE (0xf000), /* tbb [pc, r0] */
+    GUINT16_TO_LE (0x0301),                         /* table: 1, 3  */
+    GUINT16_TO_LE (0x2001),                         /* movs r0, #1  */
+    GUINT16_TO_LE (0x4770),                         /* bx lr        */
+    GUINT16_TO_LE (0x2002),                         /* movs r0, #2  */
+    GUINT16_TO_LE (0x4770),                         /* bx lr        */
   };
 
   if (!check_thumb2_support ())
@@ -2490,12 +2492,12 @@ TESTCASE (relocated_tbb_should_match_native)
 TESTCASE (relocated_tbh_should_match_native)
 {
   const guint16 code[] = {
-    0xe8df, 0xf010, /* tbh [pc, r0, lsl #1] */
-    0x0002, 0x0004, /* table: 2, 4          */
-    0x2001,         /* movs r0, #1          */
-    0x4770,         /* bx lr                */
-    0x2002,         /* movs r0, #2          */
-    0x4770,         /* bx lr                */
+    GUINT16_TO_LE (0xe8df), GUINT16_TO_LE (0xf010), /* tbh [pc, r0, lsl #1] */
+    0x0002, 0x0004,                                 /* table: 2, 4          */
+    GUINT16_TO_LE (0x2001),                         /* movs r0, #1          */
+    GUINT16_TO_LE (0x4770),                         /* bx lr                */
+    GUINT16_TO_LE (0x2002),                         /* movs r0, #2          */
+    GUINT16_TO_LE (0x4770),                         /* bx lr                */
   };
 
   if (!check_thumb2_support ())
@@ -2510,11 +2512,11 @@ TESTCASE (relocated_tbh_should_match_native)
 TESTCASE (relocated_tbb_with_table_elsewhere_should_match_native)
 {
   const guint16 code[] = {
-    0xe8d1, 0xf000, /* tbb [r1, r0]   */
-    0x2001,         /* movs r0, #1    */
-    0x4770,         /* bx lr          */
-    0x2002,         /* movs r0, #2    */
-    0x4770,         /* bx lr          */
+    GUINT16_TO_LE (0xe8d1), GUINT16_TO_LE (0xf000), /* tbb [r1, r0] */
+    GUINT16_TO_LE (0x2001),                         /* movs r0, #1  */
+    GUINT16_TO_LE (0x4770),                         /* bx lr        */
+    GUINT16_TO_LE (0x2002),                         /* movs r0, #2  */
+    GUINT16_TO_LE (0x4770),                         /* bx lr        */
   };
   const guint8 table[] = { 0, 2 };
 
@@ -2539,19 +2541,19 @@ run_relocated_and_native (TestThumbRelocatorFixture * fixture,
     0x2000, /* movs r0, #0 */
   };
   guint16 harness[] = {
-    0xb510, /* push {r4, lr}        */
-    0x466c, /* mov r4, sp           */
-    0x4685, /* mov sp, r0           */
-    insn >> 16,
-    insn & 0xffff,
-    results[result],
-    0x46a5, /* mov sp, r4           */
-    0xbd10, /* pop {r4, pc}         */
-    0x0000, /* literal              */
+    GUINT16_TO_LE (0xb510), /* push {r4, lr}        */
+    GUINT16_TO_LE (0x466c), /* mov r4, sp           */
+    GUINT16_TO_LE (0x4685), /* mov sp, r0           */
+    GUINT16_TO_LE (insn >> 16),
+    GUINT16_TO_LE (insn & 0xffff),
+    GUINT16_TO_LE (results[result]),
+    GUINT16_TO_LE (0x46a5), /* mov sp, r4           */
+    GUINT16_TO_LE (0xbd10), /* pop {r4, pc}         */
+    0x0000,                 /* literal              */
     0x0000,
-    0x2001, /* landing: movs r0, #1 */
-    0x46a5, /* mov sp, r4           */
-    0xbd10, /* pop {r4, pc}         */
+    GUINT16_TO_LE (0x2001), /* landing: movs r0, #1 */
+    GUINT16_TO_LE (0x46a5), /* mov sp, r4           */
+    GUINT16_TO_LE (0xbd10), /* pop {r4, pc}         */
   };
   ThumbProofRun run;
   guint32 literal, native_result;
@@ -2565,8 +2567,7 @@ run_relocated_and_native (TestThumbRelocatorFixture * fixture,
   literal = (result == THUMB_PROOF_RESULT_LANDING)
       ? GPOINTER_TO_SIZE (run.native + 10) | 1
       : 0x13371337;
-  harness[8] = literal & 0xffff;
-  harness[9] = literal >> 16;
+  memcpy (harness + 8, &literal, sizeof (literal));
   memcpy (run.native, harness, sizeof (harness));
   gum_memory_mark_code (run.native, sizeof (harness));
 
