@@ -2370,13 +2370,14 @@ assert_relocated_str_matches_native (TestArmRelocatorFixture * fixture,
     GUINT32_TO_LE (0xe1a0d004), /* mov sp, r4    */
     GUINT32_TO_LE (0xe8bd8010), /* pop {r4, pc}  */
   };
-  gsize page_size;
+  const guint n_stack_pages = 64;
+  gsize page_size, stack_size;
   guint32 * native, * relocated, * slot;
-  guint8 * stack, * stack_top;
+  guint8 * stack, * sp;
   gpointer slot_page;
   guint32 pc, index_value, native_result;
   guint i;
-  void (* run) (gpointer stack_top, guint32 value, guint32 index_value);
+  void (* run) (gpointer sp, guint32 value, guint32 index_value);
 
   page_size = gum_query_page_size ();
 
@@ -2393,8 +2394,9 @@ assert_relocated_str_matches_native (TestArmRelocatorFixture * fixture,
   gum_arm_writer_flush (&fixture->aw);
   gum_memory_mark_code (relocated, gum_arm_writer_offset (&fixture->aw));
 
-  stack = gum_memory_allocate (NULL, page_size, page_size, GUM_PAGE_RW);
-  stack_top = stack + page_size;
+  stack_size = n_stack_pages * page_size;
+  stack = gum_memory_allocate (NULL, stack_size, page_size, GUM_PAGE_RW);
+  sp = stack + stack_size;
 
   pc = GPOINTER_TO_SIZE (native) + (3 * sizeof (guint32)) + 8;
 
@@ -2403,12 +2405,18 @@ assert_relocated_str_matches_native (TestArmRelocatorFixture * fixture,
     GumAddressSpec spec;
     guint32 address;
 
-    address = pc + GPOINTER_TO_SIZE (stack_top);
-
-    spec.near_address = GSIZE_TO_POINTER (address & ~(page_size - 1));
     spec.max_distance = 0;
-    slot_page = gum_memory_allocate_near (&spec, page_size, page_size,
-        GUM_PAGE_RW);
+    slot_page = NULL;
+    address = 0;
+    for (i = 0; slot_page == NULL && i != n_stack_pages; i++)
+    {
+      sp = stack + stack_size - (i * page_size);
+      address = pc + GPOINTER_TO_SIZE (sp);
+
+      spec.near_address = GSIZE_TO_POINTER (address & ~(page_size - 1));
+      slot_page = gum_memory_allocate_near (&spec, page_size, page_size,
+          GUM_PAGE_RW);
+    }
     g_assert_nonnull (slot_page);
 
     slot = GSIZE_TO_POINTER (address);
@@ -2424,18 +2432,18 @@ assert_relocated_str_matches_native (TestArmRelocatorFixture * fixture,
 
   *slot = 0;
   run = GUM_POINTER_TO_FUNCPTR (void (*) (gpointer, guint32, guint32), native);
-  run (stack_top, 0x13371337, index_value);
+  run (sp, 0x13371337, index_value);
   native_result = *slot;
   g_assert_cmphex (native_result, !=, 0);
 
   *slot = 0;
   run = GUM_POINTER_TO_FUNCPTR (void (*) (gpointer, guint32, guint32),
       relocated);
-  run (stack_top, 0x13371337, index_value);
+  run (sp, 0x13371337, index_value);
   g_assert_cmphex (*slot, ==, native_result);
 
   gum_memory_free (slot_page, page_size);
-  gum_memory_free (stack, page_size);
+  gum_memory_free (stack, stack_size);
   gum_memory_free (relocated, page_size);
   gum_memory_free (native, page_size);
 }
