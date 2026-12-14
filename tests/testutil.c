@@ -889,7 +889,8 @@ test_util_add_outside_detour_at (TestOutsideDetour * detour,
   while (detour->size < 8);
   gum_arm64_relocator_write_all (&rl);
   resume_at = (guint8 *) detour->function + detour->size;
-  gum_arm64_writer_put_branch_address (&cw, GUM_ADDRESS (resume_at));
+  gum_arm64_writer_put_branch_address (&cw,
+      gum_sign_code_address (GUM_ADDRESS (resume_at)));
   gum_arm64_writer_flush (&cw);
   gum_arm64_relocator_clear (&rl);
   gum_arm64_writer_clear (&cw);
