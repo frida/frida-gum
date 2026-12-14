@@ -972,8 +972,6 @@ static void add_versioned_callout (GumStalkerIterator * iterator,
     GumStalkerOutput * output, gpointer user_data);
 static void record_version (GumCpuContext * cpu_context, gpointer user_data);
 static void count_versioned_callout_release (gpointer data);
-static void count_and_keep (GumStalkerIterator * iterator,
-    GumStalkerOutput * output, gpointer user_data);
 static guint count_execs_at (GumFakeEventSink * sink, gconstpointer location);
 static gsize measure_current_code_size (void);
 static gboolean add_range_size (const GumRangeDetails * details,
@@ -1035,6 +1033,8 @@ static void mark_park_call (GumStalkerIterator * iterator,
 static gpointer run_parked_func (gpointer data);
 static void park_until_released (Parking * parking);
 #endif
+static void count_and_keep (GumStalkerIterator * iterator,
+    GumStalkerOutput * output, gpointer user_data);
 static gpointer run_stalked_into_termination (gpointer data);
 static void test_unfollow_of_looping_thread (TestArm64StalkerFixture * fixture,
     TestWaitKind kind);
@@ -5279,18 +5279,6 @@ TESTCASE (sharer_should_keep_compiling_after_creator_unfollows)
   g_assert_cmpuint (sharer_session.n_releases, ==, 1);
 }
 
-gboolean
-skip_if_stores_are_private (void)
-{
-  if (_gum_stalker_generated_code_is_thread_agnostic ())
-    return FALSE;
-
-  g_test_skip ("Code stores are private: no ExecCtx slot readable by "
-      "generated code");
-
-  return TRUE;
-}
-
 static void
 test_store_sharing (TestArm64StalkerFixture * fixture,
                     GumStalkerTransformer * transformer_a,
@@ -6347,72 +6335,6 @@ count_versioned_callout_release (gpointer data)
   callout->state->n_destroyed++;
 }
 
-STALKED_CODE guint
-cache_workload (guint n)
-{
-  volatile guint acc = 0;
-  guint i;
-
-  for (i = 0; i != n; i++)
-  {
-    acc = cache_workload_leaf (acc + i);
-    acc = cache_workload_rejected (acc);
-    acc = cache_workload_uncacheable (acc);
-  }
-
-  return acc;
-}
-
-STALKED_CODE guint
-cache_workload_leaf (guint x)
-{
-  return (x * 3) + 1;
-}
-
-STALKED_CODE guint
-cache_workload_rejected (guint x)
-{
-  return x ^ 0x5a5a;
-}
-
-STALKED_CODE guint
-cache_workload_uncacheable (guint x)
-{
-  return x + 7;
-}
-
-GumStalkerTransformer *
-make_counting_transformer (guint * n_transforms,
-                           gboolean cacheable)
-{
-  GumStalkerTransformer * inner, * transformer;
-
-  inner = gum_stalker_transformer_make_from_callback (count_and_keep,
-      n_transforms, NULL);
-  if (!cacheable)
-    return inner;
-
-  transformer = gum_stalker_transformer_make_cacheable (inner,
-      "count-and-keep", NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL,
-      NULL);
-  g_object_unref (inner);
-
-  return transformer;
-}
-
-static void
-count_and_keep (GumStalkerIterator * iterator,
-                GumStalkerOutput * output,
-                gpointer user_data)
-{
-  guint * n_transforms = user_data;
-
-  (*n_transforms)++;
-
-  while (gum_stalker_iterator_next (iterator, NULL))
-    gum_stalker_iterator_keep (iterator);
-}
-
 static guint
 count_execs_at (GumFakeEventSink * sink,
                 gconstpointer location)
@@ -7138,6 +7060,84 @@ park_until_released (Parking * parking)
 }
 
 #endif
+
+gboolean
+skip_if_stores_are_private (void)
+{
+  if (_gum_stalker_generated_code_is_thread_agnostic ())
+    return FALSE;
+
+  g_test_skip ("Code stores are private: no ExecCtx slot readable by "
+      "generated code");
+
+  return TRUE;
+}
+
+STALKED_CODE guint
+cache_workload (guint n)
+{
+  volatile guint acc = 0;
+  guint i;
+
+  for (i = 0; i != n; i++)
+  {
+    acc = cache_workload_leaf (acc + i);
+    acc = cache_workload_rejected (acc);
+    acc = cache_workload_uncacheable (acc);
+  }
+
+  return acc;
+}
+
+STALKED_CODE guint
+cache_workload_leaf (guint x)
+{
+  return (x * 3) + 1;
+}
+
+STALKED_CODE guint
+cache_workload_rejected (guint x)
+{
+  return x ^ 0x5a5a;
+}
+
+STALKED_CODE guint
+cache_workload_uncacheable (guint x)
+{
+  return x + 7;
+}
+
+GumStalkerTransformer *
+make_counting_transformer (guint * n_transforms,
+                           gboolean cacheable)
+{
+  GumStalkerTransformer * inner, * transformer;
+
+  inner = gum_stalker_transformer_make_from_callback (count_and_keep,
+      n_transforms, NULL);
+  if (!cacheable)
+    return inner;
+
+  transformer = gum_stalker_transformer_make_cacheable (inner,
+      "count-and-keep", NULL, 0, GUM_STALKER_USER_DATA_EMBEDDED, NULL, NULL,
+      NULL);
+  g_object_unref (inner);
+
+  return transformer;
+}
+
+static void
+count_and_keep (GumStalkerIterator * iterator,
+                GumStalkerOutput * output,
+                gpointer user_data)
+{
+  guint * n_transforms = user_data;
+
+  (*n_transforms)++;
+
+  while (gum_stalker_iterator_next (iterator, NULL))
+    gum_stalker_iterator_keep (iterator);
+}
 
 TESTCASE (unfollow_should_handle_terminated_thread)
 {
