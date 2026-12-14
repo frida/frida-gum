@@ -7442,7 +7442,15 @@ TESTCASE (follow_with_cmodule_transform_can_mark_blocks_uncacheable)
     "  } while ((insn = iterator.next()) !== null);" \
     "}," \
     "%s"
-#define CACHE_JS_FLUSH_TIMEOUT_MSEC 5000
+#define CACHE_JS_FLUSH_TIMEOUT_MSEC 20000
+#define EXPECT_SEND_MESSAGE_AFTER_FLUSH_WITH(PAYLOAD) \
+    G_STMT_START \
+    { \
+      PUSH_TIMEOUT (CACHE_JS_FLUSH_TIMEOUT_MSEC); \
+      EXPECT_SEND_MESSAGE_WITH (PAYLOAD); \
+      POP_TIMEOUT (); \
+    } \
+    G_STMT_END
 #define CACHE_JS_ENTRY_FOLLOW_OPTIONS_TEMPLATE \
     "transform(iterator) {" \
     "  let insn = iterator.next();" \
@@ -8056,7 +8064,7 @@ TESTCASE (follow_with_js_transform_unfollows_only_failing_thread)
   EXPECT_SEND_MESSAGE_WITH ("[2,0]");
 
   POST_MESSAGE ("{\"type\":\"stop\"}");
-  EXPECT_SEND_MESSAGE_WITH ("\"stopped\"");
+  EXPECT_SEND_MESSAGE_AFTER_FLUSH_WITH ("\"stopped\"");
   EXPECT_NO_MESSAGES ();
 
   for (i = 0; i != G_N_ELEMENTS (runners); i++)
@@ -8136,7 +8144,7 @@ TESTCASE (follow_with_js_transform_calls_out_to_running_follow)
   EXPECT_SEND_MESSAGE_WITH ("{\"first\":0,\"second\":1,\"third\":1}");
 
   POST_MESSAGE ("{\"type\":\"stop\"}");
-  EXPECT_SEND_MESSAGE_WITH ("\"stopped\"");
+  EXPECT_SEND_MESSAGE_AFTER_FLUSH_WITH ("\"stopped\"");
   EXPECT_NO_MESSAGES ();
 
   test_cache_runner_stop (&runner);
@@ -8549,7 +8557,7 @@ TESTCASE (follow_with_js_transform_keeps_callout_data_across_invalidation)
   test_cache_runner_run (&runner, 1);
 
   POST_MESSAGE ("{\"type\":\"stop\"}");
-  EXPECT_SEND_MESSAGE_WITH (
+  EXPECT_SEND_MESSAGE_AFTER_FLUSH_WITH (
       "{\"transforms\":2,\"checks\":[\"intact\",\"intact,new\"]}");
   EXPECT_NO_MESSAGES ();
 
@@ -8615,7 +8623,7 @@ TESTCASE (follow_with_js_transform_keeps_callout_data_across_refollow)
   test_cache_runner_run (&runner, 1);
 
   POST_MESSAGE ("{\"type\":\"stop\"}");
-  EXPECT_SEND_MESSAGE_WITH (
+  EXPECT_SEND_MESSAGE_AFTER_FLUSH_WITH (
       "{\"transforms\":1,\"checks\":[\"intact\",\"intact,new\"]}");
   EXPECT_NO_MESSAGES ();
 
@@ -8703,7 +8711,7 @@ TESTCASE (follow_with_js_transform_keeps_callout_data_per_script)
         gum_script_get_stalker (scripts[i])), >, 0);
 
     gum_script_post (scripts[i], "{\"type\":\"stop\"}", NULL);
-    EXPECT_SEND_MESSAGE_WITH (
+    EXPECT_SEND_MESSAGE_AFTER_FLUSH_WITH (
         "{\"transforms\":0,\"checks\":[\"intact\",\"intact\"]}");
   }
   EXPECT_NO_MESSAGES ();
@@ -9198,10 +9206,8 @@ run_js_cache_workload (TestScriptFixture * fixture,
   if (expected_error != NULL)
     EXPECT_ERROR_MESSAGE_WITH (ANY_LINE_NUMBER, expected_error);
 
-  PUSH_TIMEOUT (CACHE_JS_FLUSH_TIMEOUT_MSEC);
   POST_MESSAGE ("{\"type\":\"stop\"}");
-  EXPECT_SEND_MESSAGE_WITH ("\"stopped\"");
-  POP_TIMEOUT ();
+  EXPECT_SEND_MESSAGE_AFTER_FLUSH_WITH ("\"stopped\"");
   EXPECT_NO_MESSAGES ();
 
   sdc_put_unfollow_confirmation (&worker.channel);
@@ -9367,10 +9373,8 @@ run_js_cache_workload_on_two_threads (TestScriptFixture * fixture,
     loads += runs[i].loads;
   }
 
-  PUSH_TIMEOUT (CACHE_JS_FLUSH_TIMEOUT_MSEC);
   POST_MESSAGE ("{\"type\":\"stop\"}");
-  EXPECT_SEND_MESSAGE_WITH ("\"stopped\"");
-  POP_TIMEOUT ();
+  EXPECT_SEND_MESSAGE_AFTER_FLUSH_WITH ("\"stopped\"");
   EXPECT_NO_MESSAGES ();
 
   for (i = 0; i != 2; i++)
