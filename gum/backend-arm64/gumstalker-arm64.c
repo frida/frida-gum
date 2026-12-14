@@ -2831,8 +2831,8 @@ gum_write_tail (gpointer code,
   guint64 * literals = (guint64 *) (insns + 4);
   gint64 distance;
 
-  literals[0] = GUINT64_TO_LE (cpu_context->x[16]);
-  literals[1] = GUINT64_TO_LE (cpu_context->x[17]);
+  literals[0] = cpu_context->x[16];
+  literals[1] = cpu_context->x[17];
 
   distance = (gint64) GPOINTER_TO_SIZE (target) -
       (gint64) (GPOINTER_TO_SIZE (code) + 8);
