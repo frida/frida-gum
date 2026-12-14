@@ -90,6 +90,7 @@
     (GUM_INVALIDATE_STUB_SIZE - 12)
 #define GUM_KERNEL_CALL_ERROR_RETURN_OFFSET 4
 #define GUM_PSR_IT_MASK 0x0600fc00
+#define GUM_INFECT_MAX_ATTEMPTS 100
 #define GUM_RUN_MAX_ATTEMPTS 100
 
 typedef enum _GumSuccession GumSuccession;
@@ -157,6 +158,7 @@ enum _GumIcFallback
 struct _GumInfectContext
 {
   GumExecCtx * exec_ctx;
+  gboolean busy;
 };
 
 struct _GumDisinfectContext
@@ -2401,6 +2403,7 @@ gum_stalker_follow (GumStalker * self,
   else
   {
     GumInfectContext ctx;
+    guint attempt;
 
     ctx.exec_ctx = gum_stalker_create_exec_ctx (self, thread_id,
         GUM_EXEC_CTX_FOR_FOLLOW, transformer, sink);
@@ -2408,8 +2411,21 @@ gum_stalker_follow (GumStalker * self,
     if (gum_stalker_queue_behind_departing_exec_ctx (self, ctx.exec_ctx))
       return;
 
-    gum_process_modify_thread (thread_id, gum_stalker_infect, &ctx,
-        GUM_MODIFY_THREAD_FLAGS_NONE);
+    for (attempt = 0; attempt != GUM_INFECT_MAX_ATTEMPTS; attempt++)
+    {
+      ctx.busy = FALSE;
+
+      if (!gum_process_modify_thread (thread_id, gum_stalker_infect, &ctx,
+          GUM_MODIFY_THREAD_FLAGS_NONE))
+      {
+        break;
+      }
+
+      if (!ctx.busy)
+        break;
+
+      g_usleep (G_USEC_PER_SEC / 1000);
+    }
 
     if (ctx.exec_ctx != NULL)
       gum_stalker_destroy_exec_ctx (self, ctx.exec_ctx);
@@ -2579,6 +2595,12 @@ gum_stalker_infect (GumThreadId thread_id,
   GumInfectContext * infect_context = user_data;
   GumExecCtx * ctx;
   guint32 pc;
+
+  if ((cpu_context->cpsr & GUM_PSR_IT_MASK) != 0)
+  {
+    infect_context->busy = TRUE;
+    return;
+  }
 
   ctx = g_steal_pointer (&infect_context->exec_ctx);
   gum_exec_ctx_seed_scratch_shadow_from_cpu_context (ctx, cpu_context);

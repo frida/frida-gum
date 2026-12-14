@@ -186,6 +186,7 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (thumb_it_flags)
   TESTENTRY (thumb_it_flags2)
   TESTENTRY (thumb_it_scratch_regs)
+  TESTENTRY (follow_should_wait_out_it_block)
   TESTENTRY (thumb_tbb)
   TESTENTRY (thumb_tbh)
   TESTENTRY (arm_mov_pc_should_interwork_by_architecture)
@@ -16941,6 +16942,36 @@ TESTCASE (run_on_thread_should_preserve_it_block)
     sentinel_loop_await_progress (&loop);
   }
   g_assert_false (gum_stalker_garbage_collect (fixture->stalker));
+
+  sentinel_loop_stop (&loop);
+}
+
+TESTCASE (follow_should_wait_out_it_block)
+{
+  SentinelLoop loop;
+  guint i;
+  gint64 deadline;
+
+  if (!check_thumb2_support () || !check_thread_modification_support ())
+    return;
+
+  sentinel_loop_start (&loop, SENTINEL_LOOP_THUMB_IT, 0);
+
+  for (i = 0; i != 50; i++)
+  {
+    gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
+        GUM_EVENT_SINK (fixture->sink));
+    sentinel_loop_await_progress (&loop);
+
+    gum_stalker_unfollow (fixture->stalker, loop.thread_id);
+    deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+    while (gum_stalker_garbage_collect (fixture->stalker) &&
+        g_get_monotonic_time () < deadline)
+    {
+      sentinel_loop_await_progress (&loop);
+    }
+  }
+  g_assert_cmpuint (loop.failure, ==, SENTINEL_FAILURE_NONE);
 
   sentinel_loop_stop (&loop);
 }
