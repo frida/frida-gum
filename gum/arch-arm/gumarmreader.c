@@ -4,6 +4,12 @@
 
 #include "gumarmreader.h"
 
+#define GUM_LDR_PC_PC_MINUS_4  0xe51ff004
+#define GUM_LDR_IP_PC          0xe59fc000
+#define GUM_BX_IP              0xe12fff1c
+#define GUM_ADD_PC_PC_IP       0xe08ff00c
+#define GUM_ADD_PC_IP_PC       0xe08cf00f
+#define GUM_ADD_IP_PC_IP       0xe08fc00c
 #define GUM_LDR_IP_PC_4        0xe59fc004
 #define GUM_ADD_IP_IP_PC       0xe08cc00f
 #define GUM_LDR_PC_IP          0xe59cf000
@@ -44,6 +50,31 @@ gum_arm_reader_try_get_indirect_jump_target (gconstpointer address)
   gsize slot;
   guint32 insn;
   guint i;
+
+  if (GUINT32_FROM_LE (code[0]) == GUM_LDR_PC_PC_MINUS_4)
+    return GSIZE_TO_POINTER (GUINT32_FROM_LE (code[1]));
+
+  if (GUINT32_FROM_LE (code[0]) == GUM_LDR_IP_PC)
+  {
+    insn = GUINT32_FROM_LE (code[1]);
+
+    if (insn == GUM_BX_IP)
+      return GSIZE_TO_POINTER (GUINT32_FROM_LE (code[2]));
+
+    if (insn == GUM_ADD_PC_PC_IP || insn == GUM_ADD_PC_IP_PC)
+    {
+      return GSIZE_TO_POINTER (
+          GPOINTER_TO_SIZE (address) + 12 + GUINT32_FROM_LE (code[2]));
+    }
+  }
+
+  if (GUINT32_FROM_LE (code[0]) == GUM_LDR_IP_PC_4 &&
+      GUINT32_FROM_LE (code[1]) == GUM_ADD_IP_PC_IP &&
+      GUINT32_FROM_LE (code[2]) == GUM_BX_IP)
+  {
+    return GSIZE_TO_POINTER (
+        GPOINTER_TO_SIZE (address) + 12 + GUINT32_FROM_LE (code[3]));
+  }
 
   if (GUINT32_FROM_LE (code[0]) == GUM_LDR_IP_PC_4 &&
       GUINT32_FROM_LE (code[1]) == GUM_ADD_IP_IP_PC &&

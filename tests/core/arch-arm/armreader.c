@@ -17,6 +17,11 @@ TESTLIST_BEGIN (armreader)
   TESTENTRY (indirect_jump_target_should_be_read_through_plt_entry)
   TESTENTRY (indirect_jump_target_should_be_read_through_long_plt_entry)
   TESTENTRY (indirect_jump_target_should_be_read_through_lld_long_plt_entry)
+  TESTENTRY (indirect_jump_target_should_be_read_through_veneer)
+  TESTENTRY (indirect_jump_target_should_be_read_through_v4_veneer)
+  TESTENTRY (indirect_jump_target_should_be_read_through_pic_veneer)
+  TESTENTRY (indirect_jump_target_should_be_read_through_pic_bx_veneer)
+  TESTENTRY (indirect_jump_target_should_be_read_through_v4_pic_veneer)
   TESTENTRY (add_without_indirect_jump_should_not_be_resolved)
 TESTLIST_END ()
 
@@ -86,6 +91,66 @@ TESTCASE (indirect_jump_target_should_be_read_through_lld_long_plt_entry)
       TEST_TARGET);
 
   test_plt_entry_clear (&entry);
+}
+
+TESTCASE (indirect_jump_target_should_be_read_through_veneer)
+{
+  const guint32 veneer[] = {
+    GUINT32_TO_LE (0xe51ff004),
+    GUINT32_TO_LE (0x04000001),
+  };
+
+  g_assert_true (gum_arm_reader_try_get_indirect_jump_target (veneer) ==
+      GSIZE_TO_POINTER (0x04000001));
+}
+
+TESTCASE (indirect_jump_target_should_be_read_through_v4_veneer)
+{
+  const guint32 veneer[] = {
+    GUINT32_TO_LE (0xe59fc000),
+    GUINT32_TO_LE (0xe12fff1c),
+    GUINT32_TO_LE (0x04000001),
+  };
+
+  g_assert_true (gum_arm_reader_try_get_indirect_jump_target (veneer) ==
+      GSIZE_TO_POINTER (0x04000001));
+}
+
+TESTCASE (indirect_jump_target_should_be_read_through_pic_veneer)
+{
+  const guint32 veneer[] = {
+    GUINT32_TO_LE (0xe59fc000),
+    GUINT32_TO_LE (0xe08ff00c),
+    GUINT32_TO_LE (0x00001000),
+  };
+
+  g_assert_true (gum_arm_reader_try_get_indirect_jump_target (veneer) ==
+      (const guint8 *) veneer + 12 + 0x1000);
+}
+
+TESTCASE (indirect_jump_target_should_be_read_through_pic_bx_veneer)
+{
+  const guint32 veneer[] = {
+    GUINT32_TO_LE (0xe59fc004),
+    GUINT32_TO_LE (0xe08fc00c),
+    GUINT32_TO_LE (0xe12fff1c),
+    GUINT32_TO_LE (0xfffff001),
+  };
+
+  g_assert_true (gum_arm_reader_try_get_indirect_jump_target (veneer) ==
+      (const guint8 *) veneer + 12 - 0xfff);
+}
+
+TESTCASE (indirect_jump_target_should_be_read_through_v4_pic_veneer)
+{
+  const guint32 veneer[] = {
+    GUINT32_TO_LE (0xe59fc000),
+    GUINT32_TO_LE (0xe08cf00f),
+    GUINT32_TO_LE (0x00001000),
+  };
+
+  g_assert_true (gum_arm_reader_try_get_indirect_jump_target (veneer) ==
+      (const guint8 *) veneer + 12 + 0x1000);
 }
 
 TESTCASE (add_without_indirect_jump_should_not_be_resolved)
