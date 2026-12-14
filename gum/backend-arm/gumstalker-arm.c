@@ -234,6 +234,8 @@ static void gum_insn_get_scratch_access (GumGeneratorContext * gc,
     const cs_insn * insn, guint16 * read, guint16 * written);
 static guint16 gum_scratch_mask_of_regs (const uint16_t * regs,
     guint n_regs);
+static guint16 gum_scratch_mask_of_unannotated_operands (
+    const cs_insn * insn);
 static arm_reg gum_insn_writeback_base (const cs_insn * insn);
 static gboolean gum_insn_is_post_indexed_by_register (const cs_insn * insn);
 static guint16 gum_instruction_written_scratch_mask (
@@ -1542,13 +1544,17 @@ gum_insn_get_scratch_access (GumGeneratorContext * gc,
 {
   cs_regs regs_read, regs_written;
   uint8_t num_regs_read, num_regs_written;
+  guint16 unannotated;
   uint16_t writeback_base;
 
   cs_regs_access (gum_instruction_capstone (gc), insn, regs_read,
       &num_regs_read, regs_written, &num_regs_written);
 
-  *read = gum_scratch_mask_of_regs (regs_read, num_regs_read);
-  *written = gum_scratch_mask_of_regs (regs_written, num_regs_written);
+  unannotated = gum_scratch_mask_of_unannotated_operands (insn);
+
+  *read = gum_scratch_mask_of_regs (regs_read, num_regs_read) | unannotated;
+  *written = gum_scratch_mask_of_regs (regs_written, num_regs_written) |
+      unannotated;
 
   writeback_base = gum_insn_writeback_base (insn);
   if (writeback_base != (uint16_t) ARM_REG_INVALID)
@@ -1569,6 +1575,28 @@ gum_scratch_mask_of_regs (const uint16_t * regs,
       if (regs[i] == gum_scratch_regs[j])
         mask |= 1 << (regs[i] - ARM_REG_R0);
     }
+  }
+
+  return mask;
+}
+
+static guint16
+gum_scratch_mask_of_unannotated_operands (const cs_insn * insn)
+{
+  const cs_arm * arm = &insn->detail->arm;
+  guint16 mask = 0;
+  guint i;
+
+  for (i = 0; i != arm->op_count; i++)
+  {
+    const cs_arm_op * op = &arm->operands[i];
+    uint16_t reg;
+
+    if (op->type != ARM_OP_REG || op->access != 0)
+      continue;
+
+    reg = op->reg;
+    mask |= gum_scratch_mask_of_regs (&reg, 1);
   }
 
   return mask;
