@@ -9515,10 +9515,11 @@ count_slow_paths (ReturnSiteFunc func,
 {
   guint64 n_slow_paths = 0;
   const guint rounds[] = { 0, n };
+  volatile guint n_rounds = G_N_ELEMENTS (rounds);
   guint i;
   guint64 count_before;
 
-  for (i = 0; i != G_N_ELEMENTS (rounds); i++)
+  for (i = 0; i != n_rounds; i++)
   {
     count_before = *counter;
     *result = func (rounds[i]);
