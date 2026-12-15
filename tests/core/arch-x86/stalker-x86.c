@@ -15766,6 +15766,12 @@ TESTCASE (run_on_thread_should_wait_out_compilation)
   volatile gint runs;
   guint i;
 
+  if (test_util_is_running_under_rosetta ())
+  {
+    g_print ("<skipping, not supported under Rosetta> ");
+    return;
+  }
+
   start_looping_thread (&loop, TEST_WAIT_NONE, &thread);
 
   gum_stalker_follow (fixture->stalker, loop.thread_id, NULL,
