@@ -159,6 +159,12 @@ shared_module('module-observer-target', 'module-observer-target.c',
   name_prefix: '',
 )
 
+if host_os_family == 'darwin'
+  shared_module('symbolutil-target', 'symbolutil-target.c',
+    name_prefix: '',
+  )
+endif
+
 shared_module('stalker-workload', 'stalker-workload.c',
   name_prefix: '',
   dependencies: [lzma_dep],

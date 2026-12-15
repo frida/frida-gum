@@ -9,6 +9,7 @@
 
 #ifdef HAVE_DARWIN
 # include "tests/stubs/objc/dummyclass.h"
+# include <dlfcn.h>
 # include <objc/runtime.h>
 #endif
 
@@ -25,6 +26,7 @@ TESTLIST_BEGIN (symbolutil)
   TESTENTRY (find_local_static_function)
   TESTENTRY (find_functions_named)
   TESTENTRY (find_functions_matching)
+  TESTENTRY (find_function_in_module_loaded_later)
 TESTLIST_END ()
 
 #ifdef HAVE_LINUX
@@ -133,6 +135,36 @@ TESTCASE (find_functions_matching)
       ==, GPOINTER_TO_SIZE (gum_dummy_function_1));
 
   g_array_free (functions, TRUE);
+}
+
+TESTCASE (find_function_in_module_loaded_later)
+{
+#ifdef HAVE_DARWIN
+  gchar * data_dir, * path, * name;
+  void * module;
+  gpointer impl;
+
+  g_assert_nonnull (gum_find_function ("g_thread_new"));
+
+  data_dir = test_util_get_data_dir ();
+  path = g_build_filename (data_dir, "symbolutil-target.dylib", NULL);
+  module = dlopen (path, RTLD_LAZY | RTLD_LOCAL);
+  g_assert_nonnull (module);
+
+  impl = gum_strip_code_pointer (
+      dlsym (module, "gum_symbolutil_target_function"));
+  g_assert_true (gum_strip_code_pointer (gum_find_function (
+      "gum_symbolutil_target_function")) == impl);
+
+  name = gum_symbol_name_from_address (impl);
+  g_assert_cmpstr (name, ==, "gum_symbolutil_target_function");
+  g_free (name);
+
+  g_free (path);
+  g_free (data_dir);
+#else
+  g_print ("<skipping, not available> ");
+#endif
 }
 
 static void GUM_CDECL

@@ -9,7 +9,7 @@
 #include "gumsymbolutil.h"
 
 #include "gum-init.h"
-#include "gum/gumdarwinsymbolicator.h"
+#include "gumdarwinsymbolicator-priv.h"
 
 #include <mach-o/dyld.h>
 
@@ -26,10 +26,13 @@ static GArray * gum_pointer_array_new_empty (void);
 static GArray * gum_pointer_array_new_take_addresses (GumAddress * addresses,
     gsize len);
 
+static void gum_add_symbolicator_module (GumModuleRegistry * registry,
+    GumModule * module, gpointer user_data);
 static void gum_clear_symbolicator_object (void);
 
 G_LOCK_DEFINE_STATIC (symbolicator);
 static GumDarwinSymbolicator * symbolicator = NULL;
+static GPtrArray * added_module_paths = NULL;
 
 static gulong invalidator_added_handler = 0;
 static gulong invalidator_removed_handler = 0;
@@ -40,6 +43,16 @@ gum_try_obtain_symbolicator (void)
   GumDarwinSymbolicator * result = NULL;
 
   G_LOCK (symbolicator);
+
+  if (symbolicator != NULL && added_module_paths->len != 0)
+  {
+    if (!_gum_darwin_symbolicator_add_modules (symbolicator,
+        added_module_paths))
+    {
+      g_clear_object (&symbolicator);
+    }
+    g_ptr_array_set_size (added_module_paths, 0);
+  }
 
   if (symbolicator == NULL)
   {
@@ -54,10 +67,12 @@ gum_try_obtain_symbolicator (void)
     g_assert (invalidator_removed_handler == 0);
     registry = gum_module_registry_obtain ();
 
+    added_module_paths = g_ptr_array_new_with_free_func (g_free);
+
     gum_module_registry_lock (registry);
 
     invalidator_added_handler = g_signal_connect (registry, "module-added",
-        G_CALLBACK ((GClosureNotify) gum_clear_symbolicator_object), NULL);
+        G_CALLBACK (gum_add_symbolicator_module), NULL);
     invalidator_removed_handler = g_signal_connect (registry, "module-removed",
         G_CALLBACK ((GClosureNotify) gum_clear_symbolicator_object), NULL);
 
@@ -97,6 +112,8 @@ do_deinit (void)
     invalidator_removed_handler = 0;
 
     gum_module_registry_unlock (registry);
+
+    g_clear_pointer (&added_module_paths, g_ptr_array_unref);
   }
 
   G_UNLOCK (symbolicator);
@@ -223,11 +240,28 @@ gum_pointer_array_new_take_addresses (GumAddress * addresses,
 }
 
 static void
+gum_add_symbolicator_module (GumModuleRegistry * registry,
+                             GumModule * module,
+                             gpointer user_data)
+{
+  G_LOCK (symbolicator);
+
+  if (symbolicator != NULL)
+  {
+    g_ptr_array_add (added_module_paths,
+        g_strdup (gum_module_get_path (module)));
+  }
+
+  G_UNLOCK (symbolicator);
+}
+
+static void
 gum_clear_symbolicator_object (void)
 {
   G_LOCK (symbolicator);
 
   g_clear_object (&symbolicator);
+  g_ptr_array_set_size (added_module_paths, 0);
 
   G_UNLOCK (symbolicator);
 }
