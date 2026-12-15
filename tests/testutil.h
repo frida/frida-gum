@@ -159,6 +159,7 @@ void test_util_set_file_contents (const gchar * path, const gchar * contents,
 gboolean test_util_loader_keeps_file_identity (const gchar * path);
 #endif
 const gchar * test_util_get_system_module_name (void);
+gboolean test_util_is_running_under_rosetta (void);
 #ifdef HAVE_ANDROID
 const gchar * test_util_get_android_java_vm_module_name (void);
 #endif

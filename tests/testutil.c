@@ -624,6 +624,22 @@ test_util_get_system_module_name (void)
 #endif
 }
 
+gboolean
+test_util_is_running_under_rosetta (void)
+{
+#ifdef HAVE_DARWIN
+  int translated = 0;
+  size_t size = sizeof (translated);
+
+  if (sysctlbyname ("sysctl.proc_translated", &translated, &size, NULL, 0) != 0)
+    return FALSE;
+
+  return translated != 0;
+#else
+  return FALSE;
+#endif
+}
+
 #ifdef HAVE_ANDROID
 
 const gchar *

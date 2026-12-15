@@ -220,6 +220,12 @@ TESTCASE (can_attach_to_pid_for_task)
   int * (* pid_for_task_impl) (void);
   int pid = 0, ret;
 
+  if (test_util_is_running_under_rosetta ())
+  {
+    g_print ("<skipping, not supported under Rosetta> ");
+    return;
+  }
+
   self = mach_task_self ();
 
   pid_for_task_impl = GSIZE_TO_POINTER (gum_module_find_export_by_name (
@@ -238,6 +244,12 @@ TESTCASE (can_attach_to_mach_host_self)
 {
   mach_port_t (* mach_host_self_impl) (void);
   mach_port_t host;
+
+  if (test_util_is_running_under_rosetta ())
+  {
+    g_print ("<skipping, not supported under Rosetta> ");
+    return;
+  }
 
   mach_host_self_impl = GSIZE_TO_POINTER (gum_module_find_export_by_name (
         gum_process_get_libc_module (), "mach_host_self"));

@@ -22,7 +22,6 @@
 #ifdef HAVE_DARWIN
 # include <pthread.h>
 # include <signal.h>
-# include <sys/sysctl.h>
 #endif
 #ifdef GUM_HAVE_SEGMENT_BASE_CELLS
 # include <pthread.h>
@@ -774,7 +773,6 @@ struct _ChildTls
 static gpointer run_stalked_briefly (gpointer data);
 static gpointer run_stalked_loop (gpointer data);
 #ifndef HAVE_WINDOWS
-static gboolean is_running_under_rosetta (void);
 static gpointer perform_restartable_read (gpointer data);
 static void await_waiting_thread (GumThreadId thread_id);
 static gboolean check_thread_waiting (const GumThreadDetails * details,
@@ -1200,7 +1198,7 @@ TESTCASE (follow_thread_should_restart_interrupted_read)
   struct sigaction action, previous_action;
   GThread * thread;
 
-  if (is_running_under_rosetta ())
+  if (test_util_is_running_under_rosetta ())
   {
     g_print ("<skipping, not supported under Rosetta> ");
     return;
@@ -1257,7 +1255,7 @@ TESTCASE (run_on_thread_should_restart_read_interrupted_by_signal)
   gint runs_before_write;
   gchar rest;
 
-  if (is_running_under_rosetta ())
+  if (test_util_is_running_under_rosetta ())
   {
     g_print ("<skipping, not supported under Rosetta> ");
     return;
@@ -1309,22 +1307,6 @@ TESTCASE (run_on_thread_should_restart_read_interrupted_by_signal)
   g_assert_cmpint (sigaction (SIGUSR2, &previous_action, NULL), ==, 0);
   close (call.fds[0]);
   close (call.fds[1]);
-}
-
-static gboolean
-is_running_under_rosetta (void)
-{
-#ifdef HAVE_DARWIN
-  int translated = 0;
-  size_t size = sizeof (translated);
-
-  if (sysctlbyname ("sysctl.proc_translated", &translated, &size, NULL, 0) != 0)
-    return FALSE;
-
-  return translated != 0;
-#else
-  return FALSE;
-#endif
 }
 
 static gpointer
