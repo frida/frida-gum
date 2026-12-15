@@ -449,6 +449,8 @@ jobs:
         run: |
           tar -C build/tests -cf /tmp/runner.tar gum-tests data/
           tar -C build/bindings/gumpp -rf /tmp/runner.tar libfrida-gumpp-1.0.so
+          sed -i 's,procnto-smp$,procnto,' \
+              /opt/sabrelite/assets/armle-v7/boot/build/sabrelite.build
           /opt/sabrelite/run.sh /tmp/runner.tar \
               "LD_LIBRARY_PATH=/opt/frida /opt/frida/gum-tests"
 
