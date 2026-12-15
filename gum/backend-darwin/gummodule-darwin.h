@@ -24,6 +24,8 @@ G_GNUC_INTERNAL void _gum_native_module_detach_resolver (
 
 G_GNUC_INTERNAL GumMachoModule * _gum_native_module_get_macho_module (
     GumNativeModule * self);
+G_GNUC_INTERNAL GArray * _gum_native_module_get_function_starts (
+    GumNativeModule * self);
 
 G_END_DECLS
 

@@ -13,7 +13,6 @@
 
 #include "gum-init.h"
 #include "gum/gumdarwin.h"
-#include "gumleb.h"
 #include "gumdarwin-priv.h"
 #include "gummodule-darwin.h"
 #include "gummodulefacade.h"
@@ -59,7 +58,6 @@
     ((ts).__fp = (uintptr_t) (ptr))
 #endif
 
-typedef struct _GumFunctionStartsLookup GumFunctionStartsLookup;
 typedef struct _GumEnumerateMallocRangesContext GumEnumerateMallocRangesContext;
 typedef struct _GumSetHardwareBreakpointContext GumSetHardwareBreakpointContext;
 typedef struct _GumSetHardwareWatchpointContext GumSetHardwareWatchpointContext;
@@ -67,14 +65,6 @@ typedef void (* GumModifyDebugRegistersFunc) (GumDarwinNativeDebugState * ds,
     gpointer user_data);
 typedef struct _GumFindEntrypointContext GumFindEntrypointContext;
 typedef struct _GumFindModuleByNameContext GumFindModuleByNameContext;
-
-struct _GumFunctionStartsLookup
-{
-  GumAddress address;
-  GumAddress image_base;
-  GumMemoryRange * range;
-  gboolean found;
-};
 
 struct _GumEnumerateMallocRangesContext
 {
@@ -128,10 +118,6 @@ extern void os_unfair_lock_lock_with_options (os_unfair_lock_t lock,
     GumUnfairLockOptions options);
 
 static void gum_deinit_libc_module (void);
-static gboolean gum_store_function_range_from_starts (
-    const GumMachoFunctionStartsDetails * details, gpointer user_data);
-static gboolean gum_store_section_end_as_function_end (
-    const GumMachoSectionDetails * details, gpointer user_data);
 static void gum_emit_malloc_ranges (task_t task,
     void * user_data, unsigned type, vm_range_t * ranges, unsigned count);
 static kern_return_t gum_read_malloc_memory (task_t remote_task,
@@ -405,101 +391,43 @@ gboolean
 _gum_darwin_find_function_range_from_function_starts (gconstpointer address,
                                                       GumMemoryRange * range)
 {
+  gboolean found = FALSE;
   GumModule * module;
-  GumMachoModule * macho_module;
-  GumFunctionStartsLookup lookup;
-  gboolean contains_address;
+  GArray * starts;
+  const GumAddress * start;
+  GumAddress target;
+  guint lower, upper;
 
   module = gum_process_find_module_by_address (GUM_ADDRESS (address));
   if (module == NULL)
     return FALSE;
 
-  macho_module =
-      _gum_native_module_get_macho_module (GUM_NATIVE_MODULE (module));
+  starts = _gum_native_module_get_function_starts (GUM_NATIVE_MODULE (module));
+  start = (const GumAddress *) starts->data;
+  target = GUM_ADDRESS (address);
 
-  lookup.address = GUM_ADDRESS (address);
-  lookup.image_base = gum_module_get_range (module)->base_address;
-  lookup.range = range;
-  lookup.found = FALSE;
-  gum_macho_module_enumerate_function_starts (macho_module,
-      gum_store_function_range_from_starts, &lookup);
-
-  if (lookup.found && range->size == 0)
+  lower = 0;
+  upper = starts->len;
+  while (lower != upper)
   {
-    gum_macho_module_enumerate_sections (macho_module,
-        gum_store_section_end_as_function_end, range);
+    guint middle = lower + ((upper - lower) / 2);
+
+    if (start[middle] <= target)
+      lower = middle + 1;
+    else
+      upper = middle;
   }
 
-  contains_address = lookup.found &&
-      lookup.address < range->base_address + range->size;
+  if (lower != 0 && lower != starts->len)
+  {
+    range->base_address = start[lower - 1];
+    range->size = start[lower] - start[lower - 1];
+    found = TRUE;
+  }
 
   g_object_unref (module);
 
-  return contains_address;
-}
-
-static gboolean
-gum_store_function_range_from_starts (
-    const GumMachoFunctionStartsDetails * details,
-    gpointer user_data)
-{
-  GumFunctionStartsLookup * lookup = user_data;
-  GumMemoryRange * range = lookup->range;
-  const guint8 * p, * end;
-  GumAddress function;
-
-  p = GSIZE_TO_POINTER (details->vm_address);
-  end = p + details->size;
-
-  function = lookup->image_base + gum_read_uleb128 (&p, end);
-  if (lookup->address < function)
-    return FALSE;
-
-  while (p != end)
-  {
-    guint64 delta;
-    GumAddress next;
-
-    delta = gum_read_uleb128 (&p, end);
-    if (delta == 0)
-      break;
-
-    next = function + delta;
-    if (lookup->address < next)
-    {
-      range->base_address = function;
-      range->size = next - function;
-      lookup->found = TRUE;
-      return FALSE;
-    }
-
-    function = next;
-  }
-
-  range->base_address = function;
-  range->size = 0;
-  lookup->found = TRUE;
-
-  return FALSE;
-}
-
-static gboolean
-gum_store_section_end_as_function_end (
-    const GumMachoSectionDetails * details,
-    gpointer user_data)
-{
-  GumMemoryRange * range = user_data;
-  GumAddress section_end = details->vm_address + details->size;
-
-  if (range->base_address < details->vm_address ||
-      range->base_address >= section_end)
-  {
-    return TRUE;
-  }
-
-  range->size = section_end - range->base_address;
-
-  return FALSE;
+  return found;
 }
 
 void

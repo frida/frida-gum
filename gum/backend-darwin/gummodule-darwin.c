@@ -9,6 +9,7 @@
 #include "gummodule-darwin.h"
 
 #include "gumdarwin-priv.h"
+#include "gumleb.h"
 #include "gum/gumdarwin.h"
 
 #include <dlfcn.h>
@@ -39,6 +40,8 @@ struct _GumNativeModule
 
   GumMachoModule * cached_macho;
   gboolean attempted_macho_creation;
+
+  GArray * function_starts;
 };
 
 struct _GumEnumerateImportsContext
@@ -79,6 +82,10 @@ static void gum_native_module_iface_init (gpointer g_iface,
     gpointer iface_data);
 static void gum_native_module_dispose (GObject * object);
 static void gum_native_module_finalize (GObject * object);
+static gboolean gum_collect_function_starts (
+    const GumMachoFunctionStartsDetails * details, gpointer user_data);
+static gboolean gum_append_end_of_last_function (
+    const GumMachoSectionDetails * details, gpointer user_data);
 static const gchar * gum_native_module_get_name (GumModule * module);
 static const gchar * gum_native_module_get_version (GumModule * module);
 static const gchar * gum_native_module_get_path (GumModule * module);
@@ -183,6 +190,8 @@ gum_native_module_finalize (GObject * object)
 
   g_mutex_clear (&self->mutex);
 
+  g_clear_pointer (&self->function_starts, g_array_unref);
+
   g_free (self->path);
 
   G_OBJECT_CLASS (gum_native_module_parent_class)->finalize (object);
@@ -277,6 +286,84 @@ _gum_native_module_get_macho_module (GumNativeModule * self)
   GUM_NATIVE_MODULE_UNLOCK (self);
 
   return self->cached_macho;
+}
+
+GArray *
+_gum_native_module_get_function_starts (GumNativeModule * self)
+{
+  GumMachoModule * macho;
+  GArray * starts;
+
+  macho = _gum_native_module_get_macho_module (self);
+
+  GUM_NATIVE_MODULE_LOCK (self);
+
+  if (self->function_starts == NULL)
+  {
+    starts = g_array_new (FALSE, FALSE, sizeof (GumAddress));
+    g_array_append_val (starts, self->range.base_address);
+
+    gum_macho_module_enumerate_function_starts (macho,
+        gum_collect_function_starts, starts);
+    g_array_remove_index (starts, 0);
+
+    if (starts->len != 0)
+    {
+      gum_macho_module_enumerate_sections (macho,
+          gum_append_end_of_last_function, starts);
+    }
+
+    self->function_starts = starts;
+  }
+
+  GUM_NATIVE_MODULE_UNLOCK (self);
+
+  return self->function_starts;
+}
+
+static gboolean
+gum_collect_function_starts (const GumMachoFunctionStartsDetails * details,
+                             gpointer user_data)
+{
+  GArray * starts = user_data;
+  const guint8 * p, * end;
+  GumAddress function;
+
+  p = GSIZE_TO_POINTER (details->vm_address);
+  end = p + details->size;
+
+  function = g_array_index (starts, GumAddress, 0);
+  while (p != end)
+  {
+    guint64 delta;
+
+    delta = gum_read_uleb128 (&p, end);
+    if (delta == 0)
+      break;
+
+    function += delta;
+    g_array_append_val (starts, function);
+  }
+
+  return FALSE;
+}
+
+static gboolean
+gum_append_end_of_last_function (const GumMachoSectionDetails * details,
+                                 gpointer user_data)
+{
+  GArray * starts = user_data;
+  GumAddress last_function, section_end;
+
+  last_function = g_array_index (starts, GumAddress, starts->len - 1);
+  section_end = details->vm_address + details->size;
+
+  if (last_function < details->vm_address || last_function >= section_end)
+    return TRUE;
+
+  g_array_append_val (starts, section_end);
+
+  return FALSE;
 }
 
 static const gchar *
