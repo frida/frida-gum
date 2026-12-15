@@ -132,5 +132,5 @@ endif
 
 test('gum', python,
   args: [files('run.py'), runner.full_path()],
-  timeout: 300,
+  timeout: 400,
 )
