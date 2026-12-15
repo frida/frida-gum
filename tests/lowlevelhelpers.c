@@ -45,6 +45,7 @@ struct _GumEmitTestClobberFlagsContext
 };
 
 ClobberTestFunc clobber_test_functions[3] = { NULL, };
+static guint8 * clobber_test_invoker;
 
 typedef void (* InvokeWithCpuContextFunc) (const GumCpuContext * input,
     GumCpuContext * output);
@@ -56,22 +57,22 @@ static void gum_emit_test_clobber_regs_function (gpointer mem,
     GumEmitTestClobberRegsContext * ctx);
 static void gum_emit_test_clobber_flags_function (gpointer mem,
     GumEmitTestClobberFlagsContext * ctx);
-static gpointer allocate_clobber_test_invoker_func (ClobberTestFunc target_func,
-    gsize * code_size);
 
 void
 lowlevel_helpers_init (void)
 {
-  gsize page_size, code_size;
+  gsize page_size;
+  guint8 * code;
 
   g_assert_null (clobber_test_functions[0]);
 
   page_size = gum_query_page_size ();
-  code_size = page_size;
+
+  code = gum_memory_allocate (NULL, 2 * page_size, page_size, GUM_PAGE_RW);
+  clobber_test_invoker = code + page_size;
 
   clobber_test_functions[0] = GUM_POINTER_TO_FUNCPTR (ClobberTestFunc,
-      gum_sign_code_pointer (
-        gum_memory_allocate (NULL, code_size, page_size, GUM_PAGE_RW)));
+      gum_sign_code_pointer (code));
   gum_memory_patch_code (clobber_test_functions[0], 64,
       gum_emit_clobber_test_functions, NULL);
 }
@@ -81,10 +82,13 @@ lowlevel_helpers_deinit (void)
 {
   g_assert_nonnull (clobber_test_functions[0]);
 
-  gum_memory_free (GUM_FUNCPTR_TO_POINTER (clobber_test_functions[0]),
-      gum_query_page_size ());
+  gum_memory_free (
+      gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (
+          clobber_test_functions[0])),
+      2 * gum_query_page_size ());
   clobber_test_functions[0] = NULL;
   clobber_test_functions[1] = NULL;
+  clobber_test_invoker = NULL;
 }
 
 static void
@@ -401,12 +405,9 @@ invoke_clobber_test_function_with_cpu_context (ClobberTestFunc target_func,
                                                const GumCpuContext * input,
                                                GumCpuContext * output)
 {
-  guint8 * code;
-  gsize code_size;
+  guint8 * code = clobber_test_invoker;
   GumEmitTestClobberRegsContext ctx;
   InvokeWithCpuContextFunc func;
-
-  code = allocate_clobber_test_invoker_func (target_func, &code_size);
 
   ctx.target_func = target_func;
   ctx.start_address = GUM_ADDRESS (code);
@@ -418,8 +419,6 @@ invoke_clobber_test_function_with_cpu_context (ClobberTestFunc target_func,
   func = GUM_POINTER_TO_FUNCPTR (InvokeWithCpuContextFunc,
       gum_sign_code_pointer (code));
   func (input, output);
-
-  gum_memory_free (code, code_size);
 }
 
 static void
@@ -796,12 +795,9 @@ invoke_clobber_test_function_with_carry_set (ClobberTestFunc target_func,
                                              gsize * flags_input,
                                              gsize * flags_output)
 {
-  guint8 * code;
-  gsize code_size;
+  guint8 * code = clobber_test_invoker;
   GumEmitTestClobberFlagsContext ctx;
   InvokeWithCpuFlagsFunc func;
-
-  code = allocate_clobber_test_invoker_func (target_func, &code_size);
 
   ctx.target_func = target_func;
   ctx.start_address = GUM_ADDRESS (code);
@@ -813,8 +809,6 @@ invoke_clobber_test_function_with_carry_set (ClobberTestFunc target_func,
   func = GUM_POINTER_TO_FUNCPTR (InvokeWithCpuFlagsFunc,
       gum_sign_code_pointer (code));
   func (flags_input, flags_output);
-
-  gum_memory_free (code, code_size);
 }
 
 static void
@@ -913,35 +907,6 @@ gum_emit_test_clobber_flags_function (gpointer mem,
 
   gum_arm64_writer_clear (&cw);
 #endif
-}
-
-static gpointer
-allocate_clobber_test_invoker_func (ClobberTestFunc target_func,
-                                    gsize * code_size)
-{
-  gpointer code;
-  GumAddressSpec addr_spec;
-  gsize page_size;
-
-  addr_spec.near_address =
-      gum_strip_code_pointer (GUM_FUNCPTR_TO_POINTER (target_func));
-
-  page_size = gum_query_page_size ();
-#if defined (HAVE_ARM)
-  addr_spec.max_distance = GUM_ARM_B_MAX_DISTANCE;
-#elif defined (HAVE_ARM64)
-  addr_spec.max_distance = GUM_ARM64_B_MAX_DISTANCE;
-#else
-  addr_spec.max_distance = G_MAXINT32 - page_size;
-#endif
-
-  *code_size = page_size;
-
-  code = gum_memory_allocate_near (&addr_spec, *code_size, page_size,
-      gum_memory_can_remap_writable () ? GUM_PAGE_RX : GUM_PAGE_RW);
-  g_assert_nonnull (code);
-
-  return code;
 }
 
 UnsupportedFunction *
