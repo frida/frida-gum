@@ -1,6 +1,6 @@
 [wrap-git]
 url = https://github.com/frida-forks/v8.git
-revision = f6d7f6610f2f21e2817ed180b72ea750a3f63ce8
+revision = 4ec22453afc6e1f7e855ee01ca691f08302fe54a
 depth = 1
 
 [provide]
