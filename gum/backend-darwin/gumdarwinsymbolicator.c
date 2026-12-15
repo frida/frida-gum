@@ -100,6 +100,9 @@ static void gum_darwin_symbolicator_get_property (GObject * object,
     guint property_id, GValue * value, GParamSpec * pspec);
 static void gum_darwin_symbolicator_set_property (GObject * object,
     guint property_id, const GValue * value, GParamSpec * pspec);
+static void gum_darwin_symbolicator_foreach_symbol_with_name (
+    GumDarwinSymbolicator * self, const gchar * name, CSEachSymbolBlock block);
+static gboolean gum_is_c_identifier (const gchar * name);
 static gboolean gum_darwin_symbolicator_synthesize_details_from_address (
     GumDarwinSymbolicator * self, GumAddress address,
     GumDebugSymbolDetails * details);
@@ -143,6 +146,9 @@ GUM_DECLARE_CS_FUNC (SymbolicatorGetSourceInfoWithAddressAtTime,
 GUM_DECLARE_CS_FUNC (SymbolicatorForeachSymbolAtTime, int,
     (CSSymbolicatorRef symbolicator, CSTime time, CSEachSymbolBlock block));
 GUM_DECLARE_CS_FUNC (SymbolicatorForeachSymbolWithNameAtTime, int,
+    (CSSymbolicatorRef symbolicator, const char * name, CSTime time,
+    CSEachSymbolBlock block));
+GUM_DECLARE_CS_FUNC (SymbolicatorForeachSymbolWithMangledNameAtTime, int,
     (CSSymbolicatorRef symbolicator, const char * name, CSTime time,
     CSEachSymbolBlock block));
 
@@ -454,7 +460,7 @@ gum_darwin_symbolicator_find_function (GumDarwinSymbolicator * self,
 {
   __block GumAddress result = 0;
 
-  CSSymbolicatorForeachSymbolWithNameAtTime (self->handle, name, kCSNow,
+  gum_darwin_symbolicator_foreach_symbol_with_name (self, name,
       ^(CSSymbolRef symbol)
   {
     if (result == 0 && CSSymbolIsFunction (symbol))
@@ -474,7 +480,7 @@ gum_darwin_symbolicator_find_functions_named (GumDarwinSymbolicator * self,
 
   result = g_array_new (FALSE, FALSE, sizeof (GumAddress));
 
-  CSSymbolicatorForeachSymbolWithNameAtTime (self->handle, name, kCSNow,
+  gum_darwin_symbolicator_foreach_symbol_with_name (self, name,
       ^(CSSymbolRef symbol)
   {
     if (CSSymbolIsFunction (symbol))
@@ -522,6 +528,55 @@ gum_darwin_symbolicator_find_functions_matching (GumDarwinSymbolicator * self,
   *len = result->len;
 
   return (GumAddress *) g_array_free (result, FALSE);
+}
+
+static void
+gum_darwin_symbolicator_foreach_symbol_with_name (GumDarwinSymbolicator * self,
+                                                  const gchar * name,
+                                                  CSEachSymbolBlock block)
+{
+  if (gum_is_c_identifier (name))
+  {
+    CSEachSymbolBlock block_if_named;
+    gchar * c_name;
+
+    block_if_named = ^(CSSymbolRef symbol)
+    {
+      if (g_strcmp0 (CSSymbolGetName (symbol), name) != 0)
+        return 0;
+      return block (symbol);
+    };
+
+    c_name = g_strconcat ("_", name, NULL);
+    CSSymbolicatorForeachSymbolWithMangledNameAtTime (self->handle, c_name,
+        kCSNow, block_if_named);
+    g_free (c_name);
+
+    CSSymbolicatorForeachSymbolWithMangledNameAtTime (self->handle, name,
+        kCSNow, block_if_named);
+  }
+  else
+  {
+    CSSymbolicatorForeachSymbolWithNameAtTime (self->handle, name, kCSNow,
+        block);
+  }
+}
+
+static gboolean
+gum_is_c_identifier (const gchar * name)
+{
+  const gchar * p;
+
+  if (name[0] == '\0')
+    return FALSE;
+
+  for (p = name; *p != '\0'; p++)
+  {
+    if (!g_ascii_isalnum (*p) && *p != '_' && *p != '$')
+      return FALSE;
+  }
+
+  return TRUE;
 }
 
 static gboolean
@@ -810,6 +865,7 @@ gum_cs_load_library (gpointer data)
   GUM_TRY_ASSIGN (SymbolicatorGetSourceInfoWithAddressAtTime);
   GUM_TRY_ASSIGN (SymbolicatorForeachSymbolAtTime);
   GUM_TRY_ASSIGN (SymbolicatorForeachSymbolWithNameAtTime);
+  GUM_TRY_ASSIGN (SymbolicatorForeachSymbolWithMangledNameAtTime);
 
   GUM_TRY_ASSIGN (SymbolGetName);
   GUM_TRY_ASSIGN (SymbolGetRange);
