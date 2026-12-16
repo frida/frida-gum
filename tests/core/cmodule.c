@@ -26,6 +26,7 @@ TESTLIST_BEGIN (cmodule)
   TESTENTRY (narrow_integers_are_passed_to_host)
   TESTENTRY (module_callback_is_called_by_host)
   TESTENTRY (function_pointer_can_be_returned_through_plain_declarator)
+  TESTENTRY (parenthesized_operand_can_have_its_address_taken)
   TESTENTRY (host_callback_is_called_by_module)
   TESTENTRY (large_struct_is_copied_and_zeroed)
 #ifdef HAVE_CFABRIC
@@ -787,6 +788,43 @@ TESTCASE (function_pointer_can_be_returned_through_plain_declarator)
 
   g_assert_cmpint (pick (0) (6, 7), ==, 13);
   g_assert_cmpint (pick (1) (6, 7), ==, 42);
+}
+
+TESTCASE (parenthesized_operand_can_have_its_address_taken)
+{
+  gint (* sum) (gint a, gint b);
+
+  if (!test_cmodule_fixture_build (fixture,
+      TEST_CMODULE_EXPORT_PREAMBLE
+      "#define append_val(a, v) append_vals (a, &(v), 1)\n"
+      "struct pair { int first; int second; };\n"
+      "static int values[4];\n"
+      "static int count;\n"
+      "static void append_vals (int * a, const int * v, int n)\n"
+      "{\n"
+      "  while (n-- != 0)\n"
+      "    a[count++] = *v++;\n"
+      "}\n"
+      "EXPORT int sum (int a, int b)\n"
+      "{\n"
+      "  struct pair p = { a, b };\n"
+      "  int total = 0;\n"
+      "  int i;\n"
+      "  count = 0;\n"
+      "  append_val (values, a);\n"
+      "  append_val (values, p.second);\n"
+      "  append_val (values, values[0]);\n"
+      "  for (i = 0; i != count; i++)\n"
+      "    total += *(&(values[i]));\n"
+      "  return total;\n"
+      "}\n"))
+  {
+    return;
+  }
+
+  sum = gum_cmodule_find_symbol_by_name (fixture->cmodule, "sum");
+
+  g_assert_cmpint (sum (3, 4), ==, 10);
 }
 
 TESTCASE (host_callback_is_called_by_module)
