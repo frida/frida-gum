@@ -44,6 +44,7 @@ TESTLIST_BEGIN (module_registry)
   TESTENTRY (executable_images_should_be_registered)
   TESTENTRY (global_export_lookup_should_survive_module_loading)
   TESTENTRY (registry_should_have_modules_for_every_thread_obtaining_it)
+  TESTENTRY (process_should_exit_while_other_threads_allocate)
   TESTENTRY (nonzero_vaddr_module_should_be_found_at_its_header)
   TESTENTRY (displaced_nonzero_vaddr_module_should_be_found_at_its_header)
   TESTENTRY (relocated_program_headers_can_be_parsed)
@@ -98,6 +99,7 @@ static gboolean library_is_loaded (const gchar * path);
 # define GUM_DELAY_LOADED_MODULE_FILENAME "windows.storage.dll"
 # define GUM_PROGRAM_MODULE_FILENAME "module-registry-program.exe"
 # define GUM_RACER_PROGRAM_FILENAME "module-registry-racer.exe"
+# define GUM_EXITER_PROGRAM_FILENAME "module-registry-exiter.exe"
 
 typedef struct _TestFindModuleContext TestFindModuleContext;
 
@@ -123,6 +125,7 @@ static gboolean store_module_if_named (GumModule * module,
     gpointer user_data);
 static DWORD WINAPI look_up_missing_exports (LPVOID data);
 static DWORD WINAPI load_and_unload_module (LPVOID data);
+static gboolean run_module_registry_exiter (void);
 
 #endif
 
@@ -680,6 +683,18 @@ TESTCASE (registry_should_have_modules_for_every_thread_obtaining_it)
 #endif
 }
 
+TESTCASE (process_should_exit_while_other_threads_allocate)
+{
+#ifdef HAVE_WINDOWS
+  guint i;
+
+  for (i = 0; i != 20; i++)
+    g_assert_true (run_module_registry_exiter ());
+#else
+  g_test_skip ("only supported on Windows");
+#endif
+}
+
 TESTCASE (nonzero_vaddr_module_should_be_found_at_its_header)
 {
 #ifdef HAVE_LINUX
@@ -1111,6 +1126,39 @@ load_and_unload_module (LPVOID data)
   while (!g_atomic_int_get (&race->lookups_done));
 
   return 0;
+}
+
+static gboolean
+run_module_registry_exiter (void)
+{
+  gboolean exited;
+  gchar * data_dir, * exiter_path;
+  gunichar2 * exiter_path_utf16;
+  STARTUPINFOW si = { 0, };
+  PROCESS_INFORMATION pi;
+  DWORD exit_code = 1;
+
+  data_dir = test_util_get_data_dir ();
+  exiter_path = g_build_filename (data_dir, GUM_EXITER_PROGRAM_FILENAME, NULL);
+  exiter_path_utf16 = g_utf8_to_utf16 (exiter_path, -1, NULL, NULL, NULL);
+
+  si.cb = sizeof (si);
+  g_assert_true (CreateProcessW ((LPCWSTR) exiter_path_utf16, NULL, NULL, NULL,
+      FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi));
+  CloseHandle (pi.hThread);
+
+  exited = WaitForSingleObject (pi.hProcess, 10000) == WAIT_OBJECT_0;
+  if (exited)
+    GetExitCodeProcess (pi.hProcess, &exit_code);
+  else
+    TerminateProcess (pi.hProcess, 1);
+  CloseHandle (pi.hProcess);
+
+  g_free (exiter_path_utf16);
+  g_free (exiter_path);
+  g_free (data_dir);
+
+  return exited && exit_code == 0;
 }
 
 #endif
