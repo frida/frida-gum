@@ -74,6 +74,7 @@ typedef HRESULT (WINAPI * GumGetThreadDescriptionFunc) (
 typedef void (WINAPI * GumGetCurrentThreadStackLimitsFunc) (
     PULONG_PTR low_limit, PULONG_PTR high_limit);
 typedef BOOL (WINAPI * GumIsWow64ProcessFunc) (HANDLE process, BOOL * is_wow64);
+typedef BOOLEAN (NTAPI * GumDllShutdownInProgressFunc) (void);
 typedef BOOL (WINAPI * GumGetProcessInformationFunc) (HANDLE process,
     PROCESS_INFORMATION_CLASS process_information_class,
     void * process_information, DWORD process_information_size);
@@ -1370,6 +1371,24 @@ _gum_windows_is_win7_wow64 (void)
   }
 
   return cached_result - 1;
+}
+
+gboolean
+_gum_windows_is_process_terminating (void)
+{
+  static GumDllShutdownInProgressFunc dll_shutdown_in_progress = NULL;
+
+  /*
+   * No lock here, as this is also called once ExitProcess() has terminated the
+   * other threads, wherever they were. Resolving it twice is harmless.
+   */
+  if (dll_shutdown_in_progress == NULL)
+  {
+    dll_shutdown_in_progress = (GumDllShutdownInProgressFunc) GetProcAddress (
+        GetModuleHandleW (L"ntdll.dll"), "RtlDllShutdownInProgress");
+  }
+
+  return dll_shutdown_in_progress ();
 }
 
 gchar *
