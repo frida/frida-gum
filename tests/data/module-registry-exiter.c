@@ -33,7 +33,7 @@ main (void)
 static void WINAPI
 use_loader_on_exit (PVOID data)
 {
-  FreeLibrary (GetModuleHandleW (L"kernel32.dll"));
+  FreeLibrary (LoadLibraryW (L"module-observer-target.dll"));
 }
 
 static DWORD WINAPI
