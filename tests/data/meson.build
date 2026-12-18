@@ -172,6 +172,9 @@ shared_module('stalker-workload', 'stalker-workload.c',
 
 if host_os_family == 'windows'
   executable('module-registry-program', 'module-registry-program.c')
+  executable('module-registry-exiter', 'module-registry-exiter.c',
+    dependencies: [gum_dep],
+  )
 endif
 
 if host_os_family == 'windows' or host_os == 'linux'

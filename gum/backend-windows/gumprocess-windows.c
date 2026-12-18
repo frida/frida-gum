@@ -73,6 +73,7 @@ typedef BOOL (WINAPI * GumIsWow64ProcessFunc) (HANDLE process, BOOL * is_wow64);
 typedef BOOL (WINAPI * GumGetProcessInformationFunc) (HANDLE process,
     PROCESS_INFORMATION_CLASS process_information_class,
     void * process_information, DWORD process_information_size);
+typedef BOOLEAN (NTAPI * GumDllShutdownInProgressFunc) (void);
 typedef HRESULT (WINAPI * GumGetThreadDescriptionFunc) (
     HANDLE thread, WCHAR ** description);
 typedef NTSTATUS (WINAPI * GumQueryInformationThreadFunc) (HANDLE thread,
@@ -1371,6 +1372,20 @@ _gum_windows_is_win7_wow64 (void)
   }
 
   return cached_result - 1;
+}
+
+gboolean
+_gum_windows_is_process_terminating (void)
+{
+  static GumDllShutdownInProgressFunc dll_shutdown_in_progress = NULL;
+
+  if (dll_shutdown_in_progress == NULL)
+  {
+    dll_shutdown_in_progress = (GumDllShutdownInProgressFunc) GetProcAddress (
+        GetModuleHandleW (L"ntdll.dll"), "RtlDllShutdownInProgress");
+  }
+
+  return dll_shutdown_in_progress ();
 }
 
 gchar *
