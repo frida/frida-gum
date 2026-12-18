@@ -8,6 +8,7 @@
 #include "gummoduleregistry-priv.h"
 
 #include "gummodule-windows.h"
+#include "gumprocess-priv.h"
 #include "gum/guminterceptor.h"
 
 #include <psapi.h>
@@ -108,6 +109,9 @@ gum_module_registry_on_dll_notification (ULONG reason,
 {
   GumModuleRegistry * registry = context;
   HMODULE handle = data->dll_base;
+
+  if (_gum_windows_is_process_terminating ())
+    return;
 
   if (reason == GUM_DLL_NOTIFICATION_REASON_LOADED)
     gum_module_registry_add_module (registry, handle);
