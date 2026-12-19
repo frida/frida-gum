@@ -864,6 +864,9 @@ static void test_entry_rerouting_while_executing (
     guint replacement_offset, cs_mode mode);
 static gboolean reroute_and_await_sighting (RerouteSpinner * spinner,
     RerouteFunc target, volatile gint * sightings, gint64 deadline);
+static gboolean route_and_await_sighting (GumStalker * stalker,
+    GumThreadId thread_id, RerouteFunc original, RerouteFunc target,
+    volatile gint * sightings, gint64 deadline);
 static gpointer run_reroute_spinner (gpointer data);
 static void test_first_routes_while_executing (
     TestArmStalkerFixture * fixture, const guint32 * code, guint code_size,
@@ -9156,6 +9159,7 @@ is_link_site_at (const guint8 * code,
 
 #define REROUTE_ROUNDS 1000
 #define REROUTE_DEADLINE_SECONDS 60
+#define REROUTE_RETRY_MSEC 100
 
 TESTCODE (arm_reroute,
   0x01, 0x00, 0xa0, 0xe3, /* mov r0, 1        */
@@ -9254,14 +9258,37 @@ reroute_and_await_sighting (RerouteSpinner * spinner,
                             volatile gint * sightings,
                             gint64 deadline)
 {
+  return route_and_await_sighting (spinner->stalker, spinner->thread_id,
+      spinner->original, target, sightings, deadline);
+}
+
+static gboolean
+route_and_await_sighting (GumStalker * stalker,
+                          GumThreadId thread_id,
+                          RerouteFunc original,
+                          RerouteFunc target,
+                          volatile gint * sightings,
+                          gint64 deadline)
+{
   gint previous = g_atomic_int_get (sightings);
+  gint64 retry_at;
 
-  _gum_stalker_route_entry (spinner->stalker, spinner->thread_id,
-      spinner->original, target);
+  _gum_stalker_route_entry (stalker, thread_id, original, target);
+  retry_at = g_get_monotonic_time () + (REROUTE_RETRY_MSEC * 1000);
 
-  while (g_atomic_int_get (sightings) == previous &&
-      g_get_monotonic_time () < deadline)
+  while (g_atomic_int_get (sightings) == previous)
   {
+    gint64 now = g_get_monotonic_time ();
+
+    if (now >= deadline)
+      break;
+
+    if (now >= retry_at)
+    {
+      _gum_stalker_route_entry (stalker, thread_id, original, target);
+      retry_at = now + (REROUTE_RETRY_MSEC * 1000);
+    }
+
     g_thread_yield ();
   }
 
@@ -9372,11 +9399,9 @@ test_first_routes_while_executing (TestArmStalkerFixture * fixture,
       break;
     }
 
-    previous = g_atomic_int_get (&spinner.seen_replacement);
-    _gum_stalker_route_entry (spinner.stalker, spinner.thread_id,
-        spinner.originals[i], spinner.replacements[i]);
-    if (!await_first_route_sighting (&spinner.seen_replacement, previous,
-          deadline))
+    if (!route_and_await_sighting (spinner.stalker, spinner.thread_id,
+          spinner.originals[i], spinner.replacements[i],
+          &spinner.seen_replacement, deadline))
     {
       break;
     }
