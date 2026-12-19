@@ -26,7 +26,7 @@ TESTCASE (indirect_jump_target_should_be_read_through_v4_veneer)
   const guint32 veneer[] = {
     GUINT32_TO_LE (0xe7fd4778),
     GUINT32_TO_LE (0xe51ff004),
-    GUINT32_TO_LE (0x04000004),
+    0x04000004,
   };
 
   g_assert_true (gum_thumb_reader_try_get_indirect_jump_target (
@@ -39,7 +39,7 @@ TESTCASE (indirect_jump_target_should_be_read_through_v4_pic_veneer)
     GUINT32_TO_LE (0xe7fd4778),
     GUINT32_TO_LE (0xe59fc000),
     GUINT32_TO_LE (0xe08cf00f),
-    GUINT32_TO_LE (0x00001000),
+    0x00001000,
   };
 
   g_assert_true (gum_thumb_reader_try_get_indirect_jump_target (
