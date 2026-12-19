@@ -2272,6 +2272,13 @@ _gum_function_context_begin_invocation (GumFunctionContext * function_ctx,
   }
   gum_tls_key_set_value (gum_interceptor_guard_key, interceptor);
 
+  if (_gum_windows_is_process_terminating ())
+  {
+    gum_tls_key_set_value (gum_interceptor_guard_key, NULL);
+    *next_hop = function_ctx->on_invoke_trampoline;
+    goto bypass;
+  }
+
   interceptor_ctx = get_interceptor_thread_context ();
   stack = interceptor_ctx->stack;
   stack_address = GUM_INTERCEPTOR_CPU_CONTEXT_SP (cpu_context);
