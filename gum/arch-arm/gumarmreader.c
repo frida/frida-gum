@@ -52,35 +52,31 @@ gum_arm_reader_try_get_indirect_jump_target (gconstpointer address)
   guint i;
 
   if (GUINT32_FROM_LE (code[0]) == GUM_LDR_PC_PC_MINUS_4)
-    return GSIZE_TO_POINTER (GUINT32_FROM_LE (code[1]));
+    return GSIZE_TO_POINTER (code[1]);
 
   if (GUINT32_FROM_LE (code[0]) == GUM_LDR_IP_PC)
   {
     insn = GUINT32_FROM_LE (code[1]);
 
     if (insn == GUM_BX_IP)
-      return GSIZE_TO_POINTER (GUINT32_FROM_LE (code[2]));
+      return GSIZE_TO_POINTER (code[2]);
 
     if (insn == GUM_ADD_PC_PC_IP || insn == GUM_ADD_PC_IP_PC)
-    {
-      return GSIZE_TO_POINTER (
-          GPOINTER_TO_SIZE (address) + 12 + GUINT32_FROM_LE (code[2]));
-    }
+      return GSIZE_TO_POINTER (GPOINTER_TO_SIZE (address) + 12 + code[2]);
   }
 
   if (GUINT32_FROM_LE (code[0]) == GUM_LDR_IP_PC_4 &&
       GUINT32_FROM_LE (code[1]) == GUM_ADD_IP_PC_IP &&
       GUINT32_FROM_LE (code[2]) == GUM_BX_IP)
   {
-    return GSIZE_TO_POINTER (
-        GPOINTER_TO_SIZE (address) + 12 + GUINT32_FROM_LE (code[3]));
+    return GSIZE_TO_POINTER (GPOINTER_TO_SIZE (address) + 12 + code[3]);
   }
 
   if (GUINT32_FROM_LE (code[0]) == GUM_LDR_IP_PC_4 &&
       GUINT32_FROM_LE (code[1]) == GUM_ADD_IP_IP_PC &&
       GUINT32_FROM_LE (code[2]) == GUM_LDR_PC_IP)
   {
-    slot = GPOINTER_TO_SIZE (address) + 12 + GUINT32_FROM_LE (code[3]);
+    slot = GPOINTER_TO_SIZE (address) + 12 + code[3];
     return *((gpointer *) GSIZE_TO_POINTER (slot));
   }
 
