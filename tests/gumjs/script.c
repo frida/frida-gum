@@ -9171,7 +9171,7 @@ run_js_cache_workload (TestScriptFixture * fixture,
       "}"
       "function onEntryRecordingTarget(context, data) {"
       "  numCallouts++;"
-      "  data.counter.writePointer(data.target);"
+      "  data.counter.writeU64(uint64(data.target.toString()));"
       "}"
       "const opaqueData = { callback() {}, buffer: Memory.alloc(8) };"
       "function onEntryWithOpaqueData(context, data) {"
