@@ -649,7 +649,9 @@ struct _SharingLoop
   volatile gboolean stop;
   volatile gboolean followed;
   volatile guint iterations;
-  volatile guint seen_version;
+  gint seen_version;
+  gint pause_requested;
+  gint paused;
 };
 
 struct _VersionedCallout
@@ -971,6 +973,8 @@ static gpointer run_sharing_thread (gpointer data);
 static GumStalkerTransformer * make_keyed_transformer (const gchar * key);
 static void sharing_loop_start (SharingLoop * self, GumStalker * stalker,
     GumStalkerTransformer * transformer);
+static void sharing_loop_pause (SharingLoop * self);
+static void sharing_loop_resume (SharingLoop * self);
 static void sharing_loop_unfollow (SharingLoop * self);
 static void sharing_loop_stop (SharingLoop * self);
 static void sharing_loop_await_progress (SharingLoop * self);
@@ -5465,20 +5469,25 @@ TESTCASE (invalidation_should_reach_all_sharers)
 
   sharing_loop_start (&x, fixture->stalker, transformer);
   sharing_loop_start (&y, fixture->stalker, transformer);
-  g_assert_cmpuint (x.seen_version, ==, 1);
-  g_assert_cmpuint (y.seen_version, ==, 1);
+  sharing_loop_pause (&x);
+  sharing_loop_pause (&y);
+  g_assert_cmpuint (g_atomic_int_get (&x.seen_version), ==, 1);
+  g_assert_cmpuint (g_atomic_int_get (&y.seen_version), ==, 1);
 
   gum_stalker_invalidate_for_thread (fixture->stalker, x.thread_id,
       state.target);
+  sharing_loop_resume (&x);
+  sharing_loop_resume (&y);
 
   deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
-  while ((x.seen_version != 2 || y.seen_version != 2) &&
+  while ((g_atomic_int_get (&x.seen_version) != 2 ||
+          g_atomic_int_get (&y.seen_version) != 2) &&
       g_get_monotonic_time () < deadline)
   {
     g_usleep (1000);
   }
-  g_assert_cmpuint (x.seen_version, ==, 2);
-  g_assert_cmpuint (y.seen_version, ==, 2);
+  g_assert_cmpuint (g_atomic_int_get (&x.seen_version), ==, 2);
+  g_assert_cmpuint (g_atomic_int_get (&y.seen_version), ==, 2);
   g_assert_cmpuint (state.n_target_transforms, ==, 2);
   g_assert_cmpuint (state.n_destroyed, ==, 0);
 
@@ -6208,6 +6217,8 @@ sharing_loop_start (SharingLoop * self,
   self->followed = FALSE;
   self->iterations = 0;
   self->seen_version = 0;
+  self->pause_requested = FALSE;
+  self->paused = FALSE;
   self->thread = g_thread_new ("stalker-test-sharer", run_sharing_loop, self);
   while (self->thread_id == 0)
     g_thread_yield ();
@@ -6216,6 +6227,28 @@ sharing_loop_start (SharingLoop * self,
       GUM_EVENT_SINK (self->sink));
   sharing_loop_await_progress (self);
   g_assert_true (self->followed);
+}
+
+static void
+sharing_loop_pause (SharingLoop * self)
+{
+  gint64 deadline;
+
+  g_atomic_int_set (&self->pause_requested, TRUE);
+
+  deadline = g_get_monotonic_time () + (5 * G_USEC_PER_SEC);
+  while (!g_atomic_int_get (&self->paused) &&
+      g_get_monotonic_time () < deadline)
+  {
+    g_usleep (1000);
+  }
+  g_assert_true (g_atomic_int_get (&self->paused));
+}
+
+static void
+sharing_loop_resume (SharingLoop * self)
+{
+  g_atomic_int_set (&self->pause_requested, FALSE);
 }
 
 static void
@@ -6270,6 +6303,14 @@ run_sharing_loop (gpointer data)
 
   while (!self->stop)
   {
+    if (g_atomic_int_get (&self->pause_requested))
+    {
+      g_atomic_int_set (&self->paused, TRUE);
+      while (g_atomic_int_get (&self->pause_requested))
+        g_thread_yield ();
+      g_atomic_int_set (&self->paused, FALSE);
+    }
+
     sharing_target (self);
     self->followed = gum_stalker_is_following_me (self->stalker);
   }
@@ -6345,7 +6386,7 @@ record_version (GumCpuContext * cpu_context,
   VersionedCallout * callout = user_data;
   SharingLoop * loop = GSIZE_TO_POINTER (cpu_context->x[0]);
 
-  loop->seen_version = callout->version;
+  g_atomic_int_set (&loop->seen_version, callout->version);
 }
 
 static void
