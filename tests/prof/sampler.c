@@ -41,7 +41,7 @@ struct _TestThreadSyncData
   volatile gboolean * volatile done;
 };
 
-static guint spin_for_one_tenth_second (void);
+static void spin_for_one_tenth_second (void);
 static void nop_function_a (void);
 static void nop_function_b (void);
 
@@ -49,7 +49,6 @@ static gboolean check_user_time_testable (GumSampler * sampler);
 static GThread * create_sleeping_dummy_thread_sync (const gchar * name,
     volatile gboolean * done, GumThreadId * thread_id);
 static gpointer sleeping_dummy (gpointer data);
-static void do_work (void);
 
 TESTCASE (cycle)
 {
@@ -207,10 +206,10 @@ TESTCASE (wall_clock)
   g_assert_cmpuint (sample_b, >, sample_a);
 }
 
-static guint
+static void
 spin_for_one_tenth_second (void)
 {
-  guint b = 0;
+  volatile guint b = 0;
   GTimer * timer;
   guint i;
 
@@ -224,8 +223,6 @@ spin_for_one_tenth_second (void)
   while (g_timer_elapsed (timer, NULL) < 0.1);
 
   g_timer_destroy (timer);
-
-  return b;
 }
 
 static gint dummy_variable_to_trick_optimizer = 0;
@@ -250,10 +247,10 @@ TESTCASE (user_time)
   if (!check_user_time_testable (fixture->sampler))
     return;
 
-  do_work ();
+  spin_for_one_tenth_second ();
   user_time_a = gum_sampler_sample (fixture->sampler);
 
-  do_work ();
+  spin_for_one_tenth_second ();
   user_time_b = gum_sampler_sample (fixture->sampler);
   g_assert_cmpuint (user_time_a, !=, 0);
   g_assert_cmpuint (user_time_b, >, user_time_a);
@@ -268,10 +265,10 @@ TESTCASE (user_time_by_id_self)
   if (!check_user_time_testable (fixture->sampler))
     return;
 
-  do_work ();
+  spin_for_one_tenth_second ();
   user_time_a = gum_sampler_sample (fixture->sampler);
 
-  do_work ();
+  spin_for_one_tenth_second ();
   user_time_b = gum_sampler_sample (fixture->sampler);
 #if defined (HAVE_LINUX) || defined (HAVE_DARWIN) || defined (HAVE_FREEBSD) \
     || defined (HAVE_WINDOWS)
@@ -372,23 +369,10 @@ sleeping_dummy (gpointer data)
   g_cond_signal (&sync_data->cond);
   g_mutex_unlock (&sync_data->mutex);
 
-  do_work ();
+  spin_for_one_tenth_second ();
 
   while (!(*done))
     g_thread_yield ();
 
   return NULL;
-}
-
-static void
-do_work (void)
-{
-  GTimer * timer;
-
-  timer = g_timer_new ();
-
-  while (g_timer_elapsed (timer, NULL) < 0.1)
-    ;
-
-  g_timer_destroy (timer);
 }
