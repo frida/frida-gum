@@ -28,11 +28,6 @@
 #endif
 
 typedef enum {
-  GUM_THREAD_QUERY_BASIC_INFORMATION,
-  GUM_THREAD_QUERY_SET_WIN32_START_ADDRESS = 9,
-} GumThreadInfoClass;
-
-typedef enum {
   GUM_SYSTEM_QUERY_PROCESS_INFORMATION = 5,
 } GumSystemInfoClass;
 
@@ -52,31 +47,37 @@ typedef enum {
   GUM_WAIT_REASON_WR_SUSPENDED = 12,
 } GumWaitReason;
 
+typedef enum {
+  GUM_THREAD_QUERY_BASIC_INFORMATION,
+  GUM_THREAD_QUERY_SET_WIN32_START_ADDRESS = 9,
+} GumThreadInfoClass;
+
 #define GUM_STATUS_SUCCESS              ((NTSTATUS) 0x00000000L)
 #define GUM_STATUS_INFO_LENGTH_MISMATCH ((NTSTATUS) 0xc0000004L)
 
-typedef NTSTATUS (WINAPI * GumQueryInformationThreadFunc) (HANDLE thread,
-    GumThreadInfoClass klass, PVOID thread_information,
-    ULONG thread_information_length, PULONG return_length);
-typedef NTSTATUS (WINAPI * GumQuerySystemInformationFunc) (
-    GumSystemInfoClass klass, PVOID system_information,
-    ULONG system_information_length, PULONG return_length);
 typedef struct _GumSystemThreadInformation GumSystemThreadInformation;
 typedef struct _GumSystemProcessInformation GumSystemProcessInformation;
 typedef struct _GumThreadBasicInformation GumThreadBasicInformation;
 typedef struct _GumThreadEnvironmentBlock GumThreadEnvironmentBlock;
 typedef struct _GumSetHardwareBreakpointContext GumSetHardwareBreakpointContext;
 typedef struct _GumSetHardwareWatchpointContext GumSetHardwareWatchpointContext;
-typedef void (* GumModifyDebugRegistersFunc) (CONTEXT * ctx,
-    gpointer user_data);
-typedef HRESULT (WINAPI * GumGetThreadDescriptionFunc) (
-    HANDLE thread, WCHAR ** description);
+
+typedef NTSTATUS (WINAPI * GumQuerySystemInformationFunc) (
+    GumSystemInfoClass klass, PVOID system_information,
+    ULONG system_information_length, PULONG return_length);
 typedef void (WINAPI * GumGetCurrentThreadStackLimitsFunc) (
     PULONG_PTR low_limit, PULONG_PTR high_limit);
+typedef void (* GumModifyDebugRegistersFunc) (CONTEXT * ctx,
+    gpointer user_data);
 typedef BOOL (WINAPI * GumIsWow64ProcessFunc) (HANDLE process, BOOL * is_wow64);
 typedef BOOL (WINAPI * GumGetProcessInformationFunc) (HANDLE process,
     PROCESS_INFORMATION_CLASS process_information_class,
     void * process_information, DWORD process_information_size);
+typedef HRESULT (WINAPI * GumGetThreadDescriptionFunc) (
+    HANDLE thread, WCHAR ** description);
+typedef NTSTATUS (WINAPI * GumQueryInformationThreadFunc) (HANDLE thread,
+    GumThreadInfoClass klass, PVOID thread_information,
+    ULONG thread_information_length, PULONG return_length);
 
 struct _GumSystemThreadInformation
 {
