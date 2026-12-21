@@ -44,11 +44,46 @@ Enforced by `./tests/stylecheck.py` in CI on changed lines:
 - Multi-parameter function definitions: parameters aligned to
   opening `(`
 
+Not checked by CI, but required for landing:
+- **No source comments.** Use a well-named variable or function
+  instead; put the reasoning in the commit message.
+- **Newspaper order:** a caller comes before what it calls,
+  higher-level functions before lower-level ones, and functions at
+  the same level in order of use. Vtable functions follow the
+  vtable's order.
+- Prototypes in the same order as the definitions.
+- Types (enums, struct typedefs, function-pointer typedefs) ordered
+  by first use in a definition, i.e. a function's signature or body;
+  uses in prototypes don't count. Struct aliases and function-pointer
+  typedefs go in separate groups.
+- Local variables in order of first use. The variable holding the
+  return value comes first, after any variables holding argument
+  values. Related variables of the same type may share a line.
+- Includes: the file's own header; then internal headers; then
+  external ones. Each group is alphabetical, with paths containing a
+  separator after those without.
+- No defensive code. No "util" source files.
+- Platform-specific helpers (`_gum_windows_*`, `_gum_darwin_*`, …)
+  are declared only for their platform. Never add
+  `#else #define foo() FALSE` stubs: guard the call site, or fold the
+  decision into state computed once (e.g. at init).
+- Windows code must run on Windows XP: check when any API you
+  resolve at run time was introduced.
+
 ## Commit message style
 
-- Subject line: max 50 characters
+- Subject line: max 50 characters, imperative mood, prefixed with
+  the tag used by earlier commits to the same files
+  (`git log --format=%s -- <file>`), e.g. `interceptor:`,
+  `stalker-x86:`, `tests:`
 - Body lines: wrap at 72 characters (use the full width, or
   slightly less if it avoids making the next line awkward)
+- Body: what was wrong and why the fix is right, concisely; no
+  investigation logs or measurements
+- One commit per logical change; squash false starts
+- No Co-Authored-By or tool footers
+- Workarounds for emulator bugs go in tests only, and the commit
+  message says so
 
 ## Architecture
 
