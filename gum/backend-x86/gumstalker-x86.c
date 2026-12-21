@@ -1104,6 +1104,18 @@ gum_stalker_init (GumStalker * self)
 
   self->page_size = page_size;
   self->cpu_features = gum_query_cpu_features ();
+#ifdef HAVE_WINDOWS
+  /*
+   * Skip the YMM upper-half save on Windows 7 32-bit (WoW64) processes.
+   * The AVX2 save/restore corrupts the wow64 transition layer's per-thread
+   * state when emitted from a JIT page on that OS, causing the next
+   * syscall to fault. The lower 128 bits of YMM are still preserved by
+   * fxsave, and the Windows x86 ABI does not preserve the upper halves
+   * across calls.
+   */
+  if (_gum_windows_is_win7_wow64 ())
+    self->cpu_features &= ~GUM_CPU_AVX2;
+#endif
   if (gum_query_rwx_support () != GUM_RWX_NONE)
     self->code_write_mode = GUM_CODE_WRITE_IN_PLACE;
   else
@@ -6125,16 +6137,7 @@ gum_exec_ctx_write_prolog_helper (GumExecCtx * ctx,
         GUM_X86_XAX);
   }
 
-  /*
-   * Skip the YMM upper-half save on Windows 7 32-bit (WoW64) processes.
-   * The AVX2 save/restore corrupts the wow64 transition layer's per-thread
-   * state when emitted from a JIT page on that OS, causing the next
-   * syscall to fault. The lower 128 bits of YMM are still preserved by
-   * fxsave, and the Windows x86 ABI does not preserve the upper halves
-   * across calls.
-   */
-  if ((ctx->stalker->cpu_features & GUM_CPU_AVX2) != 0 &&
-      !_gum_windows_is_win7_wow64 ())
+  if ((ctx->stalker->cpu_features & GUM_CPU_AVX2) != 0)
   {
     gum_x86_writer_put_sub_reg_imm (cw, GUM_X86_XSP, 0x100);
     gum_x86_writer_put_bytes (cw, upper_ymm_saver, sizeof (upper_ymm_saver));
@@ -6217,8 +6220,7 @@ gum_exec_ctx_write_epilog_helper (GumExecCtx * ctx,
           : GUM_FULL_PROLOG_RETURN_OFFSET,
       GUM_X86_XAX);
 
-  if ((ctx->stalker->cpu_features & GUM_CPU_AVX2) != 0 &&
-      !_gum_windows_is_win7_wow64 ())
+  if ((ctx->stalker->cpu_features & GUM_CPU_AVX2) != 0)
   {
 #if GLIB_SIZEOF_VOID_P == 8
     if ((ctx->stalker->cpu_features & GUM_CPU_AVX512) != 0)
