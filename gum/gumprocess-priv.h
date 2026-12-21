@@ -26,8 +26,6 @@ G_GNUC_INTERNAL gboolean _gum_windows_is_win7_wow64 (void);
 G_GNUC_INTERNAL gboolean _gum_windows_follows_wow64_transition_call (
     const guint8 * pc);
 # endif
-#else
-# define _gum_windows_is_win7_wow64() FALSE
 #endif
 
 #ifdef HAVE_DARWIN

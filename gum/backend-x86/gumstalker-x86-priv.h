@@ -49,7 +49,7 @@
 #else
 # define GUM_STALKER_CPU_TYPE                      GUM_CPU_IA32
 #endif
-#define GUM_STALKER_CODE_VERSION                   1
+#define GUM_STALKER_CODE_VERSION                   2
 #define GUM_STALKER_N_HELPERS                      7
 #define GUM_STALKER_N_INVALIDATORS                 1
 #define GUM_STALKER_FIRST_INVALIDATOR              GUM_HELPER_INVALIDATOR
