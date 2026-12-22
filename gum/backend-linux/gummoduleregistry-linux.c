@@ -118,6 +118,8 @@ static gboolean gum_compute_vdso_range_from_link_map (
     GumMemoryRange * range);
 static GumLinuxNamedRange * gum_find_named_range_containing (
     GHashTable * named_ranges, gconstpointer address);
+static gboolean gum_find_registered_range_containing (gconstpointer address,
+    GumMemoryRange * range);
 static gboolean gum_is_readable_elf_header (const ElfW(Ehdr) * ehdr);
 static gboolean gum_compute_elf_range_from_ehdr (const ElfW(Ehdr) * ehdr,
     GumMemoryRange * range);
@@ -275,11 +277,18 @@ gum_enumerate_modules_using_r_debug (const GumProgramModules * pm,
         named_ranges = gum_linux_collect_named_ranges ();
 
       named_range = gum_find_named_range_containing (named_ranges, lm->l_ld);
-      if (!gum_compute_elf_range_from_link_map (lm, named_range->base,
-          &range))
+      if (named_range != NULL)
       {
-        range.base_address = GUM_ADDRESS (named_range->base);
-        range.size = named_range->size;
+        if (!gum_compute_elf_range_from_link_map (lm, named_range->base,
+            &range))
+        {
+          range.base_address = GUM_ADDRESS (named_range->base);
+          range.size = named_range->size;
+        }
+      }
+      else if (!gum_find_registered_range_containing (lm->l_ld, &range))
+      {
+        continue;
       }
     }
 
@@ -1015,6 +1024,34 @@ gum_find_named_range_containing (GHashTable * named_ranges,
   }
 
   return NULL;
+}
+
+static gboolean
+gum_find_registered_range_containing (gconstpointer address,
+                                      GumMemoryRange * range)
+{
+  gboolean found = FALSE;
+  GPtrArray * modules;
+  guint i;
+
+  modules = _gum_module_registry_get_modules (gum_module_registry_obtain ());
+
+  for (i = 0; i != modules->len; i++)
+  {
+    GumModule * module = g_ptr_array_index (modules, i);
+    const GumMemoryRange * candidate = gum_module_get_range (module);
+
+    if (GUM_MEMORY_RANGE_INCLUDES (candidate, GUM_ADDRESS (address)))
+    {
+      *range = *candidate;
+      found = TRUE;
+      break;
+    }
+  }
+
+  g_ptr_array_unref (modules);
+
+  return found;
 }
 
 static gboolean
