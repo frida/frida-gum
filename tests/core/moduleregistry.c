@@ -47,6 +47,7 @@ TESTLIST_BEGIN (module_registry)
   TESTENTRY (process_should_exit_while_other_threads_allocate)
   TESTENTRY (nonzero_vaddr_module_should_be_found_at_its_header)
   TESTENTRY (displaced_nonzero_vaddr_module_should_be_found_at_its_header)
+  TESTENTRY (anonymous_dynamic_section_should_not_hide_module)
   TESTENTRY (relocated_program_headers_can_be_parsed)
   TESTENTRY (elf_dynamic_symbol_can_be_found_by_name)
   TESTENTRY (online_elf_should_allow_padded_inline_program_headers)
@@ -183,6 +184,12 @@ static void assert_nonzero_vaddr_module_found_at_its_header (
     gboolean occupy_link_address);
 static void on_nonzero_vaddr_module_added (GumModuleRegistry * registry,
     GumModule * module, gpointer user_data);
+# ifdef HAVE_GLIBC
+static void assert_module_survives_anonymous_dynamic_section (
+    const gchar * path, const gchar * trigger_path);
+static void make_image_anonymous_from_dynamic_section_onwards (gpointer handle,
+    const GumMemoryRange * range);
+# endif
 static void assert_elf_dynamic_symbol_found_by_name (const gchar * filename);
 static gboolean store_export_address_if_named (const GumExportDetails * details,
     gpointer user_data);
@@ -718,6 +725,37 @@ TESTCASE (displaced_nonzero_vaddr_module_should_be_found_at_its_header)
   }
 #else
   g_test_skip ("only supported on Linux");
+#endif
+}
+
+TESTCASE (anonymous_dynamic_section_should_not_hide_module)
+{
+#ifdef HAVE_GLIBC
+  gchar * data_dir, * path, * trigger_path;
+
+  data_dir = test_util_get_data_dir ();
+  path = g_build_filename (data_dir, GUM_NONZERO_VADDR_MODULE_FILENAME, NULL);
+  trigger_path = g_build_filename (data_dir, GUM_TARGET_MODULE_FILENAME, NULL);
+
+  if (!g_file_test (path, G_FILE_TEST_EXISTS))
+  {
+    g_test_skip ("linker does not support -Ttext-segment");
+  }
+  else if (g_test_subprocess ())
+  {
+    assert_module_survives_anonymous_dynamic_section (path, trigger_path);
+  }
+  else
+  {
+    g_test_trap_subprocess (NULL, 0, (GTestSubprocessFlags) 0);
+    g_test_trap_assert_passed ();
+  }
+
+  g_free (trigger_path);
+  g_free (path);
+  g_free (data_dir);
+#else
+  g_test_skip ("only supported on glibc Linux");
 #endif
 }
 
@@ -1288,6 +1326,99 @@ on_nonzero_vaddr_module_added (GumModuleRegistry * registry,
   ctx->seen = TRUE;
   ctx->range = *gum_module_get_range (module);
 }
+
+# ifdef HAVE_GLIBC
+
+static void
+assert_module_survives_anonymous_dynamic_section (const gchar * path,
+                                                  const gchar * trigger_path)
+{
+  GumModuleRegistry * registry;
+  gpointer handle, trigger;
+  GumModule * before, * after;
+  const GumMemoryRange * range;
+  gulong trigger_added, trigger_removed, module_removed;
+  TestModuleHooks hooks = { 0, };
+  TestModuleRemoval removal = { GUM_NONZERO_VADDR_MODULE_FILENAME, 0 };
+
+  registry = gum_module_registry_obtain ();
+
+  handle = load_library (path);
+  before = gum_process_find_module_by_name (GUM_NONZERO_VADDR_MODULE_FILENAME);
+  g_assert_nonnull (before);
+  range = gum_module_get_range (before);
+  make_image_anonymous_from_dynamic_section_onwards (handle, range);
+
+  trigger_added = g_signal_connect (registry, "module-added",
+      G_CALLBACK (on_target_module_added), &hooks);
+  trigger_removed = g_signal_connect (registry, "module-removed",
+      G_CALLBACK (on_target_module_removed), &hooks);
+  module_removed = g_signal_connect (registry, "module-removed",
+      G_CALLBACK (on_observer_target_removed), &removal);
+
+  trigger = load_library (trigger_path);
+  g_assert_true (hooks.seen_add);
+  after = gum_process_find_module_by_name (GUM_NONZERO_VADDR_MODULE_FILENAME);
+  g_assert_true (after == before);
+  g_object_unref (after);
+
+  gum_cloak_add_range (range);
+  unload_library (trigger);
+  gum_cloak_remove_range (range);
+
+  g_assert_true (hooks.seen_remove);
+  g_assert_cmpuint (removal.count, ==, 0);
+  after = gum_process_find_module_by_name (GUM_NONZERO_VADDR_MODULE_FILENAME);
+  g_assert_true (after == before);
+  g_object_unref (after);
+
+  unload_library (handle);
+  g_assert_cmpuint (removal.count, ==, 1);
+  g_assert_false (library_is_loaded (path));
+  g_assert_null (
+      gum_process_find_module_by_name (GUM_NONZERO_VADDR_MODULE_FILENAME));
+
+  g_object_unref (before);
+  g_signal_handler_disconnect (registry, trigger_added);
+  g_signal_handler_disconnect (registry, trigger_removed);
+  g_signal_handler_disconnect (registry, module_removed);
+}
+
+static void
+make_image_anonymous_from_dynamic_section_onwards (gpointer handle,
+                                                   const GumMemoryRange * range)
+{
+  struct link_map * lm;
+  guint page_size;
+  GumAddress page, end;
+
+  g_assert_cmpint (dlinfo (handle, RTLD_DI_LINKMAP, &lm), ==, 0);
+  g_assert_cmphex (range->base_address, ==,
+      lm->l_addr + GUM_NONZERO_VADDR_MODULE_LINK_ADDRESS);
+
+  page_size = gum_query_page_size ();
+  page = GUM_ADDRESS (lm->l_ld) & ~((GumAddress) page_size - 1);
+  end = range->base_address + range->size;
+  g_assert_cmphex (page, >, range->base_address);
+  g_assert_cmphex (page, <, end);
+  for (; page < end; page += page_size)
+  {
+    gpointer address = GSIZE_TO_POINTER (page);
+    GumPageProtection prot;
+    gpointer copy;
+
+    g_assert_true (gum_memory_query_protection (address, &prot));
+    g_assert_true ((prot & GUM_PAGE_READ) != 0);
+    copy = g_memdup2 (address, page_size);
+    g_assert_true (mmap (address, page_size, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == address);
+    memcpy (address, copy, page_size);
+    gum_mprotect (address, page_size, prot);
+    g_free (copy);
+  }
+}
+
+# endif
 
 static void
 assert_elf_dynamic_symbol_found_by_name (const gchar * filename)
