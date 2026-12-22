@@ -116,6 +116,8 @@ TESTLIST_BEGIN (process)
   TESTENTRY (darwin_module_resolver_should_resolve_chkstk)
   TESTENTRY (darwin_libsystem_should_resolve_nested_reexports)
   TESTENTRY (darwin_function_range_starts_at_each_text_symbol)
+  TESTENTRY (darwin_cpu_type_from_pid)
+  TESTENTRY (darwin_cpu_type_from_pid_translated)
 #endif
 #if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN)
   TESTENTRY (process_malloc_ranges)
@@ -1663,6 +1665,7 @@ TESTCASE (windows_module_version_is_exposed)
 #include <unistd.h>
 #include <mach/mach.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 
 static mach_port_t
 gum_test_get_target_task (void)
@@ -1943,6 +1946,49 @@ TESTCASE (darwin_function_range_starts_at_each_text_symbol)
   g_assert_cmpuint (check.num_functions, >, 1);
 
   g_object_unref (module);
+}
+
+TESTCASE (darwin_cpu_type_from_pid)
+{
+  GumCpuType cpu_type;
+
+  g_assert_true (gum_darwin_cpu_type_from_pid (getpid (), &cpu_type));
+  g_assert_cmpint (cpu_type, ==, GUM_NATIVE_CPU);
+}
+
+TESTCASE (darwin_cpu_type_from_pid_translated)
+{
+  gchar * probe_argv[] =
+      { "/usr/bin/arch", "-x86_64", "/bin/cat", "/dev/null", NULL };
+  gchar * target_argv[] = { "/usr/bin/arch", "-x86_64", "/bin/cat", NULL };
+  gint wait_status;
+  GPid pid;
+  gint input, output;
+  gchar byte = 'x';
+  GumCpuType cpu_type;
+
+  if (!g_spawn_sync (NULL, probe_argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL, NULL,
+      NULL, NULL, NULL, &wait_status, NULL) ||
+      !g_spawn_check_wait_status (wait_status, NULL))
+  {
+    g_print ("<skipping, unable to run x86_64 programs> ");
+    return;
+  }
+
+  g_assert_true (g_spawn_async_with_pipes (NULL, target_argv, NULL,
+      G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL, &pid, &input, &output, NULL,
+      NULL));
+
+  g_assert_cmpint (write (input, &byte, sizeof (byte)), ==, sizeof (byte));
+  g_assert_cmpint (read (output, &byte, sizeof (byte)), ==, sizeof (byte));
+
+  g_assert_true (gum_darwin_cpu_type_from_pid (pid, &cpu_type));
+  g_assert_cmpint (cpu_type, ==, GUM_CPU_AMD64);
+
+  close (input);
+  close (output);
+  g_assert_cmpint (waitpid (pid, NULL, 0), ==, pid);
+  g_spawn_close_pid (pid);
 }
 
 static gboolean
