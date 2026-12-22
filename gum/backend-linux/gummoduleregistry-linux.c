@@ -122,7 +122,7 @@ static gboolean gum_find_registered_range_containing (gconstpointer address,
     GumMemoryRange * range);
 static gboolean gum_is_readable_elf_header (const ElfW(Ehdr) * ehdr);
 static gboolean gum_compute_elf_range_from_ehdr (const ElfW(Ehdr) * ehdr,
-    GumMemoryRange * range);
+    GumMemoryRange * range, GumAddress * lowest_vaddr);
 static gboolean gum_phdrs_mapped_at_offset (const ElfW(Phdr) * phdrs,
     ElfW(Half) phdr_size, ElfW(Half) phdr_count, ElfW(Off) offset,
     GumAddress * lowest);
@@ -277,18 +277,16 @@ gum_enumerate_modules_using_r_debug (const GumProgramModules * pm,
         named_ranges = gum_linux_collect_named_ranges ();
 
       named_range = gum_find_named_range_containing (named_ranges, lm->l_ld);
-      if (named_range != NULL)
+      if ((named_range == NULL ||
+          !gum_compute_elf_range_from_link_map (lm, named_range->base,
+              &range)) &&
+          !gum_find_registered_range_containing (lm->l_ld, &range))
       {
-        if (!gum_compute_elf_range_from_link_map (lm, named_range->base,
-            &range))
-        {
-          range.base_address = GUM_ADDRESS (named_range->base);
-          range.size = named_range->size;
-        }
-      }
-      else if (!gum_find_registered_range_containing (lm->l_ld, &range))
-      {
-        continue;
+        if (named_range == NULL)
+          continue;
+
+        range.base_address = GUM_ADDRESS (named_range->base);
+        range.size = named_range->size;
       }
     }
 
@@ -852,8 +850,8 @@ gum_query_program_ranges (GumReadAuxvFunc read_auxv,
 
   gum_compute_elf_range_from_phdrs (phdrs, phdr_size, phdr_count, 0,
       &ranges->program);
-  gum_compute_elf_range_from_ehdr (interpreter, &ranges->interpreter);
-  gum_compute_elf_range_from_ehdr (vdso, &ranges->vdso);
+  gum_compute_elf_range_from_ehdr (interpreter, &ranges->interpreter, NULL);
+  gum_compute_elf_range_from_ehdr (vdso, &ranges->vdso, NULL);
 
   success = TRUE;
 
@@ -980,11 +978,15 @@ gum_compute_elf_range_from_link_map (const struct link_map * lm,
                                      const ElfW(Ehdr) * ehdr,
                                      GumMemoryRange * range)
 {
+  GumAddress lowest_vaddr;
+
   if (!gum_is_readable_elf_header (ehdr))
     return FALSE;
 
-  if (!gum_compute_elf_range_from_ehdr (ehdr, range))
+  if (!gum_compute_elf_range_from_ehdr (ehdr, range, &lowest_vaddr))
     return FALSE;
+
+  range->base_address = (ElfW(Addr)) (lm->l_addr + lowest_vaddr);
 
   return GUM_MEMORY_RANGE_INCLUDES (range, GUM_ADDRESS (lm->l_ld));
 }
@@ -1071,7 +1073,8 @@ gum_is_readable_elf_header (const ElfW(Ehdr) * ehdr)
 
 static gboolean
 gum_compute_elf_range_from_ehdr (const ElfW(Ehdr) * ehdr,
-                                 GumMemoryRange * range)
+                                 GumMemoryRange * range,
+                                 GumAddress * lowest_vaddr)
 {
   const ElfW(Phdr) * phdrs;
   gsize phdrs_size;
@@ -1096,6 +1099,10 @@ gum_compute_elf_range_from_ehdr (const ElfW(Ehdr) * ehdr,
 
   gum_compute_elf_range_from_phdrs (phdrs, ehdr->e_phentsize, ehdr->e_phnum,
       GUM_ADDRESS (ehdr) - lowest, range);
+
+  if (lowest_vaddr != NULL)
+    *lowest_vaddr = lowest;
+
   return TRUE;
 }
 

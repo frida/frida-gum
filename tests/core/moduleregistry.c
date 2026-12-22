@@ -21,7 +21,9 @@
 #endif
 #ifdef HAVE_LINUX
 # include "interceptor-callbacklistener.h"
+# include <fcntl.h>
 # include <link.h>
+# include <unistd.h>
 # include <sys/mman.h>
 #endif
 
@@ -48,6 +50,8 @@ TESTLIST_BEGIN (module_registry)
   TESTENTRY (nonzero_vaddr_module_should_be_found_at_its_header)
   TESTENTRY (displaced_nonzero_vaddr_module_should_be_found_at_its_header)
   TESTENTRY (anonymous_dynamic_section_should_not_hide_module)
+  TESTENTRY (adjacent_header_mapping_should_not_change_module_base)
+  TESTENTRY (adjacent_headerless_mapping_should_not_change_module_base)
   TESTENTRY (relocated_program_headers_can_be_parsed)
   TESTENTRY (elf_dynamic_symbol_can_be_found_by_name)
   TESTENTRY (online_elf_should_allow_padded_inline_program_headers)
@@ -189,6 +193,12 @@ static void assert_module_survives_anonymous_dynamic_section (
     const gchar * path, const gchar * trigger_path);
 static void make_image_anonymous_from_dynamic_section_onwards (gpointer handle,
     const GumMemoryRange * range);
+static void run_adjacent_mapping_test (guint first_page);
+static void assert_module_base_survives_adjacent_mapping (const gchar * path,
+    const gchar * trigger_path, guint first_page);
+static gpointer load_library_with_free_page_below (const gchar * path);
+static gpointer map_file_page_at (gpointer address, const gchar * path,
+    guint page);
 # endif
 static void assert_elf_dynamic_symbol_found_by_name (const gchar * filename);
 static gboolean store_export_address_if_named (const GumExportDetails * details,
@@ -754,6 +764,24 @@ TESTCASE (anonymous_dynamic_section_should_not_hide_module)
   g_free (trigger_path);
   g_free (path);
   g_free (data_dir);
+#else
+  g_test_skip ("only supported on glibc Linux");
+#endif
+}
+
+TESTCASE (adjacent_header_mapping_should_not_change_module_base)
+{
+#ifdef HAVE_GLIBC
+  run_adjacent_mapping_test (0);
+#else
+  g_test_skip ("only supported on glibc Linux");
+#endif
+}
+
+TESTCASE (adjacent_headerless_mapping_should_not_change_module_base)
+{
+#ifdef HAVE_GLIBC
+  run_adjacent_mapping_test (1);
 #else
   g_test_skip ("only supported on glibc Linux");
 #endif
@@ -1416,6 +1444,138 @@ make_image_anonymous_from_dynamic_section_onwards (gpointer handle,
     gum_mprotect (address, page_size, prot);
     g_free (copy);
   }
+}
+
+static void
+run_adjacent_mapping_test (guint first_page)
+{
+  gchar * data_dir, * path, * trigger_path;
+
+  data_dir = test_util_get_data_dir ();
+  path = g_build_filename (data_dir, GUM_NONZERO_VADDR_MODULE_FILENAME, NULL);
+  trigger_path = g_build_filename (data_dir, GUM_TARGET_MODULE_FILENAME, NULL);
+
+  if (!g_file_test (path, G_FILE_TEST_EXISTS))
+  {
+    g_test_skip ("linker does not support -Ttext-segment");
+  }
+  else if (g_test_subprocess ())
+  {
+    assert_module_base_survives_adjacent_mapping (path, trigger_path,
+        first_page);
+  }
+  else
+  {
+    g_test_trap_subprocess (NULL, 0, (GTestSubprocessFlags) 0);
+    g_test_trap_assert_passed ();
+  }
+
+  g_free (trigger_path);
+  g_free (path);
+  g_free (data_dir);
+}
+
+static void
+assert_module_base_survives_adjacent_mapping (const gchar * path,
+                                              const gchar * trigger_path,
+                                              guint first_page)
+{
+  GumModuleRegistry * registry;
+  gpointer handle, mapping, trigger;
+  GumModule * before, * after;
+  guint page_size;
+  gulong module_added, module_removed, trigger_added, trigger_removed;
+  TestNonzeroVaddrContext added = { 0, };
+  TestModuleRemoval removal = { GUM_NONZERO_VADDR_MODULE_FILENAME, 0 };
+  TestModuleHooks hooks = { 0, };
+
+  registry = gum_module_registry_obtain ();
+
+  handle = load_library_with_free_page_below (path);
+  before = gum_process_find_module_by_name (GUM_NONZERO_VADDR_MODULE_FILENAME);
+  g_assert_nonnull (before);
+
+  page_size = gum_query_page_size ();
+  mapping = map_file_page_at (GSIZE_TO_POINTER (
+        gum_module_get_range (before)->base_address - page_size),
+      path, first_page);
+
+  module_added = g_signal_connect (registry, "module-added",
+      G_CALLBACK (on_nonzero_vaddr_module_added), &added);
+  module_removed = g_signal_connect (registry, "module-removed",
+      G_CALLBACK (on_observer_target_removed), &removal);
+  trigger_added = g_signal_connect (registry, "module-added",
+      G_CALLBACK (on_target_module_added), &hooks);
+  trigger_removed = g_signal_connect (registry, "module-removed",
+      G_CALLBACK (on_target_module_removed), &hooks);
+
+  trigger = load_library (trigger_path);
+  g_assert_true (hooks.seen_add);
+  g_assert_false (added.seen);
+  g_assert_cmpuint (removal.count, ==, 0);
+  after = gum_process_find_module_by_name (GUM_NONZERO_VADDR_MODULE_FILENAME);
+  g_assert_true (after == before);
+  g_object_unref (after);
+  g_assert_null (gum_process_find_module_by_address (GUM_ADDRESS (mapping)));
+
+  unload_library (trigger);
+  g_assert_true (hooks.seen_remove);
+  g_assert_false (added.seen);
+  g_assert_cmpuint (removal.count, ==, 0);
+
+  unload_library (handle);
+  g_assert_cmpuint (removal.count, ==, 1);
+  g_assert_false (library_is_loaded (path));
+  g_assert_null (
+      gum_process_find_module_by_name (GUM_NONZERO_VADDR_MODULE_FILENAME));
+
+  g_signal_handler_disconnect (registry, trigger_removed);
+  g_signal_handler_disconnect (registry, trigger_added);
+  g_signal_handler_disconnect (registry, module_removed);
+  g_signal_handler_disconnect (registry, module_added);
+  munmap (mapping, page_size);
+  g_object_unref (before);
+}
+
+static gpointer
+load_library_with_free_page_below (const gchar * path)
+{
+  gpointer handle;
+  guint page_size;
+  gpointer reservation;
+
+  page_size = gum_query_page_size ();
+  reservation = mmap (NULL, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS,
+      -1, 0);
+  g_assert_true (reservation != MAP_FAILED);
+
+  handle = load_library (path);
+
+  munmap (reservation, page_size);
+
+  return handle;
+}
+
+static gpointer
+map_file_page_at (gpointer address,
+                  const gchar * path,
+                  guint page)
+{
+  gpointer mapping;
+  gint fd;
+  guint page_size;
+
+  fd = open (path, O_RDONLY);
+  g_assert_cmpint (fd, >=, 0);
+
+  page_size = gum_query_page_size ();
+  mapping = mmap (address, page_size, PROT_READ, MAP_PRIVATE, fd,
+      page * page_size);
+  g_assert_true (mapping == address);
+
+  close (fd);
+
+  return mapping;
 }
 
 # endif
