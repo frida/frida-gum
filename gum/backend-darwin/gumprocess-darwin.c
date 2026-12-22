@@ -890,17 +890,25 @@ gum_darwin_cpu_type_from_pid (pid_t pid,
   struct kinfo_proc kp;
   size_t bufsize = sizeof (kp);
   int err;
+  gboolean is_64bit, is_x86;
 
   memset (&kp, 0, sizeof (kp));
   err = sysctl (mib, G_N_ELEMENTS (mib), &kp, &bufsize, NULL, 0);
   if (err != 0)
     return FALSE;
 
+  is_64bit = (kp.kp_proc.p_flag & P_LP64) != 0;
 #ifdef HAVE_I386
-  *cpu_type = (kp.kp_proc.p_flag & P_LP64) ? GUM_CPU_AMD64 : GUM_CPU_IA32;
+  is_x86 = TRUE;
 #else
-  *cpu_type = (kp.kp_proc.p_flag & P_LP64) ? GUM_CPU_ARM64 : GUM_CPU_ARM;
+  is_x86 = (kp.kp_proc.p_flag & P_TRANSLATED) != 0;
 #endif
+
+  if (is_x86)
+    *cpu_type = is_64bit ? GUM_CPU_AMD64 : GUM_CPU_IA32;
+  else
+    *cpu_type = is_64bit ? GUM_CPU_ARM64 : GUM_CPU_ARM;
+
   return TRUE;
 }
 
