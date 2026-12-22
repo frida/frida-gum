@@ -1,6 +1,6 @@
 [wrap-git]
 url = https://github.com/frida-forks/cfabric.git
-revision = 0fc7403d3a4ce4f720b45a46c4a406dbb4026a70
+revision = a97cd7f40a1c5e2818ffef1e11af9e2e402c6dfc
 depth = 1
 
 [provide]
