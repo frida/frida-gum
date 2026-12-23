@@ -8,6 +8,7 @@
 #include "gummoduleregistry-elf.h"
 
 #include "gummodule-elf.h"
+#include "gumqnx-priv.h"
 #include "gum/gumqnx.h"
 
 #include <dlfcn.h>
@@ -53,11 +54,11 @@ gum_module_registry_on_ldd_event (Ldd_Eh_Data_t * ehd,
 
   if ((flags & LDD_EH_DLL_LOAD) != 0)
   {
-    const Elf32_Ehdr * ehdr = GSIZE_TO_POINTER (map->l_addr);
+    const ElfW(Ehdr) * ehdr = GSIZE_TO_POINTER (map->l_addr);
     gchar * resolved_path;
     const gchar * path;
     GumMemoryRange range;
-    const Elf32_Phdr * phdr;
+    const ElfW(Phdr) * phdr;
     GumAddress lowest, highest;
     gsize page_size_mask;
     guint i;
@@ -83,7 +84,7 @@ gum_module_registry_on_ldd_event (Ldd_Eh_Data_t * ehd,
     phdr = (gconstpointer) ehdr + ehdr->e_phoff;
     for (i = 0; i != ehdr->e_phnum; i++)
     {
-      const Elf32_Phdr * h = &phdr[i];
+      const ElfW(Phdr) * h = &phdr[i];
       if (h->p_type == PT_LOAD)
       {
         lowest = MIN (h->p_vaddr & page_size_mask, lowest);
