@@ -41,6 +41,8 @@ static gboolean gum_x86_relocator_rewrite_if_rip_relative (
     GumX86Relocator * self, GumCodeGenCtx * ctx);
 static gboolean gum_x86_relocator_rewrite_with_destination_as_base (
     GumCodeGenCtx * ctx, GumAddress address);
+static GumX86Reg gum_x86_pick_base_reg_for (const cs_insn * insn);
+static gboolean gum_x86_has_reg_operand (const cs_insn * insn, x86_reg reg);
 static void gum_x86_relocator_put_memory_prefixes (GumX86Writer * cw,
     const cs_x86 * x86);
 static void gum_x86_clear_base_extension (const cs_insn * insn, guint8 * code);
@@ -679,16 +681,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   gboolean is_rip_relative;
   GumAddress address;
   gssize offset;
-  GumX86Reg cpu_regs[7] = {
-    GUM_X86_RAX, GUM_X86_RCX, GUM_X86_RDX, GUM_X86_RBX, GUM_X86_RBP,
-    GUM_X86_RSI, GUM_X86_RDI
-  };
-  x86_reg cs_regs[7] = {
-    X86_REG_RAX, X86_REG_RCX, X86_REG_RDX, X86_REG_RBX, X86_REG_RBP,
-    X86_REG_RSI, X86_REG_RDI
-  };
-  gint rip_reg_index, i;
-  GumX86Reg other_reg, rip_reg;
+  GumX86Reg rip_reg;
   GumAbiType target_abi = self->output->target_abi;
   GumAddress slot;
   gint32 rip_reg_disp;
@@ -798,23 +791,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
     return TRUE;
   }
 
-  other_reg = (GumX86Reg) (GUM_X86_RAX + reg);
-
-  rip_reg_index = -1;
-  for (i = 0; i != G_N_ELEMENTS (cs_regs) && rip_reg_index == -1; i++)
-  {
-    if (cpu_regs[i] == other_reg)
-      continue;
-    if (insn->id == X86_INS_CMPXCHG && cpu_regs[i] == GUM_X86_RAX)
-      continue;
-    if (cs_reg_read (self->capstone, ctx->insn, cs_regs[i]))
-      continue;
-    if (cs_reg_write (self->capstone, ctx->insn, cs_regs[i]))
-      continue;
-    rip_reg_index = i;
-  }
-  g_assert (rip_reg_index != -1);
-  rip_reg = cpu_regs[rip_reg_index];
+  rip_reg = gum_x86_pick_base_reg_for (insn);
 
   mod = 2;
   rm = rip_reg - GUM_X86_RAX;
@@ -992,6 +969,50 @@ gum_x86_relocator_rewrite_with_destination_as_base (GumCodeGenCtx * ctx,
   gum_x86_writer_put_bytes (cw, code, n);
 
   return TRUE;
+}
+
+static GumX86Reg
+gum_x86_pick_base_reg_for (const cs_insn * insn)
+{
+  const GumX86Reg never_implicit_regs[] = {
+    GUM_X86_RSI, GUM_X86_RDI, GUM_X86_RBP
+  };
+  const x86_reg qword_operands[] = { X86_REG_RSI, X86_REG_RDI, X86_REG_RBP };
+  const x86_reg dword_operands[] = { X86_REG_ESI, X86_REG_EDI, X86_REG_EBP };
+  const guint modrm_reg = (insn->detail->x86.modrm >> 3) & 7;
+  guint i;
+
+  for (i = 0; i != G_N_ELEMENTS (never_implicit_regs); i++)
+  {
+    const GumX86Reg reg = never_implicit_regs[i];
+
+    if (modrm_reg != reg - GUM_X86_RAX &&
+        !gum_x86_has_reg_operand (insn, qword_operands[i]) &&
+        !gum_x86_has_reg_operand (insn, dword_operands[i]))
+    {
+      return reg;
+    }
+  }
+
+  g_assert_not_reached ();
+}
+
+static gboolean
+gum_x86_has_reg_operand (const cs_insn * insn,
+                         x86_reg reg)
+{
+  const cs_x86 * x86 = &insn->detail->x86;
+  guint i;
+
+  for (i = 0; i != x86->op_count; i++)
+  {
+    const cs_x86_op * op = &x86->operands[i];
+
+    if (op->type == X86_OP_REG && op->reg == reg)
+      return TRUE;
+  }
+
+  return FALSE;
 }
 
 static void

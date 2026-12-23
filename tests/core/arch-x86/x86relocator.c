@@ -45,6 +45,9 @@ TESTLIST_BEGIN (x86relocator)
   TESTENTRY (rip_relative_push)
   TESTENTRY (rip_relative_push_red_zone)
   TESTENTRY (rip_relative_cmpxchg)
+  TESTENTRY (rip_relative_div)
+  TESTENTRY (rip_relative_store_of_high_byte)
+  TESTENTRY (rip_relative_with_two_register_operands)
   TESTENTRY (rip_relative_call)
   TESTENTRY (rip_relative_adjust_offset)
   TESTENTRY (rip_relative_move_should_log_reference)
@@ -804,11 +807,11 @@ TESTCASE (rip_relative_move_different_target)
     0x01, 0x02, 0x03, 0x04
   };
   guint8 expected_output[] = {
-    0x50,                               /* push rax           */
-    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>     */
+    0x56,                               /* push rsi           */
+    0x48, 0xbe, 0xff, 0xff, 0xff, 0xff, /* mov rsi, <rip>     */
                 0xff, 0xff, 0xff, 0xff,
-    0x8b, 0x90, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rax + 1] */
-    0x58                                /* pop rax            */
+    0x8b, 0x96, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rsi + 1] */
+    0x5e                                /* pop rsi            */
   };
 
   /*
@@ -838,11 +841,11 @@ TESTCASE (rip_relative_move_same_target)
     0x01, 0x02, 0x03, 0x04
   };
   guint8 expected_output[] = {
-    0x51,                               /* push rcx           */
-    0x48, 0xb9, 0xff, 0xff, 0xff, 0xff, /* mov rcx, <rip>     */
+    0x56,                               /* push rsi           */
+    0x48, 0xbe, 0xff, 0xff, 0xff, 0xff, /* mov rsi, <rip>     */
                 0xff, 0xff, 0xff, 0xff,
-    0x8b, 0x81, 0x01, 0x00, 0x00, 0x00, /* mov eax, [rcx + 1] */
-    0x59                                /* pop rcx            */
+    0x8b, 0x86, 0x01, 0x00, 0x00, 0x00, /* mov eax, [rsi + 1] */
+    0x5e                                /* pop rsi            */
   };
 
   /*
@@ -872,17 +875,17 @@ TESTCASE (rip_relative_push)
   };
   guint8 expected_output[] = {
     0x50,                               /* push rax  */
-    0x50,                               /* push rax  */
+    0x57,                               /* push rdi  */
 
-    0x48, 0xb8,                         /* mov rax, <rip> */
+    0x48, 0xbf,                         /* mov rdi, <rip> */
     0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00,
 
-    0x48, 0x8b, 0x80,                   /* mov rax, [rax + <imm32>] */
+    0x48, 0x8b, 0xbf,                   /* mov rdi, [rdi + <imm32>] */
     0x01, 0x02, 0x03, 0x04,
 
-    0x48, 0x89, 0x44, 0x24, 0x08,       /* mov [rsp + 8], rax */
-    0x58                                /* pop rax */
+    0x48, 0x89, 0x7c, 0x24, 0x08,       /* mov [rsp + 8], rdi */
+    0x5f                                /* pop rdi */
   };
 
   /*
@@ -914,18 +917,18 @@ TESTCASE (rip_relative_push_red_zone)
     0x50,                               /* push rax  */
     0x48, 0x8d, 0xa4, 0x24,             /* lea rsp, [rsp - 128] */
           0x80, 0xff, 0xff, 0xff,
-    0x50,                               /* push rax  */
+    0x57,                               /* push rdi  */
 
-    0x48, 0xb8,                         /* mov rax, <rip> */
+    0x48, 0xbf,                         /* mov rdi, <rip> */
     0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00,
 
-    0x48, 0x8b, 0x80,                   /* mov rax, [rax + <imm32>] */
+    0x48, 0x8b, 0xbf,                   /* mov rdi, [rdi + <imm32>] */
     0x01, 0x02, 0x03, 0x04,
 
-    0x48, 0x89, 0x84, 0x24,             /* mov [rsp + 8 + 128], rax */
+    0x48, 0x89, 0xbc, 0x24,             /* mov [rsp + 8 + 128], rdi */
           0x88, 0x00, 0x00, 0x00,
-    0x58,                               /* pop rax */
+    0x5f,                               /* pop rdi */
     0x48, 0x8d, 0xa4, 0x24,             /* lea rsp, [rsp + 128] */
           0x80, 0x00, 0x00, 0x00
   };
@@ -956,12 +959,12 @@ TESTCASE (rip_relative_cmpxchg)
           0x01, 0x00, 0x00, 0x00
   };
   guint8 expected_output[] = {
-    0x52,                               /* push rdx           */
-    0x48, 0xba, 0xff, 0xff, 0xff, 0xff, /* mov rdx, <rip>     */
+    0x56,                               /* push rsi           */
+    0x48, 0xbe, 0xff, 0xff, 0xff, 0xff, /* mov rsi, <rip>     */
                 0xff, 0xff, 0xff, 0xff,
-    0xf0, 0x48, 0x0f, 0xb1, 0x8a,       /* lock cmpxchg [rdx + 1], rcx */
+    0xf0, 0x48, 0x0f, 0xb1, 0x8e,       /* lock cmpxchg [rsi + 1], rcx */
                 0x01, 0x00, 0x00, 0x00,
-    0x5a                                /* pop rdx            */
+    0x5e                                /* pop rsi            */
   };
 
   /*
@@ -975,6 +978,80 @@ TESTCASE (rip_relative_cmpxchg)
 
   *((gpointer *) (expected_output + 3)) = (gpointer) (input + 9);
 
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+}
+
+TESTCASE (rip_relative_div)
+{
+  const guint8 input[] = {
+    0xf7, 0x35, 0x01, 0x00, 0x00, 0x00, /* div dword [rip + 1]        */
+  };
+  guint8 expected_output[] = {
+    0x57,                               /* push rdi                   */
+    0x48, 0xbf, 0xff, 0xff, 0xff, 0xff, /* mov rdi, <rip>             */
+                0xff, 0xff, 0xff, 0xff,
+    0xf7, 0xb7, 0x01, 0x00, 0x00, 0x00, /* div dword [rdi + 1]        */
+    0x5f                                /* pop rdi                    */
+  };
+
+  *((gpointer *) (gpointer) (expected_output + 3)) = (gpointer) (input + 6);
+
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+}
+
+TESTCASE (rip_relative_store_of_high_byte)
+{
+  const guint8 input[] = {
+    0x88, 0x25, 0x01, 0x00, 0x00, 0x00, /* mov [rip + 1], ah          */
+  };
+  guint8 expected_output[] = {
+    0x56,                               /* push rsi                   */
+    0x48, 0xbe, 0xff, 0xff, 0xff, 0xff, /* mov rsi, <rip>             */
+                0xff, 0xff, 0xff, 0xff,
+    0x88, 0xa6, 0x01, 0x00, 0x00, 0x00, /* mov [rsi + 1], ah          */
+    0x5e                                /* pop rsi                    */
+  };
+
+  *((gpointer *) (gpointer) (expected_output + 3)) = (gpointer) (input + 6);
+
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+}
+
+TESTCASE (rip_relative_with_two_register_operands)
+{
+  const guint8 input[] = {
+    0xc4, 0xe2, 0x48, 0xf7, 0x3d,       /* bextr edi, [rip + 1], esi  */
+          0x01, 0x00, 0x00, 0x00,
+  };
+  guint8 expected_output[] = {
+    0x55,                               /* push rbp                   */
+    0x48, 0xbd, 0xff, 0xff, 0xff, 0xff, /* mov rbp, <rip>             */
+                0xff, 0xff, 0xff, 0xff,
+    0xc4, 0xe2, 0x48, 0xf7, 0xbd,       /* bextr edi, [rbp + 1], esi  */
+          0x01, 0x00, 0x00, 0x00,
+    0x5d                                /* pop rbp                    */
+  };
+
+  *((gpointer *) (gpointer) (expected_output + 3)) = (gpointer) (input + 9);
+
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
   gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
   SETUP_RELOCATOR_WITH (input);
 
@@ -1093,12 +1170,12 @@ TESTCASE (rip_relative_move_spilling_to_absolute_address)
     0x8b, 0x15, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rip + 1]       */
   };
   guint8 expected_output[] = {
-    0x48, 0x89, 0x04, 0x25, 0x40, 0x10, /* mov [0xffffffff80001040], */
-          0x00, 0x80,                   /*     rax                   */
-    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>           */
+    0x48, 0x89, 0x34, 0x25, 0x40, 0x10, /* mov [0xffffffff80001040], */
+          0x00, 0x80,                   /*     rsi                   */
+    0x48, 0xbe, 0xff, 0xff, 0xff, 0xff, /* mov rsi, <rip>           */
                 0xff, 0xff, 0xff, 0xff,
-    0x8b, 0x90, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rax + 1]       */
-    0x48, 0x8b, 0x04, 0x25, 0x40, 0x10, /* mov rax,                  */
+    0x8b, 0x96, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rsi + 1]       */
+    0x48, 0x8b, 0x34, 0x25, 0x40, 0x10, /* mov rsi,                  */
           0x00, 0x80,                   /*     [0xffffffff80001040]  */
   };
 
@@ -1118,12 +1195,12 @@ TESTCASE (rip_relative_move_spilling_to_segment_start)
     0x8b, 0x15, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rip + 1]       */
   };
   guint8 expected_output[] = {
-    0x65, 0x48, 0x89, 0x04, 0x25, 0x00, /* mov gs:[0], rax          */
+    0x65, 0x48, 0x89, 0x34, 0x25, 0x00, /* mov gs:[0], rsi          */
           0x00, 0x00, 0x00,
-    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>           */
+    0x48, 0xbe, 0xff, 0xff, 0xff, 0xff, /* mov rsi, <rip>           */
                 0xff, 0xff, 0xff, 0xff,
-    0x8b, 0x90, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rax + 1]       */
-    0x65, 0x48, 0x8b, 0x04, 0x25, 0x00, /* mov rax, gs:[0]          */
+    0x8b, 0x96, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rsi + 1]       */
+    0x65, 0x48, 0x8b, 0x34, 0x25, 0x00, /* mov rsi, gs:[0]          */
           0x00, 0x00, 0x00,
   };
 
@@ -1144,11 +1221,11 @@ TESTCASE (rip_relative_move_with_absolute_addressing)
   };
   const GumAddress output = GUM_ADDRESS (fixture->output);
   guint8 expected_output[] = {
-    0x50,                               /* push rax           */
-    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>     */
+    0x56,                               /* push rsi           */
+    0x48, 0xbe, 0xff, 0xff, 0xff, 0xff, /* mov rsi, <rip>     */
                 0xff, 0xff, 0xff, 0xff,
-    0x8b, 0x90, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rax + 1] */
-    0x58                                /* pop rax            */
+    0x8b, 0x96, 0x01, 0x00, 0x00, 0x00, /* mov edx, [rsi + 1] */
+    0x5e                                /* pop rsi            */
   };
   GumMetalArray log;
 
@@ -1179,12 +1256,12 @@ TESTCASE (rip_relative_with_rex_b_and_absolute_addressing)
           0x00,
   };
   guint8 expected_output[] = {
-    0x50,                               /* push rax                   */
-    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>             */
+    0x56,                               /* push rsi                   */
+    0x48, 0xbe, 0xff, 0xff, 0xff, 0xff, /* mov rsi, <rip>             */
                 0xff, 0xff, 0xff, 0xff,
-    0x40, 0x8b, 0x90, 0x01, 0x00, 0x00, /* mov edx, [rax + 1]         */
+    0x40, 0x8b, 0x96, 0x01, 0x00, 0x00, /* mov edx, [rsi + 1]         */
           0x00,
-    0x58                                /* pop rax                    */
+    0x5e                                /* pop rsi                    */
   };
 
   *((gpointer *) (gpointer) (expected_output + 3)) = (gpointer) (input + 7);
@@ -1257,12 +1334,12 @@ TESTCASE (rip_relative_with_vex_b_and_absolute_addressing)
           0x01, 0x00, 0x00, 0x00,       /* (VEX.B)                    */
   };
   guint8 expected_output[] = {
-    0x50,                               /* push rax                   */
-    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>             */
+    0x56,                               /* push rsi                   */
+    0x48, 0xbe, 0xff, 0xff, 0xff, 0xff, /* mov rsi, <rip>             */
                 0xff, 0xff, 0xff, 0xff,
-    0xc4, 0xe1, 0x7c, 0x28, 0x90,       /* vmovaps ymm2, [rax + 1]    */
+    0xc4, 0xe1, 0x7c, 0x28, 0x96,       /* vmovaps ymm2, [rsi + 1]    */
           0x01, 0x00, 0x00, 0x00,
-    0x58                                /* pop rax                    */
+    0x5e                                /* pop rsi                    */
   };
 
   *((gpointer *) (gpointer) (expected_output + 3)) =
@@ -1284,12 +1361,12 @@ TESTCASE (rip_relative_with_xop_b_and_absolute_addressing)
           0x01, 0x00, 0x00, 0x00,       /* (XOP.B)                    */
   };
   guint8 expected_output[] = {
-    0x50,                               /* push rax                   */
-    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>             */
+    0x56,                               /* push rsi                   */
+    0x48, 0xbe, 0xff, 0xff, 0xff, 0xff, /* mov rsi, <rip>             */
                 0xff, 0xff, 0xff, 0xff,
-    0x8f, 0xe9, 0x78, 0x81, 0x90,       /* vfrczps xmm2, [rax + 1]    */
+    0x8f, 0xe9, 0x78, 0x81, 0x96,       /* vfrczps xmm2, [rsi + 1]    */
           0x01, 0x00, 0x00, 0x00,
-    0x58                                /* pop rax                    */
+    0x5e                                /* pop rsi                    */
   };
 
   *((gpointer *) (gpointer) (expected_output + 3)) =
@@ -1311,12 +1388,12 @@ TESTCASE (rip_relative_with_evex_b_and_absolute_addressing)
           0x01, 0x00, 0x00, 0x00,       /* (EVEX.B)                   */
   };
   guint8 expected_output[] = {
-    0x50,                               /* push rax                   */
-    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <rip>             */
+    0x56,                               /* push rsi                   */
+    0x48, 0xbe, 0xff, 0xff, 0xff, 0xff, /* mov rsi, <rip>             */
                 0xff, 0xff, 0xff, 0xff,
-    0x62, 0xf1, 0x7c, 0x48, 0x28, 0x90, /* vmovaps zmm2, [rax + 1]    */
+    0x62, 0xf1, 0x7c, 0x48, 0x28, 0x96, /* vmovaps zmm2, [rsi + 1]    */
           0x01, 0x00, 0x00, 0x00,
-    0x58                                /* pop rax                    */
+    0x5e                                /* pop rsi                    */
   };
 
   *((gpointer *) (gpointer) (expected_output + 3)) =
@@ -1402,17 +1479,17 @@ TESTCASE (rip_relative_push_with_segment_and_address_size)
   };
   guint8 expected_output[] = {
     0x50,                               /* push rax  */
-    0x50,                               /* push rax  */
+    0x57,                               /* push rdi  */
 
-    0x48, 0xb8,                         /* mov rax, <rip> */
+    0x48, 0xbf,                         /* mov rdi, <rip> */
     0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00,
 
-    0x64, 0x67, 0x48, 0x8b, 0x80,       /* mov rax, fs:[eax + <imm32>] */
+    0x64, 0x67, 0x48, 0x8b, 0xbf,       /* mov rdi, fs:[edi + <imm32>] */
     0x01, 0x02, 0x03, 0x04,
 
-    0x48, 0x89, 0x44, 0x24, 0x08,       /* mov [rsp + 8], rax */
-    0x58                                /* pop rax */
+    0x48, 0x89, 0x7c, 0x24, 0x08,       /* mov [rsp + 8], rdi */
+    0x5f                                /* pop rdi */
   };
 
   *((gpointer *) (expected_output + 4)) = (gpointer) (input + 8);
@@ -1606,13 +1683,13 @@ TESTCASE (rip_relative_compare_with_slotted_addressing)
   const GumAddress output = GUM_ADDRESS (fixture->output);
   const GumAddress cell = output + 0xff8;
   guint8 expected_output[] = {
-    0x48, 0x89, 0x05, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rax    */
+    0x48, 0x89, 0x35, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rsi    */
           0x00,
-    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]    */
+    0x48, 0x8b, 0x35, 0x00, 0x00, 0x00, /* mov rsi, [rip + <slot>]    */
           0x00,
-    0x83, 0xb8, 0x00, 0x00, 0x00, 0x00, /* cmp dword [rax + 0], 5     */
+    0x83, 0xbe, 0x00, 0x00, 0x00, 0x00, /* cmp dword [rsi + 0], 5     */
           0x05,
-    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <cell>]    */
+    0x48, 0x8b, 0x35, 0x00, 0x00, 0x00, /* mov rsi, [rip + <cell>]    */
           0x00,
   };
   TestSlotPool pool;
@@ -1641,13 +1718,13 @@ TESTCASE (rip_relative_with_rex_b_and_slotted_addressing)
   const GumAddress output = GUM_ADDRESS (fixture->output);
   const GumAddress cell = output + 0xff8;
   guint8 expected_output[] = {
-    0x48, 0x89, 0x05, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rax    */
+    0x48, 0x89, 0x35, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rsi    */
           0x00,
-    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]    */
+    0x48, 0x8b, 0x35, 0x00, 0x00, 0x00, /* mov rsi, [rip + <slot>]    */
           0x00,
-    0x48, 0x03, 0x90, 0x00, 0x00, 0x00, /* add rdx, [rax + 0]         */
+    0x48, 0x03, 0x96, 0x00, 0x00, 0x00, /* add rdx, [rsi + 0]         */
           0x00,
-    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <cell>]    */
+    0x48, 0x8b, 0x35, 0x00, 0x00, 0x00, /* mov rsi, [rip + <cell>]    */
           0x00,
   };
   TestSlotPool pool;
@@ -1701,13 +1778,13 @@ TESTCASE (rip_relative_with_vex_b_and_slotted_addressing)
   const GumAddress output = GUM_ADDRESS (fixture->output);
   const GumAddress cell = output + 0xff8;
   guint8 expected_output[] = {
-    0x48, 0x89, 0x05, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rax    */
+    0x48, 0x89, 0x35, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rsi    */
           0x00,
-    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]    */
+    0x48, 0x8b, 0x35, 0x00, 0x00, 0x00, /* mov rsi, [rip + <slot>]    */
           0x00,
-    0xc4, 0xe1, 0x7c, 0x28, 0x90,       /* vmovaps ymm2, [rax + 0]    */
+    0xc4, 0xe1, 0x7c, 0x28, 0x96,       /* vmovaps ymm2, [rsi + 0]    */
           0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <cell>]    */
+    0x48, 0x8b, 0x35, 0x00, 0x00, 0x00, /* mov rsi, [rip + <cell>]    */
           0x00,
   };
   TestSlotPool pool;
@@ -1736,13 +1813,13 @@ TESTCASE (rip_relative_lea_with_address_size_and_slotted_addressing)
   const GumAddress output = GUM_ADDRESS (fixture->output);
   const GumAddress cell = output + 0xff8;
   guint8 expected_output[] = {
-    0x48, 0x89, 0x0d, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rcx    */
+    0x48, 0x89, 0x35, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rsi    */
           0x00,
-    0x48, 0x8b, 0x0d, 0x00, 0x00, 0x00, /* mov rcx, [rip + <slot>]    */
+    0x48, 0x8b, 0x35, 0x00, 0x00, 0x00, /* mov rsi, [rip + <slot>]    */
           0x00,
-    0x67, 0x48, 0x8d, 0x81, 0x00, 0x00, /* lea rax, [ecx + 0]         */
+    0x67, 0x48, 0x8d, 0x86, 0x00, 0x00, /* lea rax, [esi + 0]         */
           0x00, 0x00,
-    0x48, 0x8b, 0x0d, 0x00, 0x00, 0x00, /* mov rcx, [rip + <cell>]    */
+    0x48, 0x8b, 0x35, 0x00, 0x00, 0x00, /* mov rsi, [rip + <cell>]    */
           0x00,
   };
   TestSlotPool pool;
@@ -1771,13 +1848,13 @@ TESTCASE (rip_relative_load_into_rsp_with_slotted_addressing)
   const GumAddress output = GUM_ADDRESS (fixture->output);
   const GumAddress cell = output + 0xff8;
   guint8 expected_output[] = {
-    0x48, 0x89, 0x05, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rax    */
+    0x48, 0x89, 0x35, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rsi    */
           0x00,
-    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]    */
+    0x48, 0x8b, 0x35, 0x00, 0x00, 0x00, /* mov rsi, [rip + <slot>]    */
           0x00,
-    0x48, 0x8b, 0xa0, 0x00, 0x00, 0x00, /* mov rsp, [rax + 0]         */
+    0x48, 0x8b, 0xa6, 0x00, 0x00, 0x00, /* mov rsp, [rsi + 0]         */
           0x00,
-    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <cell>]    */
+    0x48, 0x8b, 0x35, 0x00, 0x00, 0x00, /* mov rsi, [rip + <cell>]    */
           0x00,
   };
   TestSlotPool pool;
@@ -1804,13 +1881,13 @@ TESTCASE (rip_relative_push_with_slotted_addressing)
   const GumAddress cell = output + 0xff8;
   guint8 expected_output[] = {
     0x50,                               /* push rax                   */
-    0x48, 0x89, 0x05, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rax    */
+    0x48, 0x89, 0x3d, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rdi    */
           0x00,
-    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <slot>]    */
+    0x48, 0x8b, 0x3d, 0x00, 0x00, 0x00, /* mov rdi, [rip + <slot>]    */
           0x00,
-    0x48, 0x8b, 0x40, 0x00,             /* mov rax, [rax + 0]         */
-    0x48, 0x89, 0x04, 0x24,             /* mov [rsp], rax             */
-    0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, /* mov rax, [rip + <cell>]    */
+    0x48, 0x8b, 0x7f, 0x00,             /* mov rdi, [rdi + 0]         */
+    0x48, 0x89, 0x3c, 0x24,             /* mov [rsp], rdi             */
+    0x48, 0x8b, 0x3d, 0x00, 0x00, 0x00, /* mov rdi, [rip + <cell>]    */
           0x00,
   };
   TestSlotPool pool;
