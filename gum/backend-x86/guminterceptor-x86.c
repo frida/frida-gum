@@ -4,6 +4,7 @@
  * Copyright (C) 2024 Yannis Juglaret <yjuglaret@mozilla.com>
  * Copyright (C) 2025 Francesco Tamagni <mrmacete@protonmail.ch>
  * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
+ * Copyright (C) 2026 Andrew Stucki <astucki@gitlab.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -60,6 +61,9 @@ G_STATIC_ASSERT (sizeof (GumX86FunctionContextData)
 static gpointer gum_skip_ibt_landing_pad (gpointer address);
 static gboolean gum_interceptor_backend_write_custom_redirect (
     GumInterceptorBackend * self, GumFunctionContext * ctx, gpointer target);
+#if defined (HAVE_LINUX) && GLIB_SIZEOF_VOID_P == 8
+static gboolean gum_is_syscall_patched_by_gvisor (gpointer address);
+#endif
 static gboolean gum_interceptor_backend_create_thunks (
     GumInterceptorBackend * self);
 static void gum_interceptor_backend_destroy_thunks (
@@ -462,8 +466,36 @@ _gum_interceptor_backend_resolve_redirect (GumInterceptorBackend * self,
   if (target == NULL)
     target = gum_x86_reader_try_get_indirect_jump_target (address);
 
+#if defined (HAVE_LINUX) && GLIB_SIZEOF_VOID_P == 8
+  if (target != NULL && gum_is_syscall_patched_by_gvisor (address))
+    return NULL;
+#endif
+
   return target;
 }
+
+#if defined (HAVE_LINUX) && GLIB_SIZEOF_VOID_P == 8
+
+static gboolean
+gum_is_syscall_patched_by_gvisor (gpointer address)
+{
+  const guint8 jmp_through_absolute_slot[] = { 0xff, 0x24, 0x25 };
+  const guint8 * code = gum_skip_ibt_landing_pad (address);
+  gint32 slot_address;
+  gpointer * slot;
+
+  if (memcmp (code, jmp_through_absolute_slot,
+        sizeof (jmp_through_absolute_slot)) != 0)
+    return FALSE;
+
+  memcpy (&slot_address, code + sizeof (jmp_through_absolute_slot),
+      sizeof (slot_address));
+  slot = GSIZE_TO_POINTER (slot_address);
+
+  return *slot == slot + 1;
+}
+
+#endif
 
 gsize
 _gum_interceptor_backend_detect_hook_size (gconstpointer code,
