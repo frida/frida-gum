@@ -4,6 +4,7 @@
  * Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
  * Copyright (C) 2026 Jiska Classen <jclassen@seemoo.tu-darmstadt.de>
  * Copyright (C) 2026 Kaz Wolfe <root@kazwolfe.io>
+ * Copyright (C) 2026 Andrew Stucki <astucki@gitlab.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -109,6 +110,10 @@ TESTLIST_BEGIN (interceptor)
 #ifdef HAVE_I386
   TESTENTRY (ibt_landing_pad_survives_attach)
 #endif
+#if defined (HAVE_LINUX) && defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
+  TESTENTRY (attach_to_syscall_patched_by_gvisor)
+  TESTENTRY (attach_to_syscall_patched_by_gvisor_past_ibt_landing_pad)
+#endif
 #ifdef HAVE_ARM
   TESTENTRY (attach_honors_redirect_space_hint)
   TESTENTRY (attach_fails_when_redirect_space_hint_is_too_small)
@@ -196,6 +201,11 @@ static gpointer hold_transaction (gpointer data);
 #ifdef HAVE_I386
 static void check_attach_to_block_beginning_with_loop (
     TestInterceptorFixture * fixture, guint32 xcx, gint expected_result);
+#endif
+#if defined (HAVE_LINUX) && defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
+static void check_attach_to_syscall_patched_by_gvisor (
+    TestInterceptorFixture * fixture, const guint8 * landing_pad,
+    gsize landing_pad_size);
 #endif
 #ifdef HAVE_ARM64
 static gsize gum_return_1337 (void);
@@ -1260,6 +1270,76 @@ TESTCASE (ibt_landing_pad_survives_attach)
   interceptor_fixture_detach (fixture, 0);
 
   gum_memory_free (code, page_size);
+}
+
+#endif
+
+#if defined (HAVE_LINUX) && defined (HAVE_I386) && GLIB_SIZEOF_VOID_P == 8
+
+TESTCASE (attach_to_syscall_patched_by_gvisor)
+{
+  check_attach_to_syscall_patched_by_gvisor (fixture, NULL, 0);
+}
+
+TESTCASE (attach_to_syscall_patched_by_gvisor_past_ibt_landing_pad)
+{
+  const guint8 endbr64[] = { 0xf3, 0x0f, 0x1e, 0xfa };
+
+  check_attach_to_syscall_patched_by_gvisor (fixture, endbr64,
+      sizeof (endbr64));
+}
+
+static void
+check_attach_to_syscall_patched_by_gvisor (TestInterceptorFixture * fixture,
+                                           const guint8 * landing_pad,
+                                           gsize landing_pad_size)
+{
+  const guint8 jmp_through_absolute_slot[] = { 0xff, 0x24, 0x25 };
+  GumAddressSpec below_2gb;
+  gsize page_size;
+  guint8 * page;
+  gpointer * trap;
+  guint8 original_trap[32];
+  GumX86Writer cw;
+  GumAddress return_address;
+  gint (* target) (void);
+
+  below_2gb.near_address = GSIZE_TO_POINTER (0x40000000);
+  below_2gb.max_distance = 0x30000000;
+  page_size = gum_query_page_size ();
+  page = gum_memory_allocate_near (&below_2gb, page_size, page_size,
+      GUM_PAGE_RW);
+  g_assert_nonnull (page);
+  trap = (gpointer *) (page + 0x100);
+
+  gum_x86_writer_init (&cw, page);
+  if (landing_pad != NULL)
+    gum_x86_writer_put_bytes (&cw, landing_pad, landing_pad_size);
+  gum_x86_writer_put_bytes (&cw, jmp_through_absolute_slot,
+      sizeof (jmp_through_absolute_slot));
+  gum_x86_writer_put_bytes (&cw, (guint8 *) &trap, sizeof (gint32));
+  return_address = cw.pc;
+  gum_x86_writer_put_ret (&cw);
+
+  *trap = trap + 1;
+  gum_x86_writer_reset (&cw, trap + 1);
+  gum_x86_writer_put_mov_reg_u32 (&cw, GUM_X86_EAX, 1337);
+  gum_x86_writer_put_jmp_address (&cw, return_address);
+  gum_x86_writer_clear (&cw);
+
+  memcpy (original_trap, trap, sizeof (original_trap));
+  gum_mprotect (page, page_size, GUM_PAGE_RX);
+  target = (gint (*) (void)) page;
+
+  interceptor_fixture_attach (fixture, 0, target, '>', '<');
+
+  g_assert_cmpint (target (), ==, 1337);
+  g_assert_cmpstr (fixture->result->str, ==, "><");
+  g_assert_cmpint (memcmp (trap, original_trap, sizeof (original_trap)), ==, 0);
+
+  interceptor_fixture_detach (fixture, 0);
+
+  gum_memory_free (page, page_size);
 }
 
 #endif
