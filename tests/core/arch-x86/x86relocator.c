@@ -54,6 +54,8 @@ TESTLIST_BEGIN (x86relocator)
   TESTENTRY (rip_relative_store_of_high_byte)
   TESTENTRY (rip_relative_with_two_register_operands)
   TESTENTRY (rip_relative_call)
+  TESTENTRY (rip_relative_far_jump)
+  TESTENTRY (rip_relative_far_call)
   TESTENTRY (rip_relative_adjust_offset)
   TESTENTRY (rip_relative_move_should_log_reference)
   TESTENTRY (rip_relative_move_spilling_to_absolute_address)
@@ -1255,6 +1257,77 @@ TESTCASE (rip_relative_call)
   SETUP_RELOCATOR_WITH (input);
 
   g_assert_cmpuint (gum_x86_relocator_read_one (&fixture->rl, NULL), ==, 6);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+}
+
+TESTCASE (rip_relative_far_jump)
+{
+  const guint8 input[] = {
+    0xff, 0x2d, 0x01, 0x00, 0x00, 0x00, /* jmp far [rip + 1]          */
+  };
+  guint8 expected_output[] = {
+    0x48, 0x8d, 0xa4, 0x24, 0x70, 0xff, /* lea rsp, [rsp - 144]       */
+          0xff, 0xff,
+    0x50,                               /* push rax                   */
+    0x51,                               /* push rcx                   */
+    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <address>         */
+          0xff, 0xff, 0xff, 0xff,
+    0x8b, 0x48, 0x00,                   /* mov ecx, [rax + 0]         */
+    0x48, 0x89, 0x4c, 0x24, 0x10,       /* mov [rsp + 16], rcx        */
+    0x0f, 0xb7, 0x48, 0x04,             /* movzx ecx, word [rax + 4]  */
+    0x48, 0x89, 0x4c, 0x24, 0x18,       /* mov [rsp + 24], rcx        */
+    0x59,                               /* pop rcx                    */
+    0x58,                               /* pop rax                    */
+    0x48, 0xca, 0x80, 0x00,             /* retfq 128                  */
+  };
+
+  *((gpointer *) (gpointer) (expected_output + 12)) =
+      (gpointer) (input + 6 + 1);
+
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_UNIX);
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+}
+
+TESTCASE (rip_relative_far_call)
+{
+  const guint8 input[] = {
+    0xff, 0x1d, 0x01, 0x00, 0x00, 0x00, /* call far [rip + 1]         */
+  };
+  guint8 expected_output[] = {
+    0x48, 0x8d, 0xa4, 0x24, 0xe8, 0xff, /* lea rsp, [rsp - 24]        */
+          0xff, 0xff,
+    0x50,                               /* push rax                   */
+    0x51,                               /* push rcx                   */
+    0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, /* mov rax, <address>         */
+          0xff, 0xff, 0xff, 0xff,
+    0x8b, 0x48, 0x00,                   /* mov ecx, [rax + 0]         */
+    0x48, 0x89, 0x4c, 0x24, 0x10,       /* mov [rsp + 16], rcx        */
+    0x0f, 0xb7, 0x48, 0x04,             /* movzx ecx, word [rax + 4]  */
+    0x48, 0x89, 0x4c, 0x24, 0x18,       /* mov [rsp + 24], rcx        */
+    0x48, 0x8d, 0x0d, 0x10, 0x00, 0x00, /* lea rcx, [rip + 16]        */
+          0x00,
+    0x89, 0x4c, 0x24, 0x20,             /* mov [rsp + 32], ecx        */
+    0x8c, 0xc9,                         /* mov ecx, cs                */
+    0x89, 0x4c, 0x24, 0x24,             /* mov [rsp + 36], ecx        */
+    0x59,                               /* pop rcx                    */
+    0x58,                               /* pop rax                    */
+    0x48, 0xca, 0x00, 0x00,             /* retfq 0                    */
+  };
+
+  *((gpointer *) (gpointer) (expected_output + 12)) =
+      (gpointer) (input + 6 + 1);
+
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
   gum_x86_relocator_write_one (&fixture->rl);
   assert_output_equals (expected_output);
 }
