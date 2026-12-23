@@ -18,6 +18,7 @@ TESTLIST_BEGIN (x86reader)
   TESTENTRY (indirect_jump_target_should_be_read_from_slot)
   TESTENTRY (indirect_jump_target_should_be_read_past_endbr)
   TESTENTRY (endbr_without_indirect_jump_should_not_be_resolved)
+  TESTENTRY (far_jump_should_not_be_resolved)
 TESTLIST_END ()
 
 typedef struct _TestStub TestStub;
@@ -67,6 +68,22 @@ TESTCASE (endbr_without_indirect_jump_should_not_be_resolved)
   gum_x86_writer_put_endbr (&cw);
   gum_x86_writer_put_ret (&cw);
   gum_x86_writer_clear (&cw);
+
+  g_assert_null (gum_x86_reader_try_get_indirect_jump_target (stub.code));
+}
+
+TESTCASE (far_jump_should_not_be_resolved)
+{
+  TestStub stub;
+  GumX86Writer cw;
+  guint8 * opcode_extension;
+
+  gum_x86_writer_init (&cw, stub.code);
+  gum_x86_writer_put_jmp_near_ptr (&cw, GUM_ADDRESS (&stub.slot));
+  gum_x86_writer_clear (&cw);
+  opcode_extension = &stub.code[1];
+  *opcode_extension |= 0x08;
+  stub.slot = GSIZE_TO_POINTER (0x1234);
 
   g_assert_null (gum_x86_reader_try_get_indirect_jump_target (stub.code));
 }

@@ -54,6 +54,28 @@ gum_x86_reader_insn_is_jcc (const cs_insn * insn)
   return FALSE;
 }
 
+gboolean
+gum_x86_reader_insn_is_far_branch (const cs_insn * insn)
+{
+  const cs_x86 * x86 = &insn->detail->x86;
+  guint opcode_extension;
+
+  switch (insn->id)
+  {
+    case X86_INS_LCALL:
+    case X86_INS_LJMP:
+      return TRUE;
+    case X86_INS_CALL:
+    case X86_INS_JMP:
+      if (x86->opcode[0] != 0xff)
+        return FALSE;
+      opcode_extension = (x86->modrm >> 3) & 7;
+      return opcode_extension == 3 || opcode_extension == 5;
+    default:
+      return FALSE;
+  }
+}
+
 gpointer
 gum_x86_reader_find_next_call_target (gconstpointer address)
 {
@@ -125,7 +147,8 @@ gum_x86_reader_try_get_indirect_jump_target (gconstpointer address)
   }
 
   op = &insn->detail->x86.operands[0];
-  if (insn->id == X86_INS_JMP && op->type == X86_OP_MEM)
+  if (insn->id == X86_INS_JMP && op->type == X86_OP_MEM &&
+      !gum_x86_reader_insn_is_far_branch (insn))
   {
     if (op->mem.base == X86_REG_RIP && op->mem.index == X86_REG_INVALID)
     {
