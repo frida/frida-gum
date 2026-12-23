@@ -1010,8 +1010,15 @@ assert_module_unloads_after_use (TestModuleUse use)
 
   if (use == TEST_MODULE_USE_EXPORT_LOOKUP)
   {
-    g_assert_cmphex (gum_module_find_export_by_name (module,
-        GUM_OBSERVER_TARGET_MODULE_EXPORT), !=, 0);
+    GumAddress address;
+    const GumMemoryRange * range;
+
+    address = gum_strip_code_address (gum_module_find_export_by_name (module,
+        GUM_OBSERVER_TARGET_MODULE_EXPORT));
+    g_assert_cmphex (address, !=, 0);
+
+    range = gum_module_get_range (module);
+    g_assert_true (GUM_MEMORY_RANGE_INCLUDES (range, address));
   }
   else
   {

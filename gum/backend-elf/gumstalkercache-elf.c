@@ -12,6 +12,9 @@
 #ifdef HAVE_FREEBSD
 # include "backend-freebsd/gumfreebsd-priv.h"
 #endif
+#ifdef HAVE_QNX
+# include "backend-qnx/gumqnx-priv.h"
+#endif
 #include "gummemory-priv.h"
 #include "gummoduleregistry-elf.h"
 
@@ -39,7 +42,6 @@
 #include <sys/utsname.h>
 
 #ifdef HAVE_QNX
-# define ElfW(type) Elf32_##type
 # define ELF_NOTE_GNU "GNU"
 # define NT_GNU_BUILD_ID 3
 # define PN_XNUM 0xffff
