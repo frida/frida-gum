@@ -760,6 +760,9 @@ static void gum_exec_block_backpatch_branch_target (GumExecBlock * block,
 
 static GumVirtualizationRequirements gum_exec_block_virtualize_branch_insn (
     GumExecBlock * block, GumGeneratorContext * gc);
+static GumVirtualizationRequirements
+    gum_exec_block_virtualize_far_branch_insn (GumExecBlock * block,
+    GumGeneratorContext * gc);
 static void gum_exec_block_write_departure_check (GumExecBlock * block,
     GumExecCtxReplaceCurrentBlockFunc gate, GumGeneratorContext * gc);
 static void gum_exec_block_write_departure (GumExecBlock * block,
@@ -5175,6 +5178,8 @@ gum_stalker_iterator_keep (GumStalkerIterator * self)
   {
     case X86_INS_CALL:
     case X86_INS_JMP:
+    case X86_INS_LCALL:
+    case X86_INS_LJMP:
     case X86_INS_RET:
     case X86_INS_SYSENTER:
     case X86_INS_SYSCALL:
@@ -5201,6 +5206,8 @@ gum_stalker_iterator_keep (GumStalkerIterator * self)
   {
     case X86_INS_CALL:
     case X86_INS_JMP:
+    case X86_INS_LCALL:
+    case X86_INS_LJMP:
       requirements = gum_exec_block_virtualize_branch_insn (block, gc);
       break;
     case X86_INS_RET:
@@ -7623,6 +7630,9 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
   cs_x86_op * op = &x86->operands[0];
   GumBranchTarget target = { 0, };
 
+  if (gum_x86_reader_insn_is_far_branch (insn->ci))
+    return gum_exec_block_virtualize_far_branch_insn (block, gc);
+
   is_conditional =
       (insn->ci->id != X86_INS_CALL && insn->ci->id != X86_INS_JMP);
 
@@ -7894,6 +7904,20 @@ gum_exec_block_virtualize_branch_insn (GumExecBlock * block,
           regular_entry_func, gc, insn->ci->id, GUM_ADDRESS (0));
     }
   }
+
+  return GUM_REQUIRE_NOTHING;
+}
+
+static GumVirtualizationRequirements
+gum_exec_block_virtualize_far_branch_insn (GumExecBlock * block,
+                                           GumGeneratorContext * gc)
+{
+  GumX86Writer * cw = gc->code_writer;
+
+  gum_exec_block_close_prolog (block, gc, cw);
+
+  gum_x86_relocator_skip_one_no_label (gc->relocator);
+  gum_x86_writer_put_jmp_address (cw, GUM_ADDRESS (gc->instruction->start));
 
   return GUM_REQUIRE_NOTHING;
 }

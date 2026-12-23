@@ -134,6 +134,10 @@ TESTLIST_BEGIN (stalker)
   TESTENTRY (indirect_jump_with_immediate)
   TESTENTRY (indirect_jump_with_immediate_and_scaled_register)
   TESTENTRY (indirect_call_should_reach_targets_beyond_inline_cache)
+#if GLIB_SIZEOF_VOID_P == 4 || !defined (HAVE_DARWIN)
+  TESTENTRY (far_jump_should_run_natively)
+  TESTENTRY (far_call_should_run_natively)
+#endif
   TESTENTRY (direct_call_with_register)
   TESTENTRY (segment_relative_call_with_displacement)
   TESTENTRY (segment_relative_call_with_base_and_index)
@@ -10970,6 +10974,81 @@ segment_prefix (void)
 # endif
 #endif
 }
+
+#if GLIB_SIZEOF_VOID_P == 4 || !defined (HAVE_DARWIN)
+
+static gint follow_and_invoke_far_branch (TestStalkerFixture * fixture,
+    guint8 opcode_extension, const guint8 * tail, gsize tail_size,
+    guint target_offset);
+
+TESTCASE (far_jump_should_run_natively)
+{
+  const guint8 tail[] = {
+    0xcc,                         /* int3          */
+    0xb8, 0x39, 0x05, 0x00, 0x00, /* mov eax, 1337 */
+    0xc3,                         /* ret           */
+  };
+
+  g_assert_cmpint (follow_and_invoke_far_branch (fixture, 5, tail,
+      sizeof (tail), 1), ==, 1337);
+}
+
+TESTCASE (far_call_should_run_natively)
+{
+  const guint8 tail[] = {
+    0xff, 0xc0,                   /* inc eax       */
+    0xc3,                         /* ret           */
+    0xb8, 0x39, 0x05, 0x00, 0x00, /* mov eax, 1337 */
+    0xcb,                         /* retf          */
+  };
+
+  g_assert_cmpint (follow_and_invoke_far_branch (fixture, 3, tail,
+      sizeof (tail), 3), ==, 1338);
+}
+
+static gint
+follow_and_invoke_far_branch (TestStalkerFixture * fixture,
+                              guint8 opcode_extension,
+                              const guint8 * tail,
+                              gsize tail_size,
+                              guint target_offset)
+{
+  gint result;
+  const guint8 mov_selector_cs[] = { 0x8c, 0x48, sizeof (guint32) };
+  GumAddressSpec below_4gb;
+  gsize page_size;
+  guint8 * code;
+  guint32 far_pointer[2];
+  GumX86Writer cw;
+
+  below_4gb.near_address = GSIZE_TO_POINTER (0x40000000);
+  below_4gb.max_distance = 0x30000000;
+  page_size = gum_query_page_size ();
+  code = gum_memory_allocate_near (&below_4gb, page_size, page_size,
+      GUM_PAGE_RW);
+  g_assert_nonnull (code);
+
+  gum_x86_writer_init (&cw, code);
+  gum_x86_writer_put_mov_reg_address (&cw, GUM_X86_XAX,
+      GUM_ADDRESS (far_pointer));
+  gum_x86_writer_put_bytes (&cw, mov_selector_cs, sizeof (mov_selector_cs));
+  gum_x86_writer_put_u8 (&cw, 0xff);
+  gum_x86_writer_put_u8 (&cw, opcode_extension << 3);
+  far_pointer[0] = cw.pc + target_offset;
+  gum_x86_writer_put_bytes (&cw, tail, tail_size);
+  gum_x86_writer_clear (&cw);
+  gum_memory_mark_code (code, page_size);
+
+  fixture->sink->mask = GUM_NOTHING;
+  result = test_stalker_fixture_follow_and_invoke (fixture,
+      GUM_POINTER_TO_FUNCPTR (StalkerTestFunc, code), 0);
+
+  gum_memory_free (code, page_size);
+
+  return result;
+}
+
+#endif
 
 TESTCASE (direct_call_with_register)
 {
