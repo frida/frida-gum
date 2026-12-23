@@ -41,11 +41,21 @@ static gboolean gum_x86_relocator_rewrite_if_rip_relative (
     GumX86Relocator * self, GumCodeGenCtx * ctx);
 static gboolean gum_x86_relocator_rewrite_with_destination_as_base (
     GumCodeGenCtx * ctx, GumAddress address);
-static GumX86Reg gum_x86_pick_base_reg_for (const cs_insn * insn);
+static void gum_x86_relocator_rewrite_pop (GumCodeGenCtx * ctx);
+static void gum_x86_relocator_rewrite_with_stack_pointer_copy (
+    GumCodeGenCtx * ctx);
+static gsize gum_x86_get_red_zone_size (const GumX86Writer * cw);
+static GumX86Reg gum_x86_pick_base_reg_for (const cs_insn * insn,
+    GumX86Reg taken);
+static gboolean gum_x86_has_stack_pointer_operand (const cs_insn * insn);
 static gboolean gum_x86_has_reg_operand (const cs_insn * insn, x86_reg reg);
 static void gum_x86_relocator_put_memory_prefixes (GumX86Writer * cw,
     const cs_x86 * x86);
+static void gum_x86_set_base (const cs_insn * insn, guint8 * code,
+    GumX86Reg base);
 static void gum_x86_clear_base_extension (const cs_insn * insn, guint8 * code);
+static void gum_x86_replace_stack_pointer (const cs_insn * insn, guint8 * code,
+    GumX86Reg replacement);
 static gint gum_x86_find_rex_offset (const cs_insn * insn);
 static guint gum_x86_skip_legacy_prefixes (const cs_insn * insn);
 static void gum_x86_relocator_log_reference (GumX86Writer * cw,
@@ -677,7 +687,6 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   cs_insn * insn = ctx->insn;
   cs_x86 * x86 = &insn->detail->x86;
   GumX86Writer * cw = ctx->code_writer;
-  guint mod, reg, rm;
   gboolean is_rip_relative;
   GumAddress address;
   gssize offset;
@@ -690,11 +699,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   if (x86->encoding.modrm_offset == 0)
     return FALSE;
 
-  mod = (x86->modrm & 0xc0) >> 6;
-  reg = (x86->modrm & 0x38) >> 3;
-  rm  = (x86->modrm & 0x07) >> 0;
-
-  is_rip_relative = (mod == 0 && rm == 5);
+  is_rip_relative = (x86->modrm & 0xc7) == 0x05;
   if (!is_rip_relative)
     return FALSE;
 
@@ -791,10 +796,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
     return TRUE;
   }
 
-  rip_reg = gum_x86_pick_base_reg_for (insn);
-
-  mod = 2;
-  rm = rip_reg - GUM_X86_RAX;
+  rip_reg = gum_x86_pick_base_reg_for (insn, GUM_X86_NONE);
 
   if (ctx->spill_segment != X86_REG_INVALID || ctx->spill_slot != NULL)
   {
@@ -828,8 +830,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
       const gint32 raw_disp = GINT32_TO_LE (rip_reg_disp);
 
       gum_memcpy (code, insn->bytes, insn->size);
-      gum_x86_clear_base_extension (insn, code);
-      code[x86->encoding.modrm_offset] = (mod << 6) | (reg << 3) | rm;
+      gum_x86_set_base (insn, code, rip_reg);
       gum_memcpy (code + x86->encoding.disp_offset, &raw_disp,
           sizeof (raw_disp));
       gum_x86_writer_put_bytes (cw, code, insn->size);
@@ -837,6 +838,18 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
 
     gum_code_gen_ctx_put_unspill (ctx, rip_reg);
 
+    return TRUE;
+  }
+
+  if (insn->id == X86_INS_POP)
+  {
+    gum_x86_relocator_rewrite_pop (ctx);
+    return TRUE;
+  }
+
+  if (gum_x86_has_stack_pointer_operand (insn))
+  {
+    gum_x86_relocator_rewrite_with_stack_pointer_copy (ctx);
     return TRUE;
   }
 
@@ -865,8 +878,7 @@ gum_x86_relocator_rewrite_if_rip_relative (GumX86Relocator * self,
   else
   {
     gum_memcpy (code, insn->bytes, insn->size);
-    gum_x86_clear_base_extension (insn, code);
-    code[x86->encoding.modrm_offset] = (mod << 6) | (reg << 3) | rm;
+    gum_x86_set_base (insn, code, rip_reg);
     gum_x86_writer_put_bytes (cw, code, insn->size);
   }
 
@@ -971,8 +983,84 @@ gum_x86_relocator_rewrite_with_destination_as_base (GumCodeGenCtx * ctx,
   return TRUE;
 }
 
+static void
+gum_x86_relocator_rewrite_pop (GumCodeGenCtx * ctx)
+{
+  cs_insn * insn = ctx->insn;
+  GumX86Writer * cw = ctx->code_writer;
+  const gsize red_zone_size = gum_x86_get_red_zone_size (cw);
+  const GumX86Reg base = gum_x86_pick_base_reg_for (insn, GUM_X86_NONE);
+  const guint8 value_size = insn->detail->x86.operands[0].size;
+  const guint8 operand_size_prefix = 0x66;
+  const guint8 push_from_stack[] = { 0xff, 0xb4, 0x24 };
+  const guint32 value_offset =
+      GUINT32_TO_LE (sizeof (guint64) + red_zone_size);
+  guint8 code[16];
+
+  if (red_zone_size != 0)
+  {
+    gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP, GUM_X86_RSP,
+        -(gssize) red_zone_size);
+  }
+  gum_x86_writer_put_push_reg (cw, base);
+  gum_x86_writer_put_mov_reg_address (cw, base, ctx->pc);
+
+  if (value_size == 2)
+    gum_x86_writer_put_u8 (cw, operand_size_prefix);
+  gum_x86_writer_put_bytes (cw, push_from_stack, sizeof (push_from_stack));
+  gum_x86_writer_put_bytes (cw, (const guint8 *) &value_offset,
+      sizeof (value_offset));
+
+  gum_memcpy (code, insn->bytes, insn->size);
+  gum_x86_set_base (insn, code, base);
+  gum_x86_writer_put_bytes (cw, code, insn->size);
+
+  gum_x86_writer_put_pop_reg (cw, base);
+  gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP, GUM_X86_RSP,
+      red_zone_size + value_size);
+}
+
+static void
+gum_x86_relocator_rewrite_with_stack_pointer_copy (GumCodeGenCtx * ctx)
+{
+  cs_insn * insn = ctx->insn;
+  GumX86Writer * cw = ctx->code_writer;
+  const gsize red_zone_size = gum_x86_get_red_zone_size (cw);
+  const GumX86Reg base = gum_x86_pick_base_reg_for (insn, GUM_X86_NONE);
+  const GumX86Reg sp_copy = gum_x86_pick_base_reg_for (insn, base);
+  guint8 code[16];
+
+  if (red_zone_size != 0)
+  {
+    gum_x86_writer_put_lea_reg_reg_offset (cw, GUM_X86_RSP, GUM_X86_RSP,
+        -(gssize) red_zone_size);
+  }
+  gum_x86_writer_put_push_reg (cw, base);
+  gum_x86_writer_put_push_reg (cw, sp_copy);
+  gum_x86_writer_put_lea_reg_reg_offset (cw, sp_copy, GUM_X86_RSP,
+      (2 * sizeof (guint64)) + red_zone_size);
+  gum_x86_writer_put_mov_reg_address (cw, base, ctx->pc);
+
+  gum_memcpy (code, insn->bytes, insn->size);
+  gum_x86_set_base (insn, code, base);
+  gum_x86_replace_stack_pointer (insn, code, sp_copy);
+  gum_x86_writer_put_bytes (cw, code, insn->size);
+
+  gum_x86_writer_put_xchg_reg_reg_ptr (cw, sp_copy, GUM_X86_RSP);
+  gum_x86_writer_put_mov_reg_reg_offset_ptr (cw, base, GUM_X86_RSP,
+      sizeof (guint64));
+  gum_x86_writer_put_pop_reg (cw, GUM_X86_RSP);
+}
+
+static gsize
+gum_x86_get_red_zone_size (const GumX86Writer * cw)
+{
+  return (cw->target_abi == GUM_ABI_UNIX) ? GUM_RED_ZONE_SIZE : 0;
+}
+
 static GumX86Reg
-gum_x86_pick_base_reg_for (const cs_insn * insn)
+gum_x86_pick_base_reg_for (const cs_insn * insn,
+                           GumX86Reg taken)
 {
   const GumX86Reg never_implicit_regs[] = {
     GUM_X86_RSI, GUM_X86_RDI, GUM_X86_RBP
@@ -986,7 +1074,7 @@ gum_x86_pick_base_reg_for (const cs_insn * insn)
   {
     const GumX86Reg reg = never_implicit_regs[i];
 
-    if (modrm_reg != reg - GUM_X86_RAX &&
+    if (reg != taken && modrm_reg != reg - GUM_X86_RAX &&
         !gum_x86_has_reg_operand (insn, qword_operands[i]) &&
         !gum_x86_has_reg_operand (insn, dword_operands[i]))
     {
@@ -995,6 +1083,15 @@ gum_x86_pick_base_reg_for (const cs_insn * insn)
   }
 
   g_assert_not_reached ();
+}
+
+static gboolean
+gum_x86_has_stack_pointer_operand (const cs_insn * insn)
+{
+  return gum_x86_has_reg_operand (insn, X86_REG_RSP) ||
+      gum_x86_has_reg_operand (insn, X86_REG_ESP) ||
+      gum_x86_has_reg_operand (insn, X86_REG_SP) ||
+      gum_x86_has_reg_operand (insn, X86_REG_SPL);
 }
 
 static gboolean
@@ -1026,6 +1123,18 @@ gum_x86_relocator_put_memory_prefixes (GumX86Writer * cw,
 }
 
 static void
+gum_x86_set_base (const cs_insn * insn,
+                  guint8 * code,
+                  GumX86Reg base)
+{
+  const cs_x86 * x86 = &insn->detail->x86;
+
+  gum_x86_clear_base_extension (insn, code);
+  code[x86->encoding.modrm_offset] =
+      0x80 | (x86->modrm & 0x38) | (base - GUM_X86_RAX);
+}
+
+static void
 gum_x86_clear_base_extension (const cs_insn * insn,
                               guint8 * code)
 {
@@ -1049,6 +1158,39 @@ gum_x86_clear_base_extension (const cs_insn * insn,
       if ((insn->bytes[i] & 0xf0) == 0x40)
         code[i] &= ~0x01;
       break;
+  }
+}
+
+static void
+gum_x86_replace_stack_pointer (const cs_insn * insn,
+                               guint8 * code,
+                               GumX86Reg replacement)
+{
+  const cs_x86 * x86 = &insn->detail->x86;
+  const guint8 sp_index = 4;
+  const guint8 replacement_index = replacement - GUM_X86_RAX;
+  const guint prefix_offset = gum_x86_skip_legacy_prefixes (insn);
+  const guint8 prefix = insn->bytes[prefix_offset];
+  gboolean is_in_modrm = TRUE;
+
+  if (prefix == 0xc4 || prefix == 0x8f)
+  {
+    guint8 * vvvv = &code[prefix_offset + 2];
+    const gboolean is_in_vvvv = ((~*vvvv >> 3) & 0x0f) == sp_index;
+    const gboolean reg_is_extended = (code[prefix_offset + 1] & 0x80) == 0;
+
+    if (is_in_vvvv)
+      *vvvv = (*vvvv & ~0x78) | ((~replacement_index & 0x0f) << 3);
+
+    is_in_modrm = ((x86->modrm >> 3) & 7) == sp_index && !reg_is_extended &&
+        (!is_in_vvvv || x86->op_count == 3);
+  }
+
+  if (is_in_modrm)
+  {
+    guint8 * modrm = &code[x86->encoding.modrm_offset];
+
+    *modrm = (*modrm & ~0x38) | (replacement_index << 3);
   }
 }
 
