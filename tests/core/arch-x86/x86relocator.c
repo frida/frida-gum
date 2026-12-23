@@ -44,6 +44,7 @@ TESTLIST_BEGIN (x86relocator)
   TESTENTRY (rip_relative_move_same_target)
   TESTENTRY (rip_relative_push)
   TESTENTRY (rip_relative_push_red_zone)
+  TESTENTRY (rip_relative_push_word)
   TESTENTRY (rip_relative_pop)
   TESTENTRY (rip_relative_pop_red_zone)
   TESTENTRY (rip_relative_store_of_rsp)
@@ -878,18 +879,15 @@ TESTCASE (rip_relative_push)
     0x01, 0x02, 0x03, 0x04
   };
   guint8 expected_output[] = {
-    0x50,                               /* push rax  */
-    0x57,                               /* push rdi  */
-
-    0x48, 0xbf,                         /* mov rdi, <rip> */
-    0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00,
-
-    0x48, 0x8b, 0xbf,                   /* mov rdi, [rdi + <imm32>] */
-    0x01, 0x02, 0x03, 0x04,
-
-    0x48, 0x89, 0x7c, 0x24, 0x08,       /* mov [rsp + 8], rdi */
-    0x5f                                /* pop rdi */
+    0x48, 0x8d, 0xa4, 0x24, 0xf8, 0xff, /* lea rsp, [rsp - 8]         */
+          0xff, 0xff,
+    0x57,                               /* push rdi                   */
+    0x48, 0xbf, 0xff, 0xff, 0xff, 0xff, /* mov rdi, <rip>             */
+          0xff, 0xff, 0xff, 0xff,
+    0xff, 0xb7, 0x01, 0x02, 0x03, 0x04, /* push qword [rdi + <imm32>] */
+    0x8f, 0x84, 0x24, 0x08, 0x00, 0x00, /* pop qword [rsp + 8]        */
+          0x00,
+    0x5f,                               /* pop rdi                    */
   };
 
   /*
@@ -901,7 +899,7 @@ TESTCASE (rip_relative_push)
   g_assert (((input - expected_output) < G_MININT32) ||
       ((input - expected_output) > G_MAXINT32));
 
-  *((gpointer *) (expected_output + 4)) = (gpointer) (input + 6);
+  *((gpointer *) (expected_output + 11)) = (gpointer) (input + 6);
 
   gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
   SETUP_RELOCATOR_WITH (input);
@@ -918,23 +916,17 @@ TESTCASE (rip_relative_push_red_zone)
     0x01, 0x02, 0x03, 0x04
   };
   guint8 expected_output[] = {
-    0x50,                               /* push rax  */
-    0x48, 0x8d, 0xa4, 0x24,             /* lea rsp, [rsp - 128] */
-          0x80, 0xff, 0xff, 0xff,
-    0x57,                               /* push rdi  */
-
-    0x48, 0xbf,                         /* mov rdi, <rip> */
-    0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00,
-
-    0x48, 0x8b, 0xbf,                   /* mov rdi, [rdi + <imm32>] */
-    0x01, 0x02, 0x03, 0x04,
-
-    0x48, 0x89, 0xbc, 0x24,             /* mov [rsp + 8 + 128], rdi */
-          0x88, 0x00, 0x00, 0x00,
-    0x5f,                               /* pop rdi */
-    0x48, 0x8d, 0xa4, 0x24,             /* lea rsp, [rsp + 128] */
-          0x80, 0x00, 0x00, 0x00
+    0x48, 0x8d, 0xa4, 0x24, 0x78, 0xff, /* lea rsp, [rsp - 136]       */
+          0xff, 0xff,
+    0x57,                               /* push rdi                   */
+    0x48, 0xbf, 0xff, 0xff, 0xff, 0xff, /* mov rdi, <rip>             */
+          0xff, 0xff, 0xff, 0xff,
+    0xff, 0xb7, 0x01, 0x02, 0x03, 0x04, /* push qword [rdi + <imm32>] */
+    0x8f, 0x84, 0x24, 0x88, 0x00, 0x00, /* pop qword [rsp + 136]      */
+          0x00,
+    0x5f,                               /* pop rdi                    */
+    0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, /* lea rsp, [rsp + 128]       */
+          0x00, 0x00,
   };
 
   /*
@@ -946,9 +938,39 @@ TESTCASE (rip_relative_push_red_zone)
   g_assert (((input - expected_output) < G_MININT32) ||
       ((input - expected_output) > G_MAXINT32));
 
-  *((gpointer *) (expected_output + 12)) = (gpointer) (input + 6);
+  *((gpointer *) (expected_output + 11)) = (gpointer) (input + 6);
 
   gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_UNIX);
+  SETUP_RELOCATOR_WITH (input);
+
+  gum_x86_relocator_read_one (&fixture->rl, NULL);
+  gum_x86_relocator_write_one (&fixture->rl);
+  assert_output_equals (expected_output);
+}
+
+TESTCASE (rip_relative_push_word)
+{
+  const guint8 input[] = {
+    0x66, 0xff, 0x35, 0x01, 0x00, 0x00, /* push word [rip + 1]        */
+          0x00,
+  };
+  guint8 expected_output[] = {
+    0x48, 0x8d, 0xa4, 0x24, 0xfe, 0xff, /* lea rsp, [rsp - 2]         */
+          0xff, 0xff,
+    0x57,                               /* push rdi                   */
+    0x48, 0xbf, 0xff, 0xff, 0xff, 0xff, /* mov rdi, <rip>             */
+          0xff, 0xff, 0xff, 0xff,
+    0x66, 0xff, 0xb7, 0x01, 0x00, 0x00, /* push word [rdi + 1]        */
+          0x00,
+    0x66, 0x8f, 0x84, 0x24, 0x08, 0x00, /* pop word [rsp + 8]         */
+          0x00, 0x00,
+    0x5f,                               /* pop rdi                    */
+  };
+
+  *((gpointer *) (gpointer) (expected_output + 11)) = (gpointer) (input + 7);
+
+  fixture->cw.addressing = GUM_X86_ADDRESSING_ABSOLUTE;
+  gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
   SETUP_RELOCATOR_WITH (input);
 
   gum_x86_relocator_read_one (&fixture->rl, NULL);
@@ -1604,21 +1626,19 @@ TESTCASE (rip_relative_push_with_segment_and_address_size)
     0x01, 0x02, 0x03, 0x04
   };
   guint8 expected_output[] = {
-    0x50,                               /* push rax  */
-    0x57,                               /* push rdi  */
-
-    0x48, 0xbf,                         /* mov rdi, <rip> */
-    0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00,
-
-    0x64, 0x67, 0x48, 0x8b, 0xbf,       /* mov rdi, fs:[edi + <imm32>] */
-    0x01, 0x02, 0x03, 0x04,
-
-    0x48, 0x89, 0x7c, 0x24, 0x08,       /* mov [rsp + 8], rdi */
-    0x5f                                /* pop rdi */
+    0x48, 0x8d, 0xa4, 0x24, 0xf8, 0xff, /* lea rsp, [rsp - 8]         */
+          0xff, 0xff,
+    0x57,                               /* push rdi                   */
+    0x48, 0xbf, 0xff, 0xff, 0xff, 0xff, /* mov rdi, <rip>             */
+          0xff, 0xff, 0xff, 0xff,
+    0x64, 0x67, 0xff, 0xb7, 0x01, 0x02, /* push fs:[edi + <imm32>]    */
+          0x03, 0x04,
+    0x8f, 0x84, 0x24, 0x08, 0x00, 0x00, /* pop qword [rsp + 8]        */
+          0x00,
+    0x5f,                               /* pop rdi                    */
   };
 
-  *((gpointer *) (expected_output + 4)) = (gpointer) (input + 8);
+  *((gpointer *) (expected_output + 11)) = (gpointer) (input + 8);
 
   gum_x86_writer_set_target_abi (&fixture->cw, GUM_ABI_WINDOWS);
   SETUP_RELOCATOR_WITH (input);
@@ -2006,22 +2026,20 @@ TESTCASE (rip_relative_push_with_slotted_addressing)
   const GumAddress output = GUM_ADDRESS (fixture->output);
   const GumAddress cell = output + 0xff8;
   guint8 expected_output[] = {
-    0x50,                               /* push rax                   */
     0x48, 0x89, 0x3d, 0x00, 0x00, 0x00, /* mov [rip + <cell>], rdi    */
           0x00,
     0x48, 0x8b, 0x3d, 0x00, 0x00, 0x00, /* mov rdi, [rip + <slot>]    */
           0x00,
-    0x48, 0x8b, 0x7f, 0x00,             /* mov rdi, [rdi + 0]         */
-    0x48, 0x89, 0x3c, 0x24,             /* mov [rsp], rdi             */
+    0xff, 0xb7, 0x00, 0x00, 0x00, 0x00, /* push qword [rdi + 0]       */
     0x48, 0x8b, 0x3d, 0x00, 0x00, 0x00, /* mov rdi, [rip + <cell>]    */
           0x00,
   };
   TestSlotPool pool;
 
   use_slotted_addressing (fixture, &pool);
-  put_s32 (expected_output + 4, cell - (output + 8));
-  put_s32 (expected_output + 11, pool.base - (output + 15));
-  put_s32 (expected_output + 26, cell - (output + 30));
+  put_s32 (expected_output + 3, cell - (output + 7));
+  put_s32 (expected_output + 10, pool.base - (output + 14));
+  put_s32 (expected_output + 23, cell - (output + 27));
   SETUP_RELOCATOR_WITH (input);
   gum_x86_relocator_set_scratch_spill_slot (&fixture->rl,
       GSIZE_TO_POINTER (cell));
