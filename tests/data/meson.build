@@ -175,6 +175,9 @@ if host_os_family == 'windows'
   executable('module-registry-exiter', 'module-registry-exiter.c',
     dependencies: [gum_dep],
   )
+  executable('gumtls-exiter', 'gumtls-exiter.c',
+    dependencies: [gum_dep],
+  )
 endif
 
 if host_os_family == 'windows' or host_os == 'linux'
