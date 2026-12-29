@@ -8,6 +8,7 @@
 #include "gumtls.h"
 
 #include "gumprocess.h"
+#include "gumprocess-priv.h"
 #include "gumspinlock.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -84,6 +85,9 @@ gum_tls_key_get_tmp_value (GumTlsKey key)
   tid = gum_process_get_current_thread_id ();
   value = NULL;
 
+  if (_gum_windows_is_process_terminating ())
+    return NULL;
+
   gum_spinlock_acquire (&gum_tls_tmp_keys_lock);
 
   for (i = 0; i != MAX_TMP_TLS_KEY; i++)
@@ -109,6 +113,9 @@ gum_tls_key_set_tmp_value (GumTlsKey key,
 
   tid = gum_process_get_current_thread_id ();
 
+  if (_gum_windows_is_process_terminating ())
+    return;
+
   gum_spinlock_acquire (&gum_tls_tmp_keys_lock);
 
   for (i = 0; i != MAX_TMP_TLS_KEY; i++)
@@ -133,6 +140,9 @@ gum_tls_key_del_tmp_value (GumTlsKey key)
   guint i;
 
   tid = gum_process_get_current_thread_id ();
+
+  if (_gum_windows_is_process_terminating ())
+    return;
 
   gum_spinlock_acquire (&gum_tls_tmp_keys_lock);
 
