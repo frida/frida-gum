@@ -186,6 +186,7 @@ struct _GumQuickCallbackContext
 
 static gboolean gum_quick_core_handle_crashed_js (GumExceptionDetails * details,
     gpointer user_data);
+static gboolean gum_quick_core_take_released_transaction (GumQuickCore * self);
 static gboolean gum_quick_exception_is_interrupt (JSContext * ctx,
     JSValueConst exception);
 
@@ -2047,6 +2048,35 @@ _gum_quick_core_load_module_data (GumQuickCore * self,
   return g_hash_table_lookup (self->module_data, key);
 }
 
+static gboolean
+gum_quick_core_take_released_transaction (GumQuickCore * self)
+{
+  if (self->transaction_released_owner != gum_process_get_current_thread_id ())
+    return FALSE;
+
+  self->transaction_released_owner = GUM_THREAD_ID_INVALID;
+  gum_quick_script_backend_unmark_scope_mutex_trapped (self->backend);
+  return TRUE;
+}
+
+void
+_gum_quick_core_flush_transaction (GumQuickCore * self)
+{
+  GumInterceptor * interceptor;
+
+  if (self->interceptor == NULL)
+    return;
+
+  interceptor = self->interceptor->interceptor;
+
+  if (gum_quick_core_take_released_transaction (self))
+    gum_interceptor_flush (interceptor);
+  else
+    gum_interceptor_end_transaction (interceptor);
+
+  gum_interceptor_begin_transaction (interceptor);
+}
+
 void
 _gum_quick_scope_enter (GumQuickScope * self,
                         GumQuickCore * core)
@@ -2091,6 +2121,7 @@ void
 _gum_quick_scope_suspend (GumQuickScope * self)
 {
   GumQuickCore * core = self->core;
+  gboolean transaction_released = FALSE;
   guint i;
 
   JS_Suspend (core->rt, &self->thread_state);
@@ -2100,13 +2131,16 @@ _gum_quick_scope_suspend (GumQuickScope * self)
   self->previous_owner = core->current_owner;
   core->current_owner = GUM_THREAD_ID_INVALID;
 
+  if (core->interceptor != NULL)
+    transaction_released = gum_quick_core_take_released_transaction (core);
+
   self->previous_mutex_depth = core->mutex_depth;
   core->mutex_depth = 0;
 
   for (i = 0; i != self->previous_mutex_depth; i++)
     g_rec_mutex_unlock (core->mutex);
 
-  if (core->interceptor != NULL)
+  if (core->interceptor != NULL && !transaction_released)
     gum_interceptor_end_transaction (core->interceptor->interceptor);
 }
 
@@ -2260,6 +2294,7 @@ void
 _gum_quick_scope_leave (GumQuickScope * self)
 {
   GumQuickCore * core = self->core;
+  gboolean transaction_released = FALSE;
   GumQuickFlushNotify flush_notify = NULL;
   gpointer flush_data = NULL;
   GDestroyNotify flush_data_destroy = NULL;
@@ -2278,6 +2313,9 @@ _gum_quick_scope_leave (GumQuickScope * self)
     core->current_owner = GUM_THREAD_ID_INVALID;
   }
 
+  if (core->interceptor != NULL)
+    transaction_released = gum_quick_core_take_released_transaction (core);
+
   core->mutex_depth--;
   _gum_quick_core_unpin (core);
 
@@ -2290,20 +2328,8 @@ _gum_quick_scope_leave (GumQuickScope * self)
 
   g_rec_mutex_unlock (core->mutex);
 
-  if (core->interceptor != NULL)
-  {
-    GumThreadId thread_id = gum_process_get_current_thread_id ();
-
-    if (core->transaction_released_owner == thread_id)
-    {
-      core->transaction_released_owner = GUM_THREAD_ID_INVALID;
-      gum_quick_script_backend_unmark_scope_mutex_trapped (core->backend);
-    }
-    else
-    {
-      gum_interceptor_end_transaction (core->interceptor->interceptor);
-    }
-  }
+  if (core->interceptor != NULL && !transaction_released)
+    gum_interceptor_end_transaction (core->interceptor->interceptor);
 
   if (flush_notify != NULL)
   {
@@ -2833,9 +2859,6 @@ GUMJS_DEFINE_FUNCTION (gumjs_gc)
 GUMJS_DEFINE_FUNCTION (gumjs_send)
 {
   GumQuickCore * self = core;
-  GumInterceptor * interceptor = (self->interceptor != NULL)
-      ? self->interceptor->interceptor
-      : NULL;
   const char * message;
   GBytes * data;
 
@@ -2848,11 +2871,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_send)
    *
    * This is very important for the RPC API.
    */
-  if (interceptor != NULL)
-  {
-    gum_interceptor_end_transaction (interceptor);
-    gum_interceptor_begin_transaction (interceptor);
-  }
+  _gum_quick_core_flush_transaction (self);
 
   self->message_emitter (message, data, self->message_emitter_data);
 

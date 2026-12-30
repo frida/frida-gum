@@ -1165,10 +1165,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_interceptor_revert)
 
 GUMJS_DEFINE_FUNCTION (gumjs_interceptor_flush)
 {
-  GumQuickInterceptor * self = gumjs_get_parent_module (core);
-
-  gum_interceptor_end_transaction (self->interceptor);
-  gum_interceptor_begin_transaction (self->interceptor);
+  _gum_quick_core_flush_transaction (core);
 
   return JS_UNDEFINED;
 }

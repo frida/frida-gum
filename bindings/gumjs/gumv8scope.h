@@ -22,8 +22,11 @@ public:
   ScriptInterceptorScope (GumV8Script * parent);
   ~ScriptInterceptorScope ();
 
+  void MarkTransactionReleased () { transaction_released = TRUE; }
+
 private:
   GumV8Script * parent;
+  gboolean transaction_released;
 };
 
 class ScriptStalkerScope
@@ -103,6 +106,8 @@ private:
     ExitCurrentScope (GumV8Core * core);
     ~ExitCurrentScope ();
 
+    gboolean transaction_released;
+
   private:
     GumV8Core * core;
     ScriptScope * scope;
@@ -122,7 +127,7 @@ private:
   class ExitInterceptorScope
   {
   public:
-    ExitInterceptorScope (GumV8Core * core);
+    ExitInterceptorScope (GumV8Core * core, gboolean transaction_released);
     ~ExitInterceptorScope ();
 
   private:

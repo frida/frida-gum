@@ -49,6 +49,7 @@ TESTLIST_BEGIN (script)
 #ifndef HAVE_WINDOWS
   TESTENTRY (crash_on_thread_holding_js_lock_should_not_deadlock)
   TESTENTRY (recovered_crash_should_not_unbalance_interceptor)
+  TESTENTRY (recovered_crash_should_reconcile_on_suspend_and_flush)
 #endif
 
   TESTENTRY (script_can_be_interrupted)
@@ -917,6 +918,8 @@ static gboolean on_exceptor_called (GumExceptionDetails * details,
     gpointer user_data);
 static gboolean on_exceptor_recover (GumExceptionDetails * details,
     gpointer user_data);
+static gboolean check_interceptor_can_flush (void);
+static gboolean probe_suspended_state (gpointer fault_page);
 #ifdef HAVE_DARWIN
 static gpointer simulate_crash_handler (gpointer user_data);
 static gboolean suspend_all_threads (const GumThreadDetails * details,
@@ -11877,6 +11880,142 @@ TESTCASE (recovered_crash_should_not_unbalance_interceptor)
   g_object_unref (interceptor);
 
   gum_memory_free (page, page_size);
+}
+
+TESTCASE (recovered_crash_should_reconcile_on_suspend_and_flush)
+{
+  GumRecoverExceptorContext recover_ctx[4];
+  GumExceptor * exceptor;
+  GumInterceptor * interceptor;
+  gpointer pages;
+  gsize page_size;
+  guint i;
+
+  if (!g_test_slow ())
+  {
+    g_print ("<skipping, run in slow mode> ");
+    return;
+  }
+
+  page_size = gum_query_page_size ();
+  pages = gum_memory_allocate (NULL, 4 * page_size, page_size, GUM_PAGE_RW);
+  gum_mprotect (pages, 4 * page_size, GUM_PAGE_NO_ACCESS);
+
+  for (i = 0; i != G_N_ELEMENTS (recover_ctx); i++)
+  {
+    recover_ctx[i].called = FALSE;
+    recover_ctx[i].page = (guint8 *) pages + (i * page_size);
+  }
+
+  COMPILE_AND_LOAD_SCRIPT (
+      "const strcmpExclusive = new NativeFunction("
+      "    Module.getGlobalExportByName('strcmp'),"
+      "    'int', ['pointer', 'pointer'],"
+      "    {"
+      "      scheduling: 'exclusive',"
+      "      exceptions: 'propagate'"
+      "    });"
+      "const checkCanFlushExclusive = new NativeFunction("
+      "    " GUM_PTR_CONST ", 'int', [],"
+      "    {"
+      "      scheduling: 'exclusive'"
+      "    });"
+      "const probeSuspendedCoop = new NativeFunction("
+      "    " GUM_PTR_CONST ", 'int', ['pointer'],"
+      "    {"
+      "      exceptions: 'propagate'"
+      "    });"
+      "const page0 = " GUM_PTR_CONST ";"
+      "const page1 = " GUM_PTR_CONST ";"
+      "const page2 = " GUM_PTR_CONST ";"
+      "const page3 = " GUM_PTR_CONST ";"
+      "let jsHandlerCalled = false;"
+
+      "Process.setExceptionHandler(details => {"
+      "  if (details.memory !== undefined &&"
+      "      details.memory.address.equals(page1)) {"
+      "    jsHandlerCalled = true;"
+      "    Memory.protect(page1, Process.pageSize, 'rw-');"
+      "    return true;"
+      "  }"
+      "  return false;"
+      "});"
+
+      "Interceptor.attach(" GUM_PTR_CONST ", {"
+      "  onEnter(args) {"
+      "    strcmpExclusive(page0, page0);"
+      "    const canFlushWhileSuspended = probeSuspendedCoop(page1);"
+      "    const canFlushAfterResume = checkCanFlushExclusive();"
+
+      "    strcmpExclusive(page2, page2);"
+      "    Interceptor.flush();"
+      "    const canFlushAfterFlush = checkCanFlushExclusive();"
+
+      "    strcmpExclusive(page3, page3);"
+      "    send('reconcile');"
+      "    const canFlushAfterSend = checkCanFlushExclusive();"
+
+      "    send([canFlushWhileSuspended, jsHandlerCalled,"
+      "        canFlushAfterResume, canFlushAfterFlush,"
+      "        canFlushAfterSend].join(','));"
+      "  }"
+      "});",
+      check_interceptor_can_flush,
+      probe_suspended_state,
+      recover_ctx[0].page,
+      recover_ctx[1].page,
+      recover_ctx[2].page,
+      recover_ctx[3].page,
+      target_function_int);
+  EXPECT_NO_MESSAGES ();
+
+  exceptor = gum_exceptor_obtain ();
+  for (i = 0; i != G_N_ELEMENTS (recover_ctx); i++)
+    gum_exceptor_add (exceptor, on_exceptor_recover, &recover_ctx[i]);
+
+  target_function_int (42);
+
+  for (i = 0; i != G_N_ELEMENTS (recover_ctx); i++)
+    gum_exceptor_remove (exceptor, on_exceptor_recover, &recover_ctx[i]);
+  g_object_unref (exceptor);
+
+  g_assert_true (recover_ctx[0].called);
+  g_assert_false (recover_ctx[1].called);
+  g_assert_true (recover_ctx[2].called);
+  g_assert_true (recover_ctx[3].called);
+
+  EXPECT_SEND_MESSAGE_WITH ("\"reconcile\"");
+  EXPECT_SEND_MESSAGE_WITH ("\"1,true,0,0,0\"");
+
+  interceptor = gum_interceptor_obtain ();
+  g_assert_true (gum_interceptor_flush (interceptor));
+  g_object_unref (interceptor);
+
+  gum_memory_free (pages, 4 * page_size);
+}
+
+static gboolean
+check_interceptor_can_flush (void)
+{
+  GumInterceptor * interceptor;
+  gboolean flushed;
+
+  interceptor = gum_interceptor_obtain ();
+  flushed = gum_interceptor_flush (interceptor);
+  g_object_unref (interceptor);
+
+  return flushed;
+}
+
+static gboolean
+probe_suspended_state (gpointer fault_page)
+{
+  gboolean flushed;
+
+  flushed = check_interceptor_can_flush ();
+  (void) *(volatile guint8 *) fault_page;
+
+  return flushed;
 }
 
 static void

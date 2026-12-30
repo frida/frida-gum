@@ -1670,9 +1670,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_send)
    *
    * This is very important for the RPC API.
    */
-  auto interceptor = core->script->interceptor.interceptor;
-  gum_interceptor_end_transaction (interceptor);
-  gum_interceptor_begin_transaction (interceptor);
+  _gum_v8_core_flush_transaction (core);
 
   core->message_emitter (core->script, message, data);
 
@@ -2126,6 +2124,30 @@ _gum_v8_core_push_job (GumV8Core * self,
 {
   gum_script_scheduler_push_job_on_thread_pool (self->scheduler, job_func,
       data, data_destroy);
+}
+
+gboolean
+_gum_v8_core_take_released_transaction (GumV8Core * self)
+{
+  if (self->transaction_released_owner != gum_process_get_current_thread_id ())
+    return FALSE;
+
+  self->transaction_released_owner = GUM_THREAD_ID_INVALID;
+  gum_v8_script_backend_unmark_scope_mutex_trapped (self->backend);
+  return TRUE;
+}
+
+void
+_gum_v8_core_flush_transaction (GumV8Core * self)
+{
+  auto interceptor = self->script->interceptor.interceptor;
+
+  if (_gum_v8_core_take_released_transaction (self))
+    gum_interceptor_flush (interceptor);
+  else
+    gum_interceptor_end_transaction (interceptor);
+
+  gum_interceptor_begin_transaction (interceptor);
 }
 
 GUMJS_DEFINE_CONSTRUCTOR (gumjs_int64_construct)
