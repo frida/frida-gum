@@ -109,6 +109,9 @@ ScriptScope::~ScriptScope ()
       _gum_v8_core_notify_flushed (core, pending_flush_notify);
     }
   }
+
+  if (_gum_v8_core_take_released_transaction (core))
+    interceptor_scope.MarkTransactionReleased ();
 }
 
 void
@@ -197,24 +200,16 @@ ScriptScope::AddScheduledSource (GSource * source)
 }
 
 ScriptInterceptorScope::ScriptInterceptorScope (GumV8Script * parent)
-  : parent (parent)
+  : parent (parent),
+    transaction_released (FALSE)
 {
   gum_interceptor_begin_transaction (parent->interceptor.interceptor);
 }
 
 ScriptInterceptorScope::~ScriptInterceptorScope ()
 {
-  GumV8Core * core = &parent->core;
-
-  if (core->transaction_released_owner == gum_process_get_current_thread_id ())
-  {
-    core->transaction_released_owner = GUM_THREAD_ID_INVALID;
-    gum_v8_script_backend_unmark_scope_mutex_trapped (core->backend);
-  }
-  else
-  {
+  if (!transaction_released)
     gum_interceptor_end_transaction (parent->interceptor.interceptor);
-  }
 }
 
 ScriptStalkerScope::ScriptStalkerScope (GumV8Script * parent)
@@ -333,12 +328,13 @@ ScriptUnlocker::ScriptUnlocker (GumV8Core * core)
   : exit_current_scope (core),
     exit_isolate_scope (core->isolate),
     unlocker (core->isolate),
-    exit_interceptor_scope (core)
+    exit_interceptor_scope (core, exit_current_scope.transaction_released)
 {
 }
 
 ScriptUnlocker::ExitCurrentScope::ExitCurrentScope (GumV8Core * core)
-  : core (core),
+  : transaction_released (FALSE),
+    core (core),
     scope (core->current_scope),
     owner (core->current_owner)
 {
@@ -346,6 +342,8 @@ ScriptUnlocker::ExitCurrentScope::ExitCurrentScope (GumV8Core * core)
 
   core->current_scope = nullptr;
   core->current_owner = GUM_THREAD_ID_INVALID;
+
+  transaction_released = _gum_v8_core_take_released_transaction (core);
 }
 
 ScriptUnlocker::ExitCurrentScope::~ExitCurrentScope ()
@@ -368,10 +366,12 @@ ScriptUnlocker::ExitIsolateScope::~ExitIsolateScope ()
 }
 
 ScriptUnlocker::ExitInterceptorScope::ExitInterceptorScope (
-    GumV8Core * core)
+    GumV8Core * core,
+    gboolean transaction_released)
   : interceptor (core->script->interceptor.interceptor)
 {
-  gum_interceptor_end_transaction (interceptor);
+  if (!transaction_released)
+    gum_interceptor_end_transaction (interceptor);
 }
 
 ScriptUnlocker::ExitInterceptorScope::~ExitInterceptorScope ()

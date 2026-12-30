@@ -186,5 +186,8 @@ G_GNUC_INTERNAL void _gum_v8_core_post (GumV8Core * self, const gchar * message,
 
 G_GNUC_INTERNAL void _gum_v8_core_push_job (GumV8Core * self,
     GumScriptJobFunc job_func, gpointer data, GDestroyNotify data_destroy);
+G_GNUC_INTERNAL gboolean _gum_v8_core_take_released_transaction (
+    GumV8Core * self);
+G_GNUC_INTERNAL void _gum_v8_core_flush_transaction (GumV8Core * self);
 
 #endif

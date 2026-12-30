@@ -300,6 +300,7 @@ G_GNUC_INTERNAL void _gum_quick_core_store_module_data (GumQuickCore * self,
     const gchar * key, gpointer value);
 G_GNUC_INTERNAL gpointer _gum_quick_core_load_module_data (GumQuickCore * self,
     const gchar * key);
+G_GNUC_INTERNAL void _gum_quick_core_flush_transaction (GumQuickCore * self);
 
 G_GNUC_INTERNAL void _gum_quick_scope_enter (GumQuickScope * self,
     GumQuickCore * core);

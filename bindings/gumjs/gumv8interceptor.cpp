@@ -1175,10 +1175,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_interceptor_revert)
 
 GUMJS_DEFINE_FUNCTION (gumjs_interceptor_flush)
 {
-  auto interceptor = module->interceptor;
-
-  gum_interceptor_end_transaction (interceptor);
-  gum_interceptor_begin_transaction (interceptor);
+  _gum_v8_core_flush_transaction (core);
 }
 
 GUMJS_DEFINE_CLASS_METHOD (gumjs_invocation_listener_detach,
