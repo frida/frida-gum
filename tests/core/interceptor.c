@@ -21,6 +21,7 @@
 #endif
 #if defined (HAVE_LINUX) && defined (__GLIBC__)
 # define GUM_TEST_HAVE_FIBERS
+# include <limits.h>
 # include <signal.h>
 # include <sys/mman.h>
 # include <ucontext.h>
@@ -67,6 +68,7 @@ TESTLIST_BEGIN (interceptor)
   TESTENTRY (stackful_coroutine_does_not_reap_live_frames)
   TESTENTRY (stackful_coroutine_same_function)
   TESTENTRY (stackful_coroutine_longjmp_reaps_on_fiber)
+  TESTENTRY (first_hook_on_thread_goes_easy_on_signal_stack)
 #endif
 #ifdef G_OS_UNIX
   TESTENTRY (attach_to_pthread_key_create)
@@ -147,7 +149,14 @@ TESTLIST_BEGIN (interceptor)
   TESTENTRY (fast_interceptor_performance)
 TESTLIST_END ()
 
+typedef struct _TestSignalStackUsage TestSignalStackUsage;
 typedef struct _TestTransactionHolder TestTransactionHolder;
+
+struct _TestSignalStackUsage
+{
+  gsize first_hook;
+  gsize second_hook;
+};
 
 struct _TestTransactionHolder
 {
@@ -190,6 +199,10 @@ static void gum_test_fiber_b_work (void);
 static void gum_test_fiber_shared_work (void);
 static void gum_test_fiber_b_with_longjmp (void);
 static void gum_test_fiber_inner (void);
+static gpointer gum_test_measure_signal_stack_usage (gpointer data);
+static gsize gum_test_raise_and_measure (guint8 * stack, gsize stack_size);
+static void gum_test_on_signal (int sig);
+static void gum_test_signal_work (void);
 #endif
 
 static gpointer obtain_and_release_repeatedly (gpointer data);
@@ -433,6 +446,21 @@ TESTCASE (stackful_coroutine_longjmp_reaps_on_fiber)
   gum_test_free_fiber_stack (stack_b, stack_size);
 }
 
+TESTCASE (first_hook_on_thread_goes_easy_on_signal_stack)
+{
+  TestSignalStackUsage usage;
+
+  gum_test_unwind_log = fixture->result;
+
+  interceptor_fixture_attach (fixture, 0, gum_test_signal_work, '>', '<');
+
+  g_thread_join (g_thread_new ("interceptor-test-signal-stack",
+      gum_test_measure_signal_stack_usage, &usage));
+
+  g_assert_cmpstr (fixture->result->str, ==, ">s<>s<");
+  g_assert_cmpuint (usage.first_hook, <, usage.second_hook + PATH_MAX);
+}
+
 /*
  * Linux merges adjacent anonymous mappings with the same flags, so two
  * plainly mmap()ed stacks end up in one range and become indistinguishable.
@@ -573,6 +601,67 @@ gum_test_fiber_inner (void)
 {
   g_string_append_c (gum_test_unwind_log, 'i');
   longjmp (gum_test_fiber_jmp, 1);
+}
+
+static gpointer
+gum_test_measure_signal_stack_usage (gpointer data)
+{
+  TestSignalStackUsage * usage = data;
+  const gsize stack_size = 64 * 1024;
+  stack_t signal_stack = { 0, };
+  struct sigaction action = { 0, };
+  struct sigaction old_action;
+
+  signal_stack.ss_sp = gum_test_alloc_fiber_stack (stack_size);
+  signal_stack.ss_size = stack_size;
+  g_assert_cmpint (sigaltstack (&signal_stack, NULL), ==, 0);
+
+  action.sa_handler = gum_test_on_signal;
+  action.sa_flags = SA_ONSTACK;
+  sigemptyset (&action.sa_mask);
+  g_assert_cmpint (sigaction (SIGUSR1, &action, &old_action), ==, 0);
+
+  usage->first_hook =
+      gum_test_raise_and_measure (signal_stack.ss_sp, stack_size);
+  usage->second_hook =
+      gum_test_raise_and_measure (signal_stack.ss_sp, stack_size);
+
+  sigaction (SIGUSR1, &old_action, NULL);
+  gum_test_free_fiber_stack (signal_stack.ss_sp, stack_size);
+
+  return NULL;
+}
+
+static gsize
+gum_test_raise_and_measure (guint8 * stack,
+                            gsize stack_size)
+{
+  const guint8 fill = 0xaa;
+  gsize untouched;
+
+  memset (stack, fill, stack_size);
+
+  raise (SIGUSR1);
+
+  for (untouched = 0; untouched != stack_size; untouched++)
+  {
+    if (stack[untouched] != fill)
+      break;
+  }
+
+  return stack_size - untouched;
+}
+
+static void
+gum_test_on_signal (int sig)
+{
+  gum_test_signal_work ();
+}
+
+GUM_HOOK_TARGET static void
+gum_test_signal_work (void)
+{
+  g_string_append_c (gum_test_unwind_log, 's');
 }
 
 #endif

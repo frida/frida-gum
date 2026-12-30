@@ -24,6 +24,9 @@
 #ifdef HAVE_DARWIN
 # include <mach/mach.h>
 #endif
+#ifdef HAVE_LINUX
+# include <signal.h>
+#endif
 
 #if defined (HAVE_I386)
 # define GUM_INTERCEPTOR_CODE_SLICE_SIZE 512
@@ -252,6 +255,10 @@ static GumAddress interceptor_thread_context_identify_current_stack (
     InterceptorThreadContext * self);
 static GumAddress interceptor_thread_context_identify_stack (
     InterceptorThreadContext * self, gconstpointer sp);
+#ifdef HAVE_LINUX
+static gboolean gum_query_active_signal_stack (GumAddress address,
+    GumMemoryRange * range);
+#endif
 static void interceptor_thread_context_remember_stack (
     InterceptorThreadContext * self, const GumMemoryRange * stack);
 static GumAddress gum_stack_range_get_top (const GumMemoryRange * range);
@@ -2831,6 +2838,15 @@ interceptor_thread_context_identify_stack (InterceptorThreadContext * self,
       return gum_stack_range_get_top (stack);
   }
 
+#ifdef HAVE_LINUX
+  if (gum_query_active_signal_stack (byte_below_sp, &range))
+  {
+    interceptor_thread_context_remember_stack (self, &range);
+
+    return gum_stack_range_get_top (&range);
+  }
+#endif
+
   if (!gum_memory_query_region (GSIZE_TO_POINTER (byte_below_sp), &range,
         &prot))
     return 0;
@@ -2839,6 +2855,28 @@ interceptor_thread_context_identify_stack (InterceptorThreadContext * self,
 
   return gum_stack_range_get_top (&range);
 }
+
+#ifdef HAVE_LINUX
+
+static gboolean
+gum_query_active_signal_stack (GumAddress address,
+                               GumMemoryRange * range)
+{
+  stack_t signal_stack;
+
+  if (sigaltstack (NULL, &signal_stack) != 0 ||
+      (signal_stack.ss_flags & SS_ONSTACK) == 0)
+  {
+    return FALSE;
+  }
+
+  range->base_address = GUM_ADDRESS (signal_stack.ss_sp);
+  range->size = signal_stack.ss_size;
+
+  return GUM_MEMORY_RANGE_INCLUDES (range, address);
+}
+
+#endif
 
 static void
 interceptor_thread_context_remember_stack (InterceptorThreadContext * self,
